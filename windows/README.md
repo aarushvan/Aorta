@@ -39,7 +39,9 @@ Optional version overrides: `-Version 0.2.0 -NumericVersion 0.2.0.0`.
 
 `Build-Release.ps1` never runs the setup. When `AORTA_SIGN_THUMBPRINT` is not set, no Authenticode
 signature or timestamp is applied to `Aorta.exe` or the setup (`signed=false` in
-`dist\windows-x64\build-info.txt`); treat unsigned local builds as internal output until signed.
+`dist\windows-x64\build-info.txt`). `Publish-Release.ps1` excludes unsigned builds unless
+`-AllowUnsignedWindows` is passed; the 0.1.0 Windows preview release is an explicitly labeled
+unsigned preview published with SHA-256 checksums. Never describe an unsigned build as signed.
 When `AORTA_SIGN_THUMBPRINT` is set, `Aorta.exe`, Setup, and the generated uninstaller are signed
 with Authenticode and `build-info.txt` records `signed=true`.
 

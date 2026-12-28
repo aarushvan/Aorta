@@ -12,7 +12,7 @@ Include the Aorta version or commit SHA, your OS, and minimal reproduction steps
 
 ## Verifying downloads (SHA-256)
 
-The [0.1.0 source preview](https://github.com/aarushvan/Aorta/releases/tag/v0.1.0) includes `SHA256SUMS.txt` for `Aorta-0.1.0-source.zip`. The following installer instructions apply once binaries are published. The one-line installers ([`install.ps1`](install.ps1) and [`install.sh`](install.sh)) verify direct downloads against that file and abort on mismatch. Always download `SHA256SUMS.txt` from the same release as the artifact, and review the installer script before piping it to a shell if you prefer a manual install.
+The [0.1.0 Windows preview](https://github.com/aarushvan/Aorta/releases/tag/v0.1.0) ships `Aorta-0.1.0-windows-x64.zip`, `Aorta-Setup-0.1.0-x64.exe`, `Aorta-0.1.0-source.zip`, and a `SHA256SUMS.txt` covering all three. The one-line installers ([`install.ps1`](install.ps1) and [`install.sh`](install.sh)) verify direct downloads against that file and abort on mismatch. Always download `SHA256SUMS.txt` from the same release as the artifact, and review the installer script before piping it to a shell if you prefer a manual install.
 
 To verify a manual download (replace `<version>` with the release version):
 
@@ -32,8 +32,8 @@ shasum -a 256 Aorta-<version>-macos-arm64.dmg
 
 ## Signing status
 
-- **Windows** uses Authenticode when configured. An unsigned preview may trigger SmartScreen. Compare the checksum with the one supplied on the release page before running it.
-- **macOS** uses Developer ID signing and notarization for public DMGs. Internal DMGs carry the `-unsigned` suffix, have an ad-hoc signature, and are never uploaded to Releases.
+- **Windows** uses Authenticode when configured. The 0.1.0 Windows preview is **unsigned** and may trigger SmartScreen. Compare its checksum with `SHA256SUMS.txt` from the same release before running it.
+- **macOS** uses Developer ID signing and notarization for public DMGs. No public macOS binary is published yet; internal DMGs carry the `-unsigned` suffix, have an ad-hoc signature, and are never uploaded to Releases. Until signed and notarized builds ship, macOS users build locally from the source ZIP.
 
 ## Built-in security boundaries
 

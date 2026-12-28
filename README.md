@@ -29,13 +29,15 @@
 
 [See the native Mac diff view](docs/screenshots/aorta-diff-mac.png) · [Try the browser sample](https://aarush.tech/Aorta/#playground)
 
-**[Download the 0.1.0 source ZIP](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-0.1.0-source.zip)** · [Browse releases](https://github.com/aarushvan/Aorta/releases)
+**Windows 10+ · x64 — ready to run:** **[Portable ZIP (5.6 MB)](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-0.1.0-windows-x64.zip)** · **[Installer (6.1 MB)](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-Setup-0.1.0-x64.exe)** · [Checksums & release notes](https://github.com/aarushvan/Aorta/releases/tag/v0.1.0)
 
-There are no published installers yet. Extract the ZIP and open a terminal inside the extracted folder. You should see `mac`, `windows` and `README.md`. Linux desktop support is pending.
+```powershell
+irm https://aarush.tech/Aorta/install.ps1 | iex
+```
 
-### Mac with Apple silicon · macOS 15+
+The Windows preview is **unsigned**, so SmartScreen may warn. Verify the SHA-256 against [`SHA256SUMS.txt`](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/SHA256SUMS.txt) using the [security policy](SECURITY.md). For the portable ZIP, unzip and run `Aorta\Aorta.cmd` (it keeps data in `data\` beside the app). The installer is per-user and needs no administrator prompt. Windows 10+ x64 only; Windows on ARM64 is not supported.
 
-Install Xcode Command Line Tools 16.3 or newer first. If needed, run `xcode-select --install` and finish the installer. Then run this in the extracted folder.
+**macOS 15+ · Apple silicon — build from source for now.** No signed, notarized Mac binary is published yet; public Mac downloads wait for Apple Developer ID signing and notarization. [Download the source ZIP](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-0.1.0-source.zip), extract it, install Xcode Command Line Tools 16.3 or newer (`xcode-select --install`), then run this in the extracted folder:
 
 ```bash
 bash mac/setup.sh
@@ -45,21 +47,7 @@ bash mac/setup.sh
 
 To update, quit Aorta, move the previous app to Trash and repeat with a fresh ZIP. Your settings and projects stay in place. For a local disk image, see [Build & test from source](#build--test-from-source).
 
-### Windows 10+ · x64
-
-Install the [Windows build tools](windows/toolchain/README.md) first. From PowerShell in the extracted folder, run the following with your actual tool paths.
-
-```powershell
-$env:AORTA_BLOOD_HOME = 'C:\tools\blood-0.0.23'
-$env:AORTA_LLVM_HOME = 'C:\tools\llvm-mingw-20261215-ucrt-x86_64'
-powershell -NoProfile -File .\windows\toolchain\Bootstrap.ps1 -AdapterOnly
-if ($LASTEXITCODE -ne 0) { throw 'Toolchain setup failed' }
-powershell -NoProfile -File .\windows\Build-App.ps1
-if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-.\.blood\aorta-app.exe .
-```
-
-[Release verification](SECURITY.md) · [Windows packaging](windows/README.md) · [Mac packaging](mac/PACKAGING.md)
+Linux desktop support is pending. [Browse all releases](https://github.com/aarushvan/Aorta/releases) · [Release verification](SECURITY.md) · [Windows packaging](windows/README.md) · [Mac packaging](mac/PACKAGING.md)
 
 
 ---

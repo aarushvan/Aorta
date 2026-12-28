@@ -28,9 +28,11 @@ This guide covers day-to-day use of the desktop app on **Windows x64** and **App
 
 ## Install and launch
 
-**Start with the [source ZIP and platform setup instructions](../README.md#install).** On Apple silicon, run `bash mac/setup.sh` inside the extracted folder after installing Xcode Command Line Tools. For Windows x64, follow the PowerShell steps in the same guide.
+**Windows 10+ x64 users can [download Aorta 0.1.0](https://github.com/aarushvan/Aorta/releases/tag/v0.1.0) and run it without building.** Use the portable ZIP or the per-user installer; the [README install section](../README.md#install) also lists the one-line PowerShell installer. The Windows preview is unsigned, so SmartScreen may warn.
 
-The installer and portable archive instructions below apply once [GitHub Releases](https://github.com/aarushvan/Aorta/releases) offers binaries. Use the matching version and `SHA256SUMS.txt` from the same release.
+**Apple silicon Mac users build from the [source ZIP](../README.md#install) for now.** Signed and notarized macOS binaries are pending Apple Developer ID credentials; run `bash mac/setup.sh` inside the extracted folder after installing Xcode Command Line Tools.
+
+Use the matching version and `SHA256SUMS.txt` from the same release for every download.
 
 ### Windows 10+ (x64)
 
@@ -56,7 +58,7 @@ The installer and portable archive instructions below apply once [GitHub Release
 - The public DMG recipe uses Developer ID signing and notarization. Files named `...-unsigned.dmg` are ad-hoc signed builds for internal testing.
 - Verify a download with `shasum -a 256 Aorta-<version>-macos-arm64.dmg` against `SHA256SUMS.txt`.
 
-For the 0.1.0 source preview, build from source using the [README build instructions](../README.md#build--test-from-source).
+No public macOS binary is published for 0.1.0. Build locally from the source ZIP using the [README install and build instructions](../README.md#install) while Developer ID signing and notarization are pending.
 
 ---
 
