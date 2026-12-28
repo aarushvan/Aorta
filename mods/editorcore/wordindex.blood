@@ -42,38 +42,118 @@ priv fn Meter.add(mut m: Meter, bytes: u64) {
     }
 }
 
-/// One row's slice of its chunk's flat word-id ring: `[off, off + len)` in `ids`.
+/// One row's slice of its chunk's flat LEB128 word-id bytes: the `len` ids starting at byte
+/// `off` in `ids`. The token count and dirty bit share `meta`, keeping this 8 bytes.
 @derive(Copy)
 priv struct WordLine {
     off: u32 = 0
-    len: u32 = 0
-    dirty: bool = false
+    meta: u32 = 0
+}
+
+priv const LINE_DIRTY: u32 = 0x80000000u32
+priv const LINE_LEN_MASK: u32 = 0x7FFFFFFFu32
+
+priv fn line_len(l: WordLine) -> u32 { l.meta & LINE_LEN_MASK }
+
+priv fn line_dirty(l: WordLine) -> bool { (l.meta & LINE_DIRTY) != 0u32 }
+
+priv fn line_meta(len: u32, dirty: bool) -> u32 {
+    if dirty { (len & LINE_LEN_MASK) | LINE_DIRTY } else { len & LINE_LEN_MASK }
+}
+
+/// Bytes of `id` as unsigned LEB128.
+priv fn id_bytes(id: u32) -> u64 {
+    if id < 128u32 { return 1 }
+    if id < 16384u32 { return 2 }
+    if id < 2_097_152u32 { return 3 }
+    if id < 268_435_456u32 { return 4 }
+    5
 }
 
 /// A run of rows: `gap` rows never read, or one entry per row in `lines`. All per-row word ids
-/// live once in `ids` (no `Vec<u32>` per row), which keeps a whole 300k-row index small.
+/// live once in `ids` as compact unsigned LEB128 bytes (no `Vec<u32>` per row), which keeps a
+/// whole 300k-row index small.
 priv struct WordChunk {
     gap: u64 = 0
     lines: Vec<WordLine> = []
-    ids: Vec<u32> = []
+    ids: Vec<u8> = []
     dirty: u64 = 0
 }
 
 priv fn WordChunk.rows(c: WordChunk) -> u64 { c.gap + c.lines.len() }
 
+/// Decode one unsigned LEB128 id at byte `pos`, returning `(id, next)`.
+priv fn WordChunk.read_id_at(c: WordChunk, pos: u64) -> (u32, u64) {
+    let value: u32 = 0
+    let shift: u32 = 0
+    let i = pos
+    while i < c.ids.len() {
+        let b = c.ids[i]
+        value |= (b & 127u8).to_u32() << shift
+        i += 1
+        if b < 128u8 { break }
+        shift += 7
+    }
+    (value, i)
+}
+
+/// Write `id` as unsigned LEB128 at byte `at`, returning the next byte.
+priv fn WordChunk.put_id_at(mut c: WordChunk, at: u64, id: u32) -> u64 {
+    let v = id
+    let i = at
+    loop {
+        if v < 128u32 {
+            c.ids[i] = v.to_u8()
+            return i + 1
+        }
+        c.ids[i] = ((v & 127u32) | 128u32).to_u8()
+        v >>= 7u32
+        i += 1
+    }
+}
+
+/// Append `id` as unsigned LEB128 to the end of `ids`.
+priv fn WordChunk.push_id(mut c: WordChunk, id: u32) {
+    let v = id
+    loop {
+        if v < 128u32 {
+            c.ids.push(v.to_u8())
+            return
+        }
+        c.ids.push(((v & 127u32) | 128u32).to_u8())
+        v >>= 7u32
+    }
+}
+
+/// Byte just past this row's encoded ids.
+priv fn WordChunk.line_end(c: WordChunk, line: WordLine) -> u64 {
+    let at = line.off.to_u64()
+    let len = line_len(line).to_u64()
+    for _ in 0..len {
+        let (_, next) = c.read_id_at(at)
+        at = next
+    }
+    at
+}
+
 priv fn WordChunk.ids_of(c: WordChunk, k: u64) -> Vec<u32> {
     let out: Vec<u32> = []
     let line = c.lines[k]
-    let off = line.off.to_u64()
-    for j in 0..line.len.to_u64() { out.push(c.ids[off + j]) }
+    let len = line_len(line).to_u64()
+    let at = line.off.to_u64()
+    for _ in 0..len {
+        let (id, next) = c.read_id_at(at)
+        out.push(id)
+        at = next
+    }
     out
 }
 
 /// Append a row whose ids are the slice `ids`.
 priv fn WordChunk.add_line(mut c: WordChunk, ids: [u32], dirty: bool) {
     let off: u64 = c.ids.len()
-    for j in 0..ids.len { c.ids.push(ids[j]) }
-    c.lines.push(WordLine { off: off.to_u32(), len: ids.len.to_u32(), dirty })
+    for j in 0..ids.len { c.push_id(ids[j]) }
+    c.lines.push(WordLine { off: off.to_u32(), meta: line_meta(ids.len.to_u32(), dirty) })
 }
 
 /// Insert an empty row at `k` (nothing to add to `ids` yet).
@@ -81,11 +161,10 @@ priv fn WordChunk.insert_blank(mut c: WordChunk, k: u64, dirty: bool) {
     let off: u64 = if k == 0u64 {
         0u64
     } else {
-        let prev = c.lines[k - 1u64]
-        (prev.off.to_u64() + prev.len.to_u64())
+        c.line_end(c.lines[k - 1u64])
     }
     try {
-        c.lines.insert(k, WordLine { off: off.to_u32(), len: 0u32, dirty })?;
+        c.lines.insert(k, WordLine { off: off.to_u32(), meta: line_meta(0u32, dirty) })?;
     } catch { std.NotFound { .. } => () }
 }
 
@@ -93,51 +172,55 @@ priv fn WordChunk.insert_blank(mut c: WordChunk, k: u64, dirty: bool) {
 priv fn WordChunk.take_line(mut c: WordChunk, k: u64) -> Vec<u32> {
     let line = c.lines[k]
     let off = line.off.to_u64()
-    let len = line.len.to_u64()
-    let out: Vec<u32> = []
-    for j in 0..len { out.push(c.ids[off + j]) }
-    if len > 0u64 {
+    let out = c.ids_of(k)
+    let end = c.line_end(line)
+    if end > off {
         let total: u64 = c.ids.len()
-        let tail: u64 = total - (off + len)
-        for j in 0..tail { c.ids[off + j] = c.ids[off + len + j] }
-        c.ids.truncate(total - len)
+        let tail: u64 = total - end
+        for j in 0..tail { c.ids[off + j] = c.ids[end + j] }
+        c.ids.truncate(total - (end - off))
         for j in k + 1u64..c.lines.len() {
-            c.lines[j].off = (c.lines[j].off.to_u64() - len).to_u32()
+            let next = c.lines[j]
+            c.lines[j].off = (next.off.to_u64() - (end - off)).to_u32()
         }
     }
     try { let _ = c.lines.remove(k)? } catch { std.NotFound { .. } => () }
     out
 }
 
-/// Replace row `k`'s ids in place; when the count is unchanged no other row moves, and when it
-/// changes only this chunk's tail shifts.
+/// Replace row `k`'s ids in place; when the byte length is unchanged no other row moves, and
+/// when it changes only this chunk's tail shifts.
 priv fn WordChunk.replace_line(mut c: WordChunk, k: u64, ids: [u32], dirty: bool) {
     let line = c.lines[k]
     let off = line.off.to_u64()
-    let old_len = line.len.to_u64()
+    let old_end = c.line_end(line)
+    let old_bytes = old_end - off
     let new_len = ids.len
-    if new_len == old_len {
-        for j in 0..new_len { c.ids[off + j] = ids[j] }
-        c.lines[k] = WordLine { off: line.off, len: line.len, dirty }
+    let new_bytes: u64 = 0
+    for j in 0..new_len { new_bytes += id_bytes(ids[j]) }
+    if new_bytes == old_bytes {
+        let at = off
+        for j in 0..new_len { at = c.put_id_at(at, ids[j]) }
+        c.lines[k] = WordLine { off: line.off, meta: line_meta(new_len.to_u32(), dirty) }
         return
     }
-    let tail: Vec<u32> = []
-    let old_end = off + old_len
+    let tail: Vec<u8> = []
     for j in old_end..c.ids.len() { tail.push(c.ids[j]) }
     c.ids.truncate(off)
-    for j in 0..new_len { c.ids.push(ids[j]) }
+    for j in 0..new_len { c.push_id(ids[j]) }
     for j in 0..tail.len() { c.ids.push(tail[j]) }
-    let grow = new_len > old_len
-    let delta = if grow { new_len - old_len } else { old_len - new_len }
+    let grow = new_bytes > old_bytes
+    let delta = if grow { new_bytes - old_bytes } else { old_bytes - new_bytes }
     for j in k + 1u64..c.lines.len() {
         let at = c.lines[j].off.to_u64()
         c.lines[j].off = (if grow { at + delta } else { at - delta }).to_u32()
     }
-    c.lines[k] = WordLine { off: off.to_u32(), len: new_len.to_u32(), dirty }
+    c.lines[k] = WordLine { off: off.to_u32(), meta: line_meta(new_len.to_u32(), dirty) }
 }
 
 pub struct WordIndex {
     priv chunks: Vec<WordChunk> = []
+    priv front_gap: u64 = 0
     priv ids: Map<str, u32> = Map.new()
     priv words: Vec<str> = []
     priv counts: Vec<u32> = []
@@ -283,10 +366,11 @@ pub fn line_words(line: str) -> Vec<str> {
     out
 }
 
-/// An index of a text with `rows` lines, none of them read yet.
+/// An index of a text with `rows` lines, none of them read yet. The unread front gap stays out
+/// of `chunks` until the index is first touched, so creating one allocates nothing.
 pub fn WordIndex.new(rows: u64) -> WordIndex {
     let w = WordIndex {}
-    if rows > 0 { w.chunks.push(WordChunk { gap: rows }) }
+    w.front_gap = rows
     w.pending = rows
     w.rows = rows
     w
@@ -331,8 +415,17 @@ priv fn WordIndex.release(mut w: WordIndex, ids: Vec<u32>) {
     }
 }
 
+/// Turn the deferred unread front gap into a chunk before touching `chunks`.
+priv fn WordIndex.ensure(mut w: WordIndex) {
+    if w.front_gap > 0 {
+        w.chunks.push(WordChunk { gap: w.front_gap })
+        w.front_gap = 0
+    }
+}
+
 /// The chunk holding `row` and the row's place in it; past the end, `(chunk count, 0)`.
-priv fn WordIndex.locate(w: WordIndex, row: u64) -> (u64, u64) {
+priv fn WordIndex.locate(mut w: WordIndex, row: u64) -> (u64, u64) {
+    w.ensure()
     let left = row
     for i in 0..w.chunks.len() {
         let n = w.chunks[i].rows()
@@ -368,8 +461,8 @@ priv fn WordIndex.split(mut w: WordIndex, i: u64, off: u64) {
     for j in split_at..w.chunks[i].ids.len() { tail.ids.push(w.chunks[i].ids[j]) }
     for k in off..w.chunks[i].lines.len() {
         let src = w.chunks[i].lines[k]
-        if src.dirty { tail.dirty += 1 }
-        tail.lines.push(WordLine { off: (src.off.to_u64() - split_at).to_u32(), len: src.len, dirty: src.dirty })
+        if line_dirty(src) { tail.dirty += 1 }
+        tail.lines.push(WordLine { off: (src.off.to_u64() - split_at).to_u32(), meta: src.meta })
     }
     w.chunks[i].lines.truncate(off)
     w.chunks[i].ids.truncate(split_at)
@@ -379,8 +472,10 @@ priv fn WordIndex.split(mut w: WordIndex, i: u64, off: u64) {
 
 priv fn WordIndex.mark_row(mut w: WordIndex, row: u64) {
     let (i, off) = w.locate(row)
-    if i >= w.chunks.len() || w.chunks[i].gap > 0 || w.chunks[i].lines[off].dirty { return }
-    w.chunks[i].lines[off].dirty = true
+    if i >= w.chunks.len() || w.chunks[i].gap > 0 { return }
+    let line = w.chunks[i].lines[off]
+    if line_dirty(line) { return }
+    w.chunks[i].lines[off] = WordLine { off: line.off, meta: line_meta(line_len(line), true) }
     w.chunks[i].dirty += 1
     w.pending += 1
 }
@@ -397,7 +492,7 @@ priv fn WordIndex.remove_rows(mut w: WordIndex, row: u64, count: u64) {
             w.pending -= take
         } else {
             for _ in 0..take {
-                let was_dirty = w.chunks[i].lines[off].dirty
+                let was_dirty = line_dirty(w.chunks[i].lines[off])
                 let old = w.chunks[i].take_line(off)
                 w.release(old)
                 if was_dirty {
@@ -474,6 +569,7 @@ pub fn WordIndex.pump(mut w: WordIndex, rope: aorta.rope.Rope, budget: u64) -> u
 /// Read waiting rows until `budget` bytes are done or `std.perf.now_ns()` reaches `until`
 /// (0: no time limit). At least one waiting row is read. Returns the rows still waiting.
 pub fn WordIndex.pump_until(mut w: WordIndex, rope: aorta.rope.Rope, budget: u64, until: u64) -> u64 {
+    w.ensure()
     let meter = Meter { budget, until, done: budget == 0 }
     let row_ids: Vec<u32> = []
     let reader = aorta.rope.LineReader.new()
@@ -500,7 +596,7 @@ pub fn WordIndex.pump_until(mut w: WordIndex, rope: aorta.rope.Rope, budget: u64
         }
         let k: u64 = 0
         while w.chunks[i].dirty > 0 && k < w.chunks[i].lines.len() && !meter.done {
-            if w.chunks[i].lines[k].dirty {
+            if line_dirty(w.chunks[i].lines[k]) {
                 let old = w.chunks[i].ids_of(k)
                 let size = w.read_row_into(rope, base + k, mut reader, mut row_ids)
                 w.release(old)

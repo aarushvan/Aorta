@@ -344,20 +344,51 @@ pub enum OutputChannelUpdateMode {
     Append
 }
 
+/// Maximum bytes retained by each output-channel buffer.
+pub const OUTPUT_CHANNEL_MAX_BYTES: u64 = 1_048_576
+
+/// Trims the oldest complete lines (falling back to a UTF-8-safe tail when a single line is
+/// larger than the budget) down to ~75% of `cap`, so repeated appends pay the shift amortized.
+fn trim_tail_bytes(s: str, cap: u64) -> str {
+    let n = s.len()
+    if n <= cap { return s.clone() }
+    let target = cap - cap / 4u64
+    let start = n - target
+    let nl = start
+    let found = false
+    while nl < n {
+        if s.byte(nl) == 10u8 {
+            start = nl + 1u64
+            found = true
+            break
+        }
+        nl += 1u64
+    }
+    if !found || start >= n {
+        start = n - target
+        while start < n && (s.byte(start) & 0xC0u8) == 0x80u8 { start += 1u64 }
+        if start >= n { return "" }
+    }
+    s[start..n].clone()
+}
+
 /// `OutputChannelModel`: the owner of one channel's visible text and (optionally) its backing
 /// log file. A plain or file-backed channel is the same type with `file_backed` set.
 ///
 /// * `min_level` filters appends/replaces (like `loggerService` log levels).
-/// * `visible` is the editor model text; `file_content` is the full file when file-backed.
+/// * `visible` is the editor model text; `file_content` is the retained file tail when
+///   file-backed. Both are bounded to [[OUTPUT_CHANNEL_MAX_BYTES]].
 /// * `offset` is the byte length written to the file so far (`OutputChannelBackedByFile._offset`).
+/// * `file_base` is the absolute offset of the first byte still retained in `file_content`.
 pub struct OutputChannelModel {
     pub id: str = ""
     pub name: str = ""
     pub min_level: LogLevel = .Trace
     pub file_backed: bool = false
-    pub visible: str = ""
-    pub file_content: str = ""
+    pub visible: std.text.Builder = std.text.Builder.new()
+    pub file_content: std.text.Builder = std.text.Builder.new()
     pub offset: u64 = 0
+    pub file_base: u64 = 0
     pub disposed: bool = false
     pub dispose_count: u64 = 0
 }
@@ -375,11 +406,11 @@ pub fn OutputChannelModel.set_log_level(mut m: OutputChannelModel, level: LogLev
 }
 
 pub fn OutputChannelModel.content(m: OutputChannelModel) -> str {
-    m.visible.clone()
+    m.visible.to_str()
 }
 
 pub fn OutputChannelModel.is_empty(m: OutputChannelModel) -> bool {
-    m.visible.len() == 0
+    m.visible.is_empty()
 }
 
 pub fn OutputChannelModel.line_count(m: OutputChannelModel) -> u64 {
@@ -393,15 +424,31 @@ pub fn OutputChannelModel.line_count(m: OutputChannelModel) -> u64 {
     count
 }
 
+fn cap_builder(mut b: std.text.Builder) {
+    if b.len() > OUTPUT_CHANNEL_MAX_BYTES {
+        let old = b.to_str()
+        let trimmed = trim_tail_bytes(old, OUTPUT_CHANNEL_MAX_BYTES)
+        b = std.text.Builder.from_str(trimmed)
+    }
+}
+
 /// Append at `level`; silently dropped when filtered by `min_level`. Returns true when written.
 pub fn OutputChannelModel.append_at(mut m: OutputChannelModel, level: LogLevel, message: str) -> bool {
     if m.disposed { return false }
     if !should_log(m.min_level, level) { return false }
     if m.file_backed {
-        m.file_content.push(message.clone())
+        m.file_content.push_str(message.clone())
         m.offset += message.len()
+        if m.file_content.len() > OUTPUT_CHANNEL_MAX_BYTES {
+            let old = m.file_content.to_str()
+            let trimmed = trim_tail_bytes(old, OUTPUT_CHANNEL_MAX_BYTES)
+            let removed = old.len() - trimmed.len()
+            m.file_base += removed
+            m.file_content = std.text.Builder.from_str(trimmed)
+        }
     }
-    m.visible.push(message.clone())
+    m.visible.push_str(message.clone())
+    cap_builder(mut m.visible)
     true
 }
 
@@ -417,12 +464,20 @@ pub fn OutputChannelModel.replace_at(mut m: OutputChannelModel, level: LogLevel,
     if m.disposed { return false }
     if !should_log(m.min_level, level) { return false }
     if m.file_backed {
-        let till = m.offset
-        m.file_content.push(message.clone())
+        m.file_content.push_str(message.clone())
         m.offset += message.len()
-        m.visible = m.file_content[till..m.offset].clone()
+        if m.file_content.len() > OUTPUT_CHANNEL_MAX_BYTES {
+            let old = m.file_content.to_str()
+            let trimmed = trim_tail_bytes(old, OUTPUT_CHANNEL_MAX_BYTES)
+            let removed = old.len() - trimmed.len()
+            m.file_base += removed
+            m.file_content = std.text.Builder.from_str(trimmed)
+        }
+        m.visible = std.text.Builder.from_str(message.clone())
+        cap_builder(mut m.visible)
     } else {
-        m.visible = message.clone()
+        m.visible = std.text.Builder.from_str(message.clone())
+        cap_builder(mut m.visible)
     }
     true
 }
@@ -435,25 +490,31 @@ pub fn OutputChannelModel.replace(mut m: OutputChannelModel, message: str) -> bo
 /// Clear the visible text. A file-backed channel keeps its file and offset and clears only the
 /// viewport (`resetToEnd`), matching `FileOutputChannelModel.clear`.
 pub fn OutputChannelModel.clear(mut m: OutputChannelModel) {
-    m.visible = ""
+    m.visible.clear()
 }
 
 /// Reset a file-backed channel's read window to `offset` (clear/rebuild from an earlier point).
 pub fn OutputChannelModel.reset_file(mut m: OutputChannelModel, offset: u64) {
-    let end = m.file_content.floor_char_boundary(if m.offset < m.file_content.len() { m.offset } else { m.file_content.len() })
-    let start = if offset < end { offset } else { end }
-    while start < end && (m.file_content.byte(start) & 0xC0u8) == 0x80u8 { start += 1u64 }
-    m.visible = m.file_content[start..end].clone()
+    let content = m.file_content.to_str()
+    let retained_end = m.file_base + content.len()
+    let abs_end = if m.offset < retained_end { m.offset } else { retained_end }
+    let abs_start = if offset < abs_end { offset } else { abs_end }
+    let start = if abs_start > m.file_base { abs_start - m.file_base } else { 0u64 }
+    let end = if abs_end > m.file_base { abs_end - m.file_base } else { 0u64 }
+    let end = if end < content.len() { end } else { content.len() }
+    if start > end { start = end }
+    while start < end && (content.byte(start) & 0xC0u8) == 0x80u8 { start += 1u64 }
+    m.visible = std.text.Builder.from_str(content[start..end].clone())
 }
 
 /// All log entries currently visible in the channel.
 pub fn OutputChannelModel.get_log_entries(m: OutputChannelModel) -> Vec<LogEntry> {
-    parse_log_entries(m.visible.clone())
+    parse_log_entries(m.content())
 }
 
 /// Entries at or above a log level (`getLogEntries` filtered by a viewer level).
 pub fn OutputChannelModel.filtered_entries(m: OutputChannelModel, min_level: LogLevel) -> Vec<LogEntry> {
-    let all = parse_log_entries(m.visible.clone())
+    let all = parse_log_entries(m.content())
     let out: Vec<LogEntry> = []
     let i: u64 = 0
     while i < all.len() {
@@ -470,18 +531,27 @@ pub fn OutputChannelModel.update(mut m: OutputChannelModel, mode: OutputChannelU
         .Clear => {
             match till {
                 .Some(t) => {
-                    m.visible = ""
+                    m.visible.clear()
                     m.offset = m.offset
                     let _ = t
                 }
-                .None => m.visible = ""
+                .None => m.visible.clear()
             }
         }
         .Replace => {
             match till {
                 .Some(t) => {
                     if t <= m.offset {
-                        m.visible = m.file_content[t..m.offset].clone()
+                        let content = m.file_content.to_str()
+                        let retained_end = m.file_base + content.len()
+                        let abs_end = if m.offset < retained_end { m.offset } else { retained_end }
+                        let abs_start = if t > m.file_base { t } else { m.file_base }
+                        let start = if abs_start < abs_end { abs_start - m.file_base } else { abs_end - m.file_base }
+                        let end = if abs_end > m.file_base { abs_end - m.file_base } else { 0u64 }
+                        let end = if end < content.len() { end } else { content.len() }
+                        if start > end { start = end }
+                        while start < end && (content.byte(start) & 0xC0u8) == 0x80u8 { start += 1u64 }
+                        m.visible = std.text.Builder.from_str(content[start..end].clone())
                     }
                 }
                 .None => {}
@@ -740,6 +810,10 @@ pub fn CompoundOutputChannel.append_at(mut c: CompoundOutputChannel, level: LogL
     if !should_log(c.min_level, level) { return false }
     if c.files.len() == 0 { c.add_file(c.name.clone(), "") }
     c.files[0].content.push(message.clone())
+    if c.files[0].content.len() > OUTPUT_CHANNEL_MAX_BYTES {
+        let trimmed = trim_tail_bytes(c.files[0].content.clone(), OUTPUT_CHANNEL_MAX_BYTES)
+        c.files[0].content = trimmed
+    }
     true
 }
 
@@ -1334,7 +1408,7 @@ test "build output links percent-encode paths and report UTF-16 columns" {
 test "build output reset clamps to the recorded UTF-8 content" {
     let m = OutputChannelModel.file_backed("build", "Build")
     assert m.append("é\r\nβ\n")
-    assert split_lines(m.visible) == ["é", "β", ""]
+    assert split_lines(m.content()) == ["é", "β", ""]
     assert m.line_count() == 3u64
     m.reset_file(1u64)
     assert m.content() == "\r\nβ\n"

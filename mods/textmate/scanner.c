@@ -130,16 +130,47 @@ uint32_t aorta_tm_text(uint32_t id, unsigned char *out, size_t capacity) {
 // Compiled expressions are bounded by the read-only registry. User-derived
 // terminators live only for the duration of one search. One editor thread
 // owns the scanner. No handles or borrowed line pointers escape to Blood.
-static OnigRegex cache[COUNT(strings)];
-static unsigned char attempted[COUNT(strings)];
+//
+// A 4096-slot set-associative recycling cache keeps compiled regexes bounded
+// independently of the registry size. Evicted expressions are freed so the
+// cache cannot grow into a full-registry allocation. Empty keys (0) are free
+// slots; a live key with a NULL expression caches a compile failure.
+#define REGEX_CACHE_SLOTS 4096u
+#define REGEX_CACHE_WAYS 4u
+#define REGEX_CACHE_SETS (REGEX_CACHE_SLOTS / REGEX_CACHE_WAYS)
+typedef struct {
+    uint32_t key;
+    OnigRegex re;
+} RegexSlot;
+static RegexSlot regex_cache[REGEX_CACHE_SLOTS];
+static unsigned char regex_next[REGEX_CACHE_SETS];
+
+static uint32_t regex_hash(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
 static OnigRegex expression(uint32_t id) {
     if (!id || id>=COUNT(strings)) return NULL;
-    if (!attempted[id]) {
-        limits();
-        cache[id]=compile((const unsigned char *)strings[id],strlen(strings[id]));
-        attempted[id]=1;
+    uint32_t set_index=regex_hash(id) % REGEX_CACHE_SETS;
+    RegexSlot *set=regex_cache + set_index * REGEX_CACHE_WAYS;
+    for (uint32_t i=0; i<REGEX_CACHE_WAYS; ++i) {
+        if (set[i].key==id) return set[i].re;
     }
-    return cache[id];
+    uint32_t slot=regex_next[set_index]++ % REGEX_CACHE_WAYS;
+    RegexSlot *victim=set + slot;
+    if (victim->key && victim->re) {
+        onig_free(victim->re);
+    }
+    limits();
+    OnigRegex re=compile((const unsigned char *)strings[id],strlen(strings[id]));
+    victim->key=id;
+    victim->re=re;
+    return re;
 }
 
 // A scanner list is zero terminated. The terminator can take priority at

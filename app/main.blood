@@ -561,6 +561,7 @@ pub fn App.update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std
             s.settle(false)
             cmds.focus(code_id())
         }
+        .UpdatePill => s.chores.push(.UpdateAorta)
         .Quit => if s.quit_next() { cmds.quit() } else { s.look.menu.close() }
         .SaveThenClose => {
             let id = match s.closing { .No => return, .One(id) => id, .All(id) => id }
@@ -854,23 +855,19 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     let dap_link = aorta.dap.Link.new()
     let windows_root = std.sys.Env.var("SystemRoot") ?? ""
     let local_app_data = std.sys.Env.var("LOCALAPPDATA") ?? ""
-    let update_replies = std.sync.Channel.new<ReleaseUpdate>(1)
-    let update_jobs = std.sync.Channel.new<UpdateRequest>(1)
-    let check_release = std.os.target() is .Windows && !profile.nightly && (std.sys.Env.var("AORTA_NO_UPDATE_CHECK") ?? "") != "1"
-    let update_kind = profile.kind.clone()
+    let update_events = std.sync.Channel.new<UpdaterEvent>(0)
+    let update_jobs = std.sync.Channel.new<UpdaterRequest>(0)
+    let check_release = update_auto_check_enabled(std.sys.Env.var("AORTA_NO_UPDATE_CHECK") ?? "")
     let update_busy = false
+    let update_explicit = false
     let auto_update = check_release
     let update_due_ms: u64 = 0
     let git_tool = aorta.git.locate()
     let blame_tool = aorta.blame.locate()
+    let update_host = aorta.app.update_resolve_host()
     scope {
     let update_task = fork {
-        loop {
-            let req = try { update_jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-            if update_jobs.is_closed() { break }
-            let update = check_windows_update(windows_root.clone(), local_app_data.clone(), update_kind.clone(), req.explicit)
-            let _ = update_replies.send(move update)
-        }
+        aorta.app.update_worker(update_host, update_jobs, update_events)
     }
     let shells = fork { link.serve() }
     let lsp_task = fork { aorta.lsp.serve(lsp_link) }
@@ -1139,31 +1136,92 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         let wait_ms = turn.wait_ms
         if auto_update && update_due_ms != 0u64 && now / 1_000_000u64 >= update_due_ms {
             auto_update = false
-            update_busy = update_jobs.try_send(UpdateRequest { explicit: false }) is .Ok(_)
+            update_explicit = false
+            if update_jobs.try_send(UpdaterRequest.Check) is .Ok(_) {
+                update_busy = true
+                s.updater = update_start_check(s.updater)
+            }
         }
         if auto_update && update_due_ms != 0u64 {
             let now_ms = now / 1_000_000u64
             let due = if update_due_ms > now_ms { update_due_ms - now_ms } else { 0u64 }
             if due < wait_ms { wait_ms = due }
         }
-        if update_busy {
-            if update_replies.try_recv() is .Ok(update) {
-                update_busy = false
-                if update.explicit {
-                    if windows_update_opens_releases(update.clone()) {
-                        s.chores.push(.OpenUrl { url: windows_releases_url() })
+        let update_batch: Vec<UpdaterEvent> = []
+        if update_events.drain(mut update_batch) > 0u64 {
+            for ev in move update_batch {
+                match move ev {
+                    .Available { candidate } => {
+                        update_busy = false
+                        s.updater = update_check_available(s.updater, candidate)
+                        if update_explicit && !s.updater.tag.is_empty() {
+                            s.say("Aorta ${s.updater.tag} is available. Click the update pill to install it.", false)
+                        }
                     }
-                    let failed = update.winget_ran && !update.winget_ok
-                    s.say(windows_update_message(update.clone()), failed)
-                    r.invalidate(ui.app.MAIN)
-                } else if !update.tag.is_empty() {
-                    let action = windows_update_action(profile.kind, update.winget_upgrade)
-                    s.say("Aorta ${update.tag} is available. ${action}", false)
-                    r.invalidate(ui.app.MAIN)
+                    .UpToDate => {
+                        update_busy = false
+                        if update_explicit {
+                            s.updater = update_check_up_to_date(s.updater, aorta.cli.VERSION.clone())
+                            s.say(s.updater.message.clone(), false)
+                        } else {
+                            s.updater = UpdateState {}
+                        }
+                    }
+                    .CheckFailed { message } => {
+                        update_busy = false
+                        if update_explicit {
+                            s.updater = update_fail(s.updater, message.clone())
+                            s.say(message, true)
+                        } else {
+                            s.updater = UpdateState {}
+                        }
+                    }
+                    .Progress { received, total } => {
+                        s.updater = update_progress(s.updater, received, total)
+                    }
+                    .Verifying => {
+                        s.updater = update_begin_verify(s.updater)
+                    }
+                    .DownloadFailed { message } => {
+                        update_busy = false
+                        s.updater = update_fail(s.updater, message.clone())
+                        s.say(message, true)
+                    }
+                    .Verified { path, .. } => {
+                        update_busy = false
+                        s.updater = update_begin_install(update_verified(s.updater, path))
+                        match s.save_before_update() {
+                            .Err(message) => {
+                                s.updater = update_fail(s.updater, message.clone())
+                                s.say(message, true)
+                            }
+                            .Ok(_) => {
+                                let platform = update_host_platform()
+                                let appimage = std.sys.Env.var("APPIMAGE") ?? ""
+                                if update_install_kind(platform, profile.kind.clone(), exe.clone(), appimage.clone()) is .Some(kind) {
+                                    match update_launch_installer(platform, kind, std.sys.Process.pid(), profile.data_dir.clone(), s.updater.file.clone(), exe.clone(), appimage) {
+                                        .Ok(_) => {
+                                            s.updater = update_begin_relaunch(s.updater)
+                                            let _ = r.send(mut s, ui.app.MAIN, .Quit, |mut s, move m, mut cmds| { s.update(move m, mut cmds) })
+                                        }
+                                        .Err(message) => {
+                                            s.updater = update_fail(s.updater, message.clone())
+                                            s.say(message, true)
+                                        }
+                                    }
+                                } else {
+                                    let message = "This copy of Aorta cannot install updates in place."
+                                    s.updater = update_fail(s.updater, message.clone())
+                                    s.say(message, true)
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            if update_busy && wait_ms > 250 { wait_ms = 250 }
+            r.invalidate(ui.app.MAIN)
         }
+        if update_busy && wait_ms > 250 { wait_ms = 250 }
         if s.wheel_motion.ease.active() && wait_ms > ui.app.ACTIVE_WAIT_MS { wait_ms = ui.app.ACTIVE_WAIT_MS }
         // --- find/replace widget integration: bounded search slices and options hint timer ---
         if s.findbox_save_due_ms != 0u64 {
@@ -1330,17 +1388,56 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
                     let _ = try { ui.desktop.open_url(url.clone())? } catch { _ => s.say("The link could not be opened.", true) }
                 }
                 .UpdateAorta => {
-                    if profile.nightly {
-                        s.say("Aorta Nightly updates are not installed through WinGet. Get the latest build from ${windows_releases_url()}.", false)
-                        s.chores.push(.OpenUrl { url: windows_releases_url() })
-                    } else if update_busy {
-                        s.say("Already checking for Aorta updates. Please wait for the result.", false)
-                    } else if update_jobs.try_send(UpdateRequest { explicit: true }) is .Ok(_) {
+                    let phase = s.updater.phase
+                    if update_busy || phase is .Downloading || phase is .Verifying || phase is .Installing || phase is .Relaunching {
+                        s.say("An Aorta update is already in progress.", false)
+                    } else if phase is .Failed && !s.updater.file.is_empty() {
+                        // Retry a verified download that could not be saved/installed earlier.
+                        s.updater = update_begin_install(update_verified(s.updater, s.updater.file.clone()))
+                        match s.save_before_update() {
+                            .Err(message) => { s.updater = update_fail(s.updater, message.clone()); s.say(message, true) }
+                            .Ok(_) => {
+                                let platform = update_host_platform()
+                                let appimage = std.sys.Env.var("APPIMAGE") ?? ""
+                                let detected = update_install_kind(platform, profile.kind.clone(), exe.clone(), appimage.clone())
+                                if detected is .Some(kind) {
+                                    match update_launch_installer(platform, kind, std.sys.Process.pid(), profile.data_dir.clone(), s.updater.file.clone(), exe.clone(), appimage) {
+                                        .Ok(_) => {
+                                            s.updater = update_begin_relaunch(s.updater)
+                                            let _ = r.send(mut s, ui.app.MAIN, .Quit, |mut s, move m, mut cmds| { s.update(move m, mut cmds) })
+                                        }
+                                        .Err(message) => { s.updater = update_fail(s.updater, message.clone()); s.say(message, true) }
+                                    }
+                                } else {
+                                    let message = "This copy of Aorta cannot install updates in place."
+                                    s.updater = update_fail(s.updater, message.clone()); s.say(message, true)
+                                }
+                            }
+                        }
+                    } else if (phase is .Available || (phase is .Failed && !s.updater.asset_url.is_empty())) {
+                        let candidate = UpdateCandidate {
+                            tag: s.updater.tag.clone(), version: s.updater.version.clone(),
+                            asset: UpdateAsset { name: s.updater.asset.clone(), url: s.updater.asset_url.clone() },
+                            sums: UpdateAsset { name: "SHA256SUMS.txt", url: s.updater.sums_url.clone() }
+                        }
+                        let req = UpdaterRequest.Download { candidate: candidate, data_dir: profile.data_dir.clone() }
                         auto_update = false
-                        update_busy = true
-                        s.say("Checking for Aorta updates...", false)
+                        if update_jobs.try_send(move req) is .Ok(_) {
+                            update_busy = true
+                            s.updater = update_begin_download(s.updater)
+                        } else {
+                            s.say("The Aorta update is unavailable right now. Please try again.", true)
+                        }
                     } else {
-                        s.say("The update check is unavailable right now. Check ${windows_releases_url()}.", true)
+                        auto_update = false
+                        update_explicit = true
+                        if update_jobs.try_send(UpdaterRequest.Check) is .Ok(_) {
+                            update_busy = true
+                            s.updater = update_start_check(s.updater)
+                            s.say("Checking for Aorta updates...", false)
+                        } else {
+                            s.say("The update check is unavailable right now. Please try again.", true)
+                        }
                     }
                     r.invalidate(ui.app.MAIN)
                 }
@@ -1488,6 +1585,7 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     std.tasks.Task.join_ok(move blame_task)
     std.sync.Channel.close(update_jobs)
     std.tasks.Task.join_ok(move update_task)
+    std.sync.Channel.close(update_events)
     std.sync.Channel.close(syntax_jobs)
     std.tasks.Task.join_ok(move syntax_task)
     // diffmerge begin
@@ -1516,7 +1614,7 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     aorta.search.Engine.release(move search)
     }
     std.sync.Channel.release(move update_jobs)
-    std.sync.Channel.release(move update_replies)
+    std.sync.Channel.release(move update_events)
     std.sync.Channel.release(move git_jobs)
     std.sync.Channel.release(move git_replies)
     std.sync.Channel.release(move blame_jobs)
