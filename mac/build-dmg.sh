@@ -9,9 +9,10 @@
 # with maximum zlib compression), verifies the image and the signature, and writes SHA256SUMS.txt
 # + build-info.txt.
 #
-# The installer window is laid out through Finder (osascript). From a headless or SSH shell, or
-# when the terminal lacks Automation access to Finder, the script logs a clear warning, skips the
-# Finder step, and still produces a working compressed DMG with the plain default layout.
+# The installer window layout (.DS_Store) is written headlessly via mac/dmg-layout.py using
+# hash-pinned pure-Python ds-store + mac-alias (no Finder GUI, no Automation permission required,
+# works on headless CI and SSH). If the headless generator is unavailable, the script falls back
+# to Finder (osascript) when run in an Aqua GUI session, or finally to the plain default layout.
 #
 # Two release kinds, chosen only from the environment (never guessed):
 #   - No signing variables set -> internal ad-hoc build. The app is signed ad-hoc, the DMG is
@@ -32,8 +33,10 @@
 #   AORTA_SIGN_APP                Developer ID Application identity or SHA-1 (public only)
 #   AORTA_NOTARY_PROFILE          notarytool keychain profile (public only)
 #   AORTA_SIGN_INSTALLER          accepted but NOT used here (this script builds no PKG)
-#   AORTA_DMG_SKIP_FINDER_LAYOUT  set (non-empty) to skip the Finder window layout and build the
-#                                  plain compressed DMG without asking Finder for Automation access
+#   AORTA_DMG_SKIP_FINDER_LAYOUT  set (non-empty) to skip the Finder (osascript) fallback; the
+#                                  headless .DS_Store layout (mac/dmg-layout.py) still runs
+#   AORTA_DMG_PLAIN_LAYOUT        set (non-empty) to skip all custom DMG window layout
+#   AORTA_DMG_PYTHON              Python interpreter to use for mac/dmg-layout.py (optional)
 #
 # Usage:
 #   bash mac/build-dmg.sh            # ad-hoc internal DMG
@@ -74,7 +77,9 @@ Environment overrides:
   AORTA_DIST_ROOT               artifact root (default: <repo>/dist)
   AORTA_SIGN_APP                Developer ID Application identity or SHA-1 (public only)
   AORTA_NOTARY_PROFILE          notarytool keychain profile (public only)
-  AORTA_DMG_SKIP_FINDER_LAYOUT  set (non-empty) to skip the Finder window layout step
+  AORTA_DMG_SKIP_FINDER_LAYOUT  set (non-empty) to skip Finder AppleScript fallback
+  AORTA_DMG_PLAIN_LAYOUT        set (non-empty) to skip all custom DMG window layout
+  AORTA_DMG_PYTHON              Python interpreter for mac/dmg-layout.py (optional)
 
 The script never publishes anything and never commits or modifies tracked files.
 EOF
@@ -214,9 +219,14 @@ DMG_APP_POS_X=180
 DMG_APP_POS_Y=210
 DMG_LINK_POS_X=480
 DMG_LINK_POS_Y=210
+DMG_BG_COLOR="#101114"
+DMG_LAYOUT_SCRIPT="$MAC_DIR/dmg-layout.py"
+DMG_LAYOUT_REQS="$MAC_DIR/dmg-requirements.txt"
 for bg in "$DMG_BG_1X" "$DMG_BG_2X"; do
     [ -s "$bg" ] || die "missing or empty DMG background '$bg'; regenerate the installer artwork with: node mac/render-dmg-bg.mjs"
 done
+[ -f "$DMG_LAYOUT_SCRIPT" ] || die "missing $DMG_LAYOUT_SCRIPT"
+[ -f "$DMG_LAYOUT_REQS" ] || die "missing $DMG_LAYOUT_REQS"
 
 UPSTREAM_DIR="$REPO_ROOT/.blood/macos-arm64"
 # A staged Blood head cannot be reused after edits or an interrupted build.
@@ -429,6 +439,8 @@ fi
 # 5. Build, sign, and verify the DMG
 # ---------------------------------------------------------------------------
 DMG_LAYOUT_APPLIED=0
+DMG_LAYOUT_METHOD="plain-fallback"
+DMG_LAYOUT_PYTHON=""
 
 # .VolumeIcon.icns alone is not enough: Finder only draws a custom volume icon when the volume root
 # carries the kHasCustomIcon flag, which SetFile (Xcode Command Line Tools) sets with `-a C`.
@@ -444,6 +456,80 @@ set_dmg_volume_icon() {
     else
         note "warning: SetFile -a C failed on '$mount'; the DMG will show the generic volume icon"
     fi
+}
+
+# Locate or bootstrap a Python interpreter with ds_store and mac_alias into a temporary venv under
+# $STAGE (never modifies system Python or repository files). Uses hash-pinned wheels from
+# mac/dmg-requirements.txt.
+ensure_dmg_layout_python() {
+    if [ -n "$DMG_LAYOUT_PYTHON" ] && [ -x "$DMG_LAYOUT_PYTHON" ]; then
+        return 0
+    fi
+
+    local cand="" base_py=""
+    for cand in "${AORTA_DMG_PYTHON:-}" "$(command -v python3 2>/dev/null || true)" /usr/bin/python3; do
+        [ -n "$cand" ] && [ -x "$cand" ] || continue
+        if "$cand" -c "import ds_store, mac_alias" >/dev/null 2>&1; then
+            DMG_LAYOUT_PYTHON="$cand"
+            return 0
+        fi
+        if [ -z "$base_py" ]; then
+            base_py="$cand"
+        fi
+    done
+
+    [ -n "$base_py" ] || {
+        note "warning: python3 not found; cannot run headless DMG layout"
+        return 1
+    }
+
+    local venv="$STAGE/dmg-venv" log="$STAGE/dmg-venv.log"
+    rm -rf "$venv"
+    if command -v uv >/dev/null 2>&1; then
+        if uv venv --quiet --python "$base_py" "$venv" >"$log" 2>&1 && \
+           uv pip install --quiet --python "$venv/bin/python" --require-hashes --only-binary=:all: --no-deps -r "$DMG_LAYOUT_REQS" >>"$log" 2>&1; then
+            DMG_LAYOUT_PYTHON="$venv/bin/python"
+            return 0
+        fi
+        note "warning: uv bootstrap for headless DMG layout failed; trying python3 -m venv + pip"
+    fi
+
+    rm -rf "$venv"
+    if "$base_py" -m venv "$venv" >"$log" 2>&1 && \
+       "$venv/bin/python" -m pip install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: --no-deps -r "$DMG_LAYOUT_REQS" >>"$log" 2>&1; then
+        DMG_LAYOUT_PYTHON="$venv/bin/python"
+        return 0
+    fi
+
+    note "warning: could not install pinned ds-store/mac-alias for headless DMG layout:"
+    sed 's/^/    /' "$log" >&2 || true
+    return 1
+}
+
+# Write the branded drag-to-Applications .DS_Store headlessly without launching Finder.
+apply_headless_dmg_layout() {
+    local mount="$1" bg_rel="$2"
+    ensure_dmg_layout_python || return 1
+    "$DMG_LAYOUT_PYTHON" "$DMG_LAYOUT_SCRIPT" write \
+        --mount "$mount" \
+        --volume-name "$DMG_VOLUME_NAME" \
+        --background "$bg_rel" \
+        --window-x "$DMG_WINDOW_X" \
+        --window-y "$DMG_WINDOW_Y" \
+        --window-w "$DMG_WINDOW_W" \
+        --window-h "$DMG_WINDOW_H" \
+        --icon-size "$DMG_ICON_SIZE" \
+        --text-size "$DMG_TEXT_SIZE" \
+        --bg-color "$DMG_BG_COLOR" \
+        --app-name "Aorta.app" \
+        --app-pos "${DMG_APP_POS_X},${DMG_APP_POS_Y}" \
+        --link-name "Applications" \
+        --link-pos "${DMG_LINK_POS_X},${DMG_LINK_POS_Y}" || return 1
+    if command -v SetFile >/dev/null 2>&1; then
+        SetFile -a V "$mount/.background" >/dev/null 2>&1 || true
+        SetFile -a V "$mount/.VolumeIcon.icns" >/dev/null 2>&1 || true
+    fi
+    return 0
 }
 
 # Finder can only be scripted from a logged-in Aqua GUI session, and only when the calling terminal
@@ -611,6 +697,7 @@ make_dmg() {
     rm -rf "$root" "$rw" "$BUILD_MOUNT_DIR"
     mkdir -p "$root/.background" "$BUILD_MOUNT_DIR"
     DMG_LAYOUT_APPLIED=0
+    DMG_LAYOUT_METHOD="plain-fallback"
 
     # Volume contents for the read-write pass: the signed app, the Applications drop link and the
     # hidden .background artwork (dot-folder, so it never shows as a regular icon in the window).
@@ -654,20 +741,32 @@ make_dmg() {
         || die "could not copy AppIcon.icns to .VolumeIcon.icns on the read-write DMG"
     set_dmg_volume_icon "$MOUNTED_DIR"
 
-    # Pass 2: Finder window layout (icon view, hidden chrome, 128 pt icons, 13 pt labels, custom
+    # Pass 2: Window layout (icon view, hidden chrome, 128 pt icons, 13 pt labels, custom
     # background, Aorta.app at 180,210 and Applications at 480,210, window 660x400).
-    if finder_layout_supported; then
+    # Prefer the headless .DS_Store writer (reliable on CI/SSH with zero GUI or Automation access),
+    # and fall back to Finder AppleScript only if the headless writer fails in an Aqua session.
+    if [ -n "${AORTA_DMG_PLAIN_LAYOUT:-}" ]; then
+        note "warning: AORTA_DMG_PLAIN_LAYOUT is set; the DMG will have the plain default layout"
+    elif apply_headless_dmg_layout "$MOUNTED_DIR" ".background/$bg_name"; then
+        DMG_LAYOUT_APPLIED=1
+        DMG_LAYOUT_METHOD="headless-branded"
+        note "Window layout: headless .DS_Store (ds_store + mac_alias), hidden chrome, dark $DMG_BG_COLOR backdrop"
+    elif finder_layout_supported; then
         if apply_dmg_layout "$MOUNTED_DIR" "$bg_ref"; then
             DMG_LAYOUT_APPLIED=1
+            DMG_LAYOUT_METHOD="finder-branded"
             patch_dmg_window_flags "$MOUNTED_DIR"
         else
-            note "warning: Finder window layout was not applied (headless session or missing Automation permission for Finder); the DMG will have the plain default layout"
+            note "warning: both headless and Finder window layouts failed; the DMG will have the plain default layout"
         fi
     else
-        note "warning: skipping the Finder window layout (no Aqua GUI session, or AORTA_DMG_SKIP_FINDER_LAYOUT is set); the DMG will have the plain default layout"
+        note "warning: headless DMG layout failed and Finder fallback is skipped (no Aqua GUI session, or AORTA_DMG_SKIP_FINDER_LAYOUT is set); the DMG will have the plain default layout"
     fi
 
-    # Flush Finder's writes, then unmount before compressing.
+    # Remove .Trashes if macOS created one while mounted.
+    rm -rf "$MOUNTED_DIR/.Trashes" 2>/dev/null || true
+
+    # Flush writes, then unmount before compressing.
     sync
     while ! hdiutil detach "$MOUNTED_DIR" >/dev/null 2>&1; do
         tries=$((tries + 1))
@@ -699,9 +798,9 @@ make_dmg() {
     rm -f "$rw"
     hdiutil verify "$out" >/dev/null || die "hdiutil verify failed for '$out' right after creation"
     if [ "$DMG_LAYOUT_APPLIED" = "1" ]; then
-        note "DMG window:    branded drag-to-Applications layout, hidden .background/$bg_name, custom volume icon"
+        note "DMG window:    branded drag-to-Applications layout ($DMG_LAYOUT_METHOD), hidden .background/$bg_name, custom volume icon"
     else
-        note "warning: '$DMG_NAME' has the plain Finder layout (no custom background, icon positions or volume icon); build from a GUI Finder session for the branded installer window"
+        note "warning: '$DMG_NAME' has the plain Finder layout (no custom background, icon positions or volume icon)"
     fi
 }
 
@@ -735,8 +834,36 @@ verify_dmg() {
     [ -s "$MOUNT_DIR/.background/background.tiff" ] || [ -s "$MOUNT_DIR/.background/background.png" ] \
         || die "DMG is missing the hidden .background installer artwork"
     if [ "$DMG_LAYOUT_APPLIED" = "1" ]; then
-        [ -s "$MOUNT_DIR/.DS_Store" ] || die "DMG is missing the Finder .DS_Store layout written for the branded window"
+        local bg_rel=""
+        [ -s "$MOUNT_DIR/.DS_Store" ] || die "DMG is missing the .DS_Store layout written for the branded window"
         [ -s "$MOUNT_DIR/.VolumeIcon.icns" ] || die "DMG is missing .VolumeIcon.icns"
+        if [ -s "$MOUNT_DIR/.background/background.tiff" ]; then
+            bg_rel=".background/background.tiff"
+        else
+            bg_rel=".background/background.png"
+        fi
+        if [ "$DMG_LAYOUT_METHOD" = "headless-branded" ] && [ -n "$DMG_LAYOUT_PYTHON" ] && [ -x "$DMG_LAYOUT_PYTHON" ]; then
+            "$DMG_LAYOUT_PYTHON" "$DMG_LAYOUT_SCRIPT" verify \
+                --mount "$MOUNT_DIR" \
+                --volume-name "$DMG_VOLUME_NAME" \
+                --background "$bg_rel" \
+                --window-x "$DMG_WINDOW_X" \
+                --window-y "$DMG_WINDOW_Y" \
+                --window-w "$DMG_WINDOW_W" \
+                --window-h "$DMG_WINDOW_H" \
+                --icon-size "$DMG_ICON_SIZE" \
+                --text-size "$DMG_TEXT_SIZE" \
+                --bg-color "$DMG_BG_COLOR" \
+                --app-name "Aorta.app" \
+                --app-pos "${DMG_APP_POS_X},${DMG_APP_POS_Y}" \
+                --link-name "Applications" \
+                --link-pos "${DMG_LINK_POS_X},${DMG_LINK_POS_Y}" \
+                || die "DMG .DS_Store layout verification failed"
+        fi
+        if command -v GetFileInfo >/dev/null 2>&1; then
+            GetFileInfo -a "$MOUNT_DIR" 2>/dev/null | grep -q 'C' \
+                || note "warning: mounted DMG root is missing custom-icon attribute C"
+        fi
     fi
     codesign --verify --deep --strict --verbose=2 "$MOUNT_DIR/Aorta.app" || die "the code signature of Aorta.app inside the DMG does not verify"
     cmp -s "$APP/Contents/MacOS/aorta" "$MOUNT_DIR/Aorta.app/Contents/MacOS/aorta" || die "executable inside the DMG differs from the staged build"
@@ -807,11 +934,7 @@ fi
 if [ -n "$SIGN_INSTALLER" ]; then
     SIGNING_RECORD="$SIGNING_RECORD (AORTA_SIGN_INSTALLER ignored: no PKG built)"
 fi
-if [ "$DMG_LAYOUT_APPLIED" = "1" ]; then
-    DMG_LAYOUT_RECORD="finder-branded"
-else
-    DMG_LAYOUT_RECORD="plain-fallback"
-fi
+DMG_LAYOUT_RECORD="$DMG_LAYOUT_METHOD"
 
 {
     printf 'product=Aorta\n'
