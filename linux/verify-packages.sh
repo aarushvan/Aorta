@@ -43,7 +43,7 @@ validate_target
 [[ "$(uname -s)" == Linux ]] || die "a Linux host is required"
 for tool in readelf ldd dpkg-deb tar gzip realpath; do require_tool "$tool"; done
 
-out_dir="$dist_dir/linux-$arch"
+out_dir="$(realpath -- "$dist_dir/linux-$arch")"
 appimage="$out_dir/Aorta-$version-$arch.AppImage"
 tarball="$out_dir/Aorta-$version-linux-$arch.tar.gz"
 deb="$out_dir/aorta_${version}_${deb_arch}.deb"
