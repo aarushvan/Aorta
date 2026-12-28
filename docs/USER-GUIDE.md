@@ -28,7 +28,9 @@ This guide covers day-to-day use of the desktop app on **Windows x64** and **App
 
 ## Install and launch
 
-See the [README install section](../README.md#install) for script and package-manager commands. For a manual install, get the platform asset and `SHA256SUMS.txt` from the same [GitHub release](https://github.com/aarushvan/Aorta/releases/latest). Substitute the release version for `<version>` in the filenames below.
+**Start with the [source ZIP and platform setup instructions](../README.md#install).** On Apple silicon, run `bash mac/setup.sh` inside the extracted folder after installing Xcode Command Line Tools. For Windows x64, follow the PowerShell steps in the same guide.
+
+The installer and portable archive instructions below apply once [GitHub Releases](https://github.com/aarushvan/Aorta/releases) offers binaries. Use the matching version and `SHA256SUMS.txt` from the same release.
 
 ### Windows 10+ (x64)
 
