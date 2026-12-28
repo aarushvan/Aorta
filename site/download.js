@@ -5,21 +5,21 @@
  * User-Agent Client Hints, otherwise the note names the Apple silicon requirement.
  */
 (() => {
-  const ASSETS = 'https://github.com/aarushvan/Aorta/releases/download/v0.1.0/';
+  const ASSETS = 'https://github.com/aarushvan/Aorta/releases/download/v0.1.1/';
   const PLATFORMS = {
     windows: {
       id: 'windows',
       label: 'download for Windows',
-      title: 'Aorta 0.1.0 installer for Windows 10+ x64 (unsigned preview)',
-      href: ASSETS + 'Aorta-Setup-0.1.0-x64.exe',
+      title: 'Aorta 0.1.1 installer for Windows 10+ x64 (unsigned preview)',
+      href: ASSETS + 'Aorta-Setup-0.1.1-x64.exe',
       tab: 'tab-windows',
       note: 'detected windows · installer',
     },
     mac: {
       id: 'mac',
       label: 'download for macOS',
-      title: 'Aorta 0.1.0 DMG preview for macOS 15+ on Apple silicon (ad-hoc signed, not notarized)',
-      href: ASSETS + 'Aorta-0.1.0-macos-arm64-unsigned.dmg',
+      title: 'Aorta 0.1.1 DMG preview for macOS 15+ on Apple silicon (ad-hoc signed, not notarized)',
+      href: ASSETS + 'Aorta-0.1.1-macos-arm64-unsigned.dmg',
       tab: 'tab-mac',
       note: 'detected macos · apple silicon dmg',
     },
@@ -105,7 +105,7 @@
         old === names.sums ? 'sums' : null;
       if (!key) return;
       link.href = prefix + tag + '/' + names[key];
-      if (link.title) link.title = link.title.replace('0.1.0', v);
+      if (link.title) link.title = link.title.replace(/\b\d+\.\d+\.\d+\b/, v);
     });
     document.querySelectorAll('[data-size]').forEach(el => {
       el.textContent = (files.get(names[el.dataset.size]) / 1048576).toFixed(2) + ' MiB';
