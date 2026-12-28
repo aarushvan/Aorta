@@ -56,7 +56,7 @@ The installer and portable archive instructions below apply once [GitHub Release
 - The public DMG recipe uses Developer ID signing and notarization. Files named `...-unsigned.dmg` are ad-hoc signed builds for internal testing.
 - Verify a download with `shasum -a 256 Aorta-<version>-macos-arm64.dmg` against `SHA256SUMS.txt`.
 
-If no release is published yet, build from source using the [README build instructions](../README.md#build--test-from-source).
+For the 0.1.0 source preview, build from source using the [README build instructions](../README.md#build--test-from-source).
 
 ---
 

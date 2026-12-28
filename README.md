@@ -29,7 +29,7 @@
 
 [See the native Mac diff view](docs/screenshots/aorta-diff-mac.png) · [Try the browser sample](https://aarush.tech/Aorta/#playground)
 
-**[Download the source ZIP](https://github.com/aarushvan/Aorta/archive/refs/heads/main.zip)** · [Browse releases](https://github.com/aarushvan/Aorta/releases)
+**[Download the 0.1.0 source ZIP](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-0.1.0-source.zip)** · [Browse releases](https://github.com/aarushvan/Aorta/releases)
 
 There are no published installers yet. Extract the ZIP and open a terminal inside the extracted folder. You should see `mac`, `windows` and `README.md`. Linux desktop support is pending.
 

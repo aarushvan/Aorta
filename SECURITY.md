@@ -12,7 +12,7 @@ Include the Aorta version or commit SHA, your OS, and minimal reproduction steps
 
 ## Verifying downloads (SHA-256)
 
-Public downloads are pending until the first GitHub release is published. Once published, the release publisher uploads assets to [GitHub Releases](https://github.com/aarushvan/Aorta/releases/latest) with a release-level `SHA256SUMS.txt` file. The one-line installers ([`install.ps1`](install.ps1) and [`install.sh`](install.sh)) verify direct downloads against that file and abort on mismatch. Always download `SHA256SUMS.txt` from the same release as the artifact, and review the installer script before piping it to a shell if you prefer a manual install.
+The [0.1.0 source preview](https://github.com/aarushvan/Aorta/releases/tag/v0.1.0) includes `SHA256SUMS.txt` for `Aorta-0.1.0-source.zip`. The following installer instructions apply once binaries are published. The one-line installers ([`install.ps1`](install.ps1) and [`install.sh`](install.sh)) verify direct downloads against that file and abort on mismatch. Always download `SHA256SUMS.txt` from the same release as the artifact, and review the installer script before piping it to a shell if you prefer a manual install.
 
 To verify a manual download (replace `<version>` with the release version):
 
