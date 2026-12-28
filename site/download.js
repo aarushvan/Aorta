@@ -1,6 +1,6 @@
 /* Aorta — OS-aware download buttons.
  * Windows -> installer EXE, macOS -> DMG (Apple silicon, or Universal when the
- * release provides one; macOS 15+). Other or unknown platforms keep the
+ * release provides one; macOS 15+). Linux x86_64 -> AppImage. Other platforms keep the
  * default "get aorta" -> #setup links.
  * Any Mac gets a DMG; Intel Macs prefer a Universal DMG when available. Without
  * a Universal DMG they are flagged when the browser exposes User-Agent Client
@@ -77,6 +77,12 @@
       tab: 'tab-windows',
       note: 'detected windows · installer',
     },
+    linux: {
+      id: 'linux', label: 'download for Linux', tab: 'tab-linux',
+      title: 'Aorta ' + FALLBACK_VERSION + ' AppImage for Linux x86_64',
+      href: ASSETS + 'Aorta-' + FALLBACK_VERSION + '-x86_64.AppImage',
+      note: 'detected linux · x86_64 AppImage',
+    },
     mac: {
       id: 'mac',
       label: 'download for macOS',
@@ -98,6 +104,7 @@
 
     if (/windows|win32|win64|wow64/.test(platform) || /windows nt/.test(ua)) return PLATFORMS.windows;
     if (!isIPad && (platform.includes('mac') || /macintosh|mac os x/.test(ua))) return PLATFORMS.mac;
+    if (!/android|cros/.test(ua) && /linux (x86_64|amd64)/.test(platform + ' ' + ua)) return PLATFORMS.linux;
     return null;
   }
 
@@ -186,14 +193,17 @@
       return;
     }
 
+    const linux = { appimage: 'Aorta-' + v + '-x86_64.AppImage', deb: 'aorta_' + v + '_amd64.deb', tar: 'Aorta-' + v + '-linux-x86_64.tar.gz' };
+    if (Object.values(linux).every(name => files.has(name))) Object.assign(names, linux);
     const meta = dmgMetadata(v, names.dmg);
     const prefix = 'https://github.com/aarushvan/Aorta/releases/download/';
     document.querySelectorAll('a[href^="' + prefix + '"]').forEach((link) => {
       const old = link.href.split('/').pop();
       const key = old.endsWith('.exe') ? 'exe' : old.endsWith('.dmg') ? 'dmg' :
         old.endsWith('-windows-x64.zip') ? 'zip' : old.endsWith('-source.zip') ? 'source' :
-        old === names.sums ? 'sums' : null;
-      if (!key) return;
+        old.endsWith('.AppImage') ? 'appimage' : old.endsWith('.deb') ? 'deb' :
+        old.endsWith('-linux-x86_64.tar.gz') ? 'tar' : old === names.sums ? 'sums' : null;
+      if (!key || !names[key]) return;
       link.href = prefix + tag + '/' + names[key];
       if (link.title) {
         link.title = key === 'dmg'
@@ -211,13 +221,13 @@
 
   if (!os) {
     root.dataset.os = 'other';
-    if (note) note.textContent = 'pick windows or macos below';
+    if (note) note.textContent = 'pick windows, macos or linux below';
   } else {
     root.dataset.os = os.id;
 
     document.querySelectorAll('[data-download]').forEach((link) => {
       link.href = os.href;
-      link.target = '_blank';
+      link.download = '';
       link.rel = 'noopener';
       link.title = os.title;
       const label = link.querySelector('.btn-label');

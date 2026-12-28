@@ -143,7 +143,8 @@ function createDom() {
   const osNote = { textContent: "" };
   const tabWindows = makeTab("tab-windows", true);
   const tabMac = makeTab("tab-mac", false);
-  const tabs = [tabWindows, tabMac];
+  const tabLinux = makeTab("tab-linux", false);
+  const tabs = [tabWindows, tabMac, tabLinux];
 
   // Mirror the links and size spans used by site/index.html.
   const heroDownload = makeAnchor({ href: "#setup", label: "get aorta", isDownload: true });
@@ -210,6 +211,7 @@ function createDom() {
     ["os-note", osNote],
     ["tab-windows", tabWindows],
     ["tab-mac", tabMac],
+    ["tab-linux", tabLinux],
   ]);
 
   const origTabMacClick = tabMac.click.bind(tabMac);
@@ -248,7 +250,7 @@ function createDom() {
     root,
     osNote,
     tabWindows,
-    tabMac,
+    tabMac, tabLinux,
     downloadLinks,
     sizeEls,
     macSigningEls,
@@ -383,7 +385,8 @@ test("macOS Apple silicon detection and tab switch", async () => {
   assert.equal(res.tabWindows.selected, false);
   for (const link of res.downloadLinks) {
     assert.equal(link.href, STATIC_LINKS.dmg);
-    assert.equal(link.target, "_blank");
+    assert.equal(link.target, "");
+    assert.equal(link.download, "");
     assert.equal(link.rel, "noopener");
     assert.equal(link.title, STATIC_MAC_TITLE);
     assert.equal(link.labelEl.textContent, "download for macOS");
@@ -452,7 +455,7 @@ test("iPad desktop mode (MacIntel + touch) is not treated as macOS", async () =>
     },
   });
   assert.equal(res.root.dataset.os, "other");
-  assert.equal(res.osNote.textContent, "pick windows or macos below");
+  assert.equal(res.osNote.textContent, "pick windows, macos or linux below");
   assert.equal(res.tabMac.clicks, 0);
   assert.equal(res.tabWindows.clicks, 0);
   for (const link of res.downloadLinks) {
@@ -470,7 +473,7 @@ test("iPad UA token is not treated as macOS even without touch points", async ()
     },
   });
   assert.equal(res.root.dataset.os, "other");
-  assert.equal(res.osNote.textContent, "pick windows or macos below");
+  assert.equal(res.osNote.textContent, "pick windows, macos or linux below");
   assert.equal(res.tabMac.clicks, 0);
   assert.equal(res.tabWindows.clicks, 0);
 });
@@ -489,7 +492,8 @@ test("Windows detection updates download buttons without re-clicking selected ta
   assert.equal(res.tabMac.clicks, 0);
   for (const link of res.downloadLinks) {
     assert.equal(link.href, STATIC_LINKS.exe);
-    assert.equal(link.target, "_blank");
+    assert.equal(link.target, "");
+    assert.equal(link.download, "");
     assert.equal(link.rel, "noopener");
     assert.match(link.title, /0\.1\.3/);
     assert.equal(link.labelEl.textContent, "download for Windows");
@@ -509,15 +513,25 @@ test("Windows detection via userAgentData platform", async () => {
   assert.equal(res.osNote.textContent, "detected windows · installer");
 });
 
-test("unknown platform keeps default setup links", async () => {
+test("Linux x64 offers the AppImage directly", async () => {
   const res = await runScenario({
     navigator: {
       platform: "Linux x86_64",
       userAgent: "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/133.0",
     },
   });
+  assert.equal(res.root.dataset.os, "linux");
+  assert.equal(res.tabLinux.clicks, 1);
+  for (const link of res.downloadLinks) {
+    assert.equal(link.href, FALLBACK_RELEASE + "Aorta-0.1.3-x86_64.AppImage");
+    assert.equal(link.download, "");
+  }
+});
+
+test("unsupported platform keeps default setup links", async () => {
+  const res = await runScenario({ navigator: { platform: "Linux aarch64", userAgent: "Linux aarch64" } });
   assert.equal(res.root.dataset.os, "other");
-  assert.equal(res.osNote.textContent, "pick windows or macos below");
+  assert.equal(res.osNote.textContent, "pick windows, macos or linux below");
   assert.equal(res.tabMac.clicks, 0);
   assert.equal(res.tabWindows.clicks, 0);
   for (const link of res.downloadLinks) {
