@@ -15,21 +15,21 @@ const source = fs.readFileSync(scriptPath, "utf8");
 const compiled = new vm.Script(source, { filename: scriptPath });
 
 const RELEASE_PREFIX = "https://github.com/aarushvan/Aorta/releases/download/";
-const FALLBACK_RELEASE = RELEASE_PREFIX + "v0.1.1/";
+const FALLBACK_RELEASE = RELEASE_PREFIX + "v0.1.2/";
 const LATEST_API = "https://api.github.com/repos/aarushvan/Aorta/releases/latest";
 
 const STATIC_LINKS = {
-  exe: FALLBACK_RELEASE + "Aorta-Setup-0.1.1-x64.exe",
-  zip: FALLBACK_RELEASE + "Aorta-0.1.1-windows-x64.zip",
-  dmg: FALLBACK_RELEASE + "Aorta-0.1.1-macos-arm64-unsigned.dmg",
-  source: FALLBACK_RELEASE + "Aorta-0.1.1-source.zip",
+  exe: FALLBACK_RELEASE + "Aorta-Setup-0.1.2-x64.exe",
+  zip: FALLBACK_RELEASE + "Aorta-0.1.2-windows-x64.zip",
+  dmg: FALLBACK_RELEASE + "Aorta-0.1.2-macos-arm64-unsigned.dmg",
+  source: FALLBACK_RELEASE + "Aorta-0.1.2-source.zip",
   sums: FALLBACK_RELEASE + "SHA256SUMS.txt",
 };
 
 const STATIC_SIZES = {
-  exe: "6.13 MiB",
+  exe: "6.14 MiB",
   zip: "5.61 MiB",
-  dmg: "6.33 MiB",
+  dmg: "6.48 MiB",
 };
 
 function makeAnchor({ href, title = "", label = null, isDownload = false }) {
@@ -267,7 +267,7 @@ test("macOS Apple silicon detection and tab switch", async () => {
     assert.equal(link.href, STATIC_LINKS.dmg);
     assert.equal(link.target, "_blank");
     assert.equal(link.rel, "noopener");
-    assert.match(link.title, /0\.1\.1/);
+    assert.match(link.title, /0\.1\.2/);
     assert.equal(link.labelEl.textContent, "download for macOS");
   }
   assertStaticReleaseIntact(res);
@@ -373,7 +373,7 @@ test("Windows detection updates download buttons without re-clicking selected ta
     assert.equal(link.href, STATIC_LINKS.exe);
     assert.equal(link.target, "_blank");
     assert.equal(link.rel, "noopener");
-    assert.match(link.title, /0\.1\.1/);
+    assert.match(link.title, /0\.1\.2/);
     assert.equal(link.labelEl.textContent, "download for Windows");
   }
   assertStaticReleaseIntact(res);
@@ -424,7 +424,7 @@ test("offline fetch failure keeps static links and sizes", async () => {
   assert.equal(res.fetchCalls[0].opts.referrerPolicy, "no-referrer");
   for (const link of res.downloadLinks) {
     assert.equal(link.href, STATIC_LINKS.exe);
-    assert.match(link.title, /0\.1\.1/);
+    assert.match(link.title, /0\.1\.2/);
   }
   assertStaticReleaseIntact(res);
 });
@@ -454,7 +454,7 @@ test("latest release updates macOS download links, titles, setup links, and size
   for (const link of res.downloadLinks) {
     assert.equal(link.href, base + "Aorta-0.2.3-macos-arm64.dmg");
     assert.match(link.title, /0\.2\.3/);
-    assert.doesNotMatch(link.title, /0\.1\.1/);
+    assert.doesNotMatch(link.title, /0\.1\.2/);
   }
   assert.equal(res.links.setupExe.href, base + "Aorta-Setup-0.2.3-x64.exe");
   assert.equal(res.links.setupZip.href, base + "Aorta-0.2.3-windows-x64.zip");

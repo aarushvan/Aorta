@@ -5,21 +5,21 @@
  * User-Agent Client Hints, otherwise the note names the Apple silicon requirement.
  */
 (() => {
-  const ASSETS = 'https://github.com/aarushvan/Aorta/releases/download/v0.1.1/';
+  const ASSETS = 'https://github.com/aarushvan/Aorta/releases/download/v0.1.2/';
   const PLATFORMS = {
     windows: {
       id: 'windows',
       label: 'download for Windows',
-      title: 'Aorta 0.1.1 installer for Windows 10+ x64 (unsigned preview)',
-      href: ASSETS + 'Aorta-Setup-0.1.1-x64.exe',
+      title: 'Aorta 0.1.2 installer for Windows 10+ x64 (unsigned preview)',
+      href: ASSETS + 'Aorta-Setup-0.1.2-x64.exe',
       tab: 'tab-windows',
       note: 'detected windows · installer',
     },
     mac: {
       id: 'mac',
       label: 'download for macOS',
-      title: 'Aorta 0.1.1 DMG preview for macOS 15+ on Apple silicon (ad-hoc signed, not notarized)',
-      href: ASSETS + 'Aorta-0.1.1-macos-arm64-unsigned.dmg',
+      title: 'Aorta 0.1.2 DMG preview for macOS 15+ on Apple silicon (ad-hoc signed, not notarized)',
+      href: ASSETS + 'Aorta-0.1.2-macos-arm64-unsigned.dmg',
       tab: 'tab-mac',
       note: 'detected macos · apple silicon dmg',
     },
