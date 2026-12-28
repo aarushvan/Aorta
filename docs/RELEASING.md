@@ -30,7 +30,7 @@ Replace `<version>` with the version in [`package.blood`](../package.blood) (cur
 | `dist/Aorta-<version>-windows-x64.zip` | `windows/Build-Release.ps1` | `dist/SHA256SUMS.txt` → `Aorta-<version>-windows-x64.zip` | `Aorta-<version>-windows-x64.zip` |
 | `dist/installer/Aorta-Setup-<version>-x64.exe` | `windows/Build-Release.ps1` (needs Inno Setup 6.3+) | `dist/SHA256SUMS.txt` → `installer/Aorta-Setup-<version>-x64.exe` | `Aorta-Setup-<version>-x64.exe` |
 | `dist/macos-arm64/Aorta-<version>-macos-arm64.dmg` | `mac/build-dmg.sh` in **public** mode | `dist/macos-arm64/SHA256SUMS.txt` → `Aorta-<version>-macos-arm64.dmg` | `Aorta-<version>-macos-arm64.dmg` |
-| `dist/macos-arm64/unsigned/Aorta-<version>-macos-arm64-unsigned.dmg` | `mac/build-dmg.sh` in **ad-hoc** mode | `dist/macos-arm64/unsigned/SHA256SUMS.txt` | **Never uploaded** |
+| `dist/macos-arm64/unsigned/Aorta-<version>-macos-arm64-unsigned.dmg` | `mac/build-dmg.sh` in **ad-hoc** mode | `dist/macos-arm64/unsigned/SHA256SUMS.txt` | Only as an explicitly requested, clearly labeled `-unsigned` preview; excluded by `Publish-Release.ps1` by default |
 | `SHA256SUMS.txt` (release-level) | `tools/Publish-Release.ps1` staging | — | `SHA256SUMS.txt` |
 
 `Publish-Release.ps1` also generates a release-level `SHA256SUMS.txt` in
@@ -41,12 +41,14 @@ with them. The per-build checksum files stay next to the build outputs.
 match on. In particular:
 
 - Ad-hoc (internal) macOS builds always carry `-unsigned` and live under `macos-arm64/unsigned/`.
-  They are not notarized, are rejected by Gatekeeper after download quarantine, and are never
-  published.
-- A DMG is gathered for release only when `dist/macos-arm64/build-info.txt` records
-  `release_kind=public` and `notarized=true` (written by `mac/build-dmg.sh` in public mode).
+  They are not notarized, are rejected by Gatekeeper after download quarantine, and are excluded by
+  `Publish-Release.ps1` by default. A clearly labeled `-unsigned` ad-hoc preview DMG may be
+  published only when explicitly requested; the signed/notarized public DMG remains the default
+  release path.
+- A DMG is gathered for release by `Publish-Release.ps1` only when `dist/macos-arm64/build-info.txt`
+  records `release_kind=public` and `notarized=true` (written by `mac/build-dmg.sh` in public mode).
   Anything else — an internal build copied to the canonical name, or a DMG without
-  `build-info.txt` — is excluded with a warning and never uploaded.
+  `build-info.txt` — is excluded by the helper with a warning and not uploaded by it.
 - The optional `.pkg` built by the manual recipe in `mac/PACKAGING.md` is not produced by
   `build-dmg.sh` and is not gathered or uploaded by `Publish-Release.ps1`.
 
@@ -85,11 +87,13 @@ Run the steps in order. Replace `0.1.0` / `0.1.0.0` with the release version and
 numeric form.
 
 After publishing, use the release-level `SHA256SUMS.txt` to fill the digest fields in the
-[Homebrew Cask](../mac/homebrew/aorta.rb), [Scoop manifest](../windows/scoop/aorta.json), and
-[WinGet manifest](../windows/winget/aarushvan.Aorta.yaml). Use the DMG digest for Homebrew, the
-portable ZIP digest for Scoop, and the setup executable digest for WinGet. Confirm the GitHub
-latest-release endpoint resolves publicly and each package channel serves the updated manifest
-before advertising the corresponding install command.
+[Homebrew Cask](../mac/homebrew/aorta.rb), [Scoop manifest](../windows/scoop/aorta.json), and the
+three-file WinGet manifest set under [`windows/winget/`](../windows/winget/) (the setup hash lives
+in `aarushvan.Aorta.installer.yaml`). Use the DMG digest for Homebrew, the portable ZIP digest
+for Scoop, and the setup executable digest for WinGet. Copy the three WinGet files unchanged to
+`manifests/a/aarushvan/Aorta/<version>/` in `microsoft/winget-pkgs` when opening the submission
+PR. Confirm the GitHub latest-release endpoint resolves publicly and each package channel serves
+the updated manifest before advertising the corresponding install command.
 
 ### Step 1 — Prepare the version commit
 
@@ -140,7 +144,7 @@ unsigned build as signed.
 
 Pick exactly one mode.
 
-**A. Public, signed and notarized release DMG** (the only DMG that gets published):
+**A. Public, signed and notarized release DMG** (the default release DMG):
 
 ```bash
 export AORTA_SIGN_APP="Developer ID Application: Your Name (TEAMID)"
@@ -148,7 +152,7 @@ export AORTA_NOTARY_PROFILE="aorta-notary"
 bash mac/build-dmg.sh
 ```
 
-**B. Internal ad-hoc DMG** (for testing the bundle, never for upload):
+**B. Ad-hoc DMG** (unsigned preview for testing the bundle; excluded by `Publish-Release.ps1` by default, and published only as a clearly labeled `-unsigned` preview when explicitly requested):
 
 ```bash
 unset AORTA_SIGN_APP AORTA_NOTARY_PROFILE AORTA_SIGN_INSTALLER
@@ -293,7 +297,8 @@ the generated `notes.md`, ready to inspect). It:
    verifies every other entry in each of those checksum files, so a stale checksum file fails;
 4. gathers the macOS DMG only if `macos-arm64/build-info.txt` says `release_kind=public` and
    `notarized=true`; an internal/unsigned DMG or a DMG without `build-info.txt` is excluded with a
-   warning and never uploaded;
+   warning and not uploaded by the helper (an explicitly requested `-unsigned` preview is attached
+   separately, never as the default signed DMG);
 5. stages the release-level `SHA256SUMS.txt` (and generated notes) under
    `.blood/release-publish/<tag>/` and prints the Markdown asset table, the planned
    `gh release create` command, and any skipped/excluded items.
@@ -426,9 +431,11 @@ Ad-hoc mode (none of the signing variables set):
 - `codesign --force --sign - --identifier com.aorta.editor Aorta.app`; the DMG itself is
   unsigned and unnotarized.
 - Output is `dist/macos-arm64/unsigned/Aorta-<version>-macos-arm64-unsigned.dmg`.
-- Gatekeeper rejects it after download quarantine. It is for local testing only.
-- `Publish-Release.ps1` excludes it (and any canonical-named DMG whose `build-info.txt` does not
-  say `release_kind=public`, `notarized=true`) with a warning.
+- Gatekeeper rejects it after download quarantine. It is not the default release path; a clearly
+  labeled `-unsigned` preview DMG may be published only when explicitly requested, together with
+  first-launch Gatekeeper instructions for users.
+- `Publish-Release.ps1` still excludes it by default (and any canonical-named DMG whose
+  `build-info.txt` does not say `release_kind=public`, `notarized=true`) with a warning.
 
 Partial signing variables (one set without the other, or `AORTA_SIGN_INSTALLER` alone) stop
 before building. `Publish-Release.ps1` validates checksums and checks `build-info.txt` only; it
@@ -507,8 +514,10 @@ To produce Authenticode-signed Windows artifacts with `windows/Build-Release.ps1
   `-ReplaceAssets`.
 - Staging for publishing is under `.blood/release-publish/<tag>/` (gitignored) and can be deleted
   at any time.
-- Never run `git add`/`commit`/`push` on `dist/` or `.blood/`; never upload `-unsigned` macOS
-  builds, `build-info.txt` from an internal build, or files whose checksum you have not verified.
+- Never run `git add`/`commit`/`push` on `dist/` or `.blood/`; never upload `build-info.txt` from an
+  internal build or files whose checksum you have not verified. `-unsigned` macOS builds are
+  excluded from the default signed release; upload one only when an `-unsigned` preview is
+  explicitly requested, and keep the `-unsigned` label.
 
 ---
 

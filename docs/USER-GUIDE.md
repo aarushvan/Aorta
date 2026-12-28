@@ -28,9 +28,9 @@ This guide covers day-to-day use of the desktop app on **Windows x64** and **App
 
 ## Install and launch
 
-**Windows 10+ x64 users can [download Aorta 0.1.0](https://github.com/aarushvan/Aorta/releases/tag/v0.1.0) and run it without building.** Use the portable ZIP or the per-user installer; the [README install section](../README.md#install) also lists the one-line PowerShell installer. The Windows preview is unsigned, so SmartScreen may warn.
+**Windows 10+ x64 users can [download Aorta 0.1.0](https://github.com/aarushvan/Aorta/releases/tag/v0.1.0) and run it without building.** Use the per-user installer (recommended) or the portable ZIP, or install with Scoop; the [README install section](../README.md#install) also lists the one-line PowerShell installer. The Windows preview is unsigned, so SmartScreen may warn: click **More info → Run anyway** if Windows protects your PC.
 
-**Apple silicon Mac users build from the [source ZIP](../README.md#install) for now.** Signed and notarized macOS binaries are pending Apple Developer ID credentials; run `bash mac/setup.sh` inside the extracted folder after installing Xcode Command Line Tools.
+**Apple silicon Mac users can [download the Aorta 0.1.0 DMG](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-0.1.0-macos-arm64-unsigned.dmg) or install with Homebrew** (`brew install --cask aarushvan/tap/aorta`). The 0.1.0 DMG is an **unsigned preview** (ad-hoc signed, not notarized), so Gatekeeper warns on first launch; see [macOS 15+](#macos-15-apple-silicon-arm64) below. Building from the [source ZIP](../README.md#install) remains a fallback.
 
 Use the matching version and `SHA256SUMS.txt` from the same release for every download.
 
@@ -49,16 +49,37 @@ Use the matching version and `SHA256SUMS.txt` from the same release for every do
 - `Aorta.cmd` points Aorta's data folder at `data\` beside the executable, so no install, registry, PATH or shortcut changes are made.
 - See [Portable Windows use](#portable-windows-use) for the one caveat about launching `Aorta.exe` directly.
 
-**Verify the download.** Compare `Get-FileHash .\Aorta-<version>-windows-x64.zip -Algorithm SHA256` with the matching entry in `SHA256SUMS.txt` from the same release. SmartScreen may warn when you run an unsigned Windows build.
+**Scoop**
+
+```powershell
+scoop bucket add aorta https://github.com/aarushvan/scoop-bucket
+scoop install aorta/aorta
+```
+
+**Verify the download.** Compare `Get-FileHash .\Aorta-Setup-<version>-x64.exe -Algorithm SHA256` (or the portable ZIP) with the matching entry in `SHA256SUMS.txt` from the same release. SmartScreen may warn when you run an unsigned Windows build; click **More info → Run anyway** if Windows protects your PC.
 
 ### macOS 15+ (Apple silicon, arm64)
 
-- Open `Aorta-<version>-macos-arm64.dmg`, drag **Aorta.app** onto the **Applications** symlink in the disk-image window, eject the image, then launch Aorta from Applications or the Dock.
-- Only Apple-silicon Macs running macOS 15.0 or newer are supported by the packaging recipe; there is no Intel or Universal build.
-- The public DMG recipe uses Developer ID signing and notarization. Files named `...-unsigned.dmg` are ad-hoc signed builds for internal testing.
-- Verify a download with `shasum -a 256 Aorta-<version>-macos-arm64.dmg` against `SHA256SUMS.txt`.
+The 0.1.0 Mac download is an **unsigned preview**: ad-hoc signed, not notarized, and named `Aorta-0.1.0-macos-arm64-unsigned.dmg`. Only Apple-silicon Macs running macOS 15.0 or newer are supported; there is no Intel or Universal build.
 
-No public macOS binary is published for 0.1.0. Build locally from the source ZIP using the [README install and build instructions](../README.md#install) while Developer ID signing and notarization are pending.
+**Install from the DMG**
+
+1. Download `Aorta-<version>-macos-arm64-unsigned.dmg` and open it.
+2. Drag **Aorta.app** onto the **Applications** symlink in the disk-image window, then eject the image.
+3. Launch Aorta from Applications. Gatekeeper warns on first launch, and on macOS 15 Sequoia and later Control-click → **Open** no longer reliably bypasses it: try opening Aorta, then go to **System Settings → Privacy & Security** and click **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/Aorta.app` in Terminal.
+4. Open Aorta from Applications or the Dock.
+
+**Homebrew**
+
+```bash
+brew install --cask aarushvan/tap/aorta
+```
+
+The cask installs the same unsigned preview; if Gatekeeper blocks first launch, allow it under **System Settings → Privacy & Security → Open Anyway**. The [one-line installer](../README.md#install) (`curl -fsSL https://aarush.tech/Aorta/install.sh | bash`) verifies the DMG's SHA-256 and clears quarantine only if codesign or Gatekeeper checks fail, as they do for this unsigned preview.
+
+**Verify the download.** Run `shasum -a 256 Aorta-0.1.0-macos-arm64-unsigned.dmg` and compare with the matching entry in `SHA256SUMS.txt` from the same release (0.1.0: `04d39e3648fbf567f63ff5fa066dc568092f00bfe2f89185d6388acf3ff31600`).
+
+**Signed builds are still pending.** Developer ID signing and notarization are not available yet; a future signed release will use `Aorta-<version>-macos-arm64.dmg` without the `-unsigned` suffix. Until then you can also build locally from the source ZIP with `bash mac/setup.sh` as described in the [README install and build instructions](../README.md#install).
 
 ---
 
@@ -391,7 +412,7 @@ Other editor and view toggles (minimap, sticky scroll, indentation guides, brack
 ## Troubleshooting and limits
 
 - **“This folder is not a Git repository.”** — expected when the opened folder is not inside a Git work tree. Source Control features need Git installed and a trusted workspace.
-- **SmartScreen or Gatekeeper warns about the download** — Windows release builds are unsigned unless Authenticode signing is configured, and internal `-unsigned` Mac builds are ad-hoc signed and not notarised. Public Mac DMGs use Developer ID signing and notarization. Verify `SHA256SUMS.txt`; only run artifacts from this repository's Releases page. Do not distribute `-unsigned` Mac builds.
+- **SmartScreen or Gatekeeper warns about the download** — Windows release builds are unsigned unless Authenticode signing is configured; click **More info → Run anyway** if Windows protects your PC. The 0.1.0 Mac DMG is an unsigned preview (ad-hoc signed, not notarized, labeled `-unsigned`), so Gatekeeper warns on first launch: allow it under **System Settings → Privacy & Security → Open Anyway** or run `xattr -dr com.apple.quarantine /Applications/Aorta.app`. Future signed Mac releases will use Developer ID signing and notarization. Verify `SHA256SUMS.txt`; only run artifacts from this repository's Releases page.
 - **A VS Code extension asks for code to run** — Aorta has no JavaScript extension host. Only data-only extensions (themes, grammars, snippets, languages, icon themes) work; code extensions are marked not supported.
 - **No language server or debug adapter is bundled** — LSP features stay off until you start a server with **LSP: Start Server** after setting `"aorta.lsp.command"` in your User `settings.json` (or putting `aorta-lsp` on `PATH`); debugging needs `lldb-dap.exe` or `AORTA_LLDB_DAP` plus a `"launch"` config in `.vscode/launch.json`.
 - **A VS Code setting or keybinding had no effect** — the importer reports unsupported keys, and only commands Aorta implements can be bound. Check the import message and the Keyboard Shortcuts editor.

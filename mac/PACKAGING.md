@@ -409,11 +409,13 @@ No `--deep` is used for signing, only for verification. No `--entitlements` flag
 this app declares none. If a future feature needs an entitlement, add a small named entitlements
 plist under `mac/`, justify each key, and pass it on the app signing command only.
 
-### Internal ad-hoc build (never a public download)
+### Internal ad-hoc build (`-unsigned` preview, excluded by default)
 
 An internal build is signed ad hoc only so macOS can verify the bundle's own seal. It is not
 notarized, is not accepted by Gatekeeper after download quarantine, and must keep the `-unsigned`
-suffix in its filenames and distribution folder.
+suffix in its filenames and distribution folder. Ad-hoc builds are excluded from the default signed
+release path (`Publish-Release.ps1` excludes them by default); a clearly labeled `-unsigned`
+preview DMG may be published only when explicitly requested.
 
 ```bash
 if [[ "$AORTA_RELEASE_KIND" == "internal" ]]; then
@@ -550,8 +552,10 @@ carry quarantine):
    artifact.
 3. **Architecture:** `lipo -archs /Applications/Aorta.app/Contents/MacOS/aorta` prints only
    `arm64`; `vtool -show-build` reports `minos 15.0`; the app does not offer an Intel build.
-4. **Unsigned builds:** internal `-unsigned` artifacts are expected to fail Gatekeeper after
-   quarantine. Label them as internal and do not publish them as releases.
+4. **Unsigned builds:** `-unsigned` ad-hoc artifacts are expected to fail Gatekeeper after
+   quarantine. They are excluded from the default signed release; a clearly labeled `-unsigned`
+   preview may be published only when explicitly requested, with the Gatekeeper steps from the
+   [user guide](../docs/USER-GUIDE.md#macos-15-apple-silicon-arm64).
 5. **Upgrade and removal:** install over an older version with both formats, confirm settings and
    recovery data survive, remove via Finder or the PKG's owned files only, and confirm workspace
    files and any manually created CLI link are left as documented.

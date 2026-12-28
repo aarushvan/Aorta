@@ -309,7 +309,9 @@ for a in (d.get("assets") or []):
     u = a.get("browser_download_url") or ""
     if n == "SHA256SUMS.txt":
         sums_url = u
-    elif not dmg_name and re.match(r"^Aorta-.*-macos-arm64\.dmg$", n):
+    elif re.match(r"^Aorta-.*-macos-arm64\.dmg$", n):
+        dmg_name, dmg_url = n, u
+    elif not dmg_name and re.match(r"^Aorta-.*-macos-arm64-unsigned\.dmg$", n):
         dmg_name, dmg_url = n, u
 sys.stdout.write("%s\n%s\n%s\n%s\n" % (tag, dmg_name, dmg_url, sums_url))
 ' <<< "$JSON"
@@ -333,7 +335,10 @@ function run() {
     var u = a.browser_download_url || "";
     if (n === "SHA256SUMS.txt") {
       sumsUrl = u;
-    } else if (!dmgName && /^Aorta-.*-macos-arm64\.dmg$/.test(n)) {
+    } else if (/^Aorta-.*-macos-arm64\.dmg$/.test(n)) {
+      dmgName = n;
+      dmgUrl = u;
+    } else if (!dmgName && /^Aorta-.*-macos-arm64-unsigned\.dmg$/.test(n)) {
       dmgName = n;
       dmgUrl = u;
     }
@@ -365,7 +370,10 @@ parse_release_with_awk() {
       sub(/^.*\//, "", name);
       if (name == "SHA256SUMS.txt") {
         if (sums == "") sums = s;
-      } else if (dmg == "" && name ~ /^Aorta-.*-macos-arm64\.dmg$/) {
+      } else if (name ~ /^Aorta-.*-macos-arm64\.dmg$/) {
+        dmg = name;
+        dmg_url = s;
+      } else if (dmg == "" && name ~ /^Aorta-.*-macos-arm64-unsigned\.dmg$/) {
         dmg = name;
         dmg_url = s;
       }
@@ -411,6 +419,9 @@ SUMS_URL="$(printf '%s\n' "$PARSED" | sed -n '4p')"
 [[ -n "$TAG" ]] || die "release metadata for $REPO did not include a tag name."
 [[ -n "$DMG_NAME" && -n "$DMG_URL" ]] || die "release '$TAG' does not contain a macOS arm64 DMG."
 [[ -n "$SUMS_URL" ]] || die "release '$TAG' does not contain SHA256SUMS.txt; aborting."
+if [[ "$DMG_NAME" == *-unsigned.dmg ]]; then
+  info "Note: $DMG_NAME is an unsigned preview (ad-hoc signed, not notarized); Gatekeeper may warn."
+fi
 [[ "$DMG_URL" == https://* ]] || die "refusing non-HTTPS DMG download URL: $DMG_URL"
 [[ "$SUMS_URL" == https://* ]] || die "refusing non-HTTPS SHA256SUMS.txt URL: $SUMS_URL"
 

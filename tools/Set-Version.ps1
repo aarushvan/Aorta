@@ -98,11 +98,21 @@ Update-TextFile 'windows/scoop/aorta.json' {
     $t
 }
 
-# 4. windows/winget/aarushvan.Aorta.yaml
+# 4. windows/winget/aarushvan.Aorta.{yaml,installer.yaml,locale.en-US.yaml}
 Update-TextFile 'windows/winget/aarushvan.Aorta.yaml' {
     param($t)
+    [regex]::Replace($t, '(?m)^(PackageVersion:\s*)\S+', "`${1}$Version")
+}
+
+Update-TextFile 'windows/winget/aarushvan.Aorta.locale.en-US.yaml' {
+    param($t)
+    [regex]::Replace($t, '(?m)^(PackageVersion:\s*)\S+', "`${1}$Version")
+}
+
+Update-TextFile 'windows/winget/aarushvan.Aorta.installer.yaml' {
+    param($t)
     $t = [regex]::Replace($t, '(?m)^(PackageVersion:\s*)\S+', "`${1}$Version")
-    $t = [regex]::Replace($t, 'releases/download/v[^/]+/Aorta-Setup-[^/]+-x64\.exe', "releases/download/v$Version/Aorta-Setup-$Version-x64.exe")
+    $t = [regex]::Replace($t, 'releases/download/v[^/\s]+/Aorta-Setup-[^/\s]+-x64\.exe', "releases/download/v$Version/Aorta-Setup-$Version-x64.exe")
     if ($WinSetupSha256) {
         $upper = $WinSetupSha256.ToUpperInvariant()
         $t = [regex]::Replace($t, '(?m)^(\s*InstallerSha256:\s*)(?:[0-9a-fA-F]{64}|__AORTA_WIN_SETUP_SHA256__)', "`${1}$upper")
