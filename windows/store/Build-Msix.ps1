@@ -76,7 +76,7 @@ function Build-ExplorerCommandDll {
 
     $cl = Get-Command cl.exe -CommandType Application -ErrorAction SilentlyContinue
     if ($cl) {
-        & $cl.Source @clArgs
+        & $cl.Source @clArgs | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "cl.exe failed compiling $ExplorerCommandDllName with exit code $LASTEXITCODE." }
     } else {
         $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -99,7 +99,7 @@ function Build-ExplorerCommandDll {
             "cl.exe $quotedArgs || exit /b %ERRORLEVEL%"
         )
         Set-Content -LiteralPath $buildCmd -Value $cmdLines -Encoding ASCII
-        & cmd.exe /d /c $buildCmd
+        & cmd.exe /d /c $buildCmd | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "Building $ExplorerCommandDllName failed with exit code $LASTEXITCODE." }
     }
 
