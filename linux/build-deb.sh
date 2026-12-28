@@ -21,6 +21,8 @@ Outputs and their .sha256 files go to <dist-dir>/linux-<arch> (default: dist/).
 
 Environment:
   AORTA_DIST_ROOT   Override the default dist directory.
+  AORTA_WGPU_LIB    Path to libwgpu_native.so to bundle (default: next to
+                    --binary, then /usr/local/lib/libwgpu_native.so).
   SOURCE_DATE_EPOCH  Timestamp inside the package, in seconds (default: 0).
 EOF
 }
@@ -57,6 +59,7 @@ validate_target
 for tool in dpkg dpkg-deb readelf sha256sum; do require_tool "$tool"; done
 dpkg --validate-version -- "$version" >/dev/null 2>&1 || die "invalid Debian version '$version'"
 check_elf "$binary"
+check_origin_runpath "$binary"
 
 out_dir="$dist_dir/linux-$arch"
 mkdir -p -- "$out_dir"

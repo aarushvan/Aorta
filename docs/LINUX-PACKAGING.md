@@ -15,6 +15,12 @@ Run the shell builders on Linux. Both accept `--binary PATH`, `--arch`, `--versi
 under `dist/linux-<arch>/` by default. The AppImage builder requires a local Type 2 runtime
 (`APPIMAGE_RUNTIME`) and supports `--dry-run` for previewing output paths.
 
+All three formats bundle the pinned `libwgpu_native.so` next to `aorta` and expect the
+executable to be linked with `-Wl,-rpath,'$ORIGIN'` (no `/usr/local/lib` RPATH/RUNPATH). The
+builders look for `libwgpu_native.so` next to `--binary`, then in `/usr/local/lib`; set
+`AORTA_WGPU_LIB=/path/to/libwgpu_native.so` to override. `linux/verify-packages.sh` extracts
+each package and checks the bundled library, RUNPATH, `ldd`, `--version`, and `--doctor`.
+
 The AppImage and DEB recipes share the [desktop entry](../linux/aorta.desktop),
 [AppStream metadata](../linux/io.github.aarushvan.Aorta.metainfo.xml), and
 [Aorta artwork](../brand/README.md). The Linux installer selects an AppImage or portable tarball

@@ -17,6 +17,8 @@ Environment:
   APPIMAGETOOL       Maintained AppImage/appimagetool executable (default: appimagetool).
   APPIMAGE_RUNTIME   Required path to a local Type 2 runtime for the target architecture.
   AORTA_DIST_ROOT   Override the default dist directory.
+  AORTA_WGPU_LIB    Path to libwgpu_native.so to bundle (default: next to
+                    --binary, then /usr/local/lib/libwgpu_native.so).
   SOURCE_DATE_EPOCH  Timestamp inside the artifacts, in seconds (default: 0).
 
   --dry-run          Show output paths without requiring the binary or packaging tools.
@@ -62,6 +64,7 @@ for tool in "$appimagetool" appstreamcli desktop-file-validate readelf sha256sum
     require_tool "$tool"
 done
 check_elf "$binary"
+check_origin_runpath "$binary"
 check_elf "$APPIMAGE_RUNTIME" 0
 [[ "$(od -An -tx1 -j8 -N3 -- "$APPIMAGE_RUNTIME" | tr -d '[:space:]')" == 414902 ]] ||
     die "APPIMAGE_RUNTIME is not a Type 2 AppImage runtime"
@@ -96,8 +99,7 @@ appstreamcli validate --no-net "$appdir/usr/share/metainfo/$APP_ID.metainfo.xml"
         --no-appstream --runtime-file "$runtime" Aorta.AppDir "$appimage"
 )
 check_elf "$stage/$appimage"
-tar --sort=name --format=gnu --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
-    -C "$appdir/usr/lib/aorta" -cf - aorta codicon.ttf seti.ttf licenses | gzip -n > "$stage/$tarball"
+write_runtime_tarball "$stage/$tarball" "$appdir/usr/lib/aorta"
 
 write_artifact "$appimage"
 write_artifact "$tarball"
