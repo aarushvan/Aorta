@@ -2,7 +2,7 @@
 # (pkg/ui/win/shell_win.c) show it. Run it after stripping and before signing.
 # Refuses to modify a PE that already carries an Authenticode signature (non-empty Security Directory).
 #   tools\Set-ExeIcon.ps1 -Exe .blood\aorta-app.exe -Icon brand\aorta.ico
-param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Icon)
+param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Icon, [string]$VersionResource)
 $ErrorActionPreference = 'Stop'
 $exePath = (Resolve-Path -LiteralPath $Exe).ProviderPath
 $ico = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Icon).ProviderPath)
@@ -68,6 +68,26 @@ function Assert-Win32 {
     }
 }
 
+# llvm-rc writes a 32-byte null header followed by the numeric RT_VERSION/1 record.
+$versionBytes = $null
+if ($VersionResource) {
+    $res = [IO.File]::ReadAllBytes($VersionResource)
+    if ($res.Length -lt 64 -or [BitConverter]::ToUInt32($res, 0) -ne 0 -or
+        [BitConverter]::ToUInt32($res, 4) -ne 32 -or
+        [BitConverter]::ToUInt32($res, 40) -ne 0x0010FFFF -or
+        [BitConverter]::ToUInt32($res, 44) -ne 0x0001FFFF) {
+        throw "Unexpected VERSIONINFO resource format: $VersionResource"
+    }
+    $versionSize = [BitConverter]::ToUInt32($res, 32)
+    $versionOffset = 32L + [BitConverter]::ToUInt32($res, 36)
+    $versionLanguage = [BitConverter]::ToUInt16($res, 54)
+    if ($versionOffset -lt 64 -or $versionSize -eq 0 -or $versionOffset + $versionSize -gt $res.Length) {
+        throw "Truncated VERSIONINFO resource: $VersionResource"
+    }
+    $versionBytes = New-Object byte[] -ArgumentList ([int]$versionSize)
+    [Array]::Copy($res, [int]$versionOffset, $versionBytes, 0, [int]$versionSize)
+}
+
 $rtIcon = [IntPtr]3; $rtGroupIcon = [IntPtr]14
 # The group is the .ico directory with each 4-byte file offset replaced by a 2-byte resource id.
 $group = New-Object IO.MemoryStream
@@ -98,6 +118,12 @@ try {
         $updatedGroup = [Aorta.ExeResource]::UpdateResourceW($update, $rtGroupIcon, [IntPtr]1, 0, $bytes, [uint32]$bytes.Length)
         $groupError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
         Assert-Win32 $updatedGroup 'UpdateResource (group)' $groupError
+        if ($versionBytes) {
+            $updatedVersion = [Aorta.ExeResource]::UpdateResourceW($update, [IntPtr]16, [IntPtr]1,
+                $versionLanguage, $versionBytes, [uint32]$versionBytes.Length)
+            $versionError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            Assert-Win32 $updatedVersion 'UpdateResource (version)' $versionError
+        }
         $done = $true
     } finally {
         $ended = [Aorta.ExeResource]::EndUpdateResourceW($update, -not $done)

@@ -4,7 +4,7 @@ Build-Release.ps1 - Optimised, stripped Windows release build for Aorta.
 
 Builds aorta.app.main with the Blood release profile (--release --opt z), strips the
 COFF symbol/string table and DWARF debug sections with llvm-strip --strip-all, publishes
-dist\windows-x64\Aorta.exe, makes the portable ZIP, and compiles the per-user Inno Setup
+dist\windows-x64\Aorta.exe, makes the portable ZIP, and compiles the Inno Setup
 installer ONLY when ISCC.exe is already installed. For the smallest portable ZIP, set
 AORTA_7ZIP to a local 7z.exe (or have 7z.exe installed or bundled with a local app);
 without 7-Zip it falls back to Windows tar. It never downloads, installs or runs
@@ -26,8 +26,8 @@ Usage:
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '0.1.0',
-    [string]$NumericVersion = '0.1.0.0'
+    [string]$Version = '0.1.1',
+    [string]$NumericVersion = '0.1.1.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -88,22 +88,22 @@ if ($bloodVersionLine -notmatch '^blood 0\.0\.23(\s|$)') {
     throw "Unsupported Blood compiler version '$bloodVersionLine'. Build-Release.ps1 requires Blood 0.0.23 (reported first line must match '^blood 0\.0\.23(\s|$)')."
 }
 
-function Find-LlvmStrip {
-    param([string]$RepoRoot, [string]$ToolRoot)
+function Find-LlvmTool {
+    param([string]$RepoRoot, [string]$Name)
     $candidates = New-Object System.Collections.Generic.List[string]
     $clangPathFile = Join-Path $RepoRoot '.blood\toolchain\clang.path'
     if (Test-Path -LiteralPath $clangPathFile -PathType Leaf) {
         $clang = ([IO.File]::ReadAllText($clangPathFile)).Trim()
-        if ($clang) { $candidates.Add((Join-Path (Split-Path -Parent $clang) 'llvm-strip.exe')) }
+        if ($clang) { $candidates.Add((Join-Path (Split-Path -Parent $clang) "$Name.exe")) }
     }
-    if ($env:AORTA_LLVM_HOME) { $candidates.Add((Join-Path $env:AORTA_LLVM_HOME 'bin\llvm-strip.exe')) }
+    if ($env:AORTA_LLVM_HOME) { $candidates.Add((Join-Path $env:AORTA_LLVM_HOME "bin\$Name.exe")) }
     foreach ($c in $candidates) {
         if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return (Resolve-Path -LiteralPath $c).Path }
     }
-    $cmd = Get-Command 'llvm-strip.exe' -ErrorAction SilentlyContinue
-    if (-not $cmd) { $cmd = Get-Command 'llvm-strip' -ErrorAction SilentlyContinue }
+    $cmd = Get-Command "$Name.exe" -ErrorAction SilentlyContinue
+    if (-not $cmd) { $cmd = Get-Command $Name -ErrorAction SilentlyContinue }
     if ($cmd) { return $cmd.Source }
-    throw "llvm-strip.exe was not found. Set AORTA_LLVM_HOME to your llvm-mingw folder, or run windows\toolchain\Bootstrap.ps1 so .blood\toolchain\clang.path points at clang.exe beside llvm-strip.exe."
+    throw "$Name.exe was not found. Set AORTA_LLVM_HOME to your llvm-mingw folder, or run windows\toolchain\Bootstrap.ps1 so .blood\toolchain\clang.path points at clang.exe in the toolchain bin directory."
 }
 
 function Find-Iscc {
@@ -269,7 +269,7 @@ function New-ZipFromDirectory {
     }
 }
 
-$stripExe = Find-LlvmStrip -RepoRoot $root -ToolRoot $tools
+$stripExe = Find-LlvmTool -RepoRoot $root -Name 'llvm-strip'
 $signTool = $null
 if ($signRelease) {
     $signTool = Find-SignTool
@@ -369,7 +369,45 @@ try {
         $stream.Write([byte[]](2, 0), 0, 2)
     }
 } finally { $stream.Close() }
-& (Join-Path $root 'tools\Set-ExeIcon.ps1') -Exe $workExe -Icon (Join-Path $root 'brand\aorta.ico')
+# Compile a VERSIONINFO resource, then embed it together with the app icon before signing.
+$rc = Find-LlvmTool -RepoRoot $root -Name 'llvm-rc'
+$readobj = Find-LlvmTool -RepoRoot $root -Name 'llvm-readobj'
+$versionResource = Join-Path $releaseDir 'AortaVersion.res'
+$resourceScript = Join-Path $releaseDir 'AortaVersion.rc'
+$numericParts = @($NumericVersion.Split('.') | ForEach-Object { [uint16]$_ })
+$resourceDefines = @(
+    ('#define AORTA_NUMERIC_VERSION ' + ($numericParts -join ','))
+    ('#define AORTA_DISPLAY_VERSION "' + $Version + '"')
+)
+$resourceBody = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'AortaVersion.rc'))
+[IO.File]::WriteAllText($resourceScript, (($resourceDefines -join "`r`n") + "`r`n" + $resourceBody))
+& $rc /FO $versionResource $resourceScript
+if ($LASTEXITCODE -ne 0) { throw "llvm-rc failed with exit code $LASTEXITCODE." }
+& (Join-Path $root 'tools\Set-ExeIcon.ps1') -Exe $workExe -Icon (Join-Path $root 'brand\aorta.ico') -VersionResource $versionResource
+
+$exeVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($workExe)
+$exeNumericVersion = @($exeVersion.FileMajorPart, $exeVersion.FileMinorPart,
+    $exeVersion.FileBuildPart, $exeVersion.FilePrivatePart) -join '.'
+if ($exeVersion.ProductName -ne 'Aorta' -or $exeVersion.ProductVersion -ne $Version -or
+    $exeNumericVersion -ne ($numericParts -join '.')) {
+    throw "The embedded Aorta.exe version metadata did not match release $Version ($NumericVersion)."
+}
+
+# A clean Windows 10+ machine must be able to load the executable without a compiler or redistributable.
+$importReport = & $readobj --coff-imports $workExe
+if ($LASTEXITCODE -ne 0) { throw "llvm-readobj failed with exit code $LASTEXITCODE." }
+$imports = @($importReport | ForEach-Object {
+    if ($_ -match '^\s+Name:\s+(\S+\.dll)\s*$') { $Matches[1] }
+} | Sort-Object -Unique)
+if ($imports.Count -eq 0) { throw 'No DLL imports were found in the Windows executable.' }
+foreach ($dll in $imports) {
+    if ($dll -match '^(api-ms-win-(core|crt)-|ext-ms-win-)') { continue }
+    if ($dll -match '^(vcruntime|msvcp[0-9]|msvcr[0-9]|concrt|vcomp|lib)' -or
+        -not (Test-Path -LiteralPath (Join-Path "$env:WINDIR\System32" $dll) -PathType Leaf)) {
+        throw "Windows release imports an external runtime or missing system DLL: $dll"
+    }
+}
+Write-Output ("Windows DLL imports: " + ($imports -join ', '))
 Invoke-AuthenticodeSign -FilePath $workExe -Description 'Aorta'
 New-Item -ItemType Directory -Force $distExeDir, $distDir | Out-Null
 Copy-Item -LiteralPath $workExe -Destination $distExe -Force
