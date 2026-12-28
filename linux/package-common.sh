@@ -66,9 +66,9 @@ resolve_wgpu_lib() {
 check_origin_runpath() {
     local file="$1" dynamic runpath
     dynamic="$(LC_ALL=C readelf -d -- "$file" 2>/dev/null)" || die "could not read dynamic section of '$file'"
-    runpath="$(awk '/\((RPATH|RUNPATH)\)/ {print; exit}' <<<"$dynamic")"
-    [[ "$runpath" == *'$ORIGIN'* ]] ||
-        die "'$file' does not have a \$ORIGIN RPATH/RUNPATH (found: ${runpath:-none}); rebuild with -Wl,-rpath,'$ORIGIN'"
+    runpath="$(awk '/\((RPATH|RUNPATH)\)/ { sub(/^.*\[/, ""); sub(/\].*$/, ""); print; exit }' <<<"$dynamic")"
+    [[ "$runpath" == '$ORIGIN' ]] ||
+        die "'$file' RPATH/RUNPATH is not literally \$ORIGIN (found: ${runpath:-none}); rebuild with -Wl,-rpath,'$ORIGIN'"
     [[ "$runpath" != *'/usr/local/lib'* ]] ||
         die "'$file' still searches /usr/local/lib via RPATH/RUNPATH: $runpath"
 }
