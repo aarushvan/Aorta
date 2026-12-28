@@ -19,6 +19,7 @@ linux_package_defaults() {
     if [[ "$arch" == arm64 ]]; then arch=aarch64; fi
     dist_dir="${AORTA_DIST_ROOT:-$REPO_ROOT/dist}"
     binary=""
+    wgpu_lib="${AORTA_WGPU_LIB:-}"
     export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
 }
 
@@ -46,10 +47,45 @@ check_elf() {
         die "'$file' does not match target $arch"
 }
 
+resolve_wgpu_lib() {
+    local candidate
+    if [[ -n "$wgpu_lib" ]]; then
+        [[ -f "$wgpu_lib" && -s "$wgpu_lib" ]] ||
+            die "AORTA_WGPU_LIB does not point to a nonempty file: '$wgpu_lib'"
+        return
+    fi
+    for candidate in "$(dirname -- "$binary")/libwgpu_native.so" /usr/local/lib/libwgpu_native.so; do
+        if [[ -f "$candidate" && -s "$candidate" ]]; then
+            wgpu_lib="$candidate"
+            return
+        fi
+    done
+    die "libwgpu_native.so not found next to '$binary' or in /usr/local/lib; set AORTA_WGPU_LIB=/path/to/libwgpu_native.so"
+}
+
+check_origin_runpath() {
+    local file="$1" dynamic runpath
+    dynamic="$(LC_ALL=C readelf -d -- "$file" 2>/dev/null)" || die "could not read dynamic section of '$file'"
+    runpath="$(awk '/\((RPATH|RUNPATH)\)/ {print; exit}' <<<"$dynamic")"
+    [[ "$runpath" == *'$ORIGIN'* ]] ||
+        die "'$file' does not have a \$ORIGIN RPATH/RUNPATH (found: ${runpath:-none}); rebuild with -Wl,-rpath,'$ORIGIN'"
+    [[ "$runpath" != *'/usr/local/lib'* ]] ||
+        die "'$file' still searches /usr/local/lib via RPATH/RUNPATH: $runpath"
+}
+
+write_runtime_tarball() {
+    local output="$1" runtime_dir="$2"
+    tar --sort=name --format=gnu --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+        -C "$runtime_dir" -cf - aorta libwgpu_native.so codicon.ttf seti.ttf licenses | gzip -n > "$output"
+}
+
 stage_runtime() {
     local dest="$1" font_dir="$REPO_ROOT/mods/icons/assets"
+    resolve_wgpu_lib
+    check_elf "$wgpu_lib" 0
     install -d -m 755 "$dest" "$dest/licenses"
     install -m 755 "$binary" "$dest/aorta"
+    install -m 755 "$wgpu_lib" "$dest/libwgpu_native.so"
     install -m 644 "$font_dir"/{codicon,seti}.ttf "$dest/"
     install -m 644 "$font_dir"/licenses/*.txt "$dest/licenses/"
     install -m 644 "$REPO_ROOT"/{LICENSE-MIT,LICENSE-APACHE,THIRD-PARTY-NOTICES.md,CODE-OSS-NOTICES.md} "$dest/licenses/"
