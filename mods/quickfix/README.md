@@ -80,6 +80,10 @@ let gone = qf.cancel()                              // abandon pending (Escape);
 // While the menu is shown:
 qf.step(1)                                          // Down: next enabled row, wraps, skips disabled
 qf.step(-1)                                         // Up: previous enabled row, wraps, skips disabled
+qf.home()                                           // Home: first enabled row (skips disabled)
+qf.end()                                            // End: last enabled row (skips disabled)
+qf.page(1, visible_rows)                            // Page Down: move by visible_rows enabled rows, clamped
+qf.page(-1, visible_rows)                           // Page Up: move up by visible_rows enabled rows, clamped
 qf.select(row_id)                                   // highlight enabled row id (1-based); false if disabled/unknown
 let clicked = qf.choose(row_id)                     // click: closes menu, returns action if enabled
 let accepted = qf.accept()                          // Enter: closes menu, returns highlighted action
@@ -128,6 +132,11 @@ Nothing to close, release or join. Drop `QuickFix` with `S`.
   with the disabled group. `arrange` then numbers the admitted actions `1..n` in that order.
 - **Disabled actions:** carried with `disabled = true` and `reason`; they are never selected,
   stepped onto, chosen or accepted. The first enabled row is highlighted when the menu opens.
+- **Keyboard selection:** `step` moves by enabled rows and wraps around them. `home` and `end`
+  jump to the first/last enabled row, and `page(delta, rows)` moves by whole pages of enabled
+  rows, clamping at the first/last enabled row (a zero delta or zero rows keeps the selection).
+  Every movement skips disabled rows. Navigation changes only the selected row id: it does not
+  clone or rebuild the action list on each key press, and `menu()` reflects the live selection.
 - **Stale replies:** `reply(ticket, rev, actions)` returns `.Stale` and changes nothing when no
   request is pending, when the pending request has another ticket, or when `rev` differs from the
   revision passed to `request` (that pending request is dropped). Cancelled, superseded, edited,
@@ -166,13 +175,14 @@ Real output:
 
 ```
 ok: check
-ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+ok listed=0 picked=142 executed=142 passed=142 failed=0 skipped=0 refused=0
 ```
 
 Tests cover kind hierarchy and boundary cases, filter unions and `hiding_disabled`, dropping
 actions with no edit/command, stable preferred-first and disabled-last ordering, origin and id
 numbering, request/reply/empty/duplicate handling, superseded and wrong-ticket replies, revision
 mismatch rejection, disabled rows refusing selection/step/choose/accept, all-disabled menus,
+wrapping Up/Down plus Home/End/Page Up/Page Down navigation and live `menu()` selection,
 `edited`/`closed`/`moved` invalidation (same revision/position and other paths untouched),
 `cancel`/`dismiss` independence, `std.Storable`, and copy independence.
 

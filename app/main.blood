@@ -1,7 +1,7 @@
 /// The window loop: messages change the state; dialogs and the clipboard run between turns.
 namespace aorta.app
 
-priv fn App.find_step(mut s: App, back: bool) {
+priv fn App.find_step(mut s: App, back: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     // >>> findbox find step (logic in findbox_hooks.blood)
     s.findbox_step(back)
     // <<< findbox find step
@@ -793,7 +793,8 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     s.trust_refresh()
     s.perf_init()
     // >>> term look: terminal colours and font size follow the app theme.
-    s.terms.set_look(terminal_look(s))
+    // Deferred until the first painted frame (and only when the panel is open); opening the
+    // terminal panel applies the look on demand.
     // --- history/live integration: snapshot store and watcher beside App ---
     // The folder is created by the first snapshot, next to the session data unless overridden.
     let hist_env = try { std.os.env("AORTA_HISTORY_DIR")? } catch { _ => "" }
@@ -808,11 +809,8 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     defer aorta.store.release(store, move claim)
     s.session_startup(store)
     // --- end session/store startup ---
-    // Load persisted Findbox query/history before the first frame so F3 works immediately.
-    s.findbox_ensure_loaded()
-    // --- search integration: load the search history from the data folder ---
-    s.search_history_load()
-    // --- end search integration ---
+    // Findbox state and search history load lazily on first use (keeps cold launch free of
+    // data-folder reads before the first painted frame).
     // cli-launch
     s.apply_launch(std.os.args(), launch_cwd())
     // end-cli-launch
@@ -833,7 +831,6 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     s.session_surface_startup_warning(store)
     let link = aorta.term.Link.open()
     let search = aorta.search.Engine.new()
-    let git_tool = aorta.git.locate()
     let git_jobs = std.sync.Channel.new<aorta.git.Job>(0)
     let git_replies = std.sync.Channel.new<aorta.git.Reply>(0)
     let jobs = aorta.jobs.Jobs.new()
@@ -841,7 +838,6 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     // LSP features (see lsp_features.blood): task waits idle until the user starts a server.
     let lsp_link = aorta.lsp.Link.new()
     // workspace_pro: blame worker channels
-    let blame_tool = aorta.blame.locate()
     let blame_jobs = std.sync.Channel.new<aorta.blame.Job>(0)
     let blame_replies = std.sync.Channel.new<aorta.blame.Reply>(0)
     let syntax_jobs = std.sync.Channel.new<SyntaxJob>(0)
@@ -862,17 +858,31 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     let update_jobs = std.sync.Channel.new<UpdateRequest>(1)
     let check_release = std.os.target() is .Windows && !profile.nightly && (std.sys.Env.var("AORTA_NO_UPDATE_CHECK") ?? "") != "1"
     let update_kind = profile.kind.clone()
-    let update_busy = check_release
+    let update_busy = false
+    let auto_update = check_release
+    let update_due_ms: u64 = 0
     scope {
     let update_task = fork {
-        if check_release {
-            let update = check_windows_update(windows_root.clone(), local_app_data.clone(), update_kind.clone(), false)
-            let _ = update_replies.send(move update)
-        }
+        // The first wait is a 5s timeout for the automatic check; an explicit user request
+        // arrives immediately on update_jobs and is handled without waiting.
+        let defer_check = check_release
         loop {
-            let req = try { update_jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-            if update_jobs.is_closed() { break }
-            let update = check_windows_update(windows_root.clone(), local_app_data.clone(), update_kind.clone(), req.explicit)
+            let explicit = if defer_check {
+                defer_check = false
+                match update_jobs.recv_timeout(5_000_000_000u64) {
+                    .Ok(req) => {
+                        if update_jobs.is_closed() { break }
+                        req.explicit
+                    }
+                    .Err(.Timeout) => false
+                    .Err(.Closed) => break
+                }
+            } else {
+                let req = try { update_jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+                if update_jobs.is_closed() { break }
+                req.explicit
+            }
+            let update = check_windows_update(windows_root.clone(), local_app_data.clone(), update_kind.clone(), explicit)
             let _ = update_replies.send(move update)
         }
     }
@@ -882,8 +892,14 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     let sh = search.core.share()
     let search_files = aorta.search.Files.new()
     let search_lane = fork { aorta.search.serve_search(sh.share()) }
-    let git_task = fork { aorta.git.serve(git_tool, git_jobs, git_replies) }
-    let blame_task = fork { aorta.blame.serve(blame_tool, blame_jobs, blame_replies) }
+    let git_task = fork {
+        let tool = aorta.git.locate()
+        aorta.git.serve(tool, git_jobs, git_replies)
+    }
+    let blame_task = fork {
+        let tool = aorta.blame.locate()
+        aorta.blame.serve(tool, blame_jobs, blame_replies)
+    }
     let syntax_task = fork { syntax_worker(syntax_jobs, syntax_replies) }
     // diffmerge begin
     let diff_task = fork { aorta.diffview.serve(diff_jobs, diff_replies) }
@@ -893,8 +909,10 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     // <<< explorer integration
     s.sync_frame()
     let first = true
+    let search_hist_loaded = false
     let last_search: u64 = 0
     let last_live: u64 = 0
+    let live_delay = LIVE_MS
     let last_theme_poll: u64 = 0
     let last_motion_poll: u64 = 0
     while r.next(mut s, shell, |_w, s, mut v| { draw(s, mut v) }, |mut s, move msg, mut cmds| {
@@ -904,6 +922,11 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         s.perf_add(PERF_UPDATE, pt)
     }) {
         if s.perf.on && s.perf.first_paint_ns == 0u64 { s.perf.first_paint_ns = std.perf.now_ns() - s.perf.start_ns }
+        // --- search integration: load the search history lazily the first time the panel opens ---
+        if !search_hist_loaded && s.side && s.side_view is .Search {
+            search_hist_loaded = true
+            s.search_history_load()
+        }
         // Apply live editor.fontFamily changes with zero allocations when unchanged.
         if s.prefs.font_family != active_font_pref {
             active_font_pref = s.prefs.font_family.clone()
@@ -945,20 +968,22 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         if first {
             first = false
             // Arm the startup settle window now that the first frame has painted.
-            s.startup_arm(r.now_ns() / 1_000_000)
+            let painted_ms = r.now_ns() / 1_000_000
+            s.startup_arm(painted_ms)
+            if auto_update { update_due_ms = painted_ms + 5_000u64 }
             let mark = frame_mark()
-            let _ = r.with_window(ui.app.MAIN) { mut sh => s.frame.mark = sh.upload_image(mark, 16, 16) }
-            r.invalidate(ui.app.MAIN)
             let metrics = s.terms.metrics
             // Keep both: the terminal measures with the current code font size and look (terminal
             // panel branch) and the Welcome page registers its italic face once at startup.
             let italic_ok = false
             let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                s.frame.mark = sh.upload_image(mark, 16, 16)
                 metrics = aorta.term.measure_at(sh, s.code_font_size())
                 italic_ok = welcome_register_italic(mut sh)
             }
+            r.invalidate(ui.app.MAIN)
             s.terms.set_metrics(metrics)
-            s.terms.set_look(terminal_look(s))
+            if s.panel { s.terms.set_look(terminal_look(s)) }
             s.welcome_italic = italic_ok
             if italic_ok { r.invalidate(ui.app.MAIN) }
             let _ = r.send(mut s, ui.app.MAIN, .Nothing, |mut _s, move _m, mut cmds| { cmds.focus(code_id()) })
@@ -998,6 +1023,7 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         // Release deferred Quick Open, active Search and Git work after the first paint settles.
         if s.startup_tick(now / 1_000_000) {
             last_live = 0
+            live_delay = LIVE_MS
             r.invalidate(ui.app.MAIN)
         }
         // --- theme: follow Windows light/dark live when window.autoDetectColorScheme is on ---
@@ -1013,11 +1039,12 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         if s.trust_tick_settings(now / 1_000_000) { r.invalidate(ui.app.MAIN) }
         // --- history/live integration: reconcile open files and poll external changes ---
         // Reconciling compares whole files, so it runs a few times a second, not every frame.
-        if now >= last_live + LIVE_MS * 1_000_000 {
+        if now >= last_live + live_delay * 1_000_000 && s.live_work_pending() {
             last_live = now
             let pt_live = s.perf_begin()
             let live_changed = s.sync_live(mut live)
             s.perf_add(PERF_SYNC_LIVE, pt_live)
+            live_delay = live_poll_delay(live_delay, live_changed > 0)
             if live_changed > 0 {
                 // >>> scm_more: external file changes refresh Git status after a quiet spell
                 s.scm_note_change()
@@ -1130,6 +1157,15 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         s.perf_add(PERF_LSP_POLL, pt_lsp)
         if lsp_changed { r.invalidate(ui.app.MAIN) }
         let wait_ms = turn.wait_ms
+        if auto_update && update_due_ms != 0u64 && now / 1_000_000u64 >= update_due_ms {
+            auto_update = false
+            update_busy = true
+        }
+        if auto_update && update_due_ms != 0u64 {
+            let now_ms = now / 1_000_000u64
+            let due = if update_due_ms > now_ms { update_due_ms - now_ms } else { 0u64 }
+            if due < wait_ms { wait_ms = due }
+        }
         if update_busy {
             if update_replies.try_recv() is .Ok(update) {
                 update_busy = false
@@ -1229,7 +1265,11 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         if s.surface_pairs_idle_wait_ms(now / 1_000_000) is .Some(due) && due < wait_ms { wait_ms = due }
         // <<< editor-surface idle bracket pairs wait
         // --- history/live integration: poll the watcher regularly ---
-        if (!s.root.is_empty() || s.live_ids.len() > 0u64) && wait_ms > LIVE_MS { wait_ms = LIVE_MS }
+        if s.live_work_pending() {
+            let deadline = last_live + live_delay * 1_000_000
+            let remaining = if deadline > now { (deadline - now + 999_999) / 1_000_000 } else { 1u64 }
+            if remaining < wait_ms { wait_ms = remaining }
+        }
         // --- findbox: wake for the next search slice or the options hint deadline ---
         if s.findbox_wait_ms(now / 1_000_000) is .Some(due) && due < wait_ms { wait_ms = due }
         // Wake exactly at the end of the startup settle window while folder work is parked.
@@ -1316,6 +1356,7 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
                     } else if update_busy {
                         s.say("Already checking for Aorta updates. Please wait for the result.", false)
                     } else if update_jobs.try_send(UpdateRequest { explicit: true }) is .Ok(_) {
+                        auto_update = false
                         update_busy = true
                         s.say("Checking for Aorta updates...", false)
                     } else {
@@ -1514,4 +1555,16 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     aorta.lsp.Link.release(move lsp_link)
     aorta.dap.Link.release(dap_link)
     0
+}
+
+/// Back off after quiet scans. Resume quick polling after an external change.
+priv fn live_poll_delay(previous: u64, changed: bool) -> u64 {
+    if changed { LIVE_MS } else if previous >= 500 { 1000 } else { previous * 2 }
+}
+
+test "idle watcher backs off and promptly resumes after changes" {
+    assert live_poll_delay(LIVE_MS, false) == 500
+    assert live_poll_delay(500, false) == 1000
+    assert live_poll_delay(1000, false) == 1000
+    assert live_poll_delay(1000, true) == LIVE_MS
 }

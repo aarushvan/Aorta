@@ -542,6 +542,9 @@ struct UiMetal {
     pthread_mutex_t            pso_mu;
     bool                       pso_mu_init;
     dispatch_queue_t           shader_reload_q;
+    // Startup-only: builds the remaining stage pipelines off the main thread after the
+    // window exists, so the first frame does not pay their synchronous compile cost.
+    dispatch_queue_t           pso_prewarm_q;
     atomic_bool                shader_shutdown;
     uint64_t                   shader_reload_req_seq;
     uint64_t                   shader_reload_gen;
@@ -4692,13 +4695,65 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMeta
         added = true;
     }
     if (added) {
-        // The UI thread is the only lazy builder. A reload that finished while
-        // Metal compiled owns the next frame; never publish over that library.
+        // Publish only the stages this call built (and only into still-empty slots): a
+        // reload that finished meanwhile owns the next frame, and the startup prewarm
+        // worker may have filled other slots concurrently.
         pthread_mutex_lock(&m->pso_mu);
-        if (m->shader_reload_gen == generation) m->pipelines = *out;
+        if (m->shader_reload_gen == generation) {
+            for (UiPipeline i = 0; i < PIPE_COUNT; i++) {
+                if (out->state[i] && !m->pipelines.state[i]) m->pipelines.state[i] = out->state[i];
+            }
+        }
         pthread_mutex_unlock(&m->pso_mu);
     }
     return true;
+}
+
+// Builds every stage pipeline not already present using the current static library, on a
+// background queue. Safe to race the UI thread's lazy builder: publication is locked,
+// generation-checked, and fills only nil slots; shutdown drains the queue in ui_metal_destroy.
+static void start_pso_prewarm(UiMetal *m) {
+    if (!m || m->headless || !m->pso_mu_init || atomic_load(&m->shader_shutdown)) return;
+    id<MTLLibrary> lib = nil;
+    uint64_t generation = 0u;
+    pthread_mutex_lock(&m->pso_mu);
+    lib = m->pipelines.library;
+    generation = m->shader_reload_gen;
+    if (!m->pso_prewarm_q) {
+        dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        m->pso_prewarm_q = dispatch_queue_create("blood.ui.pso-prewarm", qattr);
+    }
+    dispatch_queue_t q = m->pso_prewarm_q;
+    pthread_mutex_unlock(&m->pso_mu);
+    if (!lib || !q) return;
+    dispatch_async(q, ^{
+        @autoreleasepool {
+            if (atomic_load(&m->shader_shutdown)) return;
+            UiMetalPipelines cand = {0};
+            cand.library = lib;
+            bool built[PIPE_COUNT] = { false };
+            bool any = false;
+            for (UiPipeline i = 1; i < PIPE_COUNT; i++) {
+                if (atomic_load(&m->shader_shutdown)) return;
+                pthread_mutex_lock(&m->pso_mu);
+                bool skip = (m->shader_reload_gen != generation) || m->pipelines.state[i] != nil;
+                pthread_mutex_unlock(&m->pso_mu);
+                if (skip) continue;
+                char diag[512] = { 0 };
+                if (!build_pipeline(&cand, i, diag, sizeof(diag))) continue;
+                built[i] = true;
+                any = true;
+            }
+            if (!any) return;
+            pthread_mutex_lock(&m->pso_mu);
+            if (!atomic_load(&m->shader_shutdown) && m->shader_reload_gen == generation) {
+                for (UiPipeline i = 1; i < PIPE_COUNT; i++) {
+                    if (built[i] && !m->pipelines.state[i]) m->pipelines.state[i] = cand.state[i];
+                }
+            }
+            pthread_mutex_unlock(&m->pso_mu);
+        }
+    });
 }
 
 static void apply_compiled_ui_pipelines_locked(
@@ -5033,16 +5088,23 @@ static bool encode_blur_pass(id<MTLRenderPipelineState> blur_pso, id<MTLCommandB
 // of default device selection. Keep the OS choice on multi-GPU machines,
 // for headless/external devices, and on platforms without MTLCopyAllDevices.
 static id<MTLDevice> ui_default_device(void) {
+    // Enumerating GPUs costs a few ms per call; the process-wide default never changes
+    // while the app is running, so resolve it once.
+    static id<MTLDevice> cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
 #if TARGET_OS_OSX && defined(__arm64__)
-    @autoreleasepool {
-        NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
-        if (devices.count == 1) {
-            id<MTLDevice> only = devices.firstObject;
-            if (!only.isHeadless && !only.isRemovable) return only;
+        @autoreleasepool {
+            NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
+            if (devices.count == 1) {
+                id<MTLDevice> only = devices.firstObject;
+                if (!only.isHeadless && !only.isRemovable) cached = only;
+            }
         }
-    }
 #endif
-    return MTLCreateSystemDefaultDevice();
+        if (!cached) cached = MTLCreateSystemDefaultDevice();
+    });
+    return cached;
 }
 
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
@@ -5120,6 +5182,7 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
         m->layer.drawableSize = CGSizeMake((CGFloat)clamp_tex_dim(width_pt, m->scale), (CGFloat)clamp_tex_dim(height_pt, m->scale));
         // Keep 3 on the main layer to match RING_COUNT for stall-free 120 Hz ProMotion triple buffering.
         m->layer.maximumDrawableCount = 3;
+        start_pso_prewarm(m);
     } else {
         // A windowed renderer without a drawable layer can never present a frame.
         fprintf(stderr, "ui metal: windowed renderer without a CAMetalLayer\n");
@@ -6691,7 +6754,10 @@ void ui_metal_destroy(UiMetal *m) {
         m->shader_ready_ctx = NULL;
         dispatch_queue_t rq = m->shader_reload_q;
         m->shader_reload_q = nil;
+        dispatch_queue_t pq = m->pso_prewarm_q;
+        m->pso_prewarm_q = nil;
         pthread_mutex_unlock(&m->pso_mu);
+        if (pq) dispatch_sync(pq, ^{});
         if (rq) dispatch_sync(rq, ^{});
     }
     dispatch_source_t wt = nil;

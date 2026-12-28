@@ -218,6 +218,34 @@ static wchar_t *utf8_slice_to_wide(const uint8_t *bytes, uint64_t total, uint32_
     return w;
 }
 
+// Returns true when decoding the UTF-8 slice would produce exactly the existing wide string (same
+// validity/clamping rules as utf8_slice_to_wide), so steady-state updates can keep the old buffer
+// instead of allocating + freeing two wide strings per node per frame.
+static bool utf8_slice_matches_wide(const wchar_t *old, const uint8_t *bytes, uint64_t total, uint32_t at, uint32_t len) {
+    if (!old || !bytes) return false;
+    uint64_t start = (uint64_t)at;
+    uint64_t span = (uint64_t)len;
+    if (start > total || span > total - start || span > (uint64_t)INT32_MAX) return false;
+    const uint8_t *p = bytes + start;
+    const uint8_t *nul = memchr(p, 0, (size_t)span);
+    size_t raw = nul ? (size_t)(nul - p) : (size_t)span;
+    size_t valid = ui_utf8_clamp(p, raw, raw);
+    if (valid == 0u) return false;
+    int need = MultiByteToWideChar(CP_UTF8, 0u, (const char *)p, (int)valid, NULL, 0);
+    if (need <= 0) return false;
+    if ((size_t)need != wcslen(old)) return false;
+    wchar_t stack_buf[256];
+    wchar_t *tmp = stack_buf;
+    if ((size_t)need > (sizeof(stack_buf) / sizeof(stack_buf[0]))) {
+        tmp = malloc((size_t)need * sizeof(wchar_t));
+        if (!tmp) return false;
+    }
+    int written = MultiByteToWideChar(CP_UTF8, 0u, (const char *)p, (int)valid, tmp, need);
+    bool same = written == need && memcmp(tmp, old, (size_t)need * sizeof(wchar_t)) == 0;
+    if (tmp != stack_buf) free(tmp);
+    return same;
+}
+
 // Matches node_simple_get_prop (VT_EMPTY when NULL for non-ValuePattern roles, L"" otherwise).
 static bool wstr_eq(const wchar_t *a, const wchar_t *b) {
     if (a == b) return true;
@@ -1480,6 +1508,7 @@ bool ui_win_a11y_update(
     uint64_t new_focus_id = 0uLL;
     bool has_hwnd = false;
     bool structure_changed = false;
+    bool links_dirty = false;
     UiUiaPropBuf pb;
     uia_prop_buf_init(&pb);
 
@@ -1507,6 +1536,7 @@ bool ui_win_a11y_update(
         }
         if (any_removed) {
             structure_changed = true;
+            links_dirty = true;
             // Compact in one O(N) pass preserving sibling declaration order.
             uint32_t w = 0u;
             for (uint32_t r = 0u; r < a->len; r++) {
@@ -1546,38 +1576,50 @@ bool ui_win_a11y_update(
             ix = (int32_t)a->len++;
             memset(&a->entries[ix], 0, sizeof(UiWinA11yEntry));
             structure_changed = true;
+            links_dirty = true;
         }
         UiWinA11yEntry *e = &a->entries[ix];
-        wchar_t *new_label = utf8_slice_to_wide(text_bytes, text_len, n->label_at, n->label_len);
-        wchar_t *new_value = utf8_slice_to_wide(text_bytes, text_len, n->value_at, n->value_len);
-        if (!is_new) {
+        if (is_new) {
+            wchar_t *new_label = utf8_slice_to_wide(text_bytes, text_len, n->label_at, n->label_len);
+            wchar_t *new_value = utf8_slice_to_wide(text_bytes, text_len, n->value_at, n->value_len);
+            e->node = *n;
+            e->label = new_label;
+            e->value = new_value;
+            (void)a11y_insert_hash_locked(a, n->id, ix);
+        } else {
             uint8_t old_role = e->node.role;
             uint8_t old_flags = e->node.flags;
             if (e->node.parent != n->parent || old_role != n->role) {
                 structure_changed = true;
             }
-            bool name_chg = !wstr_eq(e->label, new_label);
+            if (e->node.parent != n->parent) links_dirty = true;
+            // Steady-state updates reuse unchanged label/value allocations (0 malloc/free per node).
+            bool label_same = utf8_slice_matches_wide(e->label, text_bytes, text_len, n->label_at, n->label_len);
+            bool value_same = utf8_slice_matches_wide(e->value, text_bytes, text_len, n->value_at, n->value_len);
+            wchar_t *new_label = label_same ? e->label : utf8_slice_to_wide(text_bytes, text_len, n->label_at, n->label_len);
+            wchar_t *new_value = value_same ? e->value : utf8_slice_to_wide(text_bytes, text_len, n->value_at, n->value_len);
+            bool name_chg = !label_same && !wstr_eq(e->label, new_label);
             // node_simple_get_prop exposes ValueValuePropertyId when e->value != NULL (or L"" for ValuePattern roles).
-            bool val_chg = !wstr_eq(e->value, new_value);
+            bool val_chg = !value_same && !wstr_eq(e->value, new_value);
             bool tog_chg = (n->role == UI_A11Y_ROLE_SWITCH && old_role == UI_A11Y_ROLE_SWITCH)
                 && (switch_toggle_state(old_flags, e->value) != switch_toggle_state(n->flags, new_value));
             if (a->hwnd != NULL && (name_chg || val_chg || tog_chg)) {
                 uia_record_prop_change(&pb, &structure_changed, n->id, name_chg, val_chg, tog_chg);
             }
-        }
-        free(e->label);
-        free(e->value);
-        e->node = *n;
-        e->label = new_label;
-        e->value = new_value;
-        if (is_new) {
-            (void)a11y_insert_hash_locked(a, n->id, ix);
+            if (!label_same) free(e->label);
+            if (!value_same) free(e->value);
+            e->node = *n;
+            e->label = new_label;
+            e->value = new_value;
         }
     }
-    if (!a11y_rebuild_links_locked(a)) {
-        ReleaseSRWLockExclusive(&a->mu);
-        uia_prop_buf_free(&pb);
-        return false;
+    // Sibling/parent links and the id hash only change on inserts, removals, or re-parenting.
+    if (links_dirty) {
+        if (!a11y_rebuild_links_locked(a)) {
+            ReleaseSRWLockExclusive(&a->mu);
+            uia_prop_buf_free(&pb);
+            return false;
+        }
     }
     if (focus_changed) {
         uint64_t next_focus = (focus_id != 0uLL && find_entry_locked(a, focus_id) >= 0) ? focus_id : 0uLL;

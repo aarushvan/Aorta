@@ -112,7 +112,7 @@ tools\hb.ps1 -Lane wrap test mods/wrap --engine native
 Actual output:
 
 ```
-ok listed=0 picked=13 executed=13 passed=13 failed=0 skipped=0 refused=0
+ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
 ```
 
 Covered: hard wraps with half-open ranges and canonical break mapping; empty lines, LF, CRLF,
@@ -120,9 +120,10 @@ lone CR and a trailing terminator; wrapping disabled; word wrap at spaces, fallb
 inside long words, trailing whitespace on overflow, multiple words; hanging indent, its clamping
 and continuation content width; tabs at row starts, mid-row, on hung rows and with zero size;
 combining marks, CJK, emoji and a ZWJ family staying whole (including a wide cluster in a
-one-cell layout); round-trip cursor mapping and hit testing at every grapheme boundary for tabs and
-wide clusters; vertical movement across soft rows, short rows and hanging indents with a kept goal
-column; visual and logical Home/End; and `std.Storable` copying.
+one-cell layout); long mixed Unicode lines through the single-pass cluster fast path; round-trip
+cursor mapping and hit testing at every grapheme boundary for tabs and wide clusters; vertical
+movement across soft rows, short rows and hanging indents with a kept goal column; visual and
+logical Home/End; and `std.Storable` copying.
 
 ## Known gaps
 

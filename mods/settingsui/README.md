@@ -45,8 +45,10 @@ Code (MIT) and RSCode (Apache-2.0); source credits are in `THIRD-PARTY-NOTICES.m
 - **Table of contents**: 200px column, 22px rows, real chevron twisties per depth, selected row in
   `settings.headerForeground`, counts ` (N)` in search mode, starts collapsed, groups with no matching
   settings hidden; 38px group rows so descenders ("g", "y") are never clipped.
-- **Setting rows**: grey category + label ("Editor: Font Size"), Preview/Experimental/Advanced
+- **Setting rows**: grey category + label ("Editor: Font Size"; the category is trimmed only inside
+  its own TOC group and is always kept in search results), Preview/Experimental/Advanced
   badges, the scope note inline beside the title ("(Modified in User)", "(Also modified in Workspace)"),
+  with the label and note ellipsized in narrow rows,
   hover and focused row backgrounds (`list.hoverBackground`, focus border), description with inline
   `code` spans and links (`#editor.wordWrap#` follows the setting), and these controls:
   - checkbox (18px, codicon check) beside the description for booleans;
@@ -59,9 +61,12 @@ Code (MIT) and RSCode (Apache-2.0); source credits are in `THIRD-PARTY-NOTICES.m
 - **Scrolling**: rows are laid out at their computed heights and only visible rows are drawn; the mouse
   wheel scrolls the list, and an overlay scrollbar thumb (`scrollbarSlider.background`, 6px) appears
   while the list overflows.
+- **Narrow layout**: below 700pt wide the TOC and sash are hidden; enum, number, text and validation
+  boxes clamp to the row's content width and titles ellipsize instead of overflowing the row.
 - **Search**: VS Code `parseQuery` (`@tag:`, `@modified`, `@hasPolicy`, `@stable`, `@ext:`, `@feature:`,
   `@id:`, `@lang:` with quoted values and comma lists), `cleanFilter`, `SettingMatches` (`findMatches`
-  match types and key word score), `SearchResultModel` sorting and dedupe, the filter-only model,
+  match types and key word score, including enum option labels/descriptions, custom display labels
+  and current text values), `SearchResultModel` sorting and dedupe, the filter-only model,
   category filtering, `@modified` against the active target, and "No Settings Found" + "Clear Filters".
 - **Contents**: `supported_settings()` lists only the settings the app really obeys, with VS Code's
   exact ids, texts and defaults:
@@ -112,7 +117,7 @@ Run from the repository root (the demo registers `codicon.ttf` / `seti.ttf` from
 
 ```
 tools\hb.ps1 -Lane settingsui -Mods preferences,vscode,icons,unicodehl test mods/settingsui --engine native
-ok listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0
+ok listed=0 picked=44 executed=44 passed=44 failed=0 skipped=0 refused=0
 ```
 
 - `tests_port.blood`: upstream VS Code tests translated — `settingKeyToDisplayFormat`, `parseQuery`
@@ -126,7 +131,8 @@ ok listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0
 - `tests_view.blood`: page state (initial category, TOC, counts, search, `@modified`, `@id:`, `@ext:`),
   scope fallback and notes, edits per scope, drafts and validation, broken-file handling,
   `save`/`load_scope` against a temp folder, modal geometry (`modal_rect`), the six supported settings,
-  description link/code runs, row heights, and a headless `ui.Scene` test of the modal: header,
+  description link/code runs, row heights, per-group row titles, clamped narrow controls, and headless
+  `ui.Scene` tests of the modal (wide, maximized, search, narrow rows inside their bounds): header,
   search, tabs, TOC, rows, search field, number field, checkbox, Reset gear on hover/focus, wheel
   scroll + scrollbar, modal buttons and maximize.
 - `app/settings_page.blood` tests (run with the app tests): startup defaults, changing font size

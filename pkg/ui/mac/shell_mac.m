@@ -921,16 +921,51 @@ static void on_shader_ready(void *ctx) {
     if (!s->headless) post_wakeup_event();
 }
 
-static void set_display_link_active(MacShell *s, bool active) {
-    if (!s || s->headless || !s->display_link) return;
+// Creates the window's CADisplayLink on first demand (main thread only). Idle/hidden shells that
+// never request active animation therefore register no run-loop source at all.
+static void ensure_display_link_main(MacShell *s) {
+    if (!s || s->headless || s->display_link || !s->window || !s->delegate) return;
     if (@available(macOS 14.0, *)) {
+        if (![s->window respondsToSelector:@selector(displayLinkWithTarget:selector:)]) return;
+        CADisplayLink *dl = [s->window displayLinkWithTarget:s->delegate selector:@selector(onDisplayLink:)];
+        if (!dl) return;
+        dl.paused = s->link_running ? NO : YES;
+        // 120 Hz on a ProMotion display: 80 as the floor keeps a slow frame from settling the
+        // whole window into 60, and 120 as the ceiling and the preferred rate.
+        if ([dl respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+            dl.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
+        }
+        [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        s->display_link = dl;
+    }
+}
+
+static void set_display_link_active(MacShell *s, bool active) {
+    if (!s || s->headless) return;
+    if (@available(macOS 14.0, *)) {
+        if (active && !s->display_link) {
+            if (![NSThread isMainThread]) {
+                // Window/run-loop objects are main-thread only; create the link on the main queue.
+                uint64_t h = s->handle;
+                if (h != 0uLL) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        BORROW_SHELL(ms, h);
+                        if (!ms || ms->headless || !ms->link_running) return;
+                        ensure_display_link_main(ms);
+                        if (ms->display_link) ((CADisplayLink *)ms->display_link).paused = NO;
+                    });
+                }
+                return;
+            }
+            ensure_display_link_main(s);
+        }
         CADisplayLink *dl = (CADisplayLink *)s->display_link;
         if (active && !s->link_running) {
             s->link_running = true;
-            dl.paused = NO;
+            if (dl) dl.paused = NO;
         } else if (!active && s->link_running) {
             s->link_running = false;
-            dl.paused = YES;
+            if (dl) dl.paused = YES;
         }
     }
 }
@@ -2036,6 +2071,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 @interface UiWinDelegate : NSObject <NSWindowDelegate>
 @property (nonatomic, assign) uint64_t shellHandle;
 @property (nonatomic, assign) BOOL restoreToolbar;
+@property (nonatomic, assign) BOOL trafficLightsPending;
 - (void)onDisplayLink:(id)link;
 @end
 
@@ -2061,7 +2097,9 @@ static void shell_place_traffic_lights(NSWindow *win) {
         } else {
             y = from_top;
         }
-        [b setFrameOrigin:NSMakePoint(14.0 + 20.0 * i, y)];
+        NSPoint next = NSMakePoint(14.0 + 20.0 * i, y);
+        if (NSEqualPoints(b.frame.origin, next)) continue;
+        [b setFrameOrigin:next];
     }
 }
 
@@ -2114,13 +2152,26 @@ static void sync_fullscreen_transition_completed(uint64_t handle, NSWindow *wind
     if (win && win.toolbar) win.toolbar.visible = NO;
     sync_fullscreen_transition_completed(self.shellHandle, win, false);
 }
+- (void)scheduleTrafficLights:(NSWindow *)win {
+    if (!win || self.trafficLightsPending) return;
+    self.trafficLightsPending = YES;
+    __weak UiWinDelegate *weakSelf = self;
+    __weak NSWindow *w = win;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UiWinDelegate *strongSelf = weakSelf;
+        if (strongSelf) strongSelf.trafficLightsPending = NO;
+        NSWindow *strong = w;
+        if (!strong) return;
+        shell_place_traffic_lights(strong);
+    });
+}
 - (void)windowDidResize:(NSNotification *)n {
-    shell_schedule_traffic_lights(n.object);
+    [self scheduleTrafficLights:n.object];
 }
 - (void)restoreWindowChrome:(NSWindow *)win {
     if (self.restoreToolbar) win.toolbar.visible = YES;
     self.restoreToolbar = NO;
-    shell_schedule_traffic_lights(win);
+    [self scheduleTrafficLights:win];
 }
 - (void)windowDidExitFullScreen:(NSNotification *)n {
     NSWindow *win = n.object;
@@ -2157,7 +2208,7 @@ static void sync_fullscreen_transition_completed(uint64_t handle, NSWindow *wind
     if (resync) sync_close_menu_for_key_window(win);
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
-    shell_schedule_traffic_lights(n.object);
+    [self scheduleTrafficLights:n.object];
     bool have = false;
     bool tabbed = false;
     {
@@ -2674,21 +2725,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
         ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
 
-        if (@available(macOS 14.0, *)) {
-            if ([win respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
-                CADisplayLink *dl = [win displayLinkWithTarget:del selector:@selector(onDisplayLink:)];
-                if (dl) {
-                    dl.paused = YES;
-                    // 120 Hz on a ProMotion display: 80 as the floor keeps a slow frame from settling the
-                    // whole window into 60, and 120 as the ceiling and the preferred rate.
-                    if ([dl respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
-                        dl.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
-                    }
-                    [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-                    s->display_link = dl;
-                }
-            }
-        }
     }
     if (!start_hidden) blood_ui_set_visible(handle, 1);
     return handle;
@@ -3100,6 +3136,7 @@ static uint64_t blood_ui_poll_impl(
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
 
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+        bool pumped_any = (e != nil);
         while (e) {
             NSEventType t = e.type;
             if (t != NSEventTypeApplicationDefined) {
@@ -3456,7 +3493,9 @@ static uint64_t blood_ui_poll_impl(
             }
             e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
         }
-        [NSApp updateWindows];
+        // Idle polls with no dequeued event have no window updates to flush; skipping the traversal
+        // keeps the main-thread wake path proportional to actual input/redraw work.
+        if (pumped_any) [NSApp updateWindows];
     }
 
     tl_live_poll = prev_scope;

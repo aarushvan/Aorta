@@ -539,6 +539,8 @@ struct UiGpu {
     uint8_t                    *atlas_upload_ptr;
     uint32_t                    atlas_upload_rows;
     ID3D12Resource             *dummy_tex;
+    ID3D12Resource             *dummy_upload;   // 1x1 transparent staging copy, deferred into the first frame
+    bool                        dummy_pending;  // dummy_tex still in COPY_DEST awaiting that copy
 
     // Persistent upload stages for image slot updates (copied inside the frame command list).
     ID3D12Resource             *img_stage[RING_COUNT];
@@ -744,7 +746,9 @@ static bool configure_targets(UiGpu *g) {
     bool have_target = g->headless ? (g->target_tex != NULL) : (g->swapchain != NULL && g->sc_bufs[0] != NULL);
     if (have_target && g->px_w == pw && g->px_h == ph) return true;
 
-    wait_gpu_idle(g);
+    // fence_next == 0 means this window has never submitted anything (fresh create or
+    // post-recovery), so there is nothing of its own in flight to wait for.
+    if (g->fence_next != 0uLL) wait_gpu_idle(g);
     drop_targets(g);
     if (!g->shared || !g->shared->device) return false;
     g->px_w = pw;
@@ -916,6 +920,8 @@ static void release_gpu_objects(UiGpu *g, bool skip_wait) {
         g->img_stage_fence[i] = 0uLL;
     }
     g->img_stage_ix = 0u;
+    COM_RELEASE(g->dummy_upload);
+    g->dummy_pending = false;
     COM_RELEASE(g->dummy_tex);
     if (g->atlas_upload && g->atlas_upload_ptr) {
         ID3D12Resource_Unmap(g->atlas_upload, 0u, NULL);
@@ -1007,9 +1013,19 @@ static bool create_gpu_objects(UiGpu *g) {
     if (!g->atlas_tex) return false;
     write_tex_srv(dev, g->atlas_tex, DXGI_FORMAT_R8_UNORM, srv_cpu(g, SRV_SLOT_ATLAS));
 
-    // 5. Dummy 1x1 transparent RGBA8 texture (bound when no image slot is selected).
-    static const uint8_t zero_px[4] = { 0u, 0u, 0u, 0u };
-    if (!upload_rgba_to_tex(g, zero_px, 1u, 1u, 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &g->dummy_tex)) return false;
+    // 5. Dummy 1x1 transparent RGBA8 texture (bound when no image slot is selected). The zero
+    // copy is recorded into the first frame's command list instead of a synchronous upload, so
+    // cold create does no ExecuteCommandLists and no GPU round trip.
+    g->dummy_tex = create_tex2d(dev, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, NULL);
+    if (!g->dummy_tex) return false;
+    g->dummy_upload = create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, (uint64_t)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!g->dummy_upload) return false;
+    uint8_t *dummy_ptr = NULL;
+    D3D12_RANGE dummy_no_read = { 0u, 0u };
+    if (FAILED(ID3D12Resource_Map(g->dummy_upload, 0u, &dummy_no_read, (void **)&dummy_ptr)) || !dummy_ptr) return false;
+    memset(dummy_ptr, 0, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    ID3D12Resource_Unmap(g->dummy_upload, 0u, NULL);
+    g->dummy_pending = true;
     write_tex_srv(dev, g->dummy_tex, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, srv_cpu(g, SRV_SLOT_DUMMY));
 
     return configure_targets(g);
@@ -1582,6 +1598,33 @@ uint64_t ui_gpu_render(
         return 0uLL;
     }
 
+    // One-time transparent fill of the dummy t7 texture, deferred from create so cold launch
+    // needs no separate ExecuteCommandLists + GPU wait. dummy_pending clears only once the list
+    // has actually been executed; a failed recording simply retries on the next frame.
+    if (g->dummy_pending && g->dummy_tex && g->dummy_upload) {
+        D3D12_TEXTURE_COPY_LOCATION ddst = {
+            .pResource = g->dummy_tex,
+            .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            .SubresourceIndex = 0u,
+        };
+        D3D12_TEXTURE_COPY_LOCATION dsrc = {
+            .pResource = g->dummy_upload,
+            .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            .PlacedFootprint = {
+                .Offset = 0uLL,
+                .Footprint = {
+                    .Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                    .Width = 1u,
+                    .Height = 1u,
+                    .Depth = 1u,
+                    .RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+                },
+            },
+        };
+        ID3D12GraphicsCommandList_CopyTextureRegion(g->cmd, &ddst, 0u, 0u, 0u, &dsrc, NULL);
+        barrier_transition(g->cmd, g->dummy_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+
     // Choose & validate render target BEFORE consuming dirty atlas rows.
     bool use_offscreen = g->headless || ((flags & UI_PRESENT_OFFSCREEN) != 0u);
     if (use_offscreen && !g->target_tex && g->px_w > 0u && g->px_h > 0u) {
@@ -1755,6 +1798,7 @@ uint64_t ui_gpu_render(
     }
     ID3D12CommandList *lists[1] = { (ID3D12CommandList *)g->cmd };
     ID3D12CommandQueue_ExecuteCommandLists(g->shared->queue, 1u, lists);
+    g->dummy_pending = false;
 
     if (!use_offscreen && g->swapchain) {
         HRESULT phr = IDXGISwapChain3_Present(g->swapchain, 1u, 0u);

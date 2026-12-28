@@ -24,12 +24,12 @@
 #endif
 
 #ifndef AppVersion
-  #define AppVersion "0.1.3"
+  #define AppVersion "0.1.3.5"
 #endif
 
 ; Must contain four numeric components for VersionInfoVersion.
 #ifndef AppNumericVersion
-  #define AppNumericVersion "0.1.3.0"
+  #define AppNumericVersion "0.1.3.5"
 #endif
 
 #ifndef SourceExe

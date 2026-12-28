@@ -30,8 +30,12 @@ it in `S` to avoid allocating; store `Problems` and call `groups` each frame).
   lowercased and split on spaces; every term must occur in the message, file or code.
 - `pub struct Group { file, items: Vec<Diagnostic> }`, `@derive(Copy, Eq) Counts { errors,
   warnings, infos, hints, total }`.
+- `pub struct Row` / `p.hierarchy(f)` — `RowKind { Folder, File, Diagnostic }`, nested folder rows
+  built from file paths (depth 0 at the top) with aggregated severity counts and stable keys;
+  `p.hierarchy_collapsed(f, collapsed)` omits descendants of listed folder/file keys.
 - `pub struct Problems` — files are grouped in the order they first got a diagnostic; within a
-  file diagnostics keep the order supplied.
+  file diagnostics keep the order supplied. Diagnostics live in one bucket per file, so
+  `groups`, `filtered`, `page`, `count`, `counts` and navigation scan each stored diagnostic once.
 
 | Call | Returns | Meaning |
 |---|---|---|
@@ -49,6 +53,8 @@ it in `S` to avoid allocating; store `Problems` and call `groups` each frame).
 | `p.blur()` | `()` | Clear the active id. |
 | `p.groups(f)` | `Vec<Group>` | Filtered diagnostics grouped by file; empty groups omitted. |
 | `p.filtered(f)` | `Vec<Diagnostic>` | Flat filtered list in navigation order (group order, then file order). |
+| `p.page(f, offset, limit)` | `Vec<Diagnostic>` | One window of the flat filtered view, cloning only the rows in `[offset, offset+limit)` for viewport drawing. |
+| `p.hierarchy(f)` / `p.hierarchy_collapsed(f, collapsed)` | `Vec<Row>` | Flattened folder -> file -> diagnostic UI rows with depth, stable keys, per-severity counts and optional collapsed folder/file keys. |
 | `p.count(f)` / `p.counts(f)` | `u64` / `Counts` | Filtered total / per-severity totals. |
 | `p.next(f)` | `Option<Diagnostic>` | Select and return the next filtered diagnostic, wrapping last -> first. |
 | `p.prev(f)` | `Option<Diagnostic>` | Select and return the previous filtered diagnostic, wrapping first -> last. |

@@ -673,6 +673,8 @@ pub struct FastScore {
     pseq: [i64; 256] = [0i64; 256]
     cseq: [i64; 256] = [0i64; 256]
     buf: [u8; 512] = [0u8; 512]
+    /// Match-jump bitset used only by [[sc_dp_buf_span]]; 64 query bytes x 4 words.
+    jump: [u64; 256] = [0u64; 256]
 }
 
 /// Exact score for a 1-byte query without entering the DP loop.
@@ -694,6 +696,111 @@ priv fn sc_single_char_score(t: [u8], qc: u8, qcl: u8) -> i64 {
 /// at most 64; callers fall back to [[score_fuzzy]] past that.
 priv fn sc_dp_buf(mut fs: FastScore, t: [u8], q: [u8], ql: [u8], allow: bool) -> i64 {
     sc_dp_buf_core(mut fs, t, q, ql, allow, false)
+}
+
+/// Exact DP score plus first and last matched byte positions, over scratch buffers.
+/// Mirrors [[sc_dp_buf_core]] and [[score_fuzzy]]'s traceback without allocating.
+priv fn sc_dp_buf_span(mut fs: FastScore, t: [u8], q: [u8], ql: [u8], allow: bool) -> (i64, u64, u64) {
+    let tn = t.len()
+    let qn = q.len()
+    if tn == 0 || qn == 0 || tn < qn || ql.len() != qn { return (0i64, 0u64, 0u64) }
+    if qn == 1 {
+        let best: i64 = 0
+        let at: u64 = 0
+        let qc = q[0]
+        let qcl = ql[0]
+        let q_sep = sc_is_sep(qc)
+        for ti in 0u64..tn {
+            let tc = t[ti]
+            if qcl == sc_fold(tc) || (q_sep && sc_is_sep(tc)) {
+                let s = sc_char_score(qc, t, ti, 0)
+                if s >= best { best = s; at = ti }
+            }
+        }
+        return (best, at, at)
+    }
+    if allow {
+        if !sc_has_subseq(t, q, ql) { return (0i64, 0u64, 0u64) }
+    } else if !sc_has_substr(t, q, ql) {
+        return (0i64, 0u64, 0u64)
+    }
+    let words = (tn + 63) / 64
+    let first_lo = 0u64
+    let qi = 0u64
+    while qi < qn {
+        for w in 0u64..words { fs.jump[qi * words + w] = 0u64 }
+        let qc = q[qi]
+        let qcl = ql[qi]
+        let q_sep = sc_is_sep(qc)
+        let left: i64 = 0
+        let first_hit = tn
+        let ti = first_lo
+        let max_ti = tn - (qn - qi) + 1
+        while ti < max_ti {
+            fs.cur[ti] = left
+            fs.cseq[ti] = 0
+            let tc = t[ti]
+            if qcl == sc_fold(tc) || (q_sep && sc_is_sep(tc)) {
+                let diag = if qi > 0 && ti > 0 { fs.prev[ti - 1] } else { 0i64 }
+                if qi == 0 || diag > 0 {
+                    let seq = if qi > 0 && ti > 0 { fs.pseq[ti - 1] } else { 0i64 }
+                    let score = diag + sc_char_score(qc, t, ti, seq)
+                    if score >= left {
+                        let ok = true
+                        if !allow && qi == 0 {
+                            ok = ti + qn <= tn
+                            if ok {
+                                let k = 1u64
+                                while k < qn {
+                                    let tk = t[ti + k]
+                                    if ql[k] != sc_fold(tk) && !(sc_is_sep(q[k]) && sc_is_sep(tk)) { ok = false; break }
+                                    k += 1
+                                }
+                            }
+                        }
+                        if ok {
+                            left = score
+                            fs.cur[ti] = score
+                            fs.cseq[ti] = seq + 1
+                            fs.jump[qi * words + ti / 64] |= 1u64 << (ti % 64)
+                            if first_hit == tn { first_hit = ti }
+                        }
+                    }
+                }
+            }
+            ti += 1
+        }
+        if first_hit == tn { return (0i64, 0u64, 0u64) }
+        while ti < tn {
+            fs.cur[ti] = left
+            fs.cseq[ti] = 0
+            ti += 1
+        }
+        let copy_i = first_hit
+        while copy_i < tn {
+            fs.prev[copy_i] = fs.cur[copy_i]
+            fs.pseq[copy_i] = fs.cseq[copy_i]
+            copy_i += 1
+        }
+        first_lo = first_hit + 1
+        qi += 1
+    }
+    let best = fs.prev[tn - 1]
+    if best <= 0 { return (0i64, 0u64, 0u64) }
+    let lo = tn
+    let hi = 0u64
+    let rq = qn
+    let rt = tn
+    while rq > 0 && rt > 0 {
+        let at = rt - 1
+        if fs.jump[(rq - 1) * words + at / 64] & (1u64 << (at % 64)) != 0 {
+            if at < lo { lo = at }
+            if at > hi { hi = at }
+            rq -= 1
+        }
+        rt -= 1
+    }
+    (best, lo, hi)
 }
 
 /// Folder text of a path (before the last separator), empty at the root; byte offset of the file name.
@@ -735,6 +842,67 @@ pub fn fast_label_score(mut fs: FastScore, label: str, q: Query, allow: bool) ->
     let prefix = matches_prefix(q.normalized, label)
     let base_score = if prefix { LABEL_PREFIX_SCORE_THRESHOLD + ((qb.len() * 100 + ln / 2) / ln).to_i64() } else { LABEL_SCORE_THRESHOLD }
     (2u8, base_score + s)
+}
+
+/// Zero-allocation ranking key for a command-like label. Matches [[item_key]] on
+/// `(label, "", "", q, allow)` for every query shape, including compact/dist tie-breaks.
+pub fn fast_label_key(mut fs: FastScore, label: str, q: Query, allow: bool) -> Key {
+    let ln = label.len()
+    let none = Key { label_len: ln.to_i64(), total_len: ln.to_i64() }
+    if label.is_empty() || q.normalized.is_empty() { return none }
+    let tb: [u8] = label
+    if q.values.len() > 1 {
+        let total: i64 = 0
+        let lo = ln
+        let hi = 0u64
+        for p in q.values {
+            let cont = allow && !p.expect_contiguous
+            let qb: [u8] = p.normalized
+            let qlb: [u8] = p.normalized_lower
+            if qb.len() <= 64 && ln <= 256 {
+                let (s, a, b) = sc_dp_buf_span(mut fs, tb, qb, qlb, cont)
+                if s == 0 { return none }
+                if a < lo { lo = a }
+                if b > hi { hi = b }
+                let prefix = matches_prefix(p.normalized, label)
+                let base_score = if prefix { LABEL_PREFIX_SCORE_THRESHOLD + ((qb.len() * 100 + ln / 2) / ln).to_i64() } else { LABEL_SCORE_THRESHOLD }
+                total += base_score + s
+            } else {
+                let f = score_fuzzy(label, p.normalized, p.normalized_lower, cont)
+                if f.score == 0 { return none }
+                let a = f.positions[0]
+                let b = f.positions[f.positions.len() - 1]
+                if a < lo { lo = a }
+                if b > hi { hi = b }
+                let prefix = matches_prefix(p.normalized, label)
+                let base_score = if prefix { LABEL_PREFIX_SCORE_THRESHOLD + ((qb.len() * 100 + ln / 2) / ln).to_i64() } else { LABEL_SCORE_THRESHOLD }
+                total += base_score + f.score
+            }
+        }
+        let compact = if hi >= lo { (hi - lo + 1).to_i64() } else { 0i64 }
+        return Key { tier: 2u8, score: total, compact, label_len: ln.to_i64(), has_label: 1u8, dist: compact, total_len: ln.to_i64(), path_len: 0i64 }
+    }
+    let cont = allow && !q.expect_contiguous
+    let qb: [u8] = q.normalized
+    let qlb: [u8] = q.normalized_lower
+    let score: i64 = 0
+    let span: i64 = 0
+    if qb.len() <= 64 && ln <= 256 {
+        let (s, a, b) = sc_dp_buf_span(mut fs, tb, qb, qlb, cont)
+        if s == 0 { return none }
+        let prefix = matches_prefix(q.normalized, label)
+        let base_score = if prefix { LABEL_PREFIX_SCORE_THRESHOLD + ((qb.len() * 100 + ln / 2) / ln).to_i64() } else { LABEL_SCORE_THRESHOLD }
+        score = base_score + s
+        span = if prefix { qb.len().to_i64() } else { (b - a + 1).to_i64() }
+    } else {
+        let f = score_fuzzy(label, q.normalized, q.normalized_lower, cont)
+        if f.score == 0 { return none }
+        let prefix = matches_prefix(q.normalized, label)
+        let base_score = if prefix { LABEL_PREFIX_SCORE_THRESHOLD + ((qb.len() * 100 + ln / 2) / ln).to_i64() } else { LABEL_SCORE_THRESHOLD }
+        score = base_score + f.score
+        if prefix { span = qb.len().to_i64() } else { span = (f.positions[f.positions.len() - 1] - f.positions[0] + 1).to_i64() }
+    }
+    Key { tier: 2u8, score, compact: span, label_len: ln.to_i64(), has_label: 1u8, dist: span, total_len: ln.to_i64(), path_len: 0i64 }
 }
 
 /// Fast zero-allocation score for a path in Quick Open; handles exact path identity (tier 3),

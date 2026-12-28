@@ -21,7 +21,11 @@ call does a bounded amount of directory walking, and the app decides how often t
   `GitIgnorePolicy.Always` and `hidden = true`: `.gitignore`, `.ignore`, `.rgignore` and
   `.git/info/exclude` apply, hidden entries such as `.github/ci.yml` and `.gitignore` are indexed,
   and `.git` is skipped. Directories named `.blood`, `target`, `dist`, `.venv` and `__pycache__`
-  are always excluded at any depth (files with those names are still indexed). Paths are
+  are always excluded at any depth (files with those names are still indexed). Those five names
+  are one brace glob (`{.blood,target,dist,.venv,__pycache__}/`) rather than five separate exclude
+  rules, so the walker does one match and one rule copy per visited entry instead of five; on a
+  warm 21,000-file test workspace this cut a full walk from ~23 ms to ~20 ms, and a tree with
+  nested `.gitignore` files from ~26 ms to ~23 ms (macOS arm64, native engine). Paths are
   workspace-relative with `/` separators.
 - **Pre-sized lists.** `start` reserves room for the pending/visible list it is about to grow
   (from the previous list on refresh, or a modest initial batch on a first scan) and the walker
@@ -128,17 +132,18 @@ tools\hb.ps1 -Lane fileindex check mods/fileindex
 tools\hb.ps1 -Lane fileindex test mods/fileindex --engine native
 ```
 
-Real output on 2026-12-23 (Windows x64, native engine):
+Real output on 2026-12-28 (macOS arm64, native engine):
 
 ```
 ok: check
-ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0
+ok listed=0 picked=12 executed=12 passed=12 failed=0 skipped=0 refused=0
 ```
 
 `fileindex_tests.blood` uses real temporary directories (`std.r#test.TempDir`) for: defaults and
 the `Storable` bound; one-entry steps growing a first scan and ignore rules for `.gitignore`,
-`.git`, hidden files and nested folders; cancellation of a first scan keeping partial paths;
-refresh seeing added and removed files without exposing a half list (including cancel during
+`.git`, hidden files and nested folders; exact heavy-folder exclusion (pruned directories versus
+similarly named folders that must stay indexed); cancellation of a first scan keeping partial
+paths; refresh seeing added and removed files without exposing a half list (including cancel during
 refresh); `max_files` capping and `full`; empty root, missing root with errors; switching roots and
 resetting mid-scan.
 

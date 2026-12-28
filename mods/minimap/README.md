@@ -13,7 +13,9 @@ dependency or linear handles. Code and tests are in `namespace aorta.minimap`; t
 - `Minimap` holds configuration (`rows`, `cols`) and a cache keyed by a caller-supplied `rev`.
   `sync(text, rev)` rebuilds only when unbuilt, `rev` changed, or `rows`/`cols` changed.
   A rebuild is two linear byte scans (count rows, then measure every line once into its block);
-  blocks are appended in order and never rescanned per block.
+  blocks are appended in order and never rescanned per block. Bucket boundaries advance by one
+  `ceil(k * doc_rows / rows)` step per block instead of one wide division per document row, so
+  syncing very large documents does not pay a software 128-bit divide on every line.
 - Block count is `min(rows, doc_rows)`, so a short document gets one block per line and a long
   document gets exactly `rows` blocks. Document row `r` belongs to map row
   `r * blocks / doc_rows`; every block covers at least one row and blocks are contiguous.
@@ -50,6 +52,12 @@ dependency or linear handles. Code and tests are in `namespace aorta.minimap`; t
   - `Minimap.scroll_to(y, height, visible)` gives the document top row to scroll to when the
     pointer is at `y` in a minimap `height` pixels tall.
   - `Minimap.row_of(doc_row)` and `Minimap.doc_row_at(map_row)` convert between rows.
+  - `overlay(top, visible, doc_rows, map_rows, height, min_px)` and
+    `Minimap.overlay(top, visible, height, min_px)` return an `Overlay` for drawing a legible
+    viewport indicator: a one-row band on a very large document grows symmetrically to at least
+    `min_px` pixels tall (clamped to `height`), shifts back inside the track near the ends, snaps
+    outward to whole pixels, and exposes `shade_top` / `shade_bottom` scrim spans so content
+    outside the viewport can be dimmed. Degenerate maps or `visible == 0` give an empty overlay.
 
 ## Public API
 
@@ -87,6 +95,14 @@ kind_of(line: str) -> Kind
 viewport(top: u64, visible: u64, doc_rows: u64, map_rows: u64) -> (u64, u64)
 hit(map_rows: u64, y: f32, height: f32) -> u64
 clamp_top(doc_row: u64, visible: u64, doc_rows: u64) -> u64
+
+struct Overlay {                 // Copy, Eq, Show
+    pub y: f32, pub h: f32,
+    pub start: u64, pub end: u64,
+    pub shade_top: f32, pub shade_bottom: f32
+}
+overlay(top: u64, visible: u64, doc_rows: u64, map_rows: u64, height: f32, min_px: f32) -> Overlay
+Minimap.overlay(m: Minimap, top: u64, visible: u64, height: f32, min_px: f32) -> Overlay
 ```
 
 ## State and `std.Storable`
@@ -182,7 +198,7 @@ Real output:
 query-v2 test scope=reaching
 aorta.minimap.randomly shaped small documents keep block invariants (depth 0, Direct) native
   pass cases=8
-ok listed=0 picked=17 executed=17 passed=17 failed=0 skipped=0 refused=0
+ok listed=0 picked=186 executed=186 passed=186 failed=0 skipped=0 refused=0
 ```
 
 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane minimap check mods/minimap`

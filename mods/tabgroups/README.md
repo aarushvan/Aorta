@@ -77,6 +77,7 @@ Read calls:
 | `TabGroups.tabs(s)` | `Vec<Tab>` | Open tabs left to right (snapshot). |
 | `TabGroups.ids(s)` | `Vec<u64>` | Ids left to right (snapshot). |
 | `TabGroups.active(s)` | `Option<u64>` | Active id; `.None` only when empty. |
+| `TabGroups.active_index(s)` | `Option<u64>` | Display position of the active tab; `.None` only when empty. O(1). |
 | `TabGroups.index_of(s, id)` | `Option<u64>` | Display index of `id`. |
 | `TabGroups.contains(s, id)` | `bool` | Whether `id` is open. |
 | `TabGroups.tab_of(s, id)` | `Option<Tab>` | Snapshot of one open tab. |
@@ -258,13 +259,13 @@ ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
 prints `ok: check`. `build` is not applicable: this is a library package with no `entry:` and no
 `main`, like the other pure mods; the lane's check and native tests compile it fully.
 
-The suite is in `tabgroups_tests.blood` (33 tests): empty strip, normal/pinned/preview opens, the
+The suite is in `tabgroups_tests.blood` (36 tests): empty strip, normal/pinned/preview opens, the
 `OpenResult` cases, in-place preview replacement and promotion, dirty preview protection for both
 preview and normal opens, pin/unpin ordering and active retention, pinned-boundary refusal for
 moves and clamping for drags, drag drop/replace/cancel and drag clearing by structural changes,
 close focus rules, reopen order/roles/clamped slots, stale-entry skipping, duplicate-id history
 replacement, `MAX_CLOSED` trimming, `clear_closed`, dirty lifetime, boundary ids (0 and `u64`
-maximum), `activate`, `cycle`, `std.Storable` with clone independence, and a seeded 300-step
+maximum), `activate`, `cycle` (including entering a strip with no active id and `active_index` tracking focus), `std.Storable` with clone independence, and a seeded 300-step
 mixed-operation invariant test. Tests use no files, network, clock, processes or settings.
 
 ## Known gaps

@@ -26,8 +26,8 @@ Usage:
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '0.1.3',
-    [string]$NumericVersion = '0.1.3.0'
+    [string]$Version = '0.1.3.5',
+    [string]$NumericVersion = '0.1.3.5'
 )
 
 $ErrorActionPreference = 'Stop'

@@ -83,6 +83,11 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, assign) uint64_t     addedSeq;
 @property (nonatomic, assign) uint8_t      visitState;
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *childList;
+// Cached immutable snapshot of childList handed to repeated AX queries; cleared whenever
+// childList changes. parent mirrors parentId after rebuildLinks so AX parent/frame walks avoid
+// boxing and hashing parent ids on every query.
+@property (nonatomic, strong, nullable) NSArray<UiA11yElement *> *childSnapshot;
+@property (nonatomic, weak, nullable) UiA11yElement *parent;
 - (void)invalidateElement;
 @end
 
@@ -187,8 +192,10 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 // The OS may retain a removed object across a later reuse of the same id.
 - (void)invalidateElement {
     self.store = nil;
+    self.parent = nil;
     self.flagsRaw = UI_A11Y_FLAG_DISABLED;
     [self.childList removeAllObjects];
+    self.childSnapshot = nil;
 }
 
 - (BOOL)isAccessibilityEnabled {
@@ -250,15 +257,18 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (id)accessibilityParent {
     UiA11yStore *st = self.store;
     if (!st) return nil;
+    UiA11yElement *p = self.parent;
+    if (p && p != self) return p;
     if (self.parentId != 0uLL) {
-        UiA11yElement *p = st.byId[@(self.parentId)];
+        p = st.byId[@(self.parentId)];
         if (p && p != self) return p;
     }
     return st.hostView;
 }
 
 - (NSArray *)accessibilityChildren {
-    return [self.childList copy];
+    if (!self.childSnapshot) self.childSnapshot = [self.childList copy];
+    return self.childSnapshot ?: @[];
 }
 
 - (NSRect)accessibilityFrame {
@@ -320,14 +330,12 @@ static uint64_t next_update_seq(UiA11yStore *st) {
 - (NSRect)viewFrameForElement:(UiA11yElement *)el {
     double ax = isfinite(el.relX) ? (double)el.relX : 0.0;
     double ay = isfinite(el.relY) ? (double)el.relY : 0.0;
-    uint64_t pid = el.parentId;
+    UiA11yElement *p = el.parent;
     uint32_t depth = 0u;
-    while (pid != 0uLL && depth < A11Y_MAX_PARENT_DEPTH) {
-        UiA11yElement *p = self.byId[@(pid)];
-        if (!p || p == el) break;
+    while (p && p != el && depth < A11Y_MAX_PARENT_DEPTH) {
         if (isfinite(p.relX)) ax += (double)p.relX;
         if (isfinite(p.relY)) ay += (double)p.relY;
-        pid = p.parentId;
+        p = p.parent;
         depth++;
     }
     double rw = (isfinite(el.relW) && el.relW > 0.0f) ? (double)el.relW : 0.0;
@@ -368,8 +376,15 @@ static uint64_t next_update_seq(UiA11yStore *st) {
         }
         if (depth == A11Y_MAX_PARENT_DEPTH) return NO;
         [el.childList removeAllObjects];
-        if (depth) [path[depth - 1].childList addObject:el];
-        else [self.roots addObject:el];
+        el.childSnapshot = nil;
+        if (depth) {
+            el.parent = path[depth - 1];
+            [path[depth - 1].childList addObject:el];
+            path[depth - 1].childSnapshot = nil;
+        } else {
+            el.parent = nil;
+            [self.roots addObject:el];
+        }
         path[depth++] = el;
     }
     return YES;
@@ -380,6 +395,8 @@ static uint64_t next_update_seq(UiA11yStore *st) {
     [self.roots removeAllObjects];
     for (UiA11yElement *el in self.order) {
         [el.childList removeAllObjects];
+        el.childSnapshot = nil;
+        el.parent = nil;
         el.visitState = 0u;
     }
     // O(N) 3-color parent-chain cycle detection (0 = unvisited, 1 = active path, 2 = acyclic).
@@ -406,8 +423,11 @@ static uint64_t next_update_seq(UiA11yStore *st) {
     for (UiA11yElement *el in self.order) {
         UiA11yElement *p = (el.parentId != 0uLL) ? self.byId[@(el.parentId)] : nil;
         if (p && p != el) {
+            el.parent = p;
             [p.childList addObject:el];
+            p.childSnapshot = nil;
         } else {
+            el.parent = nil;
             [self.roots addObject:el];
         }
     }
@@ -423,6 +443,9 @@ struct UiMacA11y {
     UiCursorRect *cursor_rects;
     size_t        cursor_rect_count;
     size_t        cursor_rect_cap;
+    // Reusable scratch buffer for store_cursor_rects so updates with many fields do not malloc/free.
+    UiCursorRect *cursor_scratch;
+    size_t        cursor_scratch_cap;
 };
 
 static inline UiA11yStore *store_of(UiMacA11y *a) {
@@ -471,13 +494,16 @@ static int cmp_cursor_rect(const void *pa, const void *pb) {
 static bool store_cursor_rects(UiMacA11y *a, UiA11yStore *st, NSView *view, bool apply_to_view) {
     NSUInteger max_n = st.textFields.count;
     UiCursorRect stack_buf[16];
-    UiCursorRect *heap_buf = NULL;
     UiCursorRect *buf = stack_buf;
     if (max_n > 16u) {
         if ((size_t)max_n > SIZE_MAX / sizeof(UiCursorRect)) return false;
-        heap_buf = malloc((size_t)max_n * sizeof(UiCursorRect));
-        if (!heap_buf) return false;
-        buf = heap_buf;
+        if (a->cursor_scratch_cap < (size_t)max_n) {
+            UiCursorRect *grown = realloc(a->cursor_scratch, (size_t)max_n * sizeof(UiCursorRect));
+            if (!grown) return false;
+            a->cursor_scratch = grown;
+            a->cursor_scratch_cap = (size_t)max_n;
+        }
+        buf = a->cursor_scratch;
     }
     size_t count = 0u;
     NSRect visible = view.visibleRect;
@@ -524,7 +550,6 @@ static bool store_cursor_rects(UiMacA11y *a, UiA11yStore *st, NSView *view, bool
             [view addCursorRect:r cursor:NSCursor.IBeamCursor];
         }
     }
-    free(heap_buf);
     return changed;
 }
 
@@ -906,5 +931,6 @@ void ui_mac_a11y_destroy(UiMacA11y *a) {
         }
     }
     free(a->cursor_rects);
+    free(a->cursor_scratch);
     free(a);
 }

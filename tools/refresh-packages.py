@@ -59,7 +59,7 @@ def _portable_generator():
         _PORTABLE_GENERATOR = module
     return _PORTABLE_GENERATOR
 
-VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.\-]+)?$")
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.\-]+)?$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 TAG_RE = re.compile(r"^[A-Za-z0-9._+\-]+$")
@@ -67,16 +67,16 @@ SUMS_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+(\*?)(.+)$")
 
 # Versioned release asset filename patterns.
 MAC_DMG_VER_RE = re.compile(
-    r"^Aorta-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.\-]+)?)-macos-arm64(-unsigned)?\.dmg$"
+    r"^Aorta-([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.\-]+)?)-macos-arm64(-unsigned)?\.dmg$"
 )
 WIN_ZIP_VER_RE = re.compile(
-    r"^Aorta-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.\-]+)?)-windows-x64\.zip$"
+    r"^Aorta-([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.\-]+)?)-windows-x64\.zip$"
 )
 WIN_SETUP_VER_RE = re.compile(
-    r"^Aorta-Setup-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.\-]+)?)-x64\.exe$"
+    r"^Aorta-Setup-([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.\-]+)?)-x64\.exe$"
 )
 SOURCE_ZIP_VER_RE = re.compile(
-    r"^Aorta-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.\-]+)?)-source\.zip$"
+    r"^Aorta-([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.\-]+)?)-source\.zip$"
 )
 
 

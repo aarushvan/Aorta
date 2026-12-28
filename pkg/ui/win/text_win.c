@@ -52,6 +52,7 @@ _Static_assert(FACE_ID_CAP >= UI_FACE_SLOTS && FACE_ID_CAP <= 0x3FFFu, "face_cac
 #define SHAPE_CACHE_GLYPH_CAP 98304u
 #define SHAPE_CACHE_TEXT_CAP  524288u
 #define SHAPE_CACHE_PROBES    16u
+#define FAMILY_CACHE_SLOTS    8u
 
 #define DW_RELEASE(p) do { if (p) { (p)->lpVtbl->Release(p); (p) = NULL; } } while (0)
 
@@ -63,6 +64,10 @@ typedef struct FaceSlot {
     DWRITE_FONT_METRICS    metrics;
     uint16_t               face_id;
     bool                   set;
+    // Cached U+2026 ellipsis glyph/advance (per em) so truncated runs don't query DirectWrite per frame.
+    bool                   ell_loaded;
+    uint16_t               ell_gid;
+    float                  ell_adv_per_em;
 } FaceSlot;
 
 typedef struct FaceCacheEntry {
@@ -125,6 +130,9 @@ struct UiText {
     uint32_t               slot_rev[UI_FACE_SLOTS];
     FaceCacheEntry         face_cache[FACE_ID_CAP];
     uint32_t               face_cache_n;
+    // Bounded LRU-ish cache of caller-supplied family faces used by ui_text_measure (avoids CreateFontFace per call).
+    FaceSlot               family_cache[FAMILY_CACHE_SLOTS];
+    uint32_t               family_cache_next;
     uint16_t               next_face_id;
     GlyphEntry             glyphs[GLYPH_CAP];
     uint8_t               *atlas;
@@ -146,6 +154,7 @@ struct UiText {
     FLOAT                           *sh_advs;
     DWRITE_GLYPH_OFFSET             *sh_offs;
     uint32_t                         sh_glyph_cap;
+    uint32_t                        *sh_clusters; // SHAPE_CAP reusable glyph->cluster scratch (was 16 KiB stack)
 
     // Bounded <= 4 MB shaped-glyph + width cache.
     ShapeCacheEntry       *sc_entries;
@@ -397,6 +406,14 @@ static uint16_t intern_face(UiText *t, IDWriteFontFace *face, DWRITE_FONT_METRIC
     return id;
 }
 
+static bool clone_slot(FaceSlot *dst, const FaceSlot *src) {
+    if (!dst || !src || !src->set || !src->face) return false;
+    *dst = *src;
+    src->face->lpVtbl->AddRef(src->face);
+    if (src->collection) src->collection->lpVtbl->AddRef(src->collection);
+    return true;
+}
+
 static void forget_glyphs(UiText *t) {
     clear_shape_cache(t);
     memset(t->glyphs, 0, sizeof(t->glyphs));
@@ -646,7 +663,8 @@ UiText *ui_text_create(float scale) {
     t->sc_entries = calloc(SHAPE_CACHE_SLOTS, sizeof(ShapeCacheEntry));
     t->sc_glyphs = malloc((size_t)SHAPE_CACHE_GLYPH_CAP * sizeof(ShapedGlyph));
     t->sc_text = malloc(SHAPE_CACHE_TEXT_CAP);
-    if (!t->atlas || !t->scratch || !t->sc_entries || !t->sc_glyphs || !t->sc_text) {
+    t->sh_clusters = malloc((size_t)SHAPE_CAP * sizeof(uint32_t));
+    if (!t->atlas || !t->scratch || !t->sc_entries || !t->sc_glyphs || !t->sc_text || !t->sh_clusters) {
         ui_text_destroy(t);
         return NULL;
     }
@@ -689,7 +707,10 @@ UiText *ui_text_create(float scale) {
     }
     init_default_slot(t, UI_FACE_MONO, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR);
     init_default_slot(t, UI_FACE_LIGHT, L"Segoe UI", L"Arial", DWRITE_FONT_WEIGHT_LIGHT);
-    init_default_slot(t, UI_FACE_TABULAR_MONO, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR);
+    // Tabular mono is the same family/weight as mono: share the resolved face (one CreateFontFace, one face id/atlas set).
+    if (!clone_slot(&t->slots[UI_FACE_TABULAR_MONO], &t->slots[UI_FACE_MONO])) {
+        init_default_slot(t, UI_FACE_TABULAR_MONO, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR);
+    }
     init_default_slot(t, UI_FACE_ICON, L"Segoe Fluent Icons", L"Segoe MDL2 Assets", DWRITE_FONT_WEIGHT_REGULAR);
 
     if (!t->slots[0].set) {
@@ -730,6 +751,9 @@ void ui_text_destroy(UiText *t) {
     for (uint32_t i = 0u; i < UI_FACE_SLOTS; i++) {
         if (t->slots[i].set) drop_slot(&t->slots[i]);
     }
+    for (uint32_t i = 0u; i < FAMILY_CACHE_SLOTS; i++) {
+        if (t->family_cache[i].set) drop_slot(&t->family_cache[i]);
+    }
     clear_face_cache(t);
     DW_RELEASE(t->fallback);
     DW_RELEASE(t->analyzer);
@@ -738,6 +762,7 @@ void ui_text_destroy(UiText *t) {
     free(t->sc_text);
     free(t->sc_glyphs);
     free(t->sc_entries);
+    free(t->sh_clusters);
     free(t->sh_offs);
     free(t->sh_advs);
     free(t->sh_gprops);
@@ -1060,7 +1085,7 @@ static uint32_t shape_utf16(
                         if (SUCCEEDED(hrp)) {
                             uint32_t ng = actual;
                             if (ng > SHAPE_CAP - out_n) ng = SHAPE_CAP - out_n;
-                            uint32_t glyph_cl[SHAPE_CAP];
+                            uint32_t *glyph_cl = t->sh_clusters;
                             memset(glyph_cl, 0xFF, (size_t)ng * sizeof(glyph_cl[0]));
                             for (uint32_t ci = 0u; ci < rlen; ci++) {
                                 uint32_t gi = t->sh_cmap[ci];
@@ -1235,7 +1260,7 @@ static void face_metrics_px(const DWRITE_FONT_METRICS *fm, float em_px, float *a
 }
 
 static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf8, uint32_t utf8_len, float em_px, const TextRun *tr) {
-    const FaceSlot *slot = &t->slots[fslot];
+    FaceSlot *slot = &t->slots[fslot];
     float sc = t->scale;
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
     float tw = 0.0f;
@@ -1245,15 +1270,24 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
     UINT16 ell_gid = 0u;
     float ell_adv = 0.0f;
     if (tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
-        UINT32 cp = 0x2026u;
-        if (SUCCEEDED(slot->face->lpVtbl->GetGlyphIndices(slot->face, &cp, 1u, &ell_gid)) && ell_gid != 0u) {
-            DWRITE_GLYPH_METRICS gm;
-            memset(&gm, 0, sizeof(gm));
-            if (SUCCEEDED(slot->face->lpVtbl->GetDesignGlyphMetrics(slot->face, &ell_gid, 1u, &gm, FALSE))) {
-                float du = slot->metrics.designUnitsPerEm > 0u ? (float)slot->metrics.designUnitsPerEm : 2048.0f;
-                ell_adv = (float)gm.advanceWidth * em_px / du;
+        if (!slot->ell_loaded) {
+            slot->ell_loaded = true;
+            slot->ell_gid = 0u;
+            slot->ell_adv_per_em = 0.0f;
+            UINT32 cp = 0x2026u;
+            UINT16 gid = 0u;
+            if (SUCCEEDED(slot->face->lpVtbl->GetGlyphIndices(slot->face, &cp, 1u, &gid)) && gid != 0u) {
+                DWRITE_GLYPH_METRICS gm;
+                memset(&gm, 0, sizeof(gm));
+                if (SUCCEEDED(slot->face->lpVtbl->GetDesignGlyphMetrics(slot->face, &gid, 1u, &gm, FALSE))) {
+                    float du = slot->metrics.designUnitsPerEm > 0u ? (float)slot->metrics.designUnitsPerEm : 2048.0f;
+                    slot->ell_gid = gid;
+                    slot->ell_adv_per_em = (float)gm.advanceWidth / du;
+                }
             }
         }
+        ell_gid = slot->ell_gid;
+        ell_adv = slot->ell_adv_per_em * em_px;
         float w = 0.0f;
         keep = 0u;
         while (keep < n && w + glyphs[keep].adv <= box_w - ell_adv) w += glyphs[keep++].adv;
@@ -1505,12 +1539,10 @@ float ui_text_measure(
     float pt = size_pt < 6.0f ? 6.0f : size_pt;
     float em_px = pt * sc;
 
-    FaceSlot temp_slot;
-    memset(&temp_slot, 0, sizeof(temp_slot));
     weight = ui_win_sanitize_caller_face(weight);
     const FaceSlot *use_slot = (weight < UI_FACE_SLOTS && t->slots[weight].set) ? &t->slots[weight] : &t->slots[0];
     uint32_t fslot = (weight < UI_FACE_SLOTS && t->slots[weight].set) ? weight : 0u;
-    bool release_temp = false;
+    bool custom_family = false;
 
     if (family && family_len > 0u && family_len < FAMILY_CAP && memchr(family, 0, (size_t)family_len) == NULL) {
         WCHAR wfam[FAMILY_CAP];
@@ -1519,15 +1551,29 @@ float ui_text_measure(
             DWRITE_FONT_WEIGHT fw = (weight == UI_FACE_LIGHT)
                 ? DWRITE_FONT_WEIGHT_LIGHT
                 : map_weight(weight <= 3u ? weight : 0u);
-            if (resolve_family_in_collection(t, t->sys_col, wfam, fw, false, &temp_slot)) {
-                use_slot = &temp_slot;
-                release_temp = true;
+            // Bounded borrowed-family cache: hit => reuse resolved face without CreateFontFace/collection lookups.
+            const FaceSlot *hit = NULL;
+            for (uint32_t i = 0u; i < FAMILY_CACHE_SLOTS; i++) {
+                const FaceSlot *fc = &t->family_cache[i];
+                if (fc->set && fc->weight == fw && wcscmp(fc->family, wfam) == 0) { hit = fc; break; }
+            }
+            if (hit) {
+                use_slot = hit;
+                custom_family = true;
+            } else if (t->sys_col) {
+                uint32_t ix = t->family_cache_next++ & (FAMILY_CACHE_SLOTS - 1u);
+                FaceSlot *fc = &t->family_cache[ix];
+                if (fc->set) drop_slot(fc);
+                if (resolve_family_in_collection(t, t->sys_col, wfam, fw, false, fc)) {
+                    use_slot = fc;
+                    custom_family = true;
+                }
             }
         }
     }
 
     float width_px = 0.0f;
-    if (!release_temp) {
+    if (!custom_family) {
         const ShapedGlyph *glyphs = NULL;
         (void)shape_cached(t, fslot, text, (uint32_t)text_len, em_px, &glyphs, &width_px);
     } else {
@@ -1537,7 +1583,6 @@ float ui_text_measure(
                 (void)shape_utf16(t, use_slot, t->u16_buf, wlen, em_px, false, &width_px, NULL);
             }
         }
-        drop_slot(&temp_slot);
     }
     return width_px / sc;
 }
