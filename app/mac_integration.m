@@ -31,6 +31,18 @@ static NSURL *applications_dir(void) {
     return [NSFileManager.defaultManager URLsForDirectory:NSApplicationDirectory inDomains:NSLocalDomainMask].firstObject;
 }
 
+static NSURL *user_applications_dir(void) {
+    return [NSFileManager.defaultManager URLsForDirectory:NSApplicationDirectory inDomains:NSUserDomainMask].firstObject;
+}
+
+static BOOL applications_install_prompt_dismissed(void) {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"AortaSkipApplicationsInstallPrompt"];
+}
+
+static void dismiss_applications_install_prompt(void) {
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"AortaSkipApplicationsInstallPrompt"];
+}
+
 static BOOL in_applications(void) {
     NSURL *bundle = NSBundle.mainBundle.bundleURL.URLByResolvingSymlinksInPath;
     for (NSURL *directory in [NSFileManager.defaultManager URLsForDirectory:NSApplicationDirectory
@@ -235,41 +247,64 @@ static void show_message(NSString *title, NSString *details) {
 }
 
 static void offer_applications_install(void) {
-    if (in_applications() || brew_managed()) return;
+    if (in_applications() || brew_managed() || applications_install_prompt_dismissed()) return;
     NSURL *source = NSBundle.mainBundle.bundleURL;
     NSString *name = is_nightly() ? @"Aorta Nightly.app" : @"Aorta.app";
-    NSURL *destination = [applications_dir() URLByAppendingPathComponent:name isDirectory:YES];
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *primary = applications_dir();
+    NSURL *user = user_applications_dir();
+    NSURL *destination = [primary URLByAppendingPathComponent:name isDirectory:YES];
     if (!destination) return;
-    if ([NSFileManager.defaultManager fileExistsAtPath:destination.path]) {
+    if ([files fileExistsAtPath:destination.path]) {
         NSAlert *alert = make_alert(@"Aorta is already in Applications",
             @"This copy is running from another location. Open the installed copy from Applications when you’re ready to switch.");
         [alert addButtonWithTitle:@"Show Installed Copy"];
         [alert addButtonWithTitle:@"Continue Here"];
         if ([alert runModal] == NSAlertFirstButtonReturn) {
             [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[destination]];
+        } else {
+            dismiss_applications_install_prompt();
         }
         return;
     }
     NSAlert *alert = make_alert(@"Install in Applications?",
-        @"Copy this app to Applications so it stays available after you eject the disk image. Your current window will stay open.");
+        @"Copy this app to Applications so it stays available after you eject the disk image. Your current window will stay open. Choose Continue Here to run it from its current location without being asked again.");
     [alert addButtonWithTitle:@"Copy to Applications"];
     [alert addButtonWithTitle:@"Continue Here"];
-    if ([alert runModal] != NSAlertFirstButtonReturn) return;
-
-    NSFileManager *files = NSFileManager.defaultManager;
-    NSString *temporaryName = [NSString stringWithFormat:@".aorta-install-%@", NSUUID.UUID.UUIDString];
-    NSURL *temporary = [applications_dir() URLByAppendingPathComponent:temporaryName isDirectory:YES];
-    NSError *error = nil;
-    if (![files createDirectoryAtURL:temporary withIntermediateDirectories:NO attributes:nil error:&error]) {
-        show_message(@"Couldn’t install in Applications", error.localizedDescription);
+    if ([alert runModal] != NSAlertFirstButtonReturn) {
+        dismiss_applications_install_prompt();
         return;
+    }
+
+    // Prefer /Applications; fall back to the per-user ~/Applications when the primary folder
+    // is not writable, so running outside the system Applications folder is never forced.
+    NSURL *targetDir = primary;
+    NSURL *target = destination;
+    NSURL *temporary = nil;
+    NSError *error = nil;
+    NSString *temporaryName = [NSString stringWithFormat:@".aorta-install-%@", NSUUID.UUID.UUIDString];
+    temporary = [targetDir URLByAppendingPathComponent:temporaryName isDirectory:YES];
+    if (![files createDirectoryAtURL:temporary withIntermediateDirectories:NO attributes:nil error:&error]) {
+        if (!user) {
+            show_message(@"Couldn’t install in Applications", error.localizedDescription);
+            return;
+        }
+        targetDir = user;
+        target = [targetDir URLByAppendingPathComponent:name isDirectory:YES];
+        temporary = [targetDir URLByAppendingPathComponent:temporaryName isDirectory:YES];
+        error = nil;
+        if (![files createDirectoryAtURL:targetDir withIntermediateDirectories:YES attributes:nil error:&error] ||
+            ![files createDirectoryAtURL:temporary withIntermediateDirectories:NO attributes:nil error:&error]) {
+            show_message(@"Couldn’t install in Applications", error.localizedDescription);
+            return;
+        }
     }
     NSURL *staged = [temporary URLByAppendingPathComponent:name isDirectory:YES];
     BOOL installed = [files copyItemAtURL:source toURL:staged error:&error] &&
-        [files moveItemAtURL:staged toURL:destination error:&error];
+        [files moveItemAtURL:staged toURL:target error:&error];
     [files removeItemAtURL:temporary error:NULL];
     if (installed) {
-        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[destination]];
+        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[target]];
     } else {
         show_message(@"Couldn’t install in Applications", error.localizedDescription);
     }
@@ -330,6 +365,9 @@ static NSString *task_output_text(NSData *data) {
 - (void)copyDiagnostics:(id)sender;
 - (void)checkForUpdates:(id)sender;
 - (void)checkForUpdatesAutomatically;
+- (void)openDocumentOrFolder:(id)sender;
+- (void)toggleTerminal:(id)sender;
+- (void)showExtensions:(id)sender;
 @end
 
 @implementation AortaMacMenu {
@@ -371,6 +409,44 @@ static NSString *task_output_text(NSData *data) {
     NSPasteboard *clipboard = NSPasteboard.generalPasteboard;
     [clipboard clearContents];
     [clipboard setString:diagnostics() forType:NSPasteboardTypeString];
+}
+
+// macOS File > Open… accepts both documents and folders, matching Finder and VS Code.
+// The chosen paths go through the same application:openFiles: queue as Finder launches.
+- (void)openDocumentOrFolder:(id)sender {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = YES;
+    panel.allowsMultipleSelection = YES;
+    panel.prompt = @"Open";
+    if ([panel runModal] != NSModalResponseOK) return;
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:panel.URLs.count];
+    for (NSURL *url in panel.URLs) {
+        if (url.path.length) [paths addObject:url.path];
+    }
+    if (!paths.count) return;
+    id<NSApplicationDelegate> delegate = (id<NSApplicationDelegate>)NSApp.delegate;
+    if ([delegate respondsToSelector:@selector(application:openFiles:)]) {
+        [delegate application:NSApp openFiles:paths];
+    }
+}
+
+- (void)postShortcut:(NSString *)characters keyCode:(unsigned short)keyCode modifiers:(NSEventModifierFlags)modifiers {
+    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown
+        location:NSZeroPoint modifierFlags:modifiers timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:0 context:nil characters:characters charactersIgnoringModifiers:characters
+        isARepeat:NO keyCode:keyCode];
+    if (event) [NSApp postEvent:event atStart:NO];
+}
+
+// View > Toggle Terminal sends the same Command+` chord the app already handles.
+- (void)toggleTerminal:(id)sender {
+    [self postShortcut:@"`" keyCode:50 modifiers:NSEventModifierFlagCommand];
+}
+
+// View > Extensions sends the same Command+Shift+X chord the app already handles.
+- (void)showExtensions:(id)sender {
+    [self postShortcut:@"x" keyCode:7 modifiers:NSEventModifierFlagCommand | NSEventModifierFlagShift];
 }
 
 - (void)checkForUpdates:(id)sender {
@@ -543,6 +619,27 @@ void aorta_mac_prepare(void) {
             object:nil queue:nil usingBlock:^(NSNotification *notice) {
             static AortaMacMenu *target;
             target = [AortaMacMenu new];
+            // File > Open… follows macOS convention and accepts files or folders. Keep the
+            // application menu first so the update/CLI/diagnostics rows stay in the app menu.
+            NSMenuItem *fileItem = [[NSMenuItem alloc] init];
+            NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+            NSMenuItem *open = [fileMenu addItemWithTitle:@"Open…" action:@selector(openDocumentOrFolder:) keyEquivalent:@"o"];
+            open.target = target;
+            fileItem.submenu = fileMenu;
+            [NSApp.mainMenu insertItem:fileItem atIndex:1];
+
+            for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
+                if (![top.submenu.title isEqualToString:@"View"]) continue;
+                [top.submenu addItem:[NSMenuItem separatorItem]];
+                NSMenuItem *terminal = [[NSMenuItem alloc] initWithTitle:@"Toggle Terminal" action:@selector(toggleTerminal:) keyEquivalent:@""];
+                terminal.target = target;
+                [top.submenu addItem:terminal];
+                NSMenuItem *extensions = [[NSMenuItem alloc] initWithTitle:@"Extensions" action:@selector(showExtensions:) keyEquivalent:@""];
+                extensions.target = target;
+                [top.submenu addItem:extensions];
+                break;
+            }
+
             NSMenu *menu = NSApp.mainMenu.itemArray.firstObject.submenu;
             if (!menu.numberOfItems) return;
             NSArray<NSString *> *titles = @[@"Check for Updates…", @"Install Command-Line Tool…", @"Copy Diagnostics"];
