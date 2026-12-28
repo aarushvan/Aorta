@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/aarushvan/aorta.svg)](https://bloodpkg.org/pkg/aarushvan/aorta/)
+
 <p align="center">
   <img src="brand/aorta-banner.png" alt="Aorta — Native VS Code-class editor written in Blood" width="100%">
 </p>
