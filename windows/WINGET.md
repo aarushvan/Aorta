@@ -9,7 +9,7 @@ and [Prerequisites for automation](#prerequisites-for-automation) are done, a su
 request is merged by the WinGet moderators, and the WinGet source is updated. Until every check in
 [Confirming a version is live](#confirming-a-version-is-live) passes, do not describe Aorta as
 available in, submitted to, or published to WinGet in release notes, the README, or
-[`docs/RELEASE-ROADMAP.md`](../../docs/RELEASE-ROADMAP.md), and do not advertise
+[`docs/RELEASE-ROADMAP.md`](../docs/RELEASE-ROADMAP.md), and do not advertise
 `winget install aarushvan.Aorta`.
 
 ## Which installer is supported
@@ -19,8 +19,8 @@ community repository:
 
 | Release asset | WinGet manifest shape | Evidence | Selected by `winget-release.yml` |
 | --- | --- | --- | --- |
-| `Aorta-<version>-windows-x64.zip` | `InstallerType: zip` with nested `portable` installer, `Aorta\Aorta.exe` as the installed file, command alias `aorta`, x64 only | [`winget-portable.yml`](../../.github/workflows/winget-portable.yml) run [`52309710716`](https://github.com/aarushvan/Aorta/actions/runs/52309710716) (`ce1900e`) against `v0.1.2`: on a clean runner the generated manifest passed `winget validate`, WinGet installed it, the `--version` smoke check on the installed binary passed, and the WinGet uninstall cleaned up. | Yes. It is the only asset the workflow submits. |
-| `Aorta-Setup-<version>-x64.exe` | `InstallerType: inno`, per-user install, x64 only. This is the shape of the three files in this directory. | The files pass `winget validate` in [`managers.yml`](../../.github/workflows/managers.yml) run [`52305699958`](https://github.com/aarushvan/Aorta/actions/runs/52305699958), but the install from those local manifests timed out and the uninstall step was skipped. The Inno Setup executable is still blocked: Windows binaries are unsigned, so SmartScreen stops the unattended install. | No. |
+| `Aorta-<version>-windows-x64.zip` | `InstallerType: zip` with nested `portable` installer, `Aorta\Aorta.exe` as the installed file, command alias `aorta`, x64 only | [`winget-portable.yml`](../.github/workflows/winget-portable.yml) run [`52309710716`](https://github.com/aarushvan/Aorta/actions/runs/52309710716) (`ce1900e`) against `v0.1.2`: on a clean runner the generated manifest passed `winget validate`, WinGet installed it, the `--version` smoke check on the installed binary passed, and the WinGet uninstall cleaned up. | Yes. It is the only asset the workflow submits. |
+| `Aorta-Setup-<version>-x64.exe` | `InstallerType: inno`, per-user install, x64 only. This is the shape of the three files in this directory. | The files pass `winget validate` in [`managers.yml`](../.github/workflows/managers.yml) run [`52305699958`](https://github.com/aarushvan/Aorta/actions/runs/52305699958), but the install from those local manifests timed out and the uninstall step was skipped. The Inno Setup executable is still blocked: Windows binaries are unsigned, so SmartScreen stops the unattended install. | No. |
 
 The portable ZIP is the supported shape because it installed and uninstalled through WinGet while
 the Inno Setup executable did not. Both results come from unsigned builds on GitHub runners; no
@@ -34,14 +34,14 @@ signed build has been tested.
 | [`aarushvan.Aorta.locale.en-US.yaml`](aarushvan.Aorta.locale.en-US.yaml) | Default locale: publisher, name, license, description, tags. |
 | [`aarushvan.Aorta.installer.yaml`](aarushvan.Aorta.installer.yaml) | Installer manifest for the Inno Setup executable described above. |
 
-[`tools/Set-Version.ps1`](../../tools/Set-Version.ps1) keeps the version, URL and SHA-256 current
-(`-WinSetupSha256`), and [`managers.yml`](../../.github/workflows/managers.yml) validates them.
+[`tools/Set-Version.ps1`](../tools/Set-Version.ps1) keeps the version, URL and SHA-256 current
+(`-WinSetupSha256`), and [`managers.yml`](../.github/workflows/managers.yml) validates them.
 These files are **not** the manifest to submit: they describe the Inno Setup installer, not the
 supported portable ZIP. Use them for the version and locale manifests only, as described below.
 
 ## Automated submissions: `winget-release.yml`
 
-[`winget-release.yml`](../../.github/workflows/winget-release.yml) opens a pull request against
+[`winget-release.yml`](../.github/workflows/winget-release.yml) opens a pull request against
 `microsoft/winget-pkgs` that adds one new version for review by the WinGet moderators. It runs:
 
 - when a stable release is **published** (drafts, prereleases and the `nightly-<build-id>` prereleases
@@ -121,7 +121,7 @@ The first version cannot use the workflow. Do this once, for example for `0.1.2`
    - `aarushvan.Aorta.yaml` and `aarushvan.Aorta.locale.en-US.yaml`: copy them unchanged from this
      directory at the release commit. They already carry the release version.
    - `aarushvan.Aorta.installer.yaml`: the portable ZIP shape that
-     [`winget-portable.yml`](../../.github/workflows/winget-portable.yml) validated:
+     [`winget-portable.yml`](../.github/workflows/winget-portable.yml) validated:
 
      ```yaml
      # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
@@ -176,6 +176,6 @@ Check all of these before calling the version available in WinGet:
    WinGet 1.10 or newer.
 3. `winget install aarushvan.Aorta` succeeds from a clean Windows x64 machine.
 
-Only then update the WinGet row in [`docs/RELEASE-ROADMAP.md`](../../docs/RELEASE-ROADMAP.md) and
+Only then update the WinGet row in [`docs/RELEASE-ROADMAP.md`](../docs/RELEASE-ROADMAP.md) and
 any install instructions. A green `winget-release.yml` run means a pull request was opened, not
 that these checks passed.
