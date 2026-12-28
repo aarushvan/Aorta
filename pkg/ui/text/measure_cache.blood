@@ -122,13 +122,13 @@ priv fn find_entry(
     if buckets.len() == 0u64 { return .None }
     let mask = buckets.len() - 1u64
     let n = text.len()
+    let all: [u8] = bytes.view_of()
     let b = hash & mask
     while buckets[b] != NO_MEASURE_SLOT {
         let i = buckets[b].to_u64()
         let e = entries[i]
         if e.hash == hash && e.size_bits == size_bits && e.face == face && e.len.to_u64() == n {
             let off = e.off.to_u64()
-            let all: [u8] = bytes.view_of()
             if std.bytes.eq(all[off..off + n], text) { return .Some(i) }
         }
         b = (b + 1u64) & mask
@@ -149,13 +149,13 @@ priv fn has_pending_key(
     if buckets.len() == 0u64 { return false }
     let mask = buckets.len() - 1u64
     let n = text.len()
+    let all: [u8] = bytes.view_of()
     let b = hash & mask
     while buckets[b] != NO_MEASURE_SLOT {
         let i = buckets[b].to_u64()
         let p = pending[i]
         if p.hash == hash && p.size_pt.to_bits() == size_bits && p.face == face && p.len.to_u64() == n {
             let off = p.off.to_u64()
-            let all: [u8] = bytes.view_of()
             if std.bytes.eq(all[off..off + n], text) { return true }
         }
         b = (b + 1u64) & mask
@@ -191,6 +191,14 @@ priv fn clear_buckets(mut buckets: Vec<u32>) {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn rebuild_entry_buckets(mut c: TextMeasureCache) {
+    clear_buckets(mut c.buckets)
+    for i in 0u64..c.entries.len() {
+        bucket_insert(mut c.buckets, c.entries[i].hash, i.to_u32())
+    }
+}
+
+@budget(max_heap_allocs: 0)
 priv fn compact_stale_entries(mut c: TextMeasureCache) {
     let keep = c.frame_id
     let write_e: u64 = 0u64
@@ -210,10 +218,55 @@ priv fn compact_stale_entries(mut c: TextMeasureCache) {
     if write_e == c.entries.len() { return }
     c.entries.truncate(write_e)
     c.bytes.truncate(write_b)
-    clear_buckets(mut c.buckets)
-    for i in 0u64..write_e {
-        bucket_insert(mut c.buckets, c.entries[i].hash, i.to_u32())
+    rebuild_entry_buckets(mut c)
+}
+
+/// Evicts the least-recently-used entry (smallest `last_frame`, lowest slot on ties) and
+/// compacts the backing byte buffer so a hot working set can always make room for a miss.
+@budget(max_heap_allocs: 0)
+priv fn evict_one_entry(mut c: TextMeasureCache) -> bool {
+    let n = c.entries.len()
+    if n == 0u64 { return false }
+    let victim: u64 = 0u64
+    let oldest: u32 = c.entries[0u64].last_frame
+    for i in 1u64..n {
+        let stamp = c.entries[i].last_frame
+        if stamp < oldest {
+            victim = i
+            oldest = stamp
+        }
     }
+    let ve = c.entries[victim]
+    let vlen = ve.len.to_u64()
+    let voff = ve.off.to_u64()
+    let total = c.bytes.len()
+    let tail = total - (voff + vlen)
+    if tail > 0u64 {
+        c.bytes.copy_within(voff, voff + vlen, tail)
+    }
+    c.bytes.truncate(total - vlen)
+    for i in victim..(n - 1u64) {
+        let e = c.entries[i + 1u64]
+        c.entries[i] = MeasureEntry { off: e.off - vlen.to_u32(), ..e }
+    }
+    c.entries.truncate(n - 1u64)
+    rebuild_entry_buckets(mut c)
+    true
+}
+
+/// Makes room for `need_len` bytes by dropping entries untouched this frame, then evicting the
+/// least-recently-used entries when the live working set itself fills the cache.
+@budget(max_heap_allocs: 0)
+priv fn ensure_entry_room(mut c: TextMeasureCache, need_len: u64) -> bool {
+    if need_len > MAX_MEASURE_BYTES { return false }
+    if c.entries.len() < MAX_MEASURE_ENTRIES && c.bytes.len() + need_len <= MAX_MEASURE_BYTES {
+        return true
+    }
+    compact_stale_entries(mut c)
+    while c.entries.len() >= MAX_MEASURE_ENTRIES || c.bytes.len() + need_len > MAX_MEASURE_BYTES {
+        if !evict_one_entry(mut c) { return false }
+    }
+    true
 }
 
 @inline(always)
@@ -309,6 +362,23 @@ fn TextMeasureCache.copy_meta_from(mut dst: TextMeasureCache, src: TextMeasureCa
     dst.frame_id = src.frame_id
 }
 
+/// Deterministic fallback width, clamped finite so extreme DPI/scale inputs never poison layout.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn safe_fallback_width(fallback_adv: f32, sc: f32, text: [u8]) -> f32 {
+    if !(std.f32.is_finite(sc) && sc > 0.0) { return 0.0 }
+    let adv = ui.nonneg_f32(fallback_adv)
+    if !(adv > 0.0) { return 0.0 }
+    let w = host_fallback_width(adv, sc, text)
+    if std.f32.is_finite(w) {
+        ui.nonneg_f32(w)
+    } else if w > 0.0 {
+        ui.MAX_LAYOUT_F32
+    } else {
+        0.0
+    }
+}
+
 /// Looks up `(size_pt, face, text)` in `c`. On a warm hit, returns `(width, false)` with zero
 /// heap allocations. On a live-host miss within bounds, queues the key (deduplicated) and returns
 /// `(fallback, true)`. Assumes `text.len() > 0`, `size_pt > 0.0`, and `sc > 0.0`.
@@ -320,8 +390,12 @@ fn TextMeasureCache.lookup_or_queue(
     face: u8,
 ) -> (f32, bool) {
     let n = text.len()
+    if n == 0u64 || !(std.f32.is_finite(size_pt) && size_pt > 0.0)
+        || !(std.f32.is_finite(sc) && sc > 0.0) {
+        return (0.0, false)
+    }
     if c.handle == 0u64 || n > MAX_MEASURE_SINGLE_STR {
-        return (host_fallback_width(c.fallback_adv, sc, text), false)
+        return (safe_fallback_width(c.fallback_adv, sc, text), false)
     }
     let size_bits = size_pt.to_bits()
     let hash = measure_key_hash(size_bits, face, text)
@@ -329,7 +403,7 @@ fn TextMeasureCache.lookup_or_queue(
         c.entries[i].last_frame = c.frame_id
         return (c.entries[i].width, false)
     }
-    let fb = host_fallback_width(c.fallback_adv, sc, text)
+    let fb = safe_fallback_width(c.fallback_adv, sc, text)
     if c.pending.len() < MAX_MEASURE_PENDING
         && c.pending_bytes.len() + n <= MAX_MEASURE_PENDING_BYTES
         && !has_pending_key(c.pending, c.pending_buckets, c.pending_bytes, hash, size_bits, face, text) {
@@ -387,17 +461,13 @@ fn TextMeasureCache.resolve_pending(mut c: TextMeasureCache) -> u64 needs { Meas
         return 0u64
     }
     let inserted: u64 = 0u64
-    let compacted = false
     let skipped = false
     for i in 0u64..pn {
         let p = c.pending[i]
         let plen = p.len.to_u64()
         if c.entries.len() >= MAX_MEASURE_ENTRIES || c.bytes.len() + plen > MAX_MEASURE_BYTES {
-            if !compacted {
-                compact_stale_entries(mut c)
-                compacted = true
-            }
-            if c.entries.len() >= MAX_MEASURE_ENTRIES || c.bytes.len() + plen > MAX_MEASURE_BYTES {
+            let room = ensure_entry_room(mut c, plen)
+            if !room {
                 skipped = true
                 continue
             }
@@ -411,7 +481,7 @@ fn TextMeasureCache.resolve_pending(mut c: TextMeasureCache) -> u64 needs { Meas
             if std.f32.is_finite(raw) && raw > 0.0 {
                 ui.nonneg_f32(raw)
             } else {
-                host_fallback_width(c.fallback_adv, p.sc, sub)
+                safe_fallback_width(c.fallback_adv, p.sc, sub)
             }
         }
         let added = {

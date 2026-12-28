@@ -49,15 +49,16 @@ On input / state changes:
   (the upstream `onClose` call), and `s.banner.item_count()` is the number of stored items.
 
 `BannerLook` fields and their theme keys (Dark 2026 defaults): `background` (banner.background =
-list.activeSelectionBackground `#FFFFFF22` over `#121314` -> `#323334`), `foreground`
+list.activeSelectionBackground `#FFFFFF22` over `#121314` -> `#323334`; drawn opaque), `foreground`
 (list.activeSelectionForeground `#ededed`), `icon_foreground` (editorInfo.foreground `#3794FF`),
 `focus_border` (focusBorder `#3994BCB3`), `hover_background` (toolbar.hoverBackground),
 `neutral_background` (sideBar.background), `neutral_foreground` (foreground `#bfbfbf`),
-`neutral_border` (contrastBorder).
+`neutral_border` (contrastBorder), `border` (the crisp 1-point bottom edge of the normal banner).
 
 Constants in `banner.blood` carry their CSS selector: height 26, font 12, icon container padding
-0 6 0 10 and 16-point icon, action container padding 0 10 0 6, link margin-left 12 and padding 3,
-close button 22x16 radius 4.
+0 6 0 10 and 16-point icon (omitted when the item has no icon, keeping the 10-point inset),
+message right padding 8, action container padding 0 10 0 6, link margin-left 12 and padding 3,
+close button 22x16 radius 4 with a quiet 12-point close glyph, bottom border 1 point.
 
 ## Tests
 
@@ -68,7 +69,9 @@ Aorta\tools\hb.ps1 -Lane ds_banner -Mods banner test mods/banner --engine native
 Icons and links: the shield/warning/close are real codicon glyphs through `aorta.icons` (both
 fonts registered beside the exe via `aorta.icons.register_fonts`); banner links carry their
 `bannerpart.css` underline (1px line under the label) and a hover fill, with the accessible hit
-button on top. Background is `#373839` (Dark 2026 `list.activeSelectionBackground` over `#18191A`).
+button on top. Background is opaque `#373839` (Dark 2026 `list.activeSelectionBackground` over
+`#18191A`) with a full-width 1-point `#555555` bottom border; `banner_part` borrows the active item
+in place and measures links without a per-frame `Vec`.
 
 Upstream test mapping (all 2 tests of VS Code 1.151.0
 `src/vs/workbench/test/browser/parts/banner/bannerPart.test.ts`, suite `BannerPart`) is in

@@ -41,17 +41,34 @@ static BOOL in_applications(void) {
     return NO;
 }
 
-static BOOL brew_managed(void) {
-    if (is_nightly()) return NO;
-    if ([bundle_value(@"AortaInstallMethod") isEqualToString:@"homebrew"]) return YES;
+static NSString *homebrew_prefix_for_install(void) {
+    if (is_nightly()) return nil;
     NSString *executable = NSBundle.mainBundle.executableURL.URLByResolvingSymlinksInPath.path;
     for (NSString *prefix in @[@"/opt/homebrew", @"/usr/local"]) {
         NSString *cask = [prefix stringByAppendingPathComponent:@"Caskroom/aorta/.metadata"];
         NSURL *command = [NSURL fileURLWithPath:[prefix stringByAppendingPathComponent:@"bin/aorta"]];
         if ([NSFileManager.defaultManager fileExistsAtPath:cask] &&
-            [command.URLByResolvingSymlinksInPath.path isEqualToString:executable]) return YES;
+            [command.URLByResolvingSymlinksInPath.path isEqualToString:executable]) return prefix;
     }
-    return NO;
+    return nil;
+}
+
+static BOOL brew_managed(void) {
+    if (is_nightly()) return NO;
+    if (homebrew_prefix_for_install()) return YES;
+    return [bundle_value(@"AortaInstallMethod") isEqualToString:@"homebrew"];
+}
+
+// Only the fixed Homebrew prefixes are considered, and only after the cask
+// metadata and CLI link confirm that Homebrew owns this exact app bundle.
+static NSString *fixed_homebrew_executable(void) {
+    NSString *prefix = homebrew_prefix_for_install();
+    if (!prefix) return nil;
+    NSString *brew = [prefix stringByAppendingPathComponent:@"bin/brew"];
+    BOOL isDirectory = NO;
+    NSFileManager *files = NSFileManager.defaultManager;
+    if (![files fileExistsAtPath:brew isDirectory:&isDirectory] || isDirectory) return nil;
+    return access(brew.fileSystemRepresentation, X_OK) == 0 ? brew : nil;
 }
 
 static NSString *install_method(void) {
@@ -263,6 +280,51 @@ static BOOL stable_version(NSString *value) {
     return [value rangeOfString:@"^[0-9]+\\.[0-9]+\\.[0-9]+$" options:NSRegularExpressionSearch].location != NSNotFound;
 }
 
+// Build the download link ourselves from the verified release version. It is
+// only offered when GitHub lists exactly that asset at that fixed URL with a
+// SHA-256 digest. The link is opened in the browser, never downloaded or run.
+static NSURL *verified_direct_dmg_url(NSString *version, id json) {
+    if (!stable_version(version) || ![json isKindOfClass:NSDictionary.class]) return nil;
+    id assets = ((NSDictionary *)json)[@"assets"];
+    if (![assets isKindOfClass:NSArray.class]) return nil;
+    NSArray<NSString *> *names = @[
+        [NSString stringWithFormat:@"Aorta-%@-macos-arm64.dmg", version],
+        [NSString stringWithFormat:@"Aorta-%@-macos-arm64-unsigned.dmg", version]
+    ];
+    for (NSString *name in names) {
+        NSString *fixed = [NSString stringWithFormat:
+            @"https://github.com/aarushvan/Aorta/releases/download/v%@/%@", version, name];
+        NSURL *url = [NSURL URLWithString:fixed];
+        if (![url.scheme isEqualToString:@"https"] || ![url.host isEqualToString:@"github.com"] || !url.path.length) continue;
+        NSUInteger matches = 0;
+        BOOL valid = YES;
+        for (id asset in (NSArray *)assets) {
+            if (![asset isKindOfClass:NSDictionary.class]) continue;
+            id assetName = ((NSDictionary *)asset)[@"name"];
+            if (![assetName isKindOfClass:NSString.class] || ![assetName isEqualToString:name]) continue;
+            matches++;
+            id downloadURL = ((NSDictionary *)asset)[@"browser_download_url"];
+            id digest = ((NSDictionary *)asset)[@"digest"];
+            if (![downloadURL isKindOfClass:NSString.class] || ![downloadURL isEqualToString:fixed] ||
+                ![digest isKindOfClass:NSString.class] ||
+                [digest rangeOfString:@"^sha256:[0-9a-fA-F]{64}$" options:NSRegularExpressionSearch].location == NSNotFound) {
+                valid = NO;
+            }
+        }
+        if (matches == 1 && valid) return url;
+    }
+    return nil;
+}
+
+static NSString *task_output_text(NSData *data) {
+    if (!data.length) return @"";
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text) text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding] ?: @"";
+    text = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (text.length > 3000) text = [text substringFromIndex:text.length - 3000];
+    return text;
+}
+
 @interface AortaMacMenu : NSObject
 - (void)installCLI:(id)sender;
 - (void)copyDiagnostics:(id)sender;
@@ -272,6 +334,7 @@ static BOOL stable_version(NSString *value) {
 
 @implementation AortaMacMenu {
     BOOL _checking;
+    BOOL _upgrading;
 }
 
 - (void)installCLI:(id)sender {
@@ -324,6 +387,68 @@ static BOOL stable_version(NSString *value) {
     [self fetchReleaseInteractive:NO];
 }
 
+- (void)upgradeWithHomebrew {
+    if (_upgrading) return;
+    NSString *brew = fixed_homebrew_executable();
+    NSString *manual = [brew isKindOfClass:NSString.class]
+        ? [NSString stringWithFormat:@"%@ upgrade --cask aorta", brew]
+        : @"brew upgrade --cask aorta";
+    if (!brew_managed() || !brew) {
+        show_message(@"Homebrew upgrade unavailable",
+            [NSString stringWithFormat:@"This app could not be verified as a Homebrew-managed installation. Run %@ in Terminal.", manual]);
+        return;
+    }
+    if (geteuid() == 0) {
+        show_message(@"Run the Homebrew upgrade as your normal user",
+            [NSString stringWithFormat:@"Aorta will not run Homebrew with elevated privileges. Run %@ in Terminal.", manual]);
+        return;
+    }
+    _upgrading = YES;
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:brew];
+    task.arguments = @[@"upgrade", @"--cask", @"aorta"];
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError = pipe;
+    task.standardInput = [NSFileHandle fileHandleWithNullDevice];
+    NSFileHandle *reader = pipe.fileHandleForReading;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL launched = NO;
+        int status = 0;
+        NSData *data = nil;
+        NSString *failure = nil;
+        @try {
+            NSError *error = nil;
+            launched = [task launchAndReturnError:&error];
+            if (!launched) {
+                failure = error.localizedDescription ?: @"Homebrew could not be started.";
+            } else {
+                data = [reader readDataToEndOfFile];
+                [task waitUntilExit];
+                status = task.terminationStatus;
+            }
+        } @catch (NSException *exception) {
+            failure = exception.reason ?: @"Homebrew could not be started.";
+        }
+        NSString *output = task_output_text(data);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_upgrading = NO;
+            if (failure) {
+                show_message(@"Couldn’t upgrade with Homebrew",
+                    [NSString stringWithFormat:@"%@\n\nRun %@ in Terminal. Your current window and data were not changed.",
+                        failure, manual]);
+            } else if (status != 0) {
+                show_message(@"Couldn’t upgrade with Homebrew",
+                    [NSString stringWithFormat:@"Homebrew exited with status %d.%@\n\nRun %@ in Terminal. Your current window and data were not changed.",
+                        status, output.length ? [NSString stringWithFormat:@"\n\n%@", output] : @"", manual]);
+            } else {
+                show_message(@"Homebrew upgrade finished",
+                    [NSString stringWithFormat:@"Quit and reopen Aorta when you’re ready to use the new version. Aorta did not restart, and your current window and data were left untouched.\n\nManual command: %@", manual]);
+            }
+        });
+    });
+}
+
 - (void)fetchReleaseInteractive:(BOOL)interactive {
     if (_checking) return;
     if (is_nightly()) {
@@ -348,6 +473,7 @@ static BOOL stable_version(NSString *value) {
         id tag = [json isKindOfClass:NSDictionary.class] ? json[@"tag_name"] : nil;
         NSString *latest = [tag isKindOfClass:NSString.class] && [tag hasPrefix:@"v"]
             ? [tag substringFromIndex:1] : nil;
+        NSURL *directDMG = verified_direct_dmg_url(latest, json);
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_checking = NO;
             if (![latest isKindOfClass:NSString.class] || !stable_version(latest)) {
@@ -360,13 +486,37 @@ static BOOL stable_version(NSString *value) {
                 [defaults setObject:latest forKey:@"LastNotifiedRelease"];
                 NSString *title = [NSString stringWithFormat:@"Aorta %@ is available", latest];
                 if (brew_managed()) {
-                    show_message(title, @"Run brew upgrade --cask aorta in Terminal.");
+                    NSString *brew = fixed_homebrew_executable();
+                    if (brew) {
+                        NSString *manual = [NSString stringWithFormat:@"%@ upgrade --cask aorta", brew];
+                        NSAlert *alert = make_alert(title,
+                            [NSString stringWithFormat:@"Homebrew manages this installation. Upgrade now, or run %@ manually in Terminal. Your current window stays open; Aorta will not restart or change your data.", manual]);
+                        [alert addButtonWithTitle:@"Upgrade with Homebrew"];
+                        [alert addButtonWithTitle:@"Later"];
+                        if ([alert runModal] == NSAlertFirstButtonReturn) [self upgradeWithHomebrew];
+                    } else {
+                        show_message(title,
+                            @"Homebrew manages this installation, but a supported fixed Homebrew location could not be verified. Run brew upgrade --cask aorta in Terminal.");
+                    }
                 } else {
-                    NSAlert *alert = make_alert(title, @"Download the latest disk image and replace your copy in Applications.");
-                    [alert addButtonWithTitle:@"Open Release Page"];
-                    [alert addButtonWithTitle:@"Later"];
-                    if ([alert runModal] == NSAlertFirstButtonReturn) {
-                        [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:releasePage]];
+                    NSAlert *alert = make_alert(title,
+                        @"Download the latest disk image, open it, and replace your copy in Applications. Download DMG opens the GitHub download in your browser; Aorta won’t open or run the disk image. You can also open the release page and choose the download yourself.");
+                    if (directDMG) {
+                        [alert addButtonWithTitle:@"Download DMG"];
+                        [alert addButtonWithTitle:@"Open Release Page"];
+                        [alert addButtonWithTitle:@"Later"];
+                        NSModalResponse choice = [alert runModal];
+                        if (choice == NSAlertFirstButtonReturn) {
+                            [NSWorkspace.sharedWorkspace openURL:directDMG];
+                        } else if (choice == NSAlertSecondButtonReturn) {
+                            [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:releasePage]];
+                        }
+                    } else {
+                        [alert addButtonWithTitle:@"Open Release Page"];
+                        [alert addButtonWithTitle:@"Later"];
+                        if ([alert runModal] == NSAlertFirstButtonReturn) {
+                            [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:releasePage]];
+                        }
                     }
                 }
             }

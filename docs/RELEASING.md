@@ -13,6 +13,27 @@ Nothing in these scripts commits, pushes, tags locally, downloads toolchains, or
 without an explicit `-Publish` switch. `dist/` and `.blood/` are gitignored: build outputs are
 never committed.
 
+## Current release status: v0.1.2
+
+`v0.1.2` is published from release commit `0a92c93`. Verified runs:
+
+- Both published installers (Windows setup and macOS DMG): `verify-release.yml` run
+  [`52309443453`](https://github.com/aarushvan/Aorta/actions/runs/52309443453) passed.
+- Scoop: run [`52309542132`](https://github.com/aarushvan/Aorta/actions/runs/52309542132) passed.
+- WinGet portable manifest: run [`52309710716`](https://github.com/aarushvan/Aorta/actions/runs/52309710716)
+  passed, but the manifest is not yet catalogued in `microsoft/winget-pkgs`. The Inno Setup
+  installer path via WinGet remains blocked.
+- MSIX packaging: run [`52309542070`](https://github.com/aarushvan/Aorta/actions/runs/52309542070)
+  passed (unsigned test packages only).
+- Homebrew: isolated `--version` and `--doctor` checks passed against the `v0.1.2` cask. Quarantine
+  was removed only from the isolated, checksum-verified test app copy — not system-wide and not
+  from the released artifact.
+- Nightly: packaging passed, but publication failed with HTTP 403 in run
+  [`52309429321`](https://github.com/aarushvan/Aorta/actions/runs/52309429321); no nightly release
+  was published.
+
+The version examples below use `0.1.2` / `0.1.2.0`.
+
 For bundle metadata, the PKG recipe and the smoke checks, see
 [`mac/PACKAGING.md`](../mac/PACKAGING.md), [`windows/README.md`](../windows/README.md),
 [`windows/INSTALLER-NOTES.md`](../windows/INSTALLER-NOTES.md),
@@ -22,7 +43,7 @@ For bundle metadata, the PKG recipe and the smoke checks, see
 
 ## 1. Artifact naming
 
-Replace `<version>` with the version in [`package.blood`](../package.blood) (currently `0.1.0`).
+Replace `<version>` with the version in [`package.blood`](../package.blood) (currently `0.1.2`).
 
 | Artifact | Built by | Checksum entry | Release asset |
 | --- | --- | --- | --- |
@@ -83,17 +104,21 @@ match on. In particular:
 
 ## 3. Release checklist
 
-Run the steps in order. Replace `0.1.0` / `0.1.0.0` with the release version and its four-part
+Run the steps in order. Replace `0.1.2` / `0.1.2.0` with the release version and its four-part
 numeric form.
 
 After publishing, use the release-level `SHA256SUMS.txt` to fill the digest fields in the
 [Homebrew Cask](../mac/homebrew/aorta.rb), [Scoop manifest](../windows/scoop/aorta.json), and the
 three-file WinGet manifest set under [`windows/winget/`](../windows/winget/) (the setup hash lives
 in `aarushvan.Aorta.installer.yaml`). Use the DMG digest for Homebrew, the portable ZIP digest
-for Scoop, and the setup executable digest for WinGet. Copy the three WinGet files unchanged to
-`manifests/a/aarushvan/Aorta/<version>/` in `microsoft/winget-pkgs` when opening the submission
-PR. Confirm the GitHub latest-release endpoint resolves publicly and each package channel serves
-the updated manifest before advertising the corresponding install command.
+for Scoop, and the setup executable digest for the Inno Setup manifests under `windows/winget/`.
+Those three files are not the manifest submitted to WinGet: the supported shape is the portable ZIP
+manifest, the first version is submitted by hand, and later versions go through
+[`winget-release.yml`](../.github/workflows/winget-release.yml). Follow
+[`windows/winget/README.md`](../windows/winget/README.md), and confirm the GitHub latest-release
+endpoint resolves publicly and each package channel serves the updated manifest before advertising
+the corresponding install command. Aorta is not available in WinGet until the checks listed there
+pass.
 
 ### Step 1 — Prepare the version commit
 
@@ -113,25 +138,25 @@ the updated manifest before advertising the corresponding install command.
 From the repository root:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\Build-Release.ps1 -Version 0.1.0 -NumericVersion 0.1.0.0
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\Build-Release.ps1 -Version 0.1.2 -NumericVersion 0.1.2.0
 ```
 
-The defaults in the script are `0.1.0` / `0.1.0.0`; always pass `-Version` and `-NumericVersion`
+The defaults in the script are `0.1.2` / `0.1.2.0`; always pass `-Version` and `-NumericVersion`
 explicitly for a release so the names cannot drift from step 1. Record the output: it prints
 the unstripped and stripped sizes, each artifact path, and each SHA-256.
 
 Expected files:
 
 - `dist\windows-x64\Aorta.exe`
-- `dist\Aorta-0.1.0-windows-x64.zip`
-- `dist\installer\Aorta-Setup-0.1.0-x64.exe`
+- `dist\Aorta-0.1.2-windows-x64.zip`
+- `dist\installer\Aorta-Setup-0.1.2-x64.exe`
 - `dist\SHA256SUMS.txt`
 
 Verify on Windows:
 
 ```powershell
 Get-Content dist\SHA256SUMS.txt
-Get-FileHash dist\windows-x64\Aorta.exe, dist\Aorta-0.1.0-windows-x64.zip, dist\installer\Aorta-Setup-0.1.0-x64.exe -Algorithm SHA256
+Get-FileHash dist\windows-x64\Aorta.exe, dist\Aorta-0.1.2-windows-x64.zip, dist\installer\Aorta-Setup-0.1.2-x64.exe -Algorithm SHA256
 ```
 
 If the script reports that Inno Setup (`ISCC.exe`) is not installed, the setup was skipped. Install
@@ -184,9 +209,9 @@ What the script does:
 
 Expected outputs:
 
-- Public: `dist/macos-arm64/Aorta-0.1.0-macos-arm64.dmg`, `SHA256SUMS.txt`, `build-info.txt`
+- Public: `dist/macos-arm64/Aorta-0.1.2-macos-arm64.dmg`, `SHA256SUMS.txt`, `build-info.txt`
   (with `release_kind=public`, `signing=developer-id+notarized`, `notarized=true`).
-- Ad-hoc: `dist/macos-arm64/unsigned/Aorta-0.1.0-macos-arm64-unsigned.dmg`, `SHA256SUMS.txt`,
+- Ad-hoc: `dist/macos-arm64/unsigned/Aorta-0.1.2-macos-arm64-unsigned.dmg`, `SHA256SUMS.txt`,
   `build-info.txt` (with `release_kind=internal`, `signing=ad-hoc`, `notarized=false`).
 
 Verify on the Mac:
@@ -210,13 +235,13 @@ helper expects this layout under `-DistDir`:
 Aorta-release/
   dist/
     installer/
-      Aorta-Setup-0.1.0-x64.exe
+      Aorta-Setup-0.1.2-x64.exe
     windows-x64/
       Aorta.exe
-    Aorta-0.1.0-windows-x64.zip
+    Aorta-0.1.2-windows-x64.zip
     SHA256SUMS.txt                    # Windows checksums (relative to dist/)
     macos-arm64/
-      Aorta-0.1.0-macos-arm64.dmg    # public build only
+      Aorta-0.1.2-macos-arm64.dmg    # public build only
       SHA256SUMS.txt                  # macOS checksums (relative to macos-arm64/)
       build-info.txt                  # must record release_kind=public, notarized=true
 ```
@@ -224,7 +249,7 @@ Aorta-release/
 **From Windows to the Mac.** Bundle the Windows files (PowerShell, repository root):
 
 ```powershell
-$ver = '0.1.0'
+$ver = '0.1.2'
 Compress-Archive -Path dist\installer, dist\windows-x64, "dist\Aorta-$ver-windows-x64.zip", dist\SHA256SUMS.txt `
   -DestinationPath "Aorta-$ver-dist-windows.zip" -Force
 scp "Aorta-$ver-dist-windows.zip" you@your-mac.local:~/Aorta-release/
@@ -239,7 +264,7 @@ copy the Windows files loose into one flat folder.
 
 ```bash
 mkdir -p ~/Aorta-release && cd ~/Aorta-release
-unzip -o Aorta-0.1.0-dist-windows.zip -d dist
+unzip -o Aorta-0.1.2-dist-windows.zip -d dist
 (cd dist && shasum -a 256 -c SHA256SUMS.txt)
 ```
 
@@ -319,7 +344,7 @@ pwsh ./tools/Publish-Release.ps1 -DistDir ~/Aorta-release/dist -Publish
 
 This requires `gh` on `PATH` and authenticated. With no `-Target`, the helper:
 
-- checks whether tag `<Tag>` (default `v<version>`, i.e. `v0.1.0`) already exists on `origin`;
+- checks whether tag `<Tag>` (default `v<version>`, i.e. `v0.1.2`) already exists on `origin`;
 - if it exists, passes `--verify-tag` so the release attaches to that tag;
 - if it does not exist, creates the tag at the current `HEAD` commit of the checkout (`--target
   <sha>`). Check out the release commit first, or pass `-Target <commit-or-branch>` explicitly.
@@ -336,7 +361,7 @@ pwsh ./tools/Publish-Release.ps1 -DistDir ~/Aorta-release/dist -Publish -NoDraft
 
 # Or create a release published immediately (no draft step) with a custom tag/title/notes
 pwsh ./tools/Publish-Release.ps1 -DistDir ~/Aorta-release/dist -Publish -NoDraft \
-  -Tag v0.1.0 -Title "Aorta 0.1.0" -NotesFile release-notes.md
+  -Tag v0.1.2 -Title "Aorta 0.1.2" -NotesFile release-notes.md
 ```
 
 Rules when the release already exists:
@@ -461,9 +486,9 @@ To produce Authenticode-signed Windows artifacts with `windows/Build-Release.ps1
    `dist\windows-x64\build-info.txt`.
 3. Verify both signed outputs before publishing:
    ```powershell
-   Get-AuthenticodeSignature dist\windows-x64\Aorta.exe, dist\installer\Aorta-Setup-0.1.0-x64.exe | Format-Table Status, StatusMessage, Path
+   Get-AuthenticodeSignature dist\windows-x64\Aorta.exe, dist\installer\Aorta-Setup-0.1.2-x64.exe | Format-Table Status, StatusMessage, Path
    signtool verify /pa /all dist\windows-x64\Aorta.exe
-   signtool verify /pa /all dist\installer\Aorta-Setup-0.1.0-x64.exe
+   signtool verify /pa /all dist\installer\Aorta-Setup-0.1.2-x64.exe
    ```
 4. Only claim "signed" once the executable and the setup both report `Valid`. `Publish-Release.ps1`
    checks `SHA256SUMS.txt` and `build-info.txt` (`signed=true`); it does not run `signtool verify`
@@ -525,7 +550,7 @@ To produce Authenticode-signed Windows artifacts with `windows/Build-Release.ps1
 
 ```powershell
 # Windows (repo root)
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\Build-Release.ps1 -Version 0.1.0 -NumericVersion 0.1.0.0
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\Build-Release.ps1 -Version 0.1.2 -NumericVersion 0.1.2.0
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\Publish-Release.ps1            # dry run
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\Publish-Release.ps1 -Publish   # draft release
 ```

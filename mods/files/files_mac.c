@@ -1,5 +1,8 @@
-// macOS POSIX implementation of the Win32 shell/file symbols used by `aorta.files`.
-// Compiled only on macOS (`macos: Link { c_sources: ["files_mac.c"] }`).
+// POSIX implementation (macOS and Linux) of the Win32 shell/file symbols used by `aorta.files`.
+// Compiled on macOS and Linux via `c_sources: ["files_mac.c"]`; the filename stays for macOS stability.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -11,8 +14,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifndef RENAME_EXCL
+#if defined(__APPLE__) && !defined(RENAME_EXCL)
 #define RENAME_EXCL 0x00000004u
+#endif
+#if defined(__linux__) && !defined(RENAME_NOREPLACE)
+#define RENAME_NOREPLACE (1 << 0)
 #endif
 
 static _Thread_local uint32_t g_last_error = 0;
@@ -63,11 +69,26 @@ static int dir_has_exact_entry(const char *path, const char *name) {
 }
 
 // Renames without ever replacing an existing destination. `rename(2)` replaces an existing
-// target on POSIX, so use Darwin's exclusive rename first. A case-only or Unicode-normalization
-// rename of the same entry is allowed to fall back to plain rename so `Foo` -> `foo` (and NFC
-// -> NFD on APFS) still works, but two distinct hard links sharing an inode stay a collision.
+// target on POSIX, so use the platform's exclusive rename first (Darwin `renamex_np`, Linux
+// `renameat2` with RENAME_NOREPLACE). A case-only or Unicode-normalization rename of the same
+// entry is allowed to fall back to plain rename so `Foo` -> `foo` (and NFC -> NFD on APFS) still
+// works, but two distinct hard links sharing an inode stay a collision.
 static int rename_no_replace(const char *from, const char *to) {
+#if defined(__APPLE__)
     if (renamex_np(from, to, RENAME_EXCL) == 0) return 0;
+#elif defined(__linux__)
+    if (renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE) == 0) return 0;
+    if (errno == ENOSYS || errno == EINVAL) {
+        // Filesystem or kernel without RENAME_NOREPLACE support: emulate it with lstat+rename.
+        // This is racy under concurrency but keeps non-replacing semantics on older setups.
+        struct stat existing;
+        if (lstat(to, &existing) == 0) {
+            errno = EEXIST;
+            return -1;
+        }
+        return rename(from, to);
+    }
+#endif
     if (errno == EEXIST
 #ifdef ENOTEMPTY
         || errno == ENOTEMPTY
@@ -390,6 +411,9 @@ int32_t SHFileOperationW(uint64_t *op) {
     leaf = leaf ? leaf + 1 : from;
     if (!*leaf) return EINVAL;
 
+    // Caveat: this always uses `$HOME/.Trash`, matching macOS. On Linux, freedesktop trash is
+    // `$XDG_DATA_HOME/Trash` (with `.trashinfo` metadata and per-mount trash), so files recycled
+    // here may not show up in desktop trash UIs. Kept simple for now; don't over-engineer.
     char trash_dir[PATH_MAX];
     int tlen = snprintf(trash_dir, sizeof(trash_dir), "%s/.Trash", home);
     if (tlen < 0 || (size_t)tlen >= sizeof(trash_dir)) return ENAMETOOLONG;

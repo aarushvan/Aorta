@@ -87,8 +87,8 @@ rhs     := value | '[' value ( ',' value )* ']'  (list literal is a Aorta extens
   and `u` are accepted and ignored (matching is always Unicode-aware). A scalar value is
   stringified for matching (`42` tests `"42"`, `true` tests `"true"`, a scalar list joins with
   `,`); a missing key or a `Set` never matches. Invalid or unsupported regex patterns make the
-  whole clause invalid. Patterns are compiled by the vendored `regex` package at parse time for
-  validation and again on each evaluation.
+  whole clause invalid. Patterns are compiled by the vendored `regex` package once at parse time; evaluation reuses
+  the compiled matcher against the current context value.
 - **`in` / `not in` with a context key** (`lang in supportedLanguages`): the right side names
   another context key. `List` checks strict typed membership (Number 5 is not Text "5"); `Set`
   checks whether the key's text value is one of the set's keys; any other or missing container,
@@ -151,7 +151,7 @@ windows or files are opened.
 - Regex evaluation uses the vendored `regex` package rather than JavaScript RegExp: lookahead /
   lookbehind / backreferences and other constructs it refuses make the clause invalid; JS
   replacement/exec details, `u` flag semantics and number-to-string edge cases (`Infinity`, huge
-  exponents) differ. `=~` compiles the pattern on each evaluation; cache the boolean result per
+  exponents) differ. Each `key =~ /re/` evaluation runs the precompiled matcher; cache the boolean result per
   context change if a clause is hot.
 - `in` on a `List` does not do VS Code's Windows case-insensitive `file:///` URI comparison, and
   the left value must be a scalar (`List`/`Set` items are not recursively compared).

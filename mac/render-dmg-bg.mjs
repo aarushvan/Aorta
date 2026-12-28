@@ -23,38 +23,76 @@ const W = 660
 const H = 400
 const APP_SLOT = {x: 180, y: 210}
 const LINK_SLOT = {x: 480, y: 210}
-const SLOT_SIZE = 132
 
 // Use the compact standalone mark at the small header size.
 const mark = readFileSync(resolve(here, '../assets/icon/aorta-32.svg'), 'utf8')
   .replace(/<svg [^>]*>|<title>.*?<\/title>|<\/svg>/g, '').trim()
 
-const uiFont = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
-const slotX = (slot) => slot.x - SLOT_SIZE / 2
-const slotY = (slot) => slot.y - SLOT_SIZE / 2
+const uiFont = "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif"
 
+// Studio-light canvas so Finder's icon labels ("Aorta", "Applications") always have crisp contrast,
+// with a subtle radial glow, generous borderless drop zone (no tight box clipping the Applications
+// folder), and a refined crimson pill arrow.
 const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Aorta installer: drag Aorta to Applications">
   <title>Aorta installer background</title>
-  <rect width="${W}" height="${H}" fill="#101114"/>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FAFBFC"/>
+      <stop offset="100%" stop-color="#ECEFF4"/>
+    </linearGradient>
+    <radialGradient id="glow-left" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF3148" stop-opacity="0.11"/>
+      <stop offset="70%" stop-color="#FF3148" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#FF3148" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-right" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0A84FF" stop-opacity="0.08"/>
+      <stop offset="72%" stop-color="#0A84FF" stop-opacity="0.015"/>
+      <stop offset="100%" stop-color="#0A84FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="arrow-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FF4F64"/>
+      <stop offset="100%" stop-color="#D91F38"/>
+    </linearGradient>
+    <filter id="pill-shadow" x="-25%" y="-40%" width="150%" height="200%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#D91F38" flood-opacity="0.22"/>
+    </filter>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="0.9" fill="#181B20" fill-opacity="0.055"/>
+    </pattern>
+  </defs>
+
+  <rect width="${W}" height="${H}" fill="url(#bg)"/>
+  <rect width="${W}" height="${H}" fill="url(#dots)"/>
+  <ellipse cx="${APP_SLOT.x}" cy="${APP_SLOT.y}" rx="126" ry="118" fill="url(#glow-left)"/>
+  <ellipse cx="${LINK_SLOT.x}" cy="${LINK_SLOT.y}" rx="126" ry="118" fill="url(#glow-right)"/>
+
+  <!-- Subtle top accent bar -->
+  <rect x="0" y="0" width="${W}" height="3" fill="url(#arrow-grad)" opacity="0.9"/>
+
   <g id="header">
-    <g transform="translate(269 27) scale(.14)">
+    <g transform="translate(271 31) scale(.135)">
       ${mark}
     </g>
-    <text x="311" y="55" font-family="${uiFont}" font-size="30" font-weight="700" letter-spacing="-1" fill="#FAFAFA">Aorta</text>
-    <text x="330" y="87" text-anchor="middle" font-family="${uiFont}" font-size="15" fill="#C6C8CE">Drag Aorta to Applications to install</text>
+    <text x="310" y="57" font-family="${uiFont}" font-size="29" font-weight="700" letter-spacing="-0.8" fill="#121418">Aorta</text>
+    <text x="330" y="88" text-anchor="middle" font-family="${uiFont}" font-size="14" font-weight="500" fill="#525866">Drag Aorta into Applications to install</text>
   </g>
 
-  <g id="drop-zones" fill="#17181C" stroke="#36373D" stroke-width="1">
-    <rect x="${slotX(APP_SLOT)}" y="${slotY(APP_SLOT)}" width="${SLOT_SIZE}" height="${SLOT_SIZE}" rx="30"/>
-    <rect x="${slotX(LINK_SLOT)}" y="${slotY(LINK_SLOT)}" width="${SLOT_SIZE}" height="${SLOT_SIZE}" rx="30"/>
+  <!-- Generous soft drop target behind Applications; no tight frame cutting off the folder/alias -->
+  <g id="drop-zone">
+    <rect x="${LINK_SLOT.x - 78}" y="${LINK_SLOT.y - 74}" width="156" height="142" rx="30"
+          fill="#FFFFFF" fill-opacity="0.72" stroke="#C5CBD6" stroke-width="1.5" stroke-dasharray="5 5"/>
   </g>
 
-  <!-- Drag arrow from the app slot to the Applications slot, centred on y=${APP_SLOT.y} -->
-  <path d="M281 ${APP_SLOT.y}H379 M365 ${APP_SLOT.y - 14}l14 14-14 14"
-        fill="none" stroke="#FF3148" stroke-width="3" stroke-linejoin="round"/>
+  <!-- Sleek pill drag arrow centred between icons -->
+  <g id="arrow" filter="url(#pill-shadow)">
+    <rect x="292" y="${APP_SLOT.y - 16}" width="76" height="32" rx="16" fill="url(#arrow-grad)"/>
+    <path d="M317 ${APP_SLOT.y}h26 M335 ${APP_SLOT.y - 7}l8 7-8 7"
+          fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
 
-  <!-- Footer: kept above y=340 so the Finder title-bar crop (and even an optional path bar) can never clip it -->
-  <text x="330" y="334" text-anchor="middle" font-family="${uiFont}" font-size="12" font-weight="500" letter-spacing="0.5" fill="#999DA5">macOS 15 or later  ·  Apple silicon</text>
+  <!-- Footer kept well above Finder's bottom edge / optional path bar -->
+  <text x="330" y="336" text-anchor="middle" font-family="${uiFont}" font-size="11.5" font-weight="500" letter-spacing="0.3" fill="#636A78">macOS 15 or later  ·  Apple silicon</text>
 </svg>
 `
 

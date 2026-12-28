@@ -2,8 +2,8 @@
 
 Chunked UTF-8 text rope for large files in Aorta. Chunks target 8 KiB and never exceed 16 KiB,
 so a splice copies only the chunks touching the edit (plus the inserted/deleted bytes) and never
-flattens the file. Root byte and newline counts are cached; line lookup and range reads walk chunk
-metadata and copy only the bytes requested.
+flattens the file. Root byte and newline counts are cached; line lookup binary-searches the chunk
+prefix sums and range reads copy only the bytes requested.
 
 `package.blood` keeps `deps: [Dep { name: "ui.doc" }]`. `replace_clusters` calls
 `ui.doc.boundary`; the rope's `Delta` mirrors `ui.doc.EditDelta` because that struct's fields are
@@ -84,6 +84,8 @@ rope.chunk_count() -> u64
 - Undo/redo: map the editor's command to `rope.undo()` / `rope.redo()`; use `begin_group` /
   `end_group` around multi-caret or multi-line operations.
 - Save: write `rope.to_str()` (or chunk stream) and call `rope.mark_saved()` on success.
+  Revisions are monotonic, so undoing back to the saved revision still reports dirty until the
+  saved content is written and `mark_saved()` is called again.
 - Exit: drop `Rope`; no close call or background process exists. Snapshots are plain values.
 
 ## Tests and measured behaviour
@@ -97,6 +99,6 @@ UTF-8 boundary rejection, line spans vs a reference scan, grouped/nested undo/re
 and byte caps, snapshots/restore, `ui.doc.boundary` cluster snapping, a 1 MiB+ single line, and a
 1 MiB+ 8192-line file with 80 random edits and 200 undo/redo checks. The performance-report test
 prints native debug-build timings for a 1,064,960-byte / 16,385-line rope on the build machine:
-construction < 1 ms, 2,000 random 1-2 byte splices ~7 ms, 5,000 random `line_span` lookups ~93 ms
-(O(chunks), about 18 µs each), snapshot < 1 ms, undoing all 2,000 splices ~6 ms. Re-run with
+construction < 1 ms, 2,000 random 1-2 byte splices ~4 ms, 5,000 random `line_span` lookups ~10 ms
+(binary search + one chunk scan), snapshot < 1 ms, undoing all 2,000 splices ~2 ms. Re-run with
 `-k "performance report" --show-output` to measure locally; these are observations, not assertions.

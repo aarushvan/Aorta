@@ -75,7 +75,7 @@ Aorta\tools\hb.ps1 -Lane encoding check mods/encoding
 ok: check
 
 Aorta\tools\hb.ps1 -Lane encoding test mods/encoding --engine native
-ok listed=0 picked=41 executed=41 passed=41 failed=0 skipped=0 refused=0
+ok listed=0 picked=45 executed=45 passed=45 failed=0 skipped=0 refused=0
 ```
 
 Tests cover BOM detection and default, plain UTF-8/BOM/UTF-16 LE/BE exact round trips (including

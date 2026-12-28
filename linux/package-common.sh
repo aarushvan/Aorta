@@ -28,14 +28,20 @@ validate_target() {
         aarch64) deb_arch=arm64; elf_machine=AArch64 ;;
         *) die "unsupported target '$arch'; set --arch x86_64 or --arch aarch64" ;;
     esac
-    [[ "$version" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || die "invalid version '$version'"
+    [[ "$version" =~ ^[0-9][0-9A-Za-z.+~-]*$ ]] || die "invalid version '$version'"
     [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || die "SOURCE_DATE_EPOCH must be a nonnegative Unix timestamp"
 }
 
 check_elf() {
-    local file="$1" header
-    [[ -f "$file" && -s "$file" && -x "$file" ]] || die "expected a nonempty executable at '$file'"
-    header="$(LC_ALL=C readelf -h -- "$file")" || die "'$file' is not an ELF executable"
+    local file="$1" require_exec="${2:-1}" header type
+    if (( require_exec )); then
+        [[ -f "$file" && -s "$file" && -x "$file" ]] || die "expected a nonempty executable at '$file'"
+    else
+        [[ -f "$file" && -s "$file" ]] || die "expected a nonempty file at '$file'"
+    fi
+    header="$(LC_ALL=C readelf -h -- "$file" 2>/dev/null)" || die "'$file' is not an ELF executable"
+    type="$(awk '/^[[:space:]]*Type:/ {print $2; exit}' <<<"$header")"
+    [[ "$type" == EXEC || "$type" == DYN ]] || die "'$file' is not an ELF executable (type '$type')"
     [[ "$header" == *'Class:'*'ELF64'* && "$header" == *"Machine:"*"$elf_machine"* ]] ||
         die "'$file' does not match target $arch"
 }
@@ -55,7 +61,7 @@ stage_desktop() {
     install -m 644 "$LINUX_DIR/aorta.desktop" "$share/applications/$APP_ID.desktop"
     install -m 644 "$LINUX_DIR/$APP_ID.metainfo.xml" "$share/metainfo/"
     install -m 644 "$REPO_ROOT/brand/aorta.svg" "$share/icons/hicolor/scalable/apps/aorta.svg"
-    for size in 16 32 64 256 1024; do
+    for size in 16 32 48 64 128 256 512 1024; do
         install -d -m 755 "$share/icons/hicolor/${size}x${size}/apps"
         install -m 644 "$REPO_ROOT/brand/aorta-$size.png" "$share/icons/hicolor/${size}x${size}/apps/aorta.png"
     done

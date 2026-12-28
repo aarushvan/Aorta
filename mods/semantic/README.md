@@ -171,6 +171,7 @@ painting or tests). Both clear `sem_runs` first and return its new length.
 | `validate(tokens, text, enc, legend)` | `Result<Vec<Placed>, Fault>` | Strict legend, order, overlap and range check. |
 | `line_starts(text)` / `position_to_byte(text, starts, line, col, enc)` | `Vec<u64>` / `Option<u64>` | Strict protocol line/column to byte offset (`None` off content or inside a character). |
 | `merge(h, placed, mut out)` / `merge_rows(h, first, last, placed, mut out)` | `u64` | Overlay lexer and semantic runs. |
+| `merge_scratch(h, placed, mut out, mut lex)` / `merge_rows_scratch(h, first, last, placed, mut out, mut lex)` | `u64` | Same, reusing a caller-owned `Vec<highlight.Span>` scratch across calls. |
 
 ## Integration outside this folder (not edited here)
 
@@ -251,10 +252,11 @@ and `std.Storable` checks for the state and output types.
   know which previous id the server answered against; the reply ticket/revision check is the
   app's responsibility. Range requests are supported at the data layer (`Range`,
   `validate_range`, `filter_range`); scheduling the request itself still belongs to the app/lsp.
-- `merge` and `merge_rows` use a local scratch `Vec<highlight.Span>` each call (and `validate`
-  allocates line starts and output vectors). The output `Vec<Run>` is caller-owned and reused;
-  `merge_rows` still walks only the visible rows, and the per-call scratch is small. `merge` walks
-  all lexer spans, so use `merge_rows` in the frame path.
+- `merge` and `merge_rows` allocate a local scratch `Vec<highlight.Span>` each call (and `validate`
+  allocates line starts and output vectors). The output `Vec<Run>` is caller-owned and reused; for
+  the frame path, keep one `Vec<highlight.Span>` in app state and call `merge_rows_scratch`, which
+  walks only the visible rows and allocates no scratch per row. `merge` walks all lexer spans, so
+  use `merge_rows`/`merge_rows_scratch` in the frame path.
 - No theme colors or bold/italic/underline decisions: `Style.Semantic` keeps the legend indices
   `kind` and `mods`, and `tone_of` is only a broad category fallback. Runs are not coalesced.
 - LSP `uinteger` caps positions, lengths, kinds and modifier masks at 31 bits; legend modifiers

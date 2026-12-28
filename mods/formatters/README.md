@@ -9,6 +9,9 @@ applies returned edits and writes files. No files, processes, clocks, timers or 
 
 - `package.blood` — package `aorta.formatters`, no capabilities (`caps: []`).
 - `formatters.blood` — the public API and its native tests, namespace `aorta.formatters`.
+- `format_actions.blood` — provider selection, on-type/paste and range orchestration.
+- `external_formatters.blood` — clean-room catalog of common external formatters (`rustfmt`,
+  `prettier`, `black`, `ruff`, `gofmt`) with language/extension lookup helpers.
 
 ## What works
 

@@ -74,7 +74,7 @@ Apple silicon only (no Intel or Universal build), macOS 15+ only. To update, qui
 
 </details>
 
-Linux desktop support is pending. [Browse all releases](https://github.com/aarushvan/Aorta/releases) · [Release verification](SECURITY.md) · [Windows packaging](windows/README.md) · [Mac packaging](mac/PACKAGING.md)
+**Linux x86_64 (preview CI)** — GitHub Actions Ubuntu 24.04 workflow (`.github/workflows/linux.yml`) builds AppImage, `.deb`, and portable tarball packages against Blood `0.0.23` + `wgpu-native v29.0.1.1`. See [`docs/LINUX-READINESS.md`](docs/LINUX-READINESS.md) and [`docs/LINUX-PACKAGING.md`](docs/LINUX-PACKAGING.md) for status and caveats while the first CI release artifacts are verified. [Browse all releases](https://github.com/aarushvan/Aorta/releases) · [Release verification](SECURITY.md) · [Windows packaging](windows/README.md) · [Mac packaging](mac/PACKAGING.md)
 
 
 ---
@@ -132,7 +132,7 @@ The ledger measures **mapped code coverage**, not feature-for-feature identity w
 - **No JS extension host & no bundled LSP/DAP servers.** Local extension support is data-only (themes, grammars, snippets, languages, icon themes). See [`docs/LSP-DAP-GUIDE.md`](docs/LSP-DAP-GUIDE.md) to connect external stdio servers or `lldb-dap`.
 - **macOS support is newer than Windows.** Bundle metadata, `mac/build-dmg.sh`, and `mac/PACKAGING.md` exist for Apple silicon (`arm64`, macOS 15+); manual verification is tracked in [`AORTA-CHECKS.md`](AORTA-CHECKS.md). No Intel or Universal build.
 - **Windows release verification.** Manual checklist items live in [`AORTA-CHECKS.md`](AORTA-CHECKS.md).
-- **Linux roadmap.** Windows (`pkg/ui/win/`) and macOS (`pkg/ui/mac/`) backends exist today; AppImage, DEB, and Nix recipes package a supplied Linux executable. The native Linux backend and release work are tracked in [`docs/LINUX-PACKAGING.md`](docs/LINUX-PACKAGING.md).
+- **Linux preview.** Windows (`pkg/ui/win/`) and macOS (`pkg/ui/mac/`) backends ship today; the Linux `x86_64` Wayland/X11 + wgpu workflow (`.github/workflows/linux.yml`), AppImage, DEB, and Nix packaging recipes are ready for the first Ubuntu 24.04 CI run. See [`docs/LINUX-READINESS.md`](docs/LINUX-READINESS.md) and [`docs/LINUX-PACKAGING.md`](docs/LINUX-PACKAGING.md).
 - **Experimental toolchain.** Aorta is pinned to the pre-release Blood `0.0.23` toolchain.
 - **Atomic save race window.** See [`SECURITY.md`](SECURITY.md) and [`core/disk.blood`](core/disk.blood).
 - **Intentionally left out.** Notebooks, agents/chat window, telemetry, surveys, auto-update, and Electron/DOM-only pieces are `left_out` in [`docs/port-ledger.json`](docs/port-ledger.json).

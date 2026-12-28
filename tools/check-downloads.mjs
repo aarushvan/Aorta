@@ -32,6 +32,76 @@ const STATIC_SIZES = {
   dmg: "6.48 MiB",
 };
 
+const STATIC_MAC_NOTE = "detected macos · apple silicon dmg · ad-hoc signed, not notarized";
+// A filename without "-unsigned" never proves signing or notarization.
+const NON_UNSIGNED_MAC_NOTE =
+  "detected macos · apple silicon dmg · signing and notarization not confirmed";
+const UNIVERSAL_MAC_NOTE =
+  "detected macos · universal dmg · signing and notarization not confirmed";
+const UNIVERSAL_UNSIGNED_MAC_NOTE =
+  "detected macos · universal dmg · ad-hoc signed, not notarized";
+const STATIC_MAC_TITLE =
+  "Aorta 0.1.2 DMG preview for macOS 15+ on Apple silicon (ad-hoc signed, not notarized)";
+const NON_UNSIGNED_MAC_TITLE =
+  "Aorta {version} DMG for macOS 15+ on Apple silicon (signing and notarization not confirmed)";
+const UNIVERSAL_MAC_TITLE =
+  "Aorta {version} DMG for macOS 15+ on Apple silicon and Intel (signing and notarization not confirmed)";
+const UNSIGNED_MAC_TITLE =
+  "Aorta {version} DMG preview for macOS 15+ on Apple silicon (ad-hoc signed, not notarized)";
+const UNIVERSAL_UNSIGNED_MAC_TITLE =
+  "Aorta {version} DMG preview for macOS 15+ on Apple silicon and Intel (ad-hoc signed, not notarized)";
+
+const STATIC_MAC_HINTS = {
+  panel: "This preview is ad-hoc signed and not notarized, so macOS may block the first launch.",
+  foot: "Ad-hoc signed, not notarized yet.",
+  req: "ad-hoc signed, not notarized",
+  faq: "The preview is ad-hoc signed and not notarized, so the first launch may be blocked: try opening Aorta, then approve it in System Settings → Privacy & Security → Open Anyway, or run xattr -dr com.apple.quarantine /Applications/Aorta.app in Terminal.",
+};
+
+const NON_UNSIGNED_MAC_HINTS = {
+  panel: "This DMG is not marked unsigned, but its filename does not confirm signing or notarization, so macOS may still block the first launch.",
+  foot: "Signing and notarization not confirmed from the filename.",
+  req: "signing and notarization not confirmed",
+  faq: "The filename does not confirm signing or notarization, so the first launch may still be blocked: try opening Aorta, then approve it in System Settings → Privacy & Security → Open Anyway, or run xattr -dr com.apple.quarantine /Applications/Aorta.app in Terminal. You can still verify the download against the checksum file above.",
+};
+
+const UNIVERSAL_UNSIGNED_MAC_HINTS = {
+  panel: STATIC_MAC_HINTS.panel,
+  foot: STATIC_MAC_HINTS.foot,
+  req: STATIC_MAC_HINTS.req,
+  faq: STATIC_MAC_HINTS.faq,
+};
+
+const UNIVERSAL_COPY = {
+  hero: "A native editor for Windows, Apple silicon and Intel Macs. Bring your VS Code shortcuts, settings and themes.",
+  prebuilt: "Prebuilt downloads for Windows x64, Apple silicon and Intel Macs are ready.",
+  panelHead: "macOS 15+ on Apple silicon and Intel.",
+  req: "macOS 15 (Sequoia) or later, with a Universal DMG for Apple silicon and Intel Macs.",
+  faqHead: "macOS 15+ on Apple silicon and Intel:",
+  intelFaq: "Yes, when the release includes the Universal DMG: it runs on both Apple silicon and Intel Macs. Linux x86_64 preview packaging (AppImage, .deb, tarball) is wired up in CI and awaiting its first verified release build.",
+};
+
+const STATIC_COPY = {
+  hero: "A native editor for Windows and Apple silicon. Bring your VS Code shortcuts, settings and themes.",
+  prebuilt: "Prebuilt previews for Windows x64 and Apple-silicon macOS are ready.",
+  panelHead: "macOS 15+ on Apple silicon.",
+  req: "macOS 15 (Sequoia) or later on Apple silicon (arm64). No Intel or Universal build.",
+  faqHead: "macOS 15+ on Apple silicon:",
+  intelFaq: "Not on Intel Macs today — the macOS preview is Apple silicon (arm64) only. Linux x86_64 preview packaging (AppImage, .deb, tarball) is wired up in CI and awaiting its first verified release build.",
+};
+
+const META = {
+  description: "Aorta is a tiny native code editor for Windows and Apple-silicon macOS, written in Blood. VS Code shortcuts, themes and settings. No Electron, webview or JavaScript runtime.",
+  "og-description": "A tiny native code editor for Windows and Apple-silicon macOS with VS Code shortcuts, themes and settings. No Electron, webview or JavaScript runtime.",
+  "twitter-description": "A tiny native code editor for Windows and Apple-silicon macOS with VS Code shortcuts, themes and settings. No Electron, webview or JavaScript runtime.",
+};
+
+const UNIVERSAL_META = {
+  description: "Aorta is a tiny native code editor for Windows, Apple-silicon and Intel macOS, written in Blood. VS Code shortcuts, themes and settings. No Electron, webview or JavaScript runtime.",
+  "og-description": "A tiny native code editor for Windows, Apple-silicon and Intel macOS with VS Code shortcuts, themes and settings. No Electron, webview or JavaScript runtime.",
+  "twitter-description": "A tiny native code editor for Windows, Apple-silicon and Intel macOS with VS Code shortcuts, themes and settings. No Electron, webview or JavaScript runtime.",
+};
+
 function makeAnchor({ href, title = "", label = null, isDownload = false }) {
   const labelEl = label === null ? null : { textContent: label };
   return {
@@ -115,6 +185,27 @@ function createDom() {
     { dataset: { size: "dmg" }, textContent: STATIC_SIZES.dmg },
   ];
 
+  const macSigningEls = Object.entries(STATIC_MAC_HINTS).map(([key, text]) => ({
+    dataset: { macSigning: key },
+    textContent: text,
+  }));
+
+  const macCopyEls = Object.entries(STATIC_COPY).map(([key, text]) => ({
+    dataset: { macCopy: key },
+    textContent: text,
+  }));
+
+  const macMetaEls = Object.entries(META).map(([key, content]) => ({
+    dataset: { macMeta: key },
+    _content: content,
+    getAttribute(name) {
+      return name === "content" ? this._content : null;
+    },
+    setAttribute(name, value) {
+      if (name === "content") this._content = value;
+    },
+  }));
+
   const byId = new Map([
     ["os-note", osNote],
     ["tab-windows", tabWindows],
@@ -140,6 +231,9 @@ function createDom() {
     querySelectorAll(selector) {
       if (selector === "[data-download]") return downloadLinks;
       if (selector === "[data-size]") return sizeEls;
+      if (selector === "[data-mac-signing]") return macSigningEls;
+      if (selector === "[data-mac-copy]") return macCopyEls;
+      if (selector === 'meta[data-mac-meta]') return macMetaEls;
       const prefixMatch = selector.match(/^a\[href\^="([^"]+)"\]$/);
       if (prefixMatch) {
         const prefix = prefixMatch[1];
@@ -157,6 +251,9 @@ function createDom() {
     tabMac,
     downloadLinks,
     sizeEls,
+    macSigningEls,
+    macCopyEls,
+    macMetaEls,
     links: {
       heroDownload,
       asideDownload,
@@ -242,6 +339,27 @@ function assertStaticReleaseIntact(res) {
   for (const el of res.sizeEls) {
     assert.equal(el.textContent, STATIC_SIZES[el.dataset.size]);
   }
+  for (const el of res.macSigningEls) {
+    assert.equal(el.textContent, STATIC_MAC_HINTS[el.dataset.macSigning]);
+  }
+  assertMacCopy(res, false);
+}
+
+function assertMacCopy(res, universal) {
+  const expectedCopy = universal ? UNIVERSAL_COPY : STATIC_COPY;
+  const expectedMeta = universal ? UNIVERSAL_META : META;
+  for (const el of res.macCopyEls) {
+    assert.equal(el.textContent, expectedCopy[el.dataset.macCopy], `mac copy: ${el.dataset.macCopy}`);
+  }
+  for (const el of res.macMetaEls) {
+    assert.equal(el.getAttribute("content"), expectedMeta[el.dataset.macMeta], `mac meta: ${el.dataset.macMeta}`);
+  }
+}
+
+function assertMacHints(res, expected) {
+  for (const el of res.macSigningEls) {
+    assert.equal(el.textContent, expected[el.dataset.macSigning], `mac hint: ${el.dataset.macSigning}`);
+  }
 }
 
 const tests = [];
@@ -258,7 +376,7 @@ test("macOS Apple silicon detection and tab switch", async () => {
     },
   });
   assert.equal(res.root.dataset.os, "mac");
-  assert.equal(res.osNote.textContent, "detected macos · apple silicon dmg");
+  assert.equal(res.osNote.textContent, STATIC_MAC_NOTE);
   assert.equal(res.tabMac.clicks, 1);
   assert.equal(res.tabMac.selected, true);
   assert.equal(res.tabWindows.clicks, 0);
@@ -267,7 +385,7 @@ test("macOS Apple silicon detection and tab switch", async () => {
     assert.equal(link.href, STATIC_LINKS.dmg);
     assert.equal(link.target, "_blank");
     assert.equal(link.rel, "noopener");
-    assert.match(link.title, /0\.1\.2/);
+    assert.equal(link.title, STATIC_MAC_TITLE);
     assert.equal(link.labelEl.textContent, "download for macOS");
   }
   assertStaticReleaseIntact(res);
@@ -305,7 +423,7 @@ test("macOS arm64 Client Hints keeps Apple silicon note", async () => {
     },
   });
   assert.equal(res.root.dataset.os, "mac");
-  assert.equal(res.osNote.textContent, "detected macos · apple silicon dmg");
+  assert.equal(res.osNote.textContent, STATIC_MAC_NOTE);
 });
 
 test("macOS Client Hints rejection falls back silently", async () => {
@@ -322,7 +440,7 @@ test("macOS Client Hints rejection falls back silently", async () => {
     },
   });
   assert.equal(res.root.dataset.os, "mac");
-  assert.equal(res.osNote.textContent, "detected macos · apple silicon dmg");
+  assert.equal(res.osNote.textContent, STATIC_MAC_NOTE);
 });
 
 test("iPad desktop mode (MacIntel + touch) is not treated as macOS", async () => {
@@ -451,9 +569,11 @@ test("latest release updates macOS download links, titles, setup links, and size
   const base = RELEASE_PREFIX + "v0.2.3/";
   assert.equal(res.fetchCalls[0].url, LATEST_API);
   assert.equal(res.fetchCalls[0].opts.referrerPolicy, "no-referrer");
+  assert.equal(res.osNote.textContent, NON_UNSIGNED_MAC_NOTE);
+  assertMacHints(res, NON_UNSIGNED_MAC_HINTS);
   for (const link of res.downloadLinks) {
     assert.equal(link.href, base + "Aorta-0.2.3-macos-arm64.dmg");
-    assert.match(link.title, /0\.2\.3/);
+    assert.equal(link.title, NON_UNSIGNED_MAC_TITLE.replace("{version}", "0.2.3"));
     assert.doesNotMatch(link.title, /0\.1\.2/);
   }
   assert.equal(res.links.setupExe.href, base + "Aorta-Setup-0.2.3-x64.exe");
@@ -472,7 +592,7 @@ test("latest release updates macOS download links, titles, setup links, and size
   }
 });
 
-test("latest release updates Windows download links and prefers unsigned DMG order", async () => {
+test("latest release prefers non-unsigned DMG over unsigned DMG", async () => {
   const res = await runScenario({
     navigator: {
       platform: "Win32",
@@ -491,7 +611,172 @@ test("latest release updates Windows download links and prefers unsigned DMG ord
     assert.equal(link.href, base + "Aorta-Setup-1.4.0-x64.exe");
     assert.match(link.title, /1\.4\.0/);
   }
+  assert.equal(res.links.setupDmg.href, base + "Aorta-1.4.0-macos-arm64.dmg");
+  assert.equal(res.links.setupDmg.href.includes("unsigned"), false);
+  // Sizes follow the selected signed DMG (9.00 MiB), not the unsigned one (7.75 MiB).
+  for (const el of res.sizeEls) {
+    if (el.dataset.size === "dmg") assert.equal(el.textContent, "9.00 MiB");
+  }
+  assertMacHints(res, NON_UNSIGNED_MAC_HINTS);
+});
+
+test("non-unsigned DMG metadata updates macOS links, note, and hints without claiming notarization", async () => {
+  const res = await runScenario({
+    navigator: {
+      platform: "MacIntel",
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    },
+    fetchImpl: async () =>
+      makeResponse({
+        body: completeRelease("1.4.0", {
+          extraAssets: [{ name: "Aorta-1.4.0-macos-arm64.dmg", size: 9437184 }],
+        }),
+      }),
+  });
+  const base = RELEASE_PREFIX + "v1.4.0/";
+  assert.equal(res.osNote.textContent, NON_UNSIGNED_MAC_NOTE);
+  assertMacHints(res, NON_UNSIGNED_MAC_HINTS);
+  for (const link of res.downloadLinks) {
+    assert.equal(link.href, base + "Aorta-1.4.0-macos-arm64.dmg");
+    assert.equal(link.title, NON_UNSIGNED_MAC_TITLE.replace("{version}", "1.4.0"));
+    assert.doesNotMatch(link.title, /ad-hoc|not notarized|unsigned/i);
+  }
+  assert.equal(res.links.setupDmg.href, base + "Aorta-1.4.0-macos-arm64.dmg");
+});
+
+test("unsigned-only DMG keeps ad-hoc signed metadata and hints", async () => {
+  const res = await runScenario({
+    navigator: {
+      platform: "MacIntel",
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    },
+    fetchImpl: async () =>
+      makeResponse({
+        body: completeRelease("1.4.0", { dmgSuffix: "-macos-arm64-unsigned.dmg" }),
+      }),
+  });
+  const base = RELEASE_PREFIX + "v1.4.0/";
+  assert.equal(res.osNote.textContent, STATIC_MAC_NOTE);
+  assertMacHints(res, STATIC_MAC_HINTS);
+  for (const link of res.downloadLinks) {
+    assert.equal(link.href, base + "Aorta-1.4.0-macos-arm64-unsigned.dmg");
+    assert.equal(link.title, UNSIGNED_MAC_TITLE.replace("{version}", "1.4.0"));
+    assert.match(link.title, /ad-hoc signed, not notarized/);
+    assert.doesNotMatch(link.title, /signed and notarized/);
+  }
   assert.equal(res.links.setupDmg.href, base + "Aorta-1.4.0-macos-arm64-unsigned.dmg");
+});
+
+test("stale API releases never downgrade static links or metadata", async () => {
+  for (const version of ["0.1.1", "0.1.0", "0.0.9"]) {
+    const res = await runScenario({
+      navigator: {
+        platform: "MacIntel",
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      },
+      fetchImpl: async () =>
+        makeResponse({
+          body: completeRelease(version, {
+            extraAssets: [{ name: `Aorta-${version}-macos-arm64.dmg`, size: 9437184 }],
+          }),
+        }),
+    });
+    assertStaticReleaseIntact(res);
+    assert.equal(res.links.setupDmg.href, STATIC_LINKS.dmg);
+    assert.equal(res.osNote.textContent, STATIC_MAC_NOTE);
+    for (const link of res.downloadLinks) {
+      assert.equal(link.href, STATIC_LINKS.dmg);
+      assert.equal(link.title, STATIC_MAC_TITLE);
+    }
+  }
+});
+
+test("equal-version API release keeps static links and metadata", async () => {
+  for (const version of ["0.1.2"]) {
+    const res = await runScenario({
+      navigator: {
+        platform: "MacIntel",
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      },
+      fetchImpl: async () =>
+        makeResponse({
+          body: completeRelease(version, {
+            extraAssets: [{ name: `Aorta-${version}-macos-arm64.dmg`, size: 9437184 }],
+          }),
+        }),
+    });
+    assertStaticReleaseIntact(res);
+    assert.equal(res.links.setupDmg.href, STATIC_LINKS.dmg);
+    for (const link of res.downloadLinks) {
+      assert.equal(link.href, STATIC_LINKS.dmg);
+      assert.equal(link.title, STATIC_MAC_TITLE);
+    }
+  }
+});
+
+test("version comparison is numeric for multi-digit release components", async () => {
+  for (const version of ["0.1.10", "0.10.0", "1.0.0"]) {
+    const res = await runScenario({
+      navigator: { platform: "Linux x86_64", userAgent: "Linux" },
+      fetchImpl: async () =>
+        makeResponse({ body: completeRelease(version, { dmgSuffix: "-macos-arm64.dmg" }) }),
+    });
+    const base = RELEASE_PREFIX + "v" + version + "/";
+    assert.equal(res.links.setupExe.href, base + `Aorta-Setup-${version}-x64.exe`);
+    assert.equal(res.links.setupDmg.href, base + `Aorta-${version}-macos-arm64.dmg`);
+  }
+});
+
+test("non-numeric or invalid asset sizes reject the whole release", async () => {
+  const badSizes = ["8126464", null, undefined, NaN, Infinity, -1, 0, 1.5, "", {}, []];
+  for (const bad of badSizes) {
+    for (const target of ["exe", "zip", "dmg", "source", "sums"]) {
+      const body = completeRelease("2.0.0", { dmgSuffix: "-macos-arm64.dmg" });
+      const asset = body.assets.find((a) =>
+        target === "exe" ? a.name.endsWith(".exe") :
+        target === "zip" ? a.name.endsWith("-windows-x64.zip") :
+        target === "dmg" ? a.name.endsWith(".dmg") :
+        target === "source" ? a.name.endsWith("-source.zip") :
+        a.name === "SHA256SUMS.txt");
+      asset.size = bad;
+      const res = await runScenario({
+        navigator: { platform: "MacIntel", userAgent: "Macintosh" },
+        fetchImpl: async () => makeResponse({ body }),
+      });
+      assertStaticReleaseIntact(res);
+      assert.equal(res.links.setupDmg.href, STATIC_LINKS.dmg, `bad ${String(bad)} on ${target}`);
+      assert.equal(res.osNote.textContent, STATIC_MAC_NOTE);
+      for (const link of res.downloadLinks) {
+        assert.equal(link.href, STATIC_LINKS.dmg);
+        assert.equal(link.title, STATIC_MAC_TITLE);
+      }
+    }
+  }
+});
+
+test("invalid sizes on unrelated or malformed assets reject the release", async () => {
+  const body = completeRelease("2.0.0", {
+    extraAssets: [
+      { name: "Aorta-2.0.0-macos-arm64.dmg", size: 9437184 },
+      { name: "notes.txt", size: "n/a" },
+    ],
+  });
+  const res = await runScenario({
+    navigator: { platform: "Win32", userAgent: "Windows NT 10.0" },
+    fetchImpl: async () => makeResponse({ body }),
+  });
+  assertStaticReleaseIntact(res);
+  for (const link of res.downloadLinks) assert.equal(link.href, STATIC_LINKS.exe);
+
+  for (const malformed of [null, {}, { name: 42, size: 10 }, { name: "", size: 10 }]) {
+    const body2 = completeRelease("2.0.0");
+    body2.assets.push(malformed);
+    const res2 = await runScenario({
+      navigator: { platform: "Win32", userAgent: "Windows NT 10.0" },
+      fetchImpl: async () => makeResponse({ body: body2 }),
+    });
+    assertStaticReleaseIntact(res2);
+  }
 });
 
 test("incomplete release: missing required asset keeps static links and sizes", async () => {
@@ -553,6 +838,155 @@ test("incomplete release: missing assets array or malformed JSON keeps static li
     fetchImpl: async () => makeResponse({ jsonError: new SyntaxError("Unexpected token") }),
   });
   assertStaticReleaseIntact(resBadJson);
+});
+
+test("Intel Mac prefers Universal DMG over arm64 when release provides one", async () => {
+  const res = await runScenario({
+    navigator: {
+      platform: "MacIntel",
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
+      userAgentData: {
+        platform: "macOS",
+        async getHighEntropyValues() {
+          return { architecture: "x86" };
+        },
+      },
+    },
+    fetchImpl: async () =>
+      makeResponse({
+        body: completeRelease("1.5.0", {
+          extraAssets: [
+            { name: "Aorta-1.5.0-macos-arm64.dmg", size: 8388608 },
+            { name: "Aorta-1.5.0-macos-universal.dmg", size: 9437184 },
+            { name: "Aorta-1.5.0-macos-universal-unsigned.dmg", size: 10485760 },
+          ],
+        }),
+      }),
+  });
+  const base = RELEASE_PREFIX + "v1.5.0/";
+  assert.equal(res.root.dataset.os, "mac");
+  assert.equal(res.osNote.textContent, UNIVERSAL_MAC_NOTE);
+  assertMacHints(res, NON_UNSIGNED_MAC_HINTS);
+  assertMacCopy(res, true);
+  for (const link of res.downloadLinks) {
+    assert.equal(link.href, base + "Aorta-1.5.0-macos-universal.dmg");
+    assert.equal(link.title, UNIVERSAL_MAC_TITLE.replace("{version}", "1.5.0"));
+    assert.doesNotMatch(link.title, /ad-hoc|not notarized|signed and notarized/i);
+  }
+  assert.equal(res.links.setupDmg.href, base + "Aorta-1.5.0-macos-universal.dmg");
+  for (const el of res.sizeEls) {
+    if (el.dataset.size === "dmg") assert.equal(el.textContent, "9.00 MiB");
+  }
+});
+
+test("Universal-only release updates stale Apple-silicon-only copy and metadata", async () => {
+  const res = await runScenario({
+    navigator: {
+      platform: "MacIntel",
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+    },
+    fetchImpl: async () =>
+      makeResponse({
+        body: completeRelease("1.5.0", { dmgSuffix: "-macos-universal.dmg" }),
+      }),
+  });
+  const base = RELEASE_PREFIX + "v1.5.0/";
+  assert.equal(res.osNote.textContent, UNIVERSAL_MAC_NOTE);
+  assertMacHints(res, NON_UNSIGNED_MAC_HINTS);
+  assertMacCopy(res, true);
+  for (const link of res.downloadLinks) {
+    assert.equal(link.href, base + "Aorta-1.5.0-macos-universal.dmg");
+    assert.equal(link.title, UNIVERSAL_MAC_TITLE.replace("{version}", "1.5.0"));
+  }
+  const allText = [...res.macCopyEls.map((el) => el.textContent), ...res.macMetaEls.map((el) => el.getAttribute("content"))].join(" ");
+  assert.doesNotMatch(allText, /Apple silicon only|No Intel or Universal build|Not today|Windows and Apple silicon\.|Windows and Apple-silicon macOS/i);
+});
+
+test("Universal unsigned DMG keeps explicit ad-hoc and not-notarized warnings", async () => {
+  const res = await runScenario({
+    navigator: {
+      platform: "MacIntel",
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
+      userAgentData: {
+        platform: "macOS",
+        async getHighEntropyValues() {
+          return { architecture: "x86" };
+        },
+      },
+    },
+    fetchImpl: async () =>
+      makeResponse({
+        body: completeRelease("1.5.0", {
+          extraAssets: [
+            { name: "Aorta-1.5.0-macos-universal-unsigned.dmg", size: 10485760 },
+          ],
+        }),
+      }),
+  });
+  const base = RELEASE_PREFIX + "v1.5.0/";
+  assert.equal(res.osNote.textContent, UNIVERSAL_UNSIGNED_MAC_NOTE);
+  assertMacHints(res, UNIVERSAL_UNSIGNED_MAC_HINTS);
+  assertMacCopy(res, true);
+  for (const link of res.downloadLinks) {
+    assert.equal(link.href, base + "Aorta-1.5.0-macos-universal-unsigned.dmg");
+    assert.equal(link.title, UNIVERSAL_UNSIGNED_MAC_TITLE.replace("{version}", "1.5.0"));
+    assert.match(link.title, /ad-hoc signed, not notarized/);
+    assert.doesNotMatch(link.title, /signed and notarized|trusted/i);
+  }
+  for (const el of res.sizeEls) {
+    if (el.dataset.size === "dmg") assert.equal(el.textContent, "10.00 MiB");
+  }
+});
+
+test("Intel Mac without a Universal DMG still flags Apple silicon and keeps static copy", async () => {
+  const res = await runScenario({
+    navigator: {
+      platform: "MacIntel",
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
+      userAgentData: {
+        platform: "macOS",
+        async getHighEntropyValues() {
+          return { architecture: "x86" };
+        },
+      },
+    },
+    fetchImpl: async () =>
+      makeResponse({
+        body: completeRelease("1.6.0", {
+          extraAssets: [{ name: "Aorta-1.6.0-macos-arm64.dmg", size: 9437184 }],
+        }),
+      }),
+  });
+  const base = RELEASE_PREFIX + "v1.6.0/";
+  assert.equal(res.osNote.textContent, "intel mac · needs apple silicon");
+  assertMacCopy(res, false);
+  assert.equal(res.links.setupDmg.href, base + "Aorta-1.6.0-macos-arm64.dmg");
+  for (const link of res.downloadLinks) {
+    assert.equal(link.href, base + "Aorta-1.6.0-macos-arm64.dmg");
+    assert.equal(link.title, NON_UNSIGNED_MAC_TITLE.replace("{version}", "1.6.0"));
+  }
+});
+
+test("stale Universal releases never change static links, copy, or metadata", async () => {
+  const res = await runScenario({
+    navigator: {
+      platform: "MacIntel",
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      userAgentData: {
+        platform: "macOS",
+        async getHighEntropyValues() {
+          return { architecture: "x86" };
+        },
+      },
+    },
+    fetchImpl: async () =>
+      makeResponse({
+        body: completeRelease("0.1.2", { dmgSuffix: "-macos-universal.dmg" }),
+      }),
+  });
+  assertStaticReleaseIntact(res);
+  assert.equal(res.links.setupDmg.href, STATIC_LINKS.dmg);
+  assert.equal(res.osNote.textContent, "intel mac · needs apple silicon");
 });
 
 const unhandled = [];

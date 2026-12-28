@@ -1,9 +1,10 @@
 # Microsoft Defender false positives
 
-Aorta's Windows 0.1.0 preview builds are **unsigned**. New, unsigned binaries with little
-download reputation are sometimes flagged by Microsoft Defender or SmartScreen even when they
-are harmless. This page records the build hygiene we already follow and the steps for getting
-a false positive reviewed by Microsoft.
+Aorta's Windows v0.1.2 builds are **unsigned**. New, unsigned binaries with little download
+reputation are sometimes flagged by Microsoft Defender or SmartScreen even when they are
+harmless. This page records the build hygiene we already follow and the steps for getting a
+false positive reviewed by Microsoft. The notes below apply to v0.1.2; older v0.1.0/v0.1.1
+previews lacked the Aorta-specific version metadata and are not described as having it.
 
 ## Build hygiene already in place
 
@@ -14,10 +15,14 @@ a false positive reviewed by Microsoft.
 - **Embedded PE resources in `Aorta.exe`:** application icon (7 `RT_ICON` entries plus
   `RT_GROUP_ICON`) and a manifest (the code editor runs `asInvoker`, never requests elevation,
   and declares Windows 10+ compatibility plus Per-Monitor-V2 DPI and UTF-8).
-  The 0.1.0 preview artifacts embed the Blood toolchain's default `VERSIONINFO` resource
-  (`ProductName` `Blood`, version `0.0.23.0`, `FileDescription`/`OriginalFilename` `Aorta`,
-  no `CompanyName`). Complete Aorta-specific version metadata is being added in the next build.
-  When reporting a 0.1.0 build, say so rather than claiming those fields are present.
+  The v0.1.2 artifacts embed Aorta-specific `VERSIONINFO` from `windows/AortaVersion.rc`:
+  `CompanyName`/`ProductName` `Aorta`, `FileDescription` `Aorta text and code editor`,
+  `InternalName` `Aorta`, `OriginalFilename` `Aorta.exe`, and version `0.1.2` (four-part
+  `0.1.2.0`). `Build-Release.ps1` fails the build if `ProductName` or `ProductVersion` does not
+  match the release version.
+  *Historical note:* the v0.1.0 preview embedded the Blood toolchain's default `VERSIONINFO`
+  (`ProductName` `Blood`, version `0.0.23.0`, no `CompanyName`). Report that accurately if
+  filing for an old v0.1.0 file.
 - **No bundled runtime:** imports are Windows system DLLs only (Win32, DirectWrite/Direct3D,
   shell APIs, and the OS-provided UCRT `api-ms-win-crt-*`), with no `vcruntime`/`msvcp` payload.
 - **Quiet installer behavior:** the Inno Setup 6.3+ setup is per-user by default
@@ -37,9 +42,9 @@ a false positive reviewed by Microsoft.
 2. Verify its SHA-256 against `SHA256SUMS.txt` from the **same** release:
 
    ```powershell
-   Get-FileHash .\Aorta-Setup-0.1.0-x64.exe -Algorithm SHA256
+   Get-FileHash .\Aorta-Setup-0.1.2-x64.exe -Algorithm SHA256
    # or
-   certutil -hashfile .\Aorta-Setup-0.1.0-x64.exe SHA256
+   certutil -hashfile .\Aorta-Setup-0.1.2-x64.exe SHA256
    ```
 
 3. If the hash does not match, delete the file and download it again. Do not submit a file whose
@@ -55,8 +60,9 @@ a false positive reviewed by Microsoft.
    the portable ZIP) or `Aorta-Setup-<version>-x64.exe`. You can add more than one file; include
    the setup as well when Defender flagged it.
 4. Fill in the details:
-   - Product name and version (`Aorta 0.1.0`), and that this is an unsigned preview build (or
-     say it is signed if you built it with your own signing certificate).
+   - Product name and version (`Aorta 0.1.2`), and that this is an unsigned build (or say it is
+     signed if you built it with your own signing certificate). Replace the version with the
+     actual release you are reporting.
    - The detection name and the Defender security intelligence version, from the Defender
      notification or **Protection history** (`Windows Security` > `Virus & threat protection`).
    - Windows version and architecture (Windows 10/11 x64), and the file's SHA-256.
@@ -64,9 +70,10 @@ a false positive reviewed by Microsoft.
 5. In the description, state briefly that Aorta is an open-source text and code editor written
    in Blood, built from the public release tag in GitHub Actions, shipped as an Inno Setup
    installer that installs per-user without administrator rights, uses no UPX or other packer,
-   and embeds an application icon and manifest. Mention that the current preview embeds the
-   Blood toolchain's default `VERSIONINFO` resource, which file was flagged, and what you were
-   doing when it happened.
+   and embeds an application icon, manifest, and Aorta-specific version metadata (`CompanyName`,
+   `ProductName`, `FileDescription`, `ProductVersion`). Mention which file was flagged and what
+   you were doing when it happened. (For an old v0.1.0 file, state that it embeds the Blood
+   toolchain's default `VERSIONINFO` instead.)
 6. Submit and keep the submission ID. After Microsoft publishes updated security intelligence,
    update Defender and re-scan the file.
 
@@ -85,8 +92,8 @@ a false positive reviewed by Microsoft.
 - Submit each newly flagged version; detection often clears after a version is seen and
   reviewed by Microsoft.
 - Sign release binaries with an Authenticode certificate and timestamp when signing becomes
-  available, and populate complete PE version metadata (`CompanyName`, `FileDescription`,
-  `ProductName`, `ProductVersion`) in step with the release tag.
+  available. Version metadata is already populated for v0.1.2 (`CompanyName`, `FileDescription`,
+  `ProductName`, `ProductVersion`); keep it in step with future release tags.
 - Never rename, obfuscate, or pack the binaries to avoid detection; change the build only to
   fix real issues.
 - For user-side false positives, add an exclusion only as a last resort after reporting, and

@@ -37,6 +37,12 @@
 #                                  headless .DS_Store layout (mac/dmg-layout.py) still runs
 #   AORTA_DMG_PLAIN_LAYOUT        set (non-empty) to skip all custom DMG window layout
 #   AORTA_DMG_PYTHON              Python interpreter to use for mac/dmg-layout.py (optional)
+#   AORTA_DMG_UNIVERSAL           set to 1 to build a Universal 2 (arm64 + x86_64) DMG: the native
+#                                  arm64 slice is built as usual, then a second slice is cross-compiled
+#                                  with BLOOD_CPU=generic --target x86_64-apple-macosx15.0 --lto full
+#                                  --release --opt z and merged with lipo before signing. Default is
+#                                  unset (arm64-only). The universal artifact is written under
+#                                  dist/macos-universal/ (unsigned/ for ad-hoc builds).
 #
 # Usage:
 #   bash mac/build-dmg.sh            # ad-hoc internal DMG
@@ -80,6 +86,8 @@ Environment overrides:
   AORTA_DMG_SKIP_FINDER_LAYOUT  set (non-empty) to skip Finder AppleScript fallback
   AORTA_DMG_PLAIN_LAYOUT        set (non-empty) to skip all custom DMG window layout
   AORTA_DMG_PYTHON              Python interpreter for mac/dmg-layout.py (optional)
+  AORTA_DMG_UNIVERSAL           set to 1 for a Universal 2 (arm64 + x86_64) DMG
+                                (dist/macos-universal/unsigned/, or dist/macos-universal/ when signing)
 
 The script never publishes anything and never commits or modifies tracked files.
 EOF
@@ -112,7 +120,7 @@ step "Checking host and prerequisites"
 [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "0" ] || die "this shell is running under Rosetta; open a native arm64 terminal"
 
 MISSING_TOOLS=""
-for tool in awk sed grep tr wc head find cmp file ditto install lipo vtool plutil codesign hdiutil sips iconutil clang xcrun xcode-select sw_vers sysctl date shasum du readlink sync; do
+for tool in awk sed grep tr wc head find cmp file ditto install lipo vtool otool plutil codesign hdiutil sips iconutil clang xcrun xcode-select sw_vers sysctl date shasum du readlink sync; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         MISSING_TOOLS="$MISSING_TOOLS $tool"
     fi
@@ -189,6 +197,14 @@ BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$MAC_DIR/In
 AORTA_ENTRY="${AORTA_ENTRY:-aorta.app.main}"
 [[ "$AORTA_ENTRY" =~ ^[A-Za-z0-9_.]+$ ]] || die "AORTA_ENTRY '$AORTA_ENTRY' is not a valid Blood entry point"
 
+# Universal 2 is opt-in. Anything other than unset/0/1 is a typo, not a silent arm64 build.
+AORTA_DMG_UNIVERSAL="${AORTA_DMG_UNIVERSAL:-}"
+case "$AORTA_DMG_UNIVERSAL" in
+    1) UNIVERSAL=1 ;;
+    ""|0) UNIVERSAL=0 ;;
+    *) die "AORTA_DMG_UNIVERSAL must be 1 (Universal 2) or unset/0 (arm64 only); got '$AORTA_DMG_UNIVERSAL'" ;;
+esac
+
 # Fail early on missing packaging inputs so a release can never silently ship without an icon
 # or without the icon fonts the macOS app loads from Contents/Resources.
 ICON_BUNDLE="$MAC_DIR/assets/AppIcon.icon"
@@ -228,37 +244,63 @@ done
 [ -f "$DMG_LAYOUT_SCRIPT" ] || die "missing $DMG_LAYOUT_SCRIPT"
 [ -f "$DMG_LAYOUT_REQS" ] || die "missing $DMG_LAYOUT_REQS"
 
-UPSTREAM_DIR="$REPO_ROOT/.blood/macos-arm64"
+if [ "$UNIVERSAL" = "1" ]; then
+    UPSTREAM_DIR="$REPO_ROOT/.blood/macos-universal"
+else
+    UPSTREAM_DIR="$REPO_ROOT/.blood/macos-arm64"
+fi
 # A staged Blood head cannot be reused after edits or an interrupted build.
 mkdir -p "$UPSTREAM_DIR"
 STORE_DIR="$(mktemp -d "$UPSTREAM_DIR/store.XXXXXXXX")"
-trap 'rm -rf "$STORE_DIR"' EXIT
+X86_STORE_DIR=""
+trap 'rm -rf "$STORE_DIR"; [ -z "$X86_STORE_DIR" ] || rm -rf "$X86_STORE_DIR"' EXIT
 STAGE="$UPSTREAM_DIR/stage"
 APP="$STAGE/Aorta.app"
 BIN="$UPSTREAM_DIR/aorta"
+
+if [ "$UNIVERSAL" = "1" ]; then
+    ARM_BIN="$UPSTREAM_DIR/aorta-arm64"
+    X86_BIN="$UPSTREAM_DIR/aorta-x86_64"
+else
+    ARM_BIN="$BIN"
+    X86_BIN=""
+fi
 
 DIST_ROOT="${AORTA_DIST_ROOT:-$REPO_ROOT/dist}"
 case "$DIST_ROOT" in
     /*) ;;
     *) DIST_ROOT="$REPO_ROOT/$DIST_ROOT" ;;
 esac
-if [ "$AORTA_RELEASE_KIND" = "public" ]; then
-    ARTIFACT_DIR="$DIST_ROOT/macos-arm64"
-    DMG_NAME="Aorta-$AORTA_VERSION-macos-arm64.dmg"
+if [ "$UNIVERSAL" = "1" ]; then
+    if [ "$AORTA_RELEASE_KIND" = "public" ]; then
+        ARTIFACT_DIR="$DIST_ROOT/macos-universal"
+        DMG_NAME="Aorta-$AORTA_VERSION-macos-universal.dmg"
+    else
+        ARTIFACT_DIR="$DIST_ROOT/macos-universal/unsigned"
+        DMG_NAME="Aorta-$AORTA_VERSION-macos-universal-unsigned.dmg"
+    fi
 else
-    ARTIFACT_DIR="$DIST_ROOT/macos-arm64/unsigned"
-    DMG_NAME="Aorta-$AORTA_VERSION-macos-arm64-unsigned.dmg"
+    if [ "$AORTA_RELEASE_KIND" = "public" ]; then
+        ARTIFACT_DIR="$DIST_ROOT/macos-arm64"
+        DMG_NAME="Aorta-$AORTA_VERSION-macos-arm64.dmg"
+    else
+        ARTIFACT_DIR="$DIST_ROOT/macos-arm64/unsigned"
+        DMG_NAME="Aorta-$AORTA_VERSION-macos-arm64-unsigned.dmg"
+    fi
 fi
 DMG="$ARTIFACT_DIR/$DMG_NAME"
 
 export MACOSX_DEPLOYMENT_TARGET=15.0
 export BLOOD_STD_STORE=0
 BLOOD_BUILD_FLAGS="--release --opt z"
+X86_TARGET="x86_64-apple-macosx15.0"
+X86_BUILD_FLAGS="--release --opt z --lto full --target $X86_TARGET"
 
 note "Repo:          $REPO_ROOT"
 note "Entry point:   $AORTA_ENTRY"
 note "Version:       $AORTA_VERSION (build $AORTA_BUILD_NUMBER, $BUNDLE_ID)"
 note "Release kind:  $AORTA_RELEASE_KIND"
+note "Architecture:  $([ "$UNIVERSAL" = "1" ] && printf 'universal (arm64 + x86_64)' || printf 'arm64')"
 note "Blood:         $BLOOD_PATH ($ACTUAL_BLOOD_VERSION)"
 note "Artifact:      $DMG"
 
@@ -269,25 +311,83 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 
 # ---------------------------------------------------------------------------
-# 2. Build the native executable
+# 2. Build the native executable (and, for AORTA_DMG_UNIVERSAL=1, the x86_64 slice)
 # ---------------------------------------------------------------------------
 step "Building $AORTA_ENTRY with Blood $ACTUAL_BLOOD_VERSION ($BLOOD_BUILD_FLAGS)"
-rm -f "$BIN"
+rm -f "$ARM_BIN"
 if ! ( cd "$REPO_ROOT" && "$BLOOD" --db "$STORE_DIR" load --stage-only . ); then
     die "Blood failed to load the workspace (load --stage-only .)"
 fi
-if ! ( cd "$REPO_ROOT" && "$BLOOD" --db "$STORE_DIR" build "$AORTA_ENTRY" --release --opt z -o "$BIN" ); then
+if ! ( cd "$REPO_ROOT" && "$BLOOD" --db "$STORE_DIR" build "$AORTA_ENTRY" --release --opt z -o "$ARM_BIN" ); then
     die "Blood build of '$AORTA_ENTRY' failed"
 fi
-[ -s "$BIN" ] || die "Blood reported success but the executable '$BIN' is missing or empty"
-chmod 0755 "$BIN"
+[ -s "$ARM_BIN" ] || die "Blood reported success but the executable '$ARM_BIN' is missing or empty"
+chmod 0755 "$ARM_BIN"
 
 # Refuse anything that is not a single-slice arm64 executable with a macOS 15.0 minimum.
-BIN_ARCHS="$(lipo -archs "$BIN" | tr -d '\n')" || die "lipo -archs failed on '$BIN'"
-[ "$BIN_ARCHS" = "arm64" ] || die "executable architecture is '$BIN_ARCHS', expected exactly 'arm64' (no x86_64 or universal binary)"
-BIN_MINOS="$(vtool -show-build "$BIN" | awk '$1 == "minos" { print $2; exit }')" || die "vtool -show-build failed on '$BIN'"
-[ "$BIN_MINOS" = "15.0" ] || die "executable minimum macOS is '$BIN_MINOS', expected '15.0'"
-note "Built executable: $(wc -c < "$BIN" | tr -d '[:space:]') bytes, arm64, minos 15.0"
+ARM_ARCHS="$(lipo -archs "$ARM_BIN" | tr -d '\n')" || die "lipo -archs failed on '$ARM_BIN'"
+[ "$ARM_ARCHS" = "arm64" ] || die "executable architecture is '$ARM_ARCHS', expected exactly 'arm64' (no x86_64 or universal binary)"
+ARM_MINOS="$(vtool -show-build "$ARM_BIN" | awk '$1 == "minos" { print $2; exit }')" || die "vtool -show-build failed on '$ARM_BIN'"
+[ "$ARM_MINOS" = "15.0" ] || die "executable minimum macOS is '$ARM_MINOS', expected '15.0'"
+note "Built arm64 executable: $(wc -c < "$ARM_BIN" | tr -d '[:space:]') bytes, arm64, minos 15.0"
+
+# Verify the dynamic-library dependencies of one slice of a Mach-O against the system locations.
+verify_slice_deps() {
+    local bin="$1" arch="$2" deps raw ref
+    deps="$(otool -arch "$arch" -L "$bin" 2>/dev/null)" || die "otool -arch $arch -L failed on '$bin'"
+    while IFS= read -r raw; do
+        [ -n "$raw" ] || continue
+        case "$raw" in
+            [[:space:]]*) ;;
+            *) continue ;;
+        esac
+        ref="$(printf '%s\n' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/ (compatibility version.*$//')"
+        case "$ref" in
+            /System/Library/*|/usr/lib/*) ;;
+            *) die "$arch slice links non-system dependency '$ref' in '$bin'" ;;
+        esac
+    done <<EOF_DEPS
+$deps
+EOF_DEPS
+}
+
+if [ "$UNIVERSAL" = "1" ]; then
+    step "Building x86_64 slice with Blood $ACTUAL_BLOOD_VERSION (BLOOD_CPU=generic, $X86_BUILD_FLAGS)"
+    rm -f "$X86_BIN"
+    X86_STORE_DIR="$(mktemp -d "$UPSTREAM_DIR/store-x86.XXXXXXXX")"
+    if ! ( cd "$REPO_ROOT" && BLOOD_CPU=generic "$BLOOD" --db "$X86_STORE_DIR" load --stage-only . ); then
+        die "Blood failed to load the workspace for the x86_64 slice"
+    fi
+    if ! ( cd "$REPO_ROOT" && BLOOD_CPU=generic "$BLOOD" --db "$X86_STORE_DIR" build "$AORTA_ENTRY" --release --opt z --lto full --target "$X86_TARGET" -o "$X86_BIN" ); then
+        die "Blood build of '$AORTA_ENTRY' for $X86_TARGET failed"
+    fi
+    [ -s "$X86_BIN" ] || die "Blood reported success but the x86_64 executable '$X86_BIN' is missing or empty"
+    chmod 0755 "$X86_BIN"
+    X86_ARCHS="$(lipo -archs "$X86_BIN" | tr -d '\n')" || die "lipo -archs failed on '$X86_BIN'"
+    [ "$X86_ARCHS" = "x86_64" ] || die "x86_64 slice architecture is '$X86_ARCHS', expected exactly 'x86_64'"
+    X86_MINOS="$(vtool -show-build "$X86_BIN" | awk '$1 == "minos" { print $2; exit }')" || die "vtool -show-build failed on '$X86_BIN'"
+    [ "$X86_MINOS" = "15.0" ] || die "x86_64 slice minimum macOS is '$X86_MINOS', expected '15.0'"
+    note "Built x86_64 executable: $(wc -c < "$X86_BIN" | tr -d '[:space:]') bytes, x86_64, minos 15.0"
+
+    # Merge before signing: the universal Mach-O is the single executable codesign seals.
+    step "Merging arm64 + x86_64 with lipo -create"
+    rm -f "$BIN"
+    lipo -create "$ARM_BIN" "$X86_BIN" -output "$BIN" || die "lipo -create failed for '$ARM_BIN' and '$X86_BIN'"
+    [ -s "$BIN" ] || die "lipo -create produced no output at '$BIN'"
+    chmod 0755 "$BIN"
+
+    BIN_ARCHS="$(lipo -archs "$BIN" | tr -d '\n')" || die "lipo -archs failed on '$BIN'"
+    case "$BIN_ARCHS" in
+        "arm64 x86_64"|"x86_64 arm64") ;;
+        *) die "universal executable architecture is '$BIN_ARCHS', expected exactly 'arm64 x86_64'" ;;
+    esac
+    for slice_arch in arm64 x86_64; do
+        slice_minos="$(vtool -show-build -arch "$slice_arch" "$BIN" | awk '$1 == "minos" { print $2; exit }')" || die "vtool -show-build -arch $slice_arch failed on '$BIN'"
+        [ "$slice_minos" = "15.0" ] || die "$slice_arch slice minimum macOS is '$slice_minos', expected '15.0'"
+        verify_slice_deps "$BIN" "$slice_arch"
+    done
+    note "Built universal executable: $(wc -c < "$BIN" | tr -d '[:space:]') bytes, arm64 + x86_64, both minos 15.0, dependencies system-only"
+fi
 
 # ---------------------------------------------------------------------------
 # 3. Assemble Aorta.app
@@ -813,7 +913,7 @@ cleanup() {
         MOUNTED_DIR=""
     fi
 }
-trap 'cleanup; rm -rf "$STORE_DIR"' EXIT
+trap 'cleanup; rm -rf "$STORE_DIR"; [ -z "$X86_STORE_DIR" ] || rm -rf "$X86_STORE_DIR"' EXIT
 
 verify_dmg() {
     local dmg="$1"
@@ -942,7 +1042,13 @@ DMG_LAYOUT_RECORD="$DMG_LAYOUT_METHOD"
     printf 'build_number=%s\n' "$AORTA_BUILD_NUMBER"
     printf 'bundle_id=%s\n' "$BUNDLE_ID"
     printf 'entry=%s\n' "$AORTA_ENTRY"
-    printf 'architecture=arm64\n'
+    if [ "$UNIVERSAL" = "1" ]; then
+        printf 'architecture=universal\n'
+        printf 'slices=arm64,x86_64\n'
+        printf 'x86_build_flags=%s\n' "$X86_BUILD_FLAGS"
+    else
+        printf 'architecture=arm64\n'
+    fi
     printf 'minimum_macos=%s\n' "$MACOSX_DEPLOYMENT_TARGET"
     printf 'release_kind=%s\n' "$AORTA_RELEASE_KIND"
     printf 'signing=%s\n' "$SIGNING_RECORD"

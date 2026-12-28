@@ -62,7 +62,7 @@ for tool in "$appimagetool" appstreamcli desktop-file-validate readelf sha256sum
     require_tool "$tool"
 done
 check_elf "$binary"
-check_elf "$APPIMAGE_RUNTIME"
+check_elf "$APPIMAGE_RUNTIME" 0
 [[ "$(od -An -tx1 -j8 -N3 -- "$APPIMAGE_RUNTIME" | tr -d '[:space:]')" == 414902 ]] ||
     die "APPIMAGE_RUNTIME is not a Type 2 AppImage runtime"
 appimagetool="$(realpath -- "$(command -v -- "$appimagetool")")"
@@ -70,7 +70,7 @@ runtime="$(realpath -- "$APPIMAGE_RUNTIME")"
 
 mkdir -p -- "$out_dir"
 stage="$(mktemp -d "$out_dir/.appimage.XXXXXX")"
-trap 'rm -rf -- "$stage"' EXIT
+trap 'rm -rf -- "${stage:-}"' EXIT
 appdir="$stage/Aorta.AppDir"
 stage_runtime "$appdir/usr/lib/aorta"
 stage_desktop "$appdir/usr/share"
@@ -83,17 +83,19 @@ set -eu
 appdir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec "$appdir/usr/lib/aorta/aorta" "$@"
 EOF
-chmod 755 "$appdir/AppRun"
+chmod 0755 "$appdir/AppRun"
 find "$appdir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 
 desktop-file-validate "$appdir/$APP_ID.desktop"
-# appimagetool looks for the legacy .appdata.xml suffix. Validate our .metainfo.xml directly.
-appstreamcli validate-tree --no-net "$appdir"
+# appimagetool looks for the legacy .appdata.xml suffix. Validate our .metainfo.xml directly,
+# using the same validator invocation as CI.
+appstreamcli validate --no-net "$appdir/usr/share/metainfo/$APP_ID.metainfo.xml"
 (
     cd -- "$stage"
     ARCH="$arch" APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" \
         --no-appstream --runtime-file "$runtime" Aorta.AppDir "$appimage"
 )
+check_elf "$stage/$appimage"
 tar --sort=name --format=gnu --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
     -C "$appdir/usr/lib/aorta" -cf - aorta codicon.ttf seti.ttf licenses | gzip -n > "$stage/$tarball"
 

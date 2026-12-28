@@ -20,7 +20,8 @@ file. The package is pure Blood (`mods/preferences/package.blood`, `jsonc.blood`
   | `editor.wordWrap` | `word_wrap: WordWrap` | `.Off` | `"off"`, `"on"`, `"wordWrapColumn"`, `"bounded"` |
   | `editor.wordWrapColumn` | `word_wrap_column: u64` | `80` | whole number 1 to 1000 |
   | `editor.fontSize` | `font_size: f32` | `14.0` | number 6 to 72 |
-  | `editor.fontFamily` | `font_family: str` | `""` | non-empty string, trimmed |
+  | `editor.lineHeight` | `line_height: f32` | `0.0` | number 0 to 150 (0 = automatic) |
+  | `editor.fontFamily` | `font_family: str` | `""` | trimmed non-empty font name, up to 256 bytes, not only quotes/spaces |
   | `editor.lineNumbers` | `line_numbers: LineNumbers` | `.On` | `"off"`, `"on"`, `"relative"`, `"interval"` |
   | `editor.renderWhitespace` | `render_whitespace: RenderWhitespace` | `.Selection` | `"none"`, `"boundary"`, `"selection"`, `"trailing"`, `"all"` |
   | `editor.trimAutoWhitespace` | `trim_auto_whitespace: bool` | `false` | `true` or `false` |
@@ -72,7 +73,7 @@ Namespace `aorta.preferences`:
   - `import_jsonc(text: str) -> Import`: parse settings text; never fails.
   - `import_file(path: str) -> Import needs { std.sys.Fs }`: read a settings file from disk
     and import it; never fails, never writes.
-  - `is_known(key: str) -> bool`: true for the 12 dotted keys in the table.
+  - `is_known(key: str) -> bool`: true for the 13 dotted keys in the table.
   - `Problem.format(p)`, `line_column(bytes, at) -> (u64, u64)`, `problem_at(text, at, key, message)`.
 
 Package capabilities: `caps: [.Fs]`, `test_caps: [.Env, .Fs]` (tests use `std.r#test.TempDir`).
@@ -110,11 +111,12 @@ closure, bare `fn` or linear handle. It is therefore structurally `std.Storable`
 
 - VS Code language-specific overrides (`"[javascript]": { ... }`) are reported as unknown, not
   applied per language; Aorta currently has no per-language preference model here.
-- Only the 12 keys in the table are mapped. Other editor preferences (cursor style, snippets,
+- Only the 13 keys in the table are mapped. Other editor preferences (cursor style, snippets,
   auto-closing brackets, tab completion, font ligatures, minimap, rulers, format-on-save,
   per-language indentation) are reported as unknown.
-- `editor.fontFamily` is kept as the raw trimmed CSS-style list; choosing or resolving a font
-  fallback is the app's job. `word_wrap_column` and `font_size` are not clamped beyond the
+- `editor.fontFamily` is kept as the raw trimmed CSS-style list (up to 256 bytes, control
+  characters and quote/space-only values rejected); choosing or resolving a font fallback is
+  the app's job. `word_wrap_column` and `font_size` are not clamped beyond the
   accepted range (out-of-range values are rejected, not clamped).
 - `editor.lineNumbers: "interval"` and `renderWhitespace` are mapped to enum values, but
   drawing them is app work; `lineNumbersMinChars` is not imported.
@@ -136,10 +138,10 @@ Real output:
 
 ```
 query-v2 test scope=local
-ok listed=0 picked=12 executed=12 passed=12 failed=0 skipped=0 refused=0
+ok listed=0 picked=13 executed=13 passed=13 failed=0 skipped=0 refused=0
 ```
 
-The 12 native tests cover: every mapped key and enum value with comments, trailing commas,
+The 13 native tests cover: every mapped key and enum value with comments, trailing commas,
 a BOM and CRLF; defaults for empty/comment-only/empty-object files; all `wordWrap`,
 `lineNumbers`, `renderWhitespace`, `files.eol` values; unknown keys, nested-looking unknown
 objects, `[javascript]` blocks and ordering/deduplication; bad types, out-of-range numbers,

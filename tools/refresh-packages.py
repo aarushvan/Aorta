@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -27,6 +28,10 @@ SCOOP_REL = Path("windows/scoop/aorta.json")
 WINGET_VERSION_REL = Path("windows/winget/aarushvan.Aorta.yaml")
 WINGET_LOCALE_REL = Path("windows/winget/aarushvan.Aorta.locale.en-US.yaml")
 WINGET_INSTALLER_REL = Path("windows/winget/aarushvan.Aorta.installer.yaml")
+WINGET_PORTABLE_DIR_REL = Path("windows/winget-portable")
+WINGET_PORTABLE_VERSION_REL = WINGET_PORTABLE_DIR_REL / "aarushvan.Aorta.yaml"
+WINGET_PORTABLE_LOCALE_REL = WINGET_PORTABLE_DIR_REL / "aarushvan.Aorta.locale.en-US.yaml"
+WINGET_PORTABLE_INSTALLER_REL = WINGET_PORTABLE_DIR_REL / "aarushvan.Aorta.installer.yaml"
 
 ALL_MANIFEST_RELS: Tuple[Path, ...] = (
     HOMEBREW_REL,
@@ -34,7 +39,25 @@ ALL_MANIFEST_RELS: Tuple[Path, ...] = (
     WINGET_VERSION_REL,
     WINGET_LOCALE_REL,
     WINGET_INSTALLER_REL,
+    WINGET_PORTABLE_VERSION_REL,
+    WINGET_PORTABLE_LOCALE_REL,
+    WINGET_PORTABLE_INSTALLER_REL,
 )
+
+_PORTABLE_GENERATOR_PATH = Path(__file__).resolve().parent.parent / "windows" / "winget-portable" / "generate.py"
+_PORTABLE_GENERATOR = None
+
+
+def _portable_generator():
+    global _PORTABLE_GENERATOR
+    if _PORTABLE_GENERATOR is None:
+        spec = importlib.util.spec_from_file_location("aorta_winget_portable_generate", _PORTABLE_GENERATOR_PATH)
+        if spec is None or spec.loader is None:
+            raise RefreshError(f"Could not load portable WinGet generator: {_PORTABLE_GENERATOR_PATH}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _PORTABLE_GENERATOR = module
+    return _PORTABLE_GENERATOR
 
 VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.\-]+)?$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -606,6 +629,37 @@ def render_winget_installer(text: str, bundle: ReleaseBundle, expected_id: str, 
     return "".join(lines)
 
 
+def render_winget_portable_manifests(
+    scoop_text: str,
+    version_text: str,
+    locale_text: str,
+    bundle: ReleaseBundle,
+) -> Dict[Path, str]:
+    generator = _portable_generator()
+    try:
+        rendered = generator.render_portable_manifests(scoop_text, version_text, locale_text)
+    except generator.PortableManifestError as exc:
+        raise RefreshError(f"Portable WinGet manifest generation failed: {exc}") from exc
+
+    expected_by_name = {
+        WINGET_PORTABLE_VERSION_REL.name: WINGET_PORTABLE_VERSION_REL,
+        WINGET_PORTABLE_LOCALE_REL.name: WINGET_PORTABLE_LOCALE_REL,
+        WINGET_PORTABLE_INSTALLER_REL.name: WINGET_PORTABLE_INSTALLER_REL,
+    }
+    if set(rendered) != set(expected_by_name):
+        raise RefreshError(
+            f"Portable WinGet manifest set mismatch: expected {sorted(expected_by_name)}, "
+            f"got {sorted(rendered)}"
+        )
+    result = {expected_by_name[name]: content for name, content in rendered.items()}
+    inst = result[WINGET_PORTABLE_INSTALLER_REL]
+    if f"InstallerUrl: {bundle.win_zip.url}" not in inst:
+        raise RefreshError("Post-render check failed: portable WinGet InstallerUrl mismatch")
+    if f"InstallerSha256: {bundle.win_zip.sha256.upper()}" not in inst:
+        raise RefreshError("Post-render check failed: portable WinGet InstallerSha256 mismatch")
+    return result
+
+
 def _verify_rendered(rendered: Dict[Path, str], bundle: ReleaseBundle) -> None:
     """Self-check every rendered manifest before writing anything to disk."""
     ver = bundle.version
@@ -636,6 +690,14 @@ def _verify_rendered(rendered: Dict[Path, str], bundle: ReleaseBundle) -> None:
         if _read_yaml_scalar(rendered[rel], "PackageVersion", f"{rel} PackageVersion") != ver:
             raise RefreshError(f"Post-render check failed: {rel} PackageVersion mismatch")
     inst = rendered[WINGET_INSTALLER_REL]
+    for rel in (WINGET_PORTABLE_VERSION_REL, WINGET_PORTABLE_LOCALE_REL, WINGET_PORTABLE_INSTALLER_REL):
+        if _read_yaml_scalar(rendered[rel], "PackageVersion", f"{rel} PackageVersion") != ver:
+            raise RefreshError(f"Post-render check failed: {rel} PackageVersion mismatch")
+    portable_inst = rendered[WINGET_PORTABLE_INSTALLER_REL]
+    if f"InstallerUrl: {bundle.win_zip.url}" not in portable_inst:
+        raise RefreshError("Post-render check failed: portable WinGet InstallerUrl mismatch")
+    if f"InstallerSha256: {bundle.win_zip.sha256.upper()}" not in portable_inst:
+        raise RefreshError("Post-render check failed: portable WinGet InstallerSha256 mismatch")
     if f"InstallerUrl: {bundle.win_setup.url}" not in inst:
         raise RefreshError("Post-render check failed: WinGet InstallerUrl mismatch")
     if f"InstallerSha256: {bundle.win_setup.sha256.upper()}" not in inst:
@@ -668,13 +730,16 @@ def build_manifests(repo_root: Path, bundle: ReleaseBundle) -> Tuple[Dict[Path, 
         originals[rel] = path.read_text(encoding="utf-8")
 
     wg_version_text, pkg_id, manifest_ver = render_winget_version(originals[WINGET_VERSION_REL], bundle)
+    scoop_text = render_scoop(originals[SCOOP_REL], bundle)
+    locale_text = render_winget_locale(originals[WINGET_LOCALE_REL], bundle, pkg_id, manifest_ver)
     rendered: Dict[Path, str] = {
         HOMEBREW_REL: render_homebrew(originals[HOMEBREW_REL], bundle),
-        SCOOP_REL: render_scoop(originals[SCOOP_REL], bundle),
+        SCOOP_REL: scoop_text,
         WINGET_VERSION_REL: wg_version_text,
-        WINGET_LOCALE_REL: render_winget_locale(originals[WINGET_LOCALE_REL], bundle, pkg_id, manifest_ver),
+        WINGET_LOCALE_REL: locale_text,
         WINGET_INSTALLER_REL: render_winget_installer(originals[WINGET_INSTALLER_REL], bundle, pkg_id, manifest_ver),
     }
+    rendered.update(render_winget_portable_manifests(scoop_text, wg_version_text, locale_text, bundle))
 
     _verify_rendered(rendered, bundle)
     return originals, rendered

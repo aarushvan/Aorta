@@ -306,6 +306,9 @@ sd += emitEntries('SETI_LANG_LIGHT', light.lang) + '\n';
 sd += `pub const SETI_FILE: u16 = ${base.file >= 0 ? base.file + 'u16' : '0xFFFFu16'}\n`;
 sd += `pub const SETI_FILE_LIGHT: u16 = ${light.file >= 0 ? light.file + 'u16' : '0xFFFFu16'}\n`;
 sd += `pub const SETI_DEF_COUNT: u64 = ${defs.length}u64\n`;
+sd += '/// Definition indices for the go.mod / go.sum rule in seti.blood (0xFFFF when absent).\n';
+sd += `pub const SETI_GO_DEF: u16 = ${defIndex.has('_go') ? defIndex.get('_go') + 'u16' : '0xFFFFu16'}\n`;
+sd += `pub const SETI_GO_LIGHT_DEF: u16 = ${defIndex.has('_go_light') ? defIndex.get('_go_light') + 'u16' : '0xFFFFu16'}\n`;
 fs.writeFileSync(path.join(outDir, 'seti_data.blood'), sd);
 
 // ---------------------------------------------------------------------------------------------

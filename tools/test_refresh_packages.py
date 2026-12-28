@@ -13,6 +13,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "tools" / "refresh-packages.py"
+PORTABLE_GENERATOR = REPO_ROOT / "windows" / "winget-portable" / "generate.py"
 VERIFIED_011 = REPO_ROOT / "dist" / "verified-011"
 
 
@@ -250,6 +251,108 @@ class RefreshPackagesTests(unittest.TestCase):
             self.assertIn("malformed entry", proc.stderr)
             self.assertFalse(out.exists())
 
+    def test_portable_generator_matches_tested_workflow_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "portable"
+            proc = subprocess.run(
+                [sys.executable, str(PORTABLE_GENERATOR), "--repo-root", str(REPO_ROOT), "--output-dir", str(out)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            version = (out / "aarushvan.Aorta.yaml").read_text(encoding="utf-8")
+            installer = (out / "aarushvan.Aorta.installer.yaml").read_text(encoding="utf-8")
+            locale = (out / "aarushvan.Aorta.locale.en-US.yaml").read_text(encoding="utf-8")
+            self.assertEqual(
+                version,
+                "\n".join(
+                    [
+                        "# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.10.0.schema.json",
+                        "PackageIdentifier: aarushvan.Aorta",
+                        "PackageVersion: 0.1.2",
+                        "DefaultLocale: en-US",
+                        "ManifestType: version",
+                        "ManifestVersion: 1.10.0",
+                        "",
+                    ]
+                ),
+            )
+            self.assertEqual(
+                installer,
+                "\n".join(
+                    [
+                        "# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json",
+                        "PackageIdentifier: aarushvan.Aorta",
+                        "PackageVersion: 0.1.2",
+                        "InstallerType: zip",
+                        "NestedInstallerType: portable",
+                        "NestedInstallerFiles:",
+                        "  - RelativeFilePath: Aorta\\Aorta.exe",
+                        "    PortableCommandAlias: aorta",
+                        "MinimumOSVersion: 10.0.0.0",
+                        "UnsupportedOSArchitectures:",
+                        "  - arm64",
+                        "Installers:",
+                        "  - Architecture: x64",
+                        "    InstallerUrl: https://github.com/aarushvan/Aorta/releases/download/v0.1.2/Aorta-0.1.2-windows-x64.zip",
+                        "    InstallerSha256: 1B0159A7489B33E89F5DFD591CF71C71906240E6F0DE1800AC63D1E20C435D7D",
+                        "ManifestType: installer",
+                        "ManifestVersion: 1.10.0",
+                        "",
+                    ]
+                ),
+            )
+            self.assertIn("PackageVersion: 0.1.2", locale)
+            self.assertIn("ManifestType: defaultLocale", locale)
+            self.assertTrue(locale.endswith("\n"))
+            for name in (
+                "aarushvan.Aorta.yaml",
+                "aarushvan.Aorta.installer.yaml",
+                "aarushvan.Aorta.locale.en-US.yaml",
+            ):
+                self.assertEqual((out / name).read_bytes(), (REPO_ROOT / "windows/winget-portable" / name).read_bytes())
+
+            check = subprocess.run(
+                [sys.executable, str(PORTABLE_GENERATOR), "--repo-root", str(REPO_ROOT), "--output-dir", str(out), "--check"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_synthetic_refresh_updates_portable_manifests_from_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rel = tmp_path / "rel"
+            out = tmp_path / "out"
+            hashes = _write_release(rel, "0.2.0")
+            proc = _run("--release-dir", str(rel), "--output-dir", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            base = out / "windows/winget-portable"
+            version = (base / "aarushvan.Aorta.yaml").read_text(encoding="utf-8")
+            installer = (base / "aarushvan.Aorta.installer.yaml").read_text(encoding="utf-8")
+            locale = (base / "aarushvan.Aorta.locale.en-US.yaml").read_text(encoding="utf-8")
+            self.assertIn("PackageVersion: 0.2.0", version)
+            self.assertIn("PackageVersion: 0.2.0", locale)
+            self.assertIn("PackageVersion: 0.2.0", installer)
+            self.assertIn(
+                "InstallerUrl: https://github.com/aarushvan/Aorta/releases/download/v0.2.0/Aorta-0.2.0-windows-x64.zip",
+                installer,
+            )
+            self.assertIn(
+                f"InstallerSha256: {hashes['Aorta-0.2.0-windows-x64.zip'].upper()}",
+                installer,
+            )
+            self.assertIn("InstallerType: zip", installer)
+            self.assertIn("NestedInstallerType: portable", installer)
+            self.assertIn("RelativeFilePath: Aorta\\Aorta.exe", installer)
+            self.assertIn("PortableCommandAlias: aorta", installer)
+            check = _run("--release-dir", str(rel), "--output-dir", str(out), "--check")
+            self.assertEqual(check.returncode, 0, check.stderr)
+
     @unittest.skipUnless(VERIFIED_011.is_dir(), "dist/verified-011 not present")
     def test_verified_011_isolated_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -292,6 +395,17 @@ class RefreshPackagesTests(unittest.TestCase):
             self.assertIn(
                 "InstallerSha256: 59CAC56267F6B04D9D98E3DA7E619F852CFA38D881880F47D266067BA7FDD814",
                 wg_inst,
+            )
+
+            portable_inst = (out / "windows/winget-portable/aarushvan.Aorta.installer.yaml").read_text(encoding="utf-8")
+            self.assertIn("PackageVersion: 0.1.1", portable_inst)
+            self.assertIn(
+                "InstallerUrl: https://github.com/aarushvan/Aorta/releases/download/v0.1.1/Aorta-0.1.1-windows-x64.zip",
+                portable_inst,
+            )
+            self.assertIn(
+                "InstallerSha256: 1E4762F100FCBF73ACD39165728B817DBA43A1FC441FE3A6E89AC8675237E4DE",
+                portable_inst,
             )
 
             check = _run("--release-dir", str(VERIFIED_011), "--output-dir", str(out), "--check")

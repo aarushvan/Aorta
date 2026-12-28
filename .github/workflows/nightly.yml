@@ -69,7 +69,9 @@ jobs:
                   text=True,
               )
               if proc.returncode != 0:
-                  return None
+                  if "HTTP 404" in proc.stderr or "Not Found" in proc.stderr:
+                      return None
+                  fail(f"GitHub API request failed for tag '{tag}': {proc.stderr.strip() or proc.stdout.strip()}")
               obj = json.loads(proc.stdout).get("object") or {}
               for _ in range(5):
                   obj_type = obj.get("type")
@@ -81,6 +83,35 @@ jobs:
                       continue
                   break
               return None
+
+          def workflow_blobs(repo, ref):
+              tree = gh_api(f"repos/{repo}/git/trees/{ref}?recursive=1")
+              if tree.get("truncated"):
+                  fail(f"Git tree for '{ref}' is truncated; cannot verify workflow-file compatibility safely.")
+              blobs = {}
+              for item in tree.get("tree") or []:
+                  path = item.get("path") or ""
+                  if item.get("type") == "blob" and path.startswith(".github/workflows/"):
+                      blobs[path] = item.get("sha")
+              return blobs
+
+          def branch_head_workflow_blobs(repo):
+              allowed = set()
+              page = 1
+              while True:
+                  branches = gh_api(f"repos/{repo}/branches?per_page=100&page={page}")
+                  if not branches:
+                      break
+                  for branch in branches:
+                      head = (branch.get("commit") or {}).get("sha")
+                      if not head:
+                          continue
+                      for path, blob_sha in workflow_blobs(repo, head).items():
+                          allowed.add((path, blob_sha))
+                  if len(branches) < 100:
+                      break
+                  page += 1
+              return allowed
 
           build_id = os.environ["BUILD_ID"].strip()
           publish = os.environ["PUBLISH"].strip().lower() == "true"
@@ -176,6 +207,38 @@ jobs:
                   fail(f"Could not list existing releases: {releases_proc.stderr.strip()}")
               if any(r.get("tagName") == release_tag for r in json.loads(releases_proc.stdout)):
                   fail(f"Release or draft '{release_tag}' already exists; refusing to overwrite.")
+
+              # GITHUB_TOKEN has contents:write but can never be granted the
+              # workflows permission. GitHub therefore refuses (HTTP 403
+              # "Resource not accessible by integration") to create a new tag
+              # at a commit whose .github/workflows files do not exist
+              # byte-identical on any branch head. Fail here with the real
+              # reason before packaging, unless an operator already created
+              # the tag at the exact source commit with a workflow-scoped
+              # credential; in that case publish reuses it without creating
+              # a ref.
+              existing_tag_commit = resolve_tag_commit(repo, release_tag)
+              if existing_tag_commit is not None:
+                  if existing_tag_commit.lower() != source_sha:
+                      fail(f"Tag 'refs/tags/{release_tag}' already exists at '{existing_tag_commit}', not source commit '{source_sha}'; refusing to publish.")
+                  print(f"  release_tag={release_tag} pre-created at source commit; publishing will reuse it")
+              else:
+                  source_workflows = workflow_blobs(repo, source_sha)
+                  if source_workflows:
+                      allowed_workflows = branch_head_workflow_blobs(repo)
+                      offending = sorted(
+                          path for path, blob_sha in source_workflows.items()
+                          if (path, blob_sha) not in allowed_workflows
+                      )
+                      if offending:
+                          fail(
+                              f"Cannot create release tag '{release_tag}' at source commit '{source_sha}': "
+                              f"GitHub refuses GITHUB_TOKEN tag creation when workflow files match no branch head "
+                              f"(HTTP 403 'Resource not accessible by integration'), and the Actions token cannot be granted the workflows permission. "
+                              f"Offending files: {', '.join(offending)}. "
+                              f"Publish from a commit whose workflow files match a branch head, or have an operator credential with workflow scope create tag "
+                              f"'{release_tag}' at '{source_sha}' and re-run this workflow; the existing tag will then be reused."
+                          )
 
           run_url = run.get("html_url") or f"https://github.com/{repo}/actions/runs/{build_id}"
           outputs = {
@@ -603,6 +666,10 @@ jobs:
     needs: [validate, stage]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # `contents: write` is the only GitHub Actions token scope relevant to
+    # releases; there is no GITHUB_TOKEN `workflows` permission, which is why
+    # validate refuses new tags whose workflow files match no branch head and
+    # publish accepts a pre-created tag at the exact source SHA instead.
     permissions:
       actions: read
       contents: write
@@ -651,6 +718,36 @@ jobs:
             exit 1
           fi
 
+          # If a workflow-scoped operator credential pre-created the tag at the
+          # source commit, reuse it without passing --target so GITHUB_TOKEN
+          # does not attempt a tag-creating ref update it is not allowed to do.
+          tag_target=""
+          ref_json="$(gh api "repos/${REPO}/git/ref/tags/${release_tag}" 2>/dev/null || true)"
+          if [ -n "$ref_json" ]; then
+            obj_sha="$(jq -r '.object.sha // empty' <<<"$ref_json")"
+            obj_type="$(jq -r '.object.type // empty' <<<"$ref_json")"
+            for _ in 1 2 3 4 5; do
+              if [ "$obj_type" != "tag" ]; then
+                break
+              fi
+              tag_json="$(gh api "repos/${REPO}/git/tags/${obj_sha}")"
+              obj_sha="$(jq -r '.object.sha // empty' <<<"$tag_json")"
+              obj_type="$(jq -r '.object.type // empty' <<<"$tag_json")"
+            done
+            if [ "$obj_type" = "commit" ]; then
+              tag_target="$obj_sha"
+            fi
+            if [ "$tag_target" != "$SOURCE_SHA" ]; then
+              echo "::error::Existing tag '${release_tag}' resolves to '${tag_target:-<unknown>}', expected '${SOURCE_SHA}'; refusing to publish."
+              exit 1
+            fi
+          fi
+          if [ -n "$tag_target" ]; then
+            target_args=()
+          else
+            target_args=(--target "$SOURCE_SHA")
+          fi
+
           win_name="$(basename "$win_zip")"
           mac_name="$(basename "$mac_dmg")"
           short_sha="${SOURCE_SHA:0:7}"
@@ -682,7 +779,7 @@ jobs:
 
           gh release create "$release_tag" \
             --repo "$REPO" \
-            --target "$SOURCE_SHA" \
+            "${target_args[@]}" \
             --prerelease \
             --latest=false \
             --title "Aorta Nightly ${SOURCE_VERSION} (build ${BUILD_ID})" \

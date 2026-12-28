@@ -17,10 +17,16 @@ call does a bounded amount of directory walking, and the app decides how often t
   until the next `start`. `Index.reset()` cancels and clears everything to `.Idle`.
 - **Root switching.** `start` with a different root clears `paths` at once (`rev` rises) and begins
   a first scan. `start("")` resets to `.Idle` with an empty list.
-- **Same ignore policy as the search index.** `pkg/walk` with `GitIgnorePolicy.Always` and
-  `hidden = true`: `.gitignore`, `.ignore`, `.rgignore` and `.git/info/exclude` apply, hidden
-  entries such as `.github/ci.yml` and `.gitignore` are indexed, and `.git` is skipped. Paths are
+- **Same ignore policy as the search index, plus heavy build/cache folders.** `pkg/walk` with
+  `GitIgnorePolicy.Always` and `hidden = true`: `.gitignore`, `.ignore`, `.rgignore` and
+  `.git/info/exclude` apply, hidden entries such as `.github/ci.yml` and `.gitignore` are indexed,
+  and `.git` is skipped. Directories named `.blood`, `target`, `dist`, `.venv` and `__pycache__`
+  are always excluded at any depth (files with those names are still indexed). Paths are
   workspace-relative with `/` separators.
+- **Pre-sized lists.** `start` reserves room for the pending/visible list it is about to grow
+  (from the previous list on refresh, or a modest initial batch on a first scan) and the walker
+  reuses its root string instead of cloning it twice, which cuts reallocations and peak RAM on
+  100,000+ file trees.
 - **Bounded and honest.** `max_files` (default `100_000`, enough for a 100,000-file monorepo;
   `0` = unlimited, set with `set_max_files`) caps files per pass. When the cap is hit the pass ends
   `.Ready` with `full = true`.

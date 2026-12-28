@@ -62,6 +62,7 @@ Other calls used by the app or tests:
 | `Highlight.new(move text: str)` | `Highlight` | Index rows and lex the whole text once. |
 | `Highlight.replace(mut h, lo, hi, inserted)` | `bool` | Incremental splice; `false` when empty and unchanged. |
 | `Highlight.viewport(h, first, last, mut out)` | `u64` | Clear `out`, append absolute spans for clamped rows `[first,last)`, return count. |
+| `Highlight.row_spans(h, row, mut out)` | `u64` | Clear `out`, append one row's cached row-relative spans without re-lexing. |
 | `Highlight.len(h)` / `Highlight.rows(h)` | `u64` | Text bytes / row count (empty text has one empty row). |
 | `Highlight.text(h)` | `str` | Copy of the highlighted text. |
 | `Highlight.row_span(h, row)` | `(u64, u64)` | Byte range of the row without its line ending. |
