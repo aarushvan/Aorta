@@ -115,17 +115,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane nesting c
 ok: check
 
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane nesting test mods/nesting --engine native
-ok listed=0 picked=15 executed=15 passed=15 failed=0 skipped=0 refused=0
+ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0
 ```
 
-The 15 native tests cover: basic `*.ts` nesting and accessors; multi-level flattening, stable
+The 18 native tests cover: basic `*.ts` nesting and accessors; multi-level flattening, stable
 root/child order and rule-order independence; every substitution token, single-pass expansion,
 literal parents and filename attributes; config trimming/zero-width handling and invalid rules;
 greedy parent capture, `*` matching, UTF-8 names and literal `?`/`[`; two-file cycles; self-parent
 prevention and duplicate spellings; cycles with and without a parentless exit; shared children
 under multiple roots with children appearing before their parents in input; wildcard child
 templates; `ignore_case` on/off; disabled/empty/blank configs; non-ASCII end-to-end nesting; and
-`std.Storable` app-state types.
+`std.Storable` app-state types; prefix/suffix fast-path edges; duplicate/`ignore_case`/non-ASCII
+literal-index regressions; and a timed 3,000-file native performance regression.
 
 ## Known gaps
 
@@ -143,8 +144,9 @@ templates; `ignore_case` on/off; disabled/empty/blank configs; non-ASCII end-to-
   callers that want case-insensitive matching must set `Config.ignore_case`.
 - A child that matches several unrelated roots appears under each of them. This mirrors VS
   Code's multi-parent behavior but can duplicate a name during drawing.
-- Nesting scans every potential parent and actual file for each expanded child pattern
-  (`O(files² × patterns)`), with no trie index or incremental cache. It is meant for ordinary
-  folder listings; the app's large-folder guard still decides when to skip nesting.
+- Literal child patterns (the common `${capture}.js` expansion) use a per-folder name index,
+  but wildcard child patterns still scan every file per candidate parent (`O(files² × wildcards)`),
+  with no trie index or incremental cache. It is meant for ordinary folder listings; the app's
+  large-folder guard still decides when to skip nesting.
 - Duplicate sibling names are not deduplicated: output preserves each input occurrence, while
   self-parent prevention compares names. Real folders should pass unique leaf names.

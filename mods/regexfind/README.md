@@ -9,7 +9,7 @@ It reads no files, starts no processes, draws no UI and holds no linear handles.
 
 - `package.blood` - `aorta.regexfind`, depends only on `regex`.
 - `regexfind.blood` - types and functions; no state outside values.
-- `regexfind_tests.blood` - 18 native tests.
+- `regexfind_tests.blood` - 24 native tests.
 
 ## What works
 
@@ -182,7 +182,7 @@ Real output:
 
 ```text
 ok: check
-ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0
+ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0
 ```
 
 Covered: `std.Storable` for all public types; case/whole-word/literal escaping; line anchors,
@@ -192,7 +192,8 @@ braced references and dollar escapes; template and syntax refusals; bounded `.Mo
 several window sizes including 0; long-line skip/count and exact-limit lines; `Scan.from` offset,
 partial scalar and anchor behavior; replacement previews, count/byte caps and partial results;
 `splice` rejection cases; reverse scans across lines, wrap, empty matches, cut ordering, long
-lines and `.More`.
+lines and `.More`; ASCII literal and case-insensitive SIMD fast path agreement and zero-allocation
+span scanning.
 
 ## Known gaps
 

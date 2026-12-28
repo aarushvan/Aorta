@@ -44,10 +44,14 @@ processes are touched by the model.
     `\ No newline at end of file` when only it differs;
   - linked vertical scrolling (one aligned item list both columns share), scroll clamping;
   - hidden unchanged regions: `UnchangedRegion.fromDiffs` (min hidden 3, context 3, reveal 20),
-    collapsed 24 px bars labelled `N hidden lines`, top/bottom strips reveal 20 more lines, the
+    collapsed 24 px separator bars labelled `Expand N hidden lines`, top/bottom strips reveal 20 more lines, the
     centre unfolds the region, Collapse All / Show All, and the whole-file no-change case shows no bar;
   - overview ruler: two 15 px rulers (removed marks left, added marks right) and the viewport slider
-    computed in O(1) per frame;
+    computed in O(1) per frame, with pure geometry helpers (`overview_mark_span`,
+    `overview_slider_span`) and active-change emphasis;
+  - visual polish helpers: `word_span_rect` (refined inline highlight rectangles, 3 px empty-span
+    markers), `gutter_marker` (`+`/`-` badges with subtle line tints), `hunk_header_label`
+    (`@@ -a,b +c,d @@`) and opt-in `DiffView.render_hunk_headers` header strips;
   - next/previous change with VS Code's `goToDiff` rule (first change whose modified start is after
     the cursor line, wrapping; previous is the last before it, wrapping), F7 / Shift+F7;
   - revert one change: `DiffEditorWidget.revert` semantics — the modified lines of the change are

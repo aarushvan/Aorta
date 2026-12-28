@@ -93,6 +93,8 @@ pub struct Scan {
     pub long_lines: u64 = 0
     /// Matches returned so far by this scan.
     pub hits: u64 = 0
+    priv line_ascii: bool = true
+    priv ascii_done: bool = false
     priv scratch: regex.Scratch = regex.Scratch.new()
 }
 
@@ -148,6 +150,11 @@ pub struct Finder {
     priv max_hits: u64
     priv max_bytes: u64
     priv groups_count: u64
+    /// 0 = regex engine, 1 = exact ASCII literal, 2 = ASCII case-insensitive literal.
+    priv lit_mode: u8 = 0
+    priv lit_needle: str = ""
+    priv lit_pair: regex.FastLitPair = regex.FastLitPair {}
+    priv icase_pair: regex.FastIcasePair = regex.FastIcasePair {}
 }
 
 /// Compile `q`. Refuses an invalid regex and, for a regex query with `replace`, a template with
@@ -164,9 +171,15 @@ pub fn Finder.new(q: Query) -> Finder fails { regex.Refused } {
         expand = t.contains("$")
         replacement_groups = expand && regex.template_needs_captures(t)
     }
+    let template = q.replace.clone()
+    let lit_ok = !q.regex && !q.word && q.term.len() > 0 && q.term.len() <= 64u64 && ascii_bytes(q.term)
+    let lit_mode: u8 = if !lit_ok { 0u8 } else if q.match_case { 1u8 } else { 2u8 }
+    let lit_needle: str = if lit_mode != 0u8 { q.term.clone() } else { "" }
+    let lit_pair: regex.FastLitPair = if lit_mode == 1u8 { regex.fast_lit_pair_new(lit_needle) } else { regex.FastLitPair {} }
+    let icase_pair: regex.FastIcasePair = if lit_mode == 2u8 { regex.fast_icase_pair_new(lit_needle) } else { regex.FastIcasePair {} }
     Finder {
         m: move m
-        template: q.replace.clone()
+        template: template
         expand: expand
         replacement_groups: replacement_groups
         window: if q.window == 0 { 1 } else { q.window }
@@ -174,6 +187,10 @@ pub fn Finder.new(q: Query) -> Finder fails { regex.Refused } {
         max_hits: q.max_hits
         max_bytes: q.max_bytes
         groups_count: names.len + 1
+        lit_mode: lit_mode
+        lit_needle: lit_needle
+        lit_pair: lit_pair
+        icase_pair: icase_pair
     }
 }
 
@@ -210,11 +227,46 @@ priv fn quoted(term: str) -> str {
     out.finish()
 }
 
+priv fn ascii_bytes(s: str) -> bool {
+    let i: u64 = 0
+    let n: u64 = s.len
+    while i + 8u64 <= n {
+        if (std.bytes.load_u64_le(s, i) & 0x8080_8080_8080_8080u64) != 0u64 { return false }
+        i += 8u64
+    }
+    while i < n {
+        if s.byte(i) >= 128u8 { return false }
+        i += 1
+    }
+    true
+}
+
+/// ASCII literal fast path: SIMD pair filter / first-byte skip with no matcher allocations.
+/// Case-insensitive searching only skips the Unicode-aware engine when both needle and hay are
+/// ASCII, where simple ASCII folding is exact; non-ASCII lines fall back to the compiled pattern.
+@inline
+priv fn find_literal(f: Finder, hay: str, at: u64) -> Option<regex.Span> {
+    let needle: [u8] = f.lit_needle
+    let m: u64 = needle.len
+    let n: u64 = hay.len
+    if m == 0u64 || n < m || at > n - m { return .None }
+    let starts = n - m + 1u64
+    let src: [u8] = hay
+    let pos = if f.lit_mode == 1u8 {
+        regex.fast_lit_find_from(src, at, starts, needle, f.lit_pair)
+    } else {
+        regex.fast_icase_find_from(src, at, starts, needle, f.icase_pair)
+    }
+    if pos < starts { .Some(regex.Span { lo: pos, hi: pos + m }) } else { .None }
+}
+
 /// Capture patterns use the capture engine's match priority even for span-only scans.
 @inline
 priv fn find_in(
-    f: Finder, mut scratch: regex.Scratch, hay: str, at: u64, groups: bool, mut caps: Option<regex.Captures>,
+    f: Finder, mut scratch: regex.Scratch, hay: str, at: u64, groups: bool, mut caps: Option<regex.Captures>, ascii_hay: bool,
 ) -> Option<regex.Span> {
+    if f.lit_mode == 1u8 { return find_literal(f, hay, at) }
+    if f.lit_mode == 2u8 && ascii_hay { return find_literal(f, hay, at) }
     if f.groups_count == 1 { return f.m.find_bytes_at_scratch(hay, at, mut scratch) }
     if !groups { return f.m.capture_span_at_scratch(hay, at, mut scratch) }
     let .Some(found) = f.m.captures_at_scratch(hay, at, mut scratch) else { return .None }
@@ -272,6 +324,8 @@ priv fn start_line(mut s: Scan, text: str) -> bool {
     s.hi = hi
     s.at = lo
     s.last = .None
+    s.line_ascii = true
+    s.ascii_done = false
     s.active = true
     if nl < n {
         s.next_line = nl + 1
@@ -341,9 +395,13 @@ priv fn scan_next(f: Finder, mut s: Scan, text: str, groups: bool, mut caps: Opt
             continue
         }
         let hay: view str = text[s.lo..s.hi]
+        if f.lit_mode == 2u8 && !s.ascii_done {
+            s.line_ascii = ascii_bytes(hay)
+            s.ascii_done = true
+        }
         let at = s.at - s.lo
         let start_abs = s.at
-        match find_in(f, mut s.scratch, hay, at, groups, mut caps) {
+        match find_in(f, mut s.scratch, hay, at, groups, mut caps, s.line_ascii) {
             .Some(sp) => {
                 let lo = s.lo + sp.lo
                 let hi = s.lo + sp.hi
@@ -388,12 +446,13 @@ priv fn bounds_at(text: str, pos: u64) -> (u64, u64) {
 /// `lo < cut` (when a cut is set). Bounded by one line no longer than `Query.long_line`.
 priv fn line_last_span(f: Finder, mut scratch: regex.Scratch, text: str, line_lo: u64, line_hi: u64, limit: u64, cut: Option<u64>) -> Option<regex.Span> {
     let hay: view str = text[line_lo..line_hi]
+    let ascii_hay: bool = if f.lit_mode == 2u8 { ascii_bytes(hay) } else { true }
     let at: u64 = 0
     let last: Option<u64> = .None
     let best: Option<regex.Span> = .None
     let caps: Option<regex.Captures> = .None
     while at <= hay.len {
-        let .Some(sp) = find_in(f, mut scratch, hay, at, false, mut caps) else { break }
+        let .Some(sp) = find_in(f, mut scratch, hay, at, false, mut caps, ascii_hay) else { break }
         let lo = line_lo + sp.lo
         let hi = line_lo + sp.hi
         if hi > limit || (cut is .Some(c) && lo >= c) { break }
@@ -411,6 +470,7 @@ priv fn line_last_span(f: Finder, mut scratch: regex.Scratch, text: str, line_lo
 /// `lo < cut` (when a cut is set), with capture groups and replacement text.
 priv fn line_last(f: Finder, mut scratch: regex.Scratch, text: str, line_lo: u64, line_hi: u64, limit: u64, cut: Option<u64>) -> Option<Hit> {
     let hay: view str = text[line_lo..line_hi]
+    let ascii_hay: bool = if f.lit_mode == 2u8 { ascii_bytes(hay) } else { true }
     let at: u64 = 0
     let last: Option<u64> = .None
     let best: Option<regex.Span> = .None
@@ -418,7 +478,7 @@ priv fn line_last(f: Finder, mut scratch: regex.Scratch, text: str, line_lo: u64
     let caps: Option<regex.Captures> = .None
     while at <= hay.len {
         let from = at
-        let .Some(sp) = find_in(f, mut scratch, hay, at, false, mut caps) else { break }
+        let .Some(sp) = find_in(f, mut scratch, hay, at, false, mut caps, ascii_hay) else { break }
         let lo = line_lo + sp.lo
         let hi = line_lo + sp.hi
         if hi > limit || (cut is .Some(c) && lo >= c) { break }
@@ -432,7 +492,7 @@ priv fn line_last(f: Finder, mut scratch: regex.Scratch, text: str, line_lo: u64
     }
     let .Some(sp) = best else { return .None }
     if f.groups_count > 1 {
-        let .Some(_) = find_in(f, mut scratch, hay, best_at, true, mut caps) else { return .None }
+        let .Some(_) = find_in(f, mut scratch, hay, best_at, true, mut caps, ascii_hay) else { return .None }
     }
     .Some(make_hit(f, text, line_lo, line_hi, sp, caps))
 }

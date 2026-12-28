@@ -44,13 +44,16 @@ a caret-anchored popup.
   this call only (Escape), `trigger()` reopens the same call, `close()` clears everything.
   Changing callee or moving to another call (including a nested call) resets the manual
   choice. `apply(Msg)` handles `.Next`, `.Prev`, `.Pick { index }` and `.Close`.
-- **Popup** (`view.blood`): `place(anchor, view_w, view_h)` positions a one-line panel
-  (`POPUP_W` 440, `ROW_H` 26, padding 10x7, margin 8) below the caret, flipping above near
-  the bottom or keeping it inside a small window. `popup_view` draws the active signature with
-  the active parameter highlighted in the accent color and semibold, an overload counter
-  (`2/3`) at the right when more than one matches, and clips the label with an ellipsis.
-  It is a non-modal overlay (clicks outside reach the editor). Up/Down cycle overloads and
-  are bound only while more than one overload matches; the wheel cycles; Escape dismisses.
+- **Popup** (`view.blood`): `place(anchor, view_w, view_h)` positions a two-row panel
+  (`POPUP_W` 440, signature row `ROW_H` 26, documentation row `DOC_H` 22, 1px divider,
+  padding 10x7, margin 8) below the caret, flipping above near the bottom and clamping both
+  axes (and shrinking) to keep the panel inside the viewport. `popup_view` draws the active
+  signature with the active parameter highlighted in the accent color and semibold via
+  `active_span` (clamped to the fitted prefix), a compact pill badge (`1 / 3` with up/down
+  arrows) at the right when more than one overload matches, a subtle hairline divider, and a
+  clipped parameter documentation line for the active parameter. It is a non-modal overlay
+  (clicks outside reach the editor). Up/Down cycle overloads and are bound only while more
+  than one overload matches; the wheel cycles; Escape dismisses.
   Colors default to `Look {}` (values from `app/theme.blood`: panel `0x211A18`, edge `0x382C28`,
   text `0xE8DFD8`, muted `0xA89C95`, accent `0xD9584C`).
 
@@ -120,7 +123,9 @@ mut help: aorta.signature.Help = aorta.signature.Help.new()
 - State (`Help`): `Help.new`, `update`, `trigger`, `dismiss`, `close`, `is_open`, `len`,
   `current`, `cycle_next`, `cycle_prev`, `select`, `apply`.
 - View: `place(anchor, view_w, view_h) -> Placement`, `popup_view`, `panel_id(parent)`,
-  constants `POPUP_W`, `ROW_H`, `PAD_X`, `PAD_Y`, `MARGIN`, `GAP`.
+  `popup_height`, `divider_top`, `doc_top`, `divider_rect`, `overload_badge`, `active_span`,
+  `parameter_doc`, constants `POPUP_W`, `ROW_H`, `DIVIDER_H`, `DOC_H`, `PAD_X`, `PAD_Y`,
+  `MARGIN`, `GAP`.
 - Types: `Span`, `SigKind`, `Param`, `Signature`, `Call`, `Msg`, `Help`, `Anchor`, `Look`,
   `Placement`.
 

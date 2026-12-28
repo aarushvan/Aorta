@@ -75,13 +75,14 @@ Aorta\tools\hb.ps1 -Lane compare check mods/compare
 ok: check
 
 Aorta\tools\hb.ps1 -Lane compare test mods/compare --engine native
-ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
+ok listed=0 picked=85 executed=85 passed=85 failed=0 skipped=0 refused=0
 ```
 
 Tests cover identical text, intra-line insertions/replacements, Unicode boundary safety,
 added/removed and paired replace blocks, CRLF/BOM/final-newline handling, hunk merging and
 insertion hunks, wrapping navigation and focus, large mostly-equal files, very different large
-files hitting the bounded fallback, inline caps and long lines, and randomized edit alignment.
+files hitting the bounded fallback, inline caps and long lines, randomized edit alignment, hashed
+line interning and byte-level prefix/suffix skipping on long lines.
 
 ## Known gaps
 

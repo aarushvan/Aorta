@@ -244,14 +244,20 @@ pub fn Store.record(s: Store, path: str, bytes: [u8], at: u64, label: str) -> Sn
     needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(meta_dir(s, path))?
     std.sys.Fs.make_dir_all(data_dir(s, path))?
-    let old = s.list(path)?
+    let old = newest_snapshot(s, path)?
     let hash = hash_bytes(bytes)
     let size = bytes.len()
-    if !old.is_empty() && old[0].hash == hash && old[0].size == size
-        && read_data_of(s, path, old[0].clone())?.is_some() {
-        return old[0].clone()
+    let newest = 0u64
+    match old {
+        .Some(prev) => {
+            if prev.hash == hash && prev.size == size
+                && read_data_of(s, path, prev.clone())?.is_some() {
+                return prev
+            }
+            newest = prev.id
+        }
+        .None => {}
     }
-    let newest = if old.is_empty() { 0u64 } else { old[0].id }
     let id = newest + 1u64
     let snap = Snapshot { id, at, size, hash: hash.clone(), label: label.clone(), path: path.clone() }
     std.sys.Fs.write_atomic(data_path(s, path, id), bytes)?
@@ -266,22 +272,75 @@ pub fn Store.record_text(s: Store, path: str, text: str, at: u64, label: str) ->
     s.record(path, std.bytes.of_str(text), at, label)?
 }
 
+/// Canonical numeric ids of `*.meta` files in `dir`, highest first. Non-canonical names (leading
+/// zeros, a leading `+`, other extensions) are rejected before any file is opened.
+priv fn meta_ids(dir: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ids: Vec<u64> = []
+    if !std.sys.Fs.exists(dir)? { return ids }
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        if e.kind is .File && e.name.ends_with(".meta") {
+            let n = e.name.len()
+            if n < 6u64 { continue }
+            let stem = e.name[0..n - 5u64]
+            let c0 = stem.byte(0u64)
+            if c0 == 48u8 || c0 == 43u8 { continue }
+            let .Some(id) = parse_u64_opt(stem) else { continue }
+            if id > 0u64 { ids.push(id) }
+        }
+    }
+    ids.sort_by(|a: u64, b: u64| -> std.Ordering { b.cmp(a) })
+    ids
+}
+
+priv fn list_bounded_inner(s: Store, path: str, limit: Option<u64>) -> Vec<Snapshot>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Snapshot> = []
+    if limit is .Some(max) && max == 0u64 { return out }
+    let dir = meta_dir(s, path)
+    let ids = meta_ids(dir)?
+    for id in ids {
+        if limit is .Some(max) && out.len() >= max { break }
+        let rec = read_meta_file(std.path.join(dir, "${id}.meta"))
+        if rec is .Some(r) && r.id == id { out.push(r) }
+    }
+    out
+}
+
+/// Newest valid snapshot without reading or retaining any older records.
+priv fn newest_snapshot(s: Store, path: str) -> Option<Snapshot>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = meta_dir(s, path)
+    let ids = meta_ids(dir)?
+    for id in ids {
+        let rec = read_meta_file(std.path.join(dir, "${id}.meta"))
+        if rec is .Some(r) && r.id == id { return .Some(r) }
+    }
+    .None
+}
+
 /// All valid snapshot records for `path`, newest first (highest id first). Damaged records are
 /// skipped rather than failing the listing.
 pub fn Store.list(s: Store, path: str) -> Vec<Snapshot>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out: Vec<Snapshot> = []
-    let dir = meta_dir(s, path)
-    if !std.sys.Fs.exists(dir)? { return out }
-    let entries = std.sys.Fs.list(dir)?
-    for e in entries {
-        if e.kind is .File && e.name.ends_with(".meta") {
-            let rec = read_meta_file(std.path.join(dir, e.name))
-            if rec is .Some(r) && r.id > 0u64 && e.name == "${r.id}.meta" { out.push(r) }
-        }
-    }
-    out.sort_by(|a: Snapshot, b: Snapshot| -> std.Ordering { b.id.cmp(a.id) })
-    out
+    list_bounded_inner(s, path, .None)?
+}
+
+/// The newest `limit` valid snapshot records for `path`, newest first. Older metadata files are
+/// not opened, so callers that only render a page retain memory bounded by `limit`.
+pub fn Store.list_bounded(s: Store, path: str, limit: u64) -> Vec<Snapshot>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    list_bounded_inner(s, path, .Some(limit))?
+}
+
+/// Records `bytes` and then keeps only the newest `keep` snapshots (at least the snapshot just
+/// written is kept) so a frequently saved file cannot grow its timeline without bound.
+pub fn Store.record_bounded(s: Store, path: str, bytes: [u8], at: u64, label: str, keep: u64) -> Snapshot
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let snap = s.record(path, bytes, at, label)?
+    let limit = if keep == 0u64 { 1u64 } else { keep }
+    let _ = s.prune(path, limit)?
+    snap
 }
 
 pub fn Store.get(s: Store, path: str, id: u64) -> Option<Snapshot> needs { std.sys.Fs } {
@@ -335,11 +394,19 @@ pub fn Store.restore(s: Store, path: str, id: u64, expect: Option<str>, at: u64)
     }
     let backup: Option<u64> = .None
     if existed {
-        let newest = s.list(path)?
-        if !newest.is_empty() && newest[0].hash == cur_hash && newest[0].size == cur.len()
-            && read_data_of(s, path, newest[0].clone())?.is_some() {
-            backup = .Some(newest[0].id)
-        } else {
+        let newest = newest_snapshot(s, path)?
+        let reused = false
+        match newest {
+            .Some(prev) => {
+                if prev.hash == cur_hash && prev.size == cur.len()
+                    && read_data_of(s, path, prev.clone())?.is_some() {
+                    backup = .Some(prev.id)
+                    reused = true
+                }
+            }
+            .None => {}
+        }
+        if !reused {
             let label = "before restore #${id}"
             let made = s.record(path, cur, at, label)?
             backup = .Some(made.id)
@@ -419,9 +486,7 @@ pub fn diff_summary(old: str, new: str) -> DiffSummary {
     } else {
         let w = m + 1u64
         let cells = (n + 1u64) * w
-        let dp: Vec<u32> = []
-        let z: u64 = 0u64
-        while z < cells { dp.push(0u32); z += 1u64 }
+        let dp: Vec<u32> = Vec.filled(cells, 0u32)
         let i = n
         while i > 0u64 {
             i -= 1u64
@@ -469,8 +534,8 @@ pub fn Store.summary(s: Store, path: str, older: u64, newer: u64) -> Option<Diff
     let .Some(a) = a else { return .None }
     let b = s.read(path, newer)?
     let .Some(b) = b else { return .None }
-    let ta: Option<str> = try { Option.Some(std.text.from_utf8(a.clone())?) } catch { std.Malformed { .. } => Option.None }
-    let tb: Option<str> = try { Option.Some(std.text.from_utf8(b.clone())?) } catch { std.Malformed { .. } => Option.None }
+    let ta: Option<str> = try { Option.Some(std.text.from_utf8_slice(a.view_of())?) } catch { std.Malformed { .. } => Option.None }
+    let tb: Option<str> = try { Option.Some(std.text.from_utf8_slice(b.view_of())?) } catch { std.Malformed { .. } => Option.None }
     if ta is .Some(x) && tb is .Some(y) {
         return .Some(diff_summary(x, y))
     }

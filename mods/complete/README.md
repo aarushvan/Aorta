@@ -97,10 +97,14 @@ There are no channels, processes, windows or linear handles to keep outside `S`.
   `trigger`, `on_type`, `close`, `is_open`, `len`, `select`, `move_by`, `page`, `wheel`,
   `accept`, `commit`, `apply`; `Commit.session`.
 - View: `place(anchor, count, view_w, view_h) -> Placement`, `visible_start`,
-  `popup_view`, `row_id(parent, row)`, constants `POPUP_W`, `ROW_H`, `PAD_X`, `PAD_Y`,
-  `MAX_ROWS`, `MARGIN`, `GAP`.
+  `popup_view`, `row_id(parent, row)`, `docs_id(parent)`, `kind_glyph`, `kind_color`,
+  `clean_spans`, `detail_room`, `row_columns`, `active_row_bg`, `hover_row_bg`, `place_docs`,
+  `scrollbar_geom`, `wrap_docs`, `candidate_docs`, constants `POPUP_W`, `ROW_H`, `PAD_X`,
+  `PAD_Y`, `MAX_ROWS`, `MARGIN`, `GAP`, `BADGE_W`, `BADGE_H`, `DOCS_W`, `DOCS_MIN_W`,
+  `DOCS_PAD`, `DOCS_GAP`, `SCROLL_W`.
 - Types: `Kind`, `SymbolKind`, `Word`, `Index`, `Snippet`, `LspItem`, `Candidate`, `Context`,
-  `Anchor`, `Placement`, `Look`, `Commit`, `Msg`, `Completion`, `Span`, `TabStop`, `Expansion`.
+  `Anchor`, `Placement`, `Look`, `Commit`, `Msg`, `Completion`, `Span`, `TabStop`, `Expansion`,
+  `RowColumns`, `DocsPanel`, `Scrollbar`.
 
 ## What changed
 
@@ -152,7 +156,10 @@ headless `ui.Scene` (visible rows, caret placement, flipping, keys, clicks, outs
 - ASCII case-insensitive matching; non-ASCII letters match literally.
 - The LSP slot is data only (`LspItem`); this module does not speak LSP. A transport in
   `mods/lsp` must convert its completion items and push them with `set_lsp`.
-- Candidate kind colors/fonts are not varied per kind; the detail text distinguishes them.
+- Candidate rows draw semantic kind badges/colors ([[kind_glyph]], [[kind_color]]), crisp
+  highlight pills from [[clean_spans]], right-aligned muted detail text, deprecated
+  strikethrough styling, a bounded scrollbar ([[scrollbar_geom]]) and an anchored docs popover
+  ([[place_docs]], [[wrap_docs]], [[docs_id]]) when the selected candidate carries `doc`.
 - `analyze` walks the whole buffer on each call; very large buffers may want a debounce or a
   future incremental index (not implemented here).
 - `expand` still accepts an unclosed `${1:default` (strips the prefix) and an unclosed

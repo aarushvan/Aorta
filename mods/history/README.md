@@ -29,7 +29,9 @@ plain Blood + `std.sys.Fs`; there is no network, process or UI dependency.
   `Missing`/`Corrupt` and never touch the target.
 - **Prune**: `Store.prune(path, keep)` keeps the newest `keep` snapshots and removes older meta
   and data files, reporting removed/kept counts and freed bytes. `keep = 0` clears the timeline;
-  later records continue after the highest remaining id.
+  later records continue after the highest remaining id. `record_bounded` records then prunes to
+  the newest `keep` snapshots (at least the new snapshot is kept), and `list_bounded` returns only
+  the newest `limit` records without opening older metadata.
 
 ## Public API (namespace `aorta.history`)
 
@@ -43,6 +45,8 @@ Functions:
 - `Store.record(s: Store, path: str, bytes: [u8], at: u64, label: str) -> Snapshot`
 - `Store.record_text(s: Store, path: str, text: str, at: u64, label: str) -> Snapshot`
 - `Store.list(s: Store, path: str) -> Vec<Snapshot>`
+- `Store.list_bounded(s: Store, path: str, limit: u64) -> Vec<Snapshot>`
+- `Store.record_bounded(s: Store, path: str, bytes: [u8], at: u64, label: str, keep: u64) -> Snapshot`
 - `Store.get(s: Store, path: str, id: u64) -> Option<Snapshot>`
 - `Store.read(s: Store, path: str, id: u64) -> Option<Vec<u8>>`
 - `Store.restore(s: Store, path: str, id: u64, expect: Option<str>, at: u64) -> RestoreResult`
@@ -123,7 +127,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane history t
 Real output of this run:
 
 ```text
-ok listed=0 picked=46 executed=46 passed=46 failed=0 skipped=0 refused=0
+ok listed=0 picked=220 executed=220 passed=220 failed=0 skipped=0 refused=0
 ```
 
 Coverage: record/list/get/read (text, labels with newline/Unicode, binary bytes, dedup, independent

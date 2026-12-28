@@ -26,6 +26,23 @@ string.
 - `action(key, mods)` decodes a press without touching state; `Scale.apply(action)` applies one.
 - `bindings()` returns the five canonical `Binding { key, mods, action }` rows (Cmd plus `=`,
   Cmd+Shift `+`, Cmd `-`, Cmd+Shift `_`, Cmd `0`) for registering with `v.key` each frame.
+- `format_zoom_label(percent)` formats a whole percentage as `"100%"`/`"125%"`; `Scale.label()`
+  uses it after clamping to the instance bounds.
+
+## HiDPI helpers
+
+All sizes are logical layout units and `dpr` is the device pixel ratio (`1`, `1.25`, `1.5`, `2`,
+`3`). A zero, negative or non-finite DPR is treated as `1.0`.
+
+- `snap_px(v, dpr)` snaps a coordinate or length to the nearest device pixel boundary, rounding
+  half units away from zero; the result times `dpr` is a whole number. Non-finite `v` gives `0`.
+- `snap_rect(r, dpr)` snaps each edge of a `ui.Rect` independently and recomputes width/height
+  from the snapped edges (clamped at zero), so adjacent borders and hairlines never straddle pixels.
+- `hairline_px(dpr)` is one physical device pixel in logical units (`1.0 / dpr`: `0.5` at 2x).
+- `border_px(width, dpr)` snaps a border width to the device pixel grid and never returns less
+  than `hairline_px(dpr)`; zero/non-positive widths stay zero.
+- `radius_px(radius, dpr)` snaps a corner radius to the device pixel grid; non-positive radii stay
+  zero.
 
 ## State and `std.Storable`
 
@@ -83,7 +100,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane scale tes
 Real output:
 
 ```
-ok listed=0 picked=15 executed=15 passed=15 failed=0 skipped=0 refused=0
+ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0
 ```
 
 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane scale check mods/scale`

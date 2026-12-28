@@ -91,11 +91,33 @@ priv fn forbidden_utf8_at(bytes: [u8], at: u64, end: u64) -> bool {
     }
 }
 
-/// Scan valid UTF-8 bytes `bytes[start..end]` for binary controls, skipping 32 ASCII bytes at a
-/// time. Only bytes below 0x20, 0x7F and the C2 lead can start a forbidden scalar.
+/// Scan valid UTF-8 bytes `bytes[start..end]` for binary controls, skipping 64 ASCII bytes at a
+/// time (two 32-byte SIMD loads unrolled per step, then 32-byte and 8-byte word probes). Only
+/// bytes below 0x20, 0x7F and the C2 lead can start a forbidden scalar.
 priv fn has_forbidden_utf8(bytes: [u8], start: u64, end: u64) -> bool {
     let at = start
-    if end - start >= 32u64 {
+    if end - start >= 64u64 {
+        let lim64 = end - 64u64
+        while at <= lim64 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(bytes, at)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(bytes, at + 32u64)
+            let m0: u32 = (v0 < 0x20u8).bitmask()
+                | (v0 == 0x7Fu8).bitmask()
+                | (v0 == 0xC2u8).bitmask()
+            let m1: u32 = (v1 < 0x20u8).bitmask()
+                | (v1 == 0x7Fu8).bitmask()
+                | (v1 == 0xC2u8).bitmask()
+            let m: u64 = m0.to_u64() | (m1.to_u64() << 32u64)
+            if m == 0u64 {
+                at += 64u64
+            } else {
+                let j = at + m.trailing_zeros()
+                if forbidden_utf8_at(bytes, j, end) { return true }
+                at = j + 1u64
+            }
+        }
+    }
+    if end - at >= 32u64 {
         let lim = end - 32u64
         while at <= lim {
             let v: simd<u8, 32> = std.simd.u8x32.load(bytes, at)
@@ -109,6 +131,26 @@ priv fn has_forbidden_utf8(bytes: [u8], start: u64, end: u64) -> bool {
                 if forbidden_utf8_at(bytes, j, end) { return true }
                 at = j + 1u64
             }
+        }
+    }
+    while end - at >= 8u64 {
+        let w: u64 = std.bytes.load_u64_le(bytes, at)
+        // Zero byte test catches 0x00, DEL (0x7F) is tested by the high-bit/LF-free word below.
+        let lt20: u64 = w.wrapping_sub(0x2020_2020_2020_2020u64) & ~w & 0x8080_8080_8080_8080u64
+        let del: u64 = {
+            let x: u64 = w ^ 0x7F7F_7F7F_7F7F_7F7Fu64
+            x.wrapping_sub(0x0101_0101_0101_0101u64) & ~x & 0x8080_8080_8080_8080u64
+        }
+        let c2: u64 = {
+            let x: u64 = w ^ 0xC2C2_C2C2_C2C2_C2C2u64
+            x.wrapping_sub(0x0101_0101_0101_0101u64) & ~x & 0x8080_8080_8080_8080u64
+        }
+        if (lt20 | del | c2) != 0u64 {
+            let k: u64 = (lt20 | del | c2).trailing_zeros() >> 3u64
+            if forbidden_utf8_at(bytes, at + k, end) { return true }
+            at = at + k + 1u64
+        } else {
+            at += 8u64
         }
     }
     while at < end {
@@ -142,7 +184,12 @@ priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
 /// matches file order (`Binary` before the first malformed byte), then reported as `Malformed`.
 priv fn decode_utf8(bytes: [u8], start: u64) -> str fails { Error } {
     let slice: [u8] = bytes[start..bytes.len()]
-    try { std.bytes.validate_utf8(slice)? } catch {
+    // Exact UTF-8 allocation: `std.bytes.to_str` goes through the string intrinsic, which rounds
+    // up to a size class (up to ~1.75x retained just over a power of two). Copy into an exactly
+    // sized byte buffer and let `into_str` do the single SIMD validation pass.
+    let out = std.bytes.Bytes.with_capacity(slice.len())
+    out.push_bytes(slice)
+    let text = try { std.bytes.Bytes.into_str(move out)? } catch {
         std.Malformed { at } => {
             let bad = start + at
             let end = if bad < bytes.len() { bad } else { bytes.len() }
@@ -151,12 +198,7 @@ priv fn decode_utf8(bytes: [u8], start: u64) -> str fails { Error } {
         }
     }
     if has_forbidden_utf8(bytes, start, bytes.len()) { fail Error.Binary }
-    // Exact UTF-8 allocation: `std.bytes.to_str` goes through the string intrinsic, which rounds
-    // up to a size class (up to ~1.75x retained just over a power of two). Validation above is
-    // unchanged; copying into an exactly sized byte buffer keeps the owned `str` allocation exact.
-    let out = std.bytes.Bytes.with_capacity(slice.len())
-    out.push_bytes(slice)
-    try { std.bytes.Bytes.into_str(move out)? } catch { _ => fail Error.Malformed }
+    text
 }
 
 @inline
@@ -261,7 +303,6 @@ pub struct Utf8Stream {
     priv header_len: u64 = 0u64
     priv carry: [u8; 4] = [0u8; 4]
     priv carry_len: u64 = 0u64
-    priv work: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8_196u64)
     priv crlf: u64 = 0u64
     priv cr: u64 = 0u64
     priv lf: u64 = 0u64
@@ -271,44 +312,117 @@ pub struct Utf8Stream {
 
 pub fn Utf8Stream.new() -> Utf8Stream { Utf8Stream {} }
 
-priv fn exact_utf8_piece(data: [u8]) -> str fails { Error } {
-    let out = std.bytes.Bytes.with_capacity(data.len())
-    out.push_bytes(data)
-    try { out.into_str()? } catch { _ => fail Error.Malformed }
-}
-
+/// Count CRLF, lone CR and lone LF in `data[0..end]` using 32-byte SIMD masks. Only line-ending
+/// positions are visited; long runs without CR/LF cost one vector load per 32 bytes, and a CR in
+/// the final byte is carried to the next chunk.
 priv fn count_stream_eols(mut s: Utf8Stream, data: [u8], end: u64) {
-    let i: u64 = 0u64
-    while i < end {
-        let b: u8 = data[i]
-        if s.pending_cr {
-            if b == 10u8 {
-                s.crlf += 1u64
-                s.pending_cr = false
-                i += 1u64
-                continue
-            }
+    let at: u64 = 0u64
+    if s.pending_cr && end > 0u64 {
+        if data[0] == 10u8 {
+            s.crlf += 1u64
+            at = 1u64
+        } else {
             s.cr += 1u64
-            s.pending_cr = false
         }
+        s.pending_cr = false
+    }
+    while at < end {
+        if end - at < 32u64 { break }
+        let v: simd<u8, 32> = std.simd.u8x32.load(data, at)
+        let bits0: u32 = (v == 10u8).bitmask() | (v == 13u8).bitmask()
+        if bits0 == 0u32 {
+            at += 32u64
+            continue
+        }
+        let block: u64 = at
+        let limit: u64 = at + 32u64
+        let bits: u32 = bits0
+        at = limit
+        while bits != 0u32 {
+            let k: u64 = bits.trailing_zeros().to_u64()
+            let pos: u64 = block + k
+            bits &= bits - 1u32
+            if data[pos] == 13u8 {
+                if pos + 1u64 >= end {
+                    s.pending_cr = true
+                    return
+                }
+                if data[pos + 1u64] == 10u8 {
+                    s.crlf += 1u64
+                    if pos + 1u64 < limit {
+                        bits &= ~(1u32 << (k + 1u64).to_u32())
+                    } else {
+                        at = pos + 2u64
+                        bits = 0u32
+                    }
+                } else {
+                    s.cr += 1u64
+                }
+            } else {
+                s.lf += 1u64
+            }
+        }
+    }
+    while at < end {
+        let b: u8 = data[at]
         if b == 13u8 {
-            s.pending_cr = true
+            if at + 1u64 >= end {
+                s.pending_cr = true
+                at += 1u64
+            } else if data[at + 1u64] == 10u8 {
+                s.crlf += 1u64
+                at += 2u64
+            } else {
+                s.cr += 1u64
+                at += 1u64
+            }
         } else if b == 10u8 {
             s.lf += 1u64
+            at += 1u64
+        } else {
+            at += 1u64
         }
-        i += 1u64
     }
 }
 
+/// Validate an already-filled `out` holding exactly `total` complete, safe bytes in one
+/// `into_str` pass, then check binary controls and update the text hash and EOL counts.
+priv fn Utf8Stream.finish_ready(mut s: Utf8Stream, move out: std.bytes.Bytes, total: u64) -> str fails { Error } {
+    let text = try { std.bytes.Bytes.into_str(move out)? } catch { _ => fail Error.Malformed }
+    let raw: [u8] = text
+    if has_forbidden_utf8(raw, 0u64, total) { fail Error.Binary }
+    std.hash.Xxh64.update(mut s.text, raw)
+    count_stream_eols(mut s, raw, total)
+    text
+}
+
+/// Finish one filled chunk buffer: split a trailing incomplete scalar (<= 3 bytes) into `carry`
+/// and trim it out, then validate and account for the safe prefix.
+priv fn Utf8Stream.finish_chunk(mut s: Utf8Stream, move out: std.bytes.Bytes, total: u64) -> str fails { Error } {
+    let view: [u8] = out.view_of()
+    let safe: u64 = std.bytes.utf8_safe_prefix_len(view, total)
+    s.carry_len = total - safe
+    let c: u64 = 0u64
+    while c < s.carry_len {
+        s.carry[c] = view[safe + c]
+        c += 1u64
+    }
+    if safe == 0u64 { return "" }
+    let piece: std.bytes.Bytes = if safe == total {
+        move out
+    } else {
+        let trimmed = std.bytes.Bytes.with_capacity(safe)
+        trimmed.push_bytes(view[0..safe])
+        trimmed
+    }
+    s.finish_ready(move piece, safe)?
+}
+
+/// Consume one contiguous chunk with no pending carry bytes: find the safe prefix, copy it once
+/// into an exactly sized output buffer and finish it.
 priv fn Utf8Stream.consume(mut s: Utf8Stream, data: [u8]) -> str fails { Error } {
     let n: u64 = data.len()
     let safe: u64 = std.bytes.utf8_safe_prefix_len(data, n)
-    if safe > 0u64 {
-        try { std.bytes.validate_utf8(data[0..safe])? } catch { _ => fail Error.Malformed }
-        if has_forbidden_utf8(data, 0u64, safe) { fail Error.Binary }
-        std.hash.Xxh64.update(mut s.text, data[0..safe])
-        count_stream_eols(mut s, data, safe)
-    }
     s.carry_len = n - safe
     let i: u64 = 0u64
     while i < s.carry_len {
@@ -316,7 +430,21 @@ priv fn Utf8Stream.consume(mut s: Utf8Stream, data: [u8]) -> str fails { Error }
         i += 1u64
     }
     if safe == 0u64 { return "" }
-    exact_utf8_piece(data[0..safe])?
+    let out = std.bytes.Bytes.with_capacity(safe)
+    out.push_bytes(data[0..safe])
+    s.finish_ready(move out, safe)?
+}
+
+/// Consume `prefix[0..plen]` followed by `data`, building one exact output buffer only: the input
+/// bytes are copied straight into the returned string when the chunk ends on a scalar boundary.
+priv fn Utf8Stream.consume_prefixed(mut s: Utf8Stream, prefix: [u8], data: [u8]) -> str fails { Error } {
+    let plen: u64 = prefix.len()
+    let n: u64 = data.len()
+    if plen == 0u64 { return s.consume(data)? }
+    let out = std.bytes.Bytes.with_capacity(plen + n)
+    out.push_bytes(prefix)
+    out.push_bytes(data)
+    s.finish_chunk(move out, plen + n)?
 }
 
 /// Absorb one raw read. Returns the newly decoded UTF-8 text (empty while fewer than a scalar
@@ -342,33 +470,30 @@ pub fn Utf8Stream.feed(mut s: Utf8Stream, bytes: [u8]) -> str fails { Error } {
         if (b0 == 0xFFu8 && b1 == 0xFEu8) || (b0 == 0xFEu8 && b1 == 0xFFu8) {
             fail Error.UnsupportedBom
         }
-        let start: u64 = if b0 == 0xEFu8 && b1 == 0xBBu8 && b2 == 0xBFu8 {
+        let has_bom: bool = b0 == 0xEFu8 && b1 == 0xBBu8 && b2 == 0xBFu8
+        let rest: [u8] = bytes[take..n]
+        if has_bom {
             s.encoding = .Utf8Bom
-            3u64
-        } else {
-            0u64
+            return s.consume(rest)?
         }
-        s.work.clear()
-        let h: u64 = start
-        while h < 3u64 {
-            s.work.push_byte(s.header[h])
-            h += 1u64
+        if take < n {
+            // Header bytes are not a BOM: process them together with the rest of this read
+            // without copying the whole read into a scratch buffer.
+            return s.consume_prefixed(s.header[0..3], rest)?
         }
-        if take < n { s.work.push_bytes(bytes[take..n]) }
-        let data: [u8] = s.work.view_of()
-        return s.consume(data)?
+        return s.consume(s.header[0..3])?
     }
     if s.carry_len > 0u64 {
-        s.work.clear()
+        // Copy the <= 3 carry bytes locally before `finish_chunk` updates `s.carry`.
+        let pre: [u8; 4] = [0u8; 4]
+        let plen: u64 = s.carry_len
         let c: u64 = 0u64
-        while c < s.carry_len {
-            s.work.push_byte(s.carry[c])
+        while c < plen {
+            pre[c] = s.carry[c]
             c += 1u64
         }
         s.carry_len = 0u64
-        s.work.push_bytes(bytes)
-        let data: [u8] = s.work.view_of()
-        return s.consume(data)?
+        return s.consume_prefixed(pre[0..plen], bytes)?
     }
     s.consume(bytes)?
 }
@@ -497,23 +622,33 @@ pub fn encode(text: str, encoding: Encoding) -> Vec<u8> fails { Error } {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Decode bytes explicitly selected as ISO-8859-1, preserving their line endings.
+/// Decode bytes explicitly selected as ISO-8859-1, preserving their line endings. One
+/// validating pass counts the exact UTF-8 bytes so the builder never grows or keeps spare room.
 pub fn decode_latin1(bytes: [u8]) -> str fails { Error } {
-    let out = std.text.Builder.with_capacity(bytes.len())
+    let total: u64 = 0u64
     for b in bytes {
         let cp = b.to_u32()
         if forbidden(cp) { fail Error.Binary }
-        out.push_scalar(cp)
+        total += if b < 0x80u8 { 1u64 } else { 2u64 }
+    }
+    let out = std.text.Builder.with_capacity(total)
+    for b in bytes {
+        out.push_scalar(b.to_u32())
     }
     out.finish()
 }
 
-/// Encode ISO-8859-1 without substitutions or line ending conversion.
+/// Encode ISO-8859-1 without substitutions or line ending conversion. One validating pass counts
+/// scalars so the returned `Vec` has exact capacity (no UTF-8-length overallocation).
 pub fn encode_latin1(text: str) -> Vec<u8> fails { Error } {
-    let out: Vec<u8> = Vec.with_capacity<u8>(text.len())
+    let count: u64 = 0u64
     for cp in text.chars() {
         if forbidden(cp) { fail Error.Binary }
         if cp > 0xFFu32 { fail Error.Unrepresentable }
+        count += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    for cp in text.chars() {
         out.push(cp.to_u8())
     }
     out

@@ -286,6 +286,8 @@ struct Live {
     stderr_truncated: bool = false
     out_eof: bool = false
     err_eof: bool = false
+    /// Reused read buffer, so an idle poll allocates no chunk per live job.
+    chunk: std.bytes.Bytes = std.bytes.Bytes.new()
     exit: Option<std.sys.Exit> = .None
     exited_ns: u64 = 0
     read_error: str = ""
@@ -303,6 +305,8 @@ pub struct Jobs {
     live: Vec<Live> = []
     queued: Vec<Update> = []
     done: Vec<Record> = []
+    /// Job id -> index in `done`, so status lookups stay O(1) as records accumulate.
+    done_at: std.Map<u64, u64> = std.Map.new<u64, u64>()
 }
 
 pub fn Jobs.new() -> Jobs { Jobs {} }
@@ -349,6 +353,7 @@ pub fn Jobs.start(
                 max_stdout: limits.max_stdout
                 max_stderr: limits.max_stderr
                 timeout_ns
+                chunk: std.bytes.Bytes.with_capacity(READ_CHUNK)
             })
             j.queued.push(Update.Started { job, identity, pid })
             .Ok(job)
@@ -490,6 +495,7 @@ pub fn Jobs.poll_at(mut j: Jobs, now_ns: u64) -> Vec<Update> needs { std.sys.Pro
             .Done { updates: more, record } => {
                 for u in move more { updates.push(move u) }
                 let job = record.job
+                j.done_at.insert(job, j.done.len())
                 j.done.push(record.clone())
                 updates.push(Update.Finished { job, record })
             }
@@ -507,6 +513,7 @@ pub fn Jobs.cancel(mut j: Jobs, job: u64) -> Option<Record> needs { std.sys.Proc
             let live = j.live.swap_remove(i) ?? return .None
             let rec = abort_live(move live, .Cancelled, "The task was cancelled.".clone(), std.perf.now_ns())
             let id = rec.job
+            j.done_at.insert(id, j.done.len())
             j.done.push(rec.clone())
             j.queued.push(Update.Finished { job: id, record: rec.clone() })
             return .Some(rec)
@@ -541,10 +548,8 @@ pub fn Jobs.active_count(j: Jobs) -> u64 { j.live.len() }
 
 /// The finished record for `job`, if it has finished.
 pub fn Jobs.record(j: Jobs, job: u64) -> Option<Record> {
-    for i in 0..j.done.len() {
-        if j.done[i].job == job { return .Some(j.done[i].clone()) }
-    }
-    .None
+    let .Some(i) = j.done_at.get_cloned(job) else { return .None }
+    j.done.get_cloned(i)
 }
 
 /// Every finished record in completion order.
@@ -557,7 +562,7 @@ pub fn Jobs.last(j: Jobs) -> Option<Record> {
 /// Stop every running job and release their process handles. Consumes the runner; call once on
 /// exit.
 pub fn Jobs.close(move j: Jobs) needs { std.sys.Process } {
-    let Jobs { live, queued, done, next_job: _ } = move j
+    let Jobs { live, queued, done, done_at: _, next_job: _ } = move j
     std.Vec.drain_with(move live) { move item =>
         let Live { child, .. } = move item
         child.abort()
@@ -613,13 +618,7 @@ priv fn take_bytes(
     if take < n { truncated = true }
     let ready = utf8_ready_len(pending)
     let text = if ready == 0 { "" } else { std.text.from_utf8_lossy(pending[0..ready]) }
-    if ready < pending.len() {
-        let tail: Vec<u8> = pending[ready..pending.len()].to_vec()
-        pending.clear()
-        pending.push_bytes(tail)
-    } else {
-        pending.clear()
-    }
+    if ready > 0 { pending.drop_front(ready) }
     Taken { text, changed: truncated != was }
 }
 
@@ -630,12 +629,12 @@ priv fn flush_pending(mut pending: Vec<u8>) -> str {
     text
 }
 
-priv fn output_update(l: Live, stdout: str, stderr: str) -> Update {
+priv fn output_update(l: Live, move stdout: str, move stderr: str) -> Update {
     Update.Output {
         job: l.job
         identity: l.identity.clone()
-        stdout: stdout.clone()
-        stderr: stderr.clone()
+        stdout
+        stderr
         stdout_truncated: l.stdout_truncated
         stderr_truncated: l.stderr_truncated
     }
@@ -646,7 +645,6 @@ priv fn output_update(l: Live, stdout: str, stderr: str) -> Update {
 priv fn step_live(move live: Live, now_ns: u64) -> Step needs { std.sys.Process } {
     let l: Live = move live
     let deltas: Vec<Update> = []
-    let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK)
     let delta_out = ""
     let delta_err = ""
     let trunc_changed = false
@@ -654,9 +652,9 @@ priv fn step_live(move live: Live, now_ns: u64) -> Step needs { std.sys.Process 
     if !l.out_eof {
         let budget: u64 = DRAIN_BUDGET
         while budget > 0 {
-            chunk.clear()
+            l.chunk.clear()
             let failed = false
-            let got: Option<u64> = try { .Some(l.child.read_stdout_within(mut chunk, 0)?) } catch {
+            let got: Option<u64> = try { .Some(l.child.read_stdout_within(mut l.chunk, 0)?) } catch {
                 std.sys.IoError { kind: .TimedOut, .. } => .None
                 std.sys.IoError { kind: .WouldBlock, .. } => .None
                 std.sys.IoError { .. } => { failed = true; .None }
@@ -671,7 +669,7 @@ priv fn step_live(move live: Live, now_ns: u64) -> Step needs { std.sys.Process 
                 }
                 .Some(0) => { l.out_eof = true; break }
                 .Some(n) => {
-                    let t = take_bytes(mut l.stdout, mut l.out_pending, mut l.stdout_total, mut l.stdout_truncated, l.max_stdout, chunk.view_of())
+                    let t = take_bytes(mut l.stdout, mut l.out_pending, mut l.stdout_total, mut l.stdout_truncated, l.max_stdout, l.chunk.view_of())
                     if t.text.len() > 0 { delta_out.push(t.text) }
                     if t.changed { trunc_changed = true }
                     budget = if budget > n { budget - n } else { 0 }
@@ -683,9 +681,9 @@ priv fn step_live(move live: Live, now_ns: u64) -> Step needs { std.sys.Process 
     if !l.err_eof {
         let budget: u64 = DRAIN_BUDGET
         while budget > 0 {
-            chunk.clear()
+            l.chunk.clear()
             let failed = false
-            let got: Option<u64> = try { .Some(l.child.read_stderr_within(mut chunk, 0)?) } catch {
+            let got: Option<u64> = try { .Some(l.child.read_stderr_within(mut l.chunk, 0)?) } catch {
                 std.sys.IoError { kind: .TimedOut, .. } => .None
                 std.sys.IoError { kind: .WouldBlock, .. } => .None
                 std.sys.IoError { .. } => { failed = true; .None }
@@ -700,7 +698,7 @@ priv fn step_live(move live: Live, now_ns: u64) -> Step needs { std.sys.Process 
                 }
                 .Some(0) => { l.err_eof = true; break }
                 .Some(n) => {
-                    let t = take_bytes(mut l.stderr, mut l.err_pending, mut l.stderr_total, mut l.stderr_truncated, l.max_stderr, chunk.view_of())
+                    let t = take_bytes(mut l.stderr, mut l.err_pending, mut l.stderr_total, mut l.stderr_truncated, l.max_stderr, l.chunk.view_of())
                     if t.text.len() > 0 { delta_err.push(t.text) }
                     if t.changed { trunc_changed = true }
                     budget = if budget > n { budget - n } else { 0 }
@@ -710,7 +708,7 @@ priv fn step_live(move live: Live, now_ns: u64) -> Step needs { std.sys.Process 
     }
 
     if delta_out.len() > 0 || delta_err.len() > 0 || trunc_changed {
-        deltas.push(output_update(l, delta_out.clone(), delta_err.clone()))
+        deltas.push(output_update(l, move delta_out, move delta_err))
     }
 
     if l.exit is .None {

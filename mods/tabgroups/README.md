@@ -126,6 +126,26 @@ Rules worth knowing when calling:
 - `to`/`index` arguments are always final display indices after the move (same convention as
   `core/tabs.blood`), not insertion points before removal.
 
+## UI polish helpers (`drop_overlay.blood`)
+
+Split-group and drag-drop visual math lives in the same namespace, separate from tab-strip state:
+
+- **Drop zones**: `DropZone { Left, Right, Top, Bottom, Center }` and `OverlayRect { x, y, w, h }`.
+  `drop_zones(group)` / `drop_zone_rect(group, zone)` return crisp whole-point overlay rects inset
+  by `DROP_ZONE_INSET` (12 pt), separated by `DROP_ZONE_GAP` (4 pt): side columns are a quarter of
+  the inner width, top/bottom bands a quarter of the inner height, and the centre fills the middle.
+  Tiny groups yield empty rects instead of negative geometry. `drop_zone_at(group, px, py)` maps a
+  pointer to the zone whose exact overlay rect contains it (`.None` in margins and gaps).
+- **Active-group indicator**: `group_indicator(active)` / `group_indicator_for(active_id, group)`
+  return `GroupIndicator { active, border_color, border_width, header_color, title_color,
+  title_weight, show_accent }`. Active groups get `ACTIVE_GROUP_BORDER` (`0x007ACC`), a 2 pt
+  border, brighter header/title, weight 600 and the accent bar; inactive groups get a quieter 1 pt
+  border and weight 400. `group_content_rect(group, indicator)` insets a group by the stroke width.
+- **Empty-group watermark**: `empty_group_hint(tab_count)` / `empty_group_hint_of(s)` return
+  `.Some(EmptyGroupHint { glyph: "files", title, detail })` only for an empty group,
+  `empty_group_visible(tab_count)` answers visibility, and `empty_group_watermark_rect(group)`
+  centres the block (max 360 pt wide, 112 pt tall, 24 pt margins) and collapses when too small.
+
 ## App integration
 
 ### State
@@ -252,21 +272,24 @@ Real output:
 query-v2 test scope=reaching
 aorta.tabgroups.tabgroups random operations keep the strip invariants (depth 0, Direct) native
   pass cases=8
-ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
+ok listed=0 picked=43 executed=43 passed=43 failed=0 skipped=0 refused=0
 ```
 
 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane tabgroups check mods/tabgroups`
 prints `ok: check`. `build` is not applicable: this is a library package with no `entry:` and no
 `main`, like the other pure mods; the lane's check and native tests compile it fully.
 
-The suite is in `tabgroups_tests.blood` (36 tests): empty strip, normal/pinned/preview opens, the
+The suite is in `tabgroups_tests.blood` (36 tests) and `ui_polish_tests.blood` (7 tests), 43 total:
+empty strip, normal/pinned/preview opens, the
 `OpenResult` cases, in-place preview replacement and promotion, dirty preview protection for both
 preview and normal opens, pin/unpin ordering and active retention, pinned-boundary refusal for
 moves and clamping for drags, drag drop/replace/cancel and drag clearing by structural changes,
 close focus rules, reopen order/roles/clamped slots, stale-entry skipping, duplicate-id history
 replacement, `MAX_CLOSED` trimming, `clear_closed`, dirty lifetime, boundary ids (0 and `u64`
-maximum), `activate`, `cycle` (including entering a strip with no active id and `active_index` tracking focus), `std.Storable` with clone independence, and a seeded 300-step
-mixed-operation invariant test. Tests use no files, network, clock, processes or settings.
+maximum), `activate`, `cycle` (including entering a strip with no active id and `active_index` tracking focus), `std.Storable` with clone independence, a seeded 300-step
+mixed-operation invariant test, plus drop-zone geometry/hit-testing/crispness, active-group
+indicator styling and content insets, and empty-group watermark/hint helpers. Tests use no files,
+network, clock, processes or settings.
 
 ## Known gaps
 

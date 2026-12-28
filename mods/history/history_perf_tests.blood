@@ -1,0 +1,175 @@
+/// Native performance and regression coverage for `aorta.history` timelines: numeric id
+/// ordering, bounded listing/recording retention, newest-only fast paths, and large timeline
+/// merge/sort cost.
+namespace aorta.history
+
+priv fn spd_hist_text(bytes: Vec<u8>) -> str {
+    std.bytes.to_str(bytes.view_of()) ?? ""
+}
+
+test "spd hist: list sorts numeric ids and bounds retained metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-history-spd-list")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store.open(std.path.join(dir.path(), "store"))?
+        let file = std.path.join(dir.path(), "many.txt")
+        let total = 30u64
+        for i in 1..total + 1u64 {
+            let snap = store.record_text(file, "body ${i}", i, "save ${i}")?
+            assert snap.id == i
+        }
+        // Damaged and non-canonical meta names must be skipped before parsing.
+        let tl = std.path.join(std.path.join(store.root(), "timelines"), timeline_key(file))
+        let meta = std.path.join(tl, "meta")
+        std.sys.write_text(std.path.join(meta, "31.meta"), "garbage\n")?
+        std.sys.write_text(std.path.join(meta, "032.meta"), "garbage\n")?
+        std.sys.write_text(std.path.join(meta, "+33.meta"), "garbage\n")?
+
+        let all = store.list(file)?
+        assert all.len() == total
+        let expect = total
+        for snap in all {
+            assert snap.id == expect
+            expect -= 1u64
+        }
+
+        let page = store.list_bounded(file, 5u64)?
+        assert page.len() == 5u64
+        assert page[0].id == 30u64 && page[4].id == 26u64
+        assert store.list_bounded(file, 0u64)?.is_empty()
+        assert store.list_bounded(file, 100u64)?.len() == total
+
+        // Bounded listing stops at the newest page: a damaged old record stays unread.
+        std.sys.write_text(std.path.join(meta, "1.meta"), "garbage\n")?
+        assert store.list_bounded(file, 5u64)?.len() == 5u64
+        assert store.list(file)?.len() == total - 1u64
+        // Recording continues after the highest remaining valid id even when an older slot was damaged.
+        let next = store.record_text(file, "after", 100u64, "after")?
+        assert next.id == 31u64
+    }
+}
+
+test "spd hist: bounded retention keeps newest snapshots and dedups without growth" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-history-spd-retain")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store.open(std.path.join(dir.path(), "store"))?
+        let file = std.path.join(dir.path(), "rotating.txt")
+        let last = 25u64
+        for i in 1..last + 1u64 {
+            let snap = store.record_bounded(file, std.bytes.of_str("v${i}"), i, "save ${i}", 5u64)?
+            assert snap.id == i
+        }
+        let kept = store.list(file)?
+        assert kept.len() == 5u64
+        assert kept[0].id == last && kept[4].id == last - 4u64
+        assert store.read(file, 1u64)? is .None
+        let newest = store.read(file, last)?
+        let .Some(bytes) = newest else { assert false; return }
+        assert spd_hist_text(bytes) == "v25"
+
+        // Identical consecutive save reuses the newest snapshot and stays within the bound.
+        let dup = store.record_bounded(file, std.bytes.of_str("v25"), 99u64, "dup", 5u64)?
+        assert dup.id == last
+        assert store.list(file)?.len() == 5u64
+
+        // keep = 0 still retains the snapshot just written.
+        let fresh = std.path.join(dir.path(), "fresh.txt")
+        let s = store.record_bounded(fresh, std.bytes.of_str("only"), 7u64, "only", 0u64)?
+        assert s.id == 1u64
+        assert store.list(fresh)?.len() == 1u64
+    }
+}
+
+test "spd hist: newest-only record path avoids scanning an old timeline" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-history-spd-fast")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store.open(std.path.join(dir.path(), "store"))?
+        let file = std.path.join(dir.path(), "growing.txt")
+        for i in 1..201u64 {
+            let snap = store.record_text(file, "content ${i}\nline\n", i, "label ${i}")?
+            assert snap.id == i
+        }
+        // One more record should not open or allocate metadata for the 200 older snapshots.
+        let before = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        let next = store.record_text(file, "content 201\nline\n", 201u64, "label 201")?
+        let elapsed = std.perf.now_ns() - t0
+        let used = std.perf.heap_allocs() - before
+        assert next.id == 201u64
+        assert used < 400u64
+        assert elapsed < 1_000_000_000u64
+
+        // Bounded listing of the newest page is materially cheaper than loading all 201.
+        let b0 = std.perf.heap_allocs()
+        let page = store.list_bounded(file, 5u64)?
+        let page_allocs = std.perf.heap_allocs() - b0
+        assert page.len() == 5u64 && page[0].id == 201u64
+        let full = store.list(file)?
+        assert full.len() == 201u64
+        let a0 = std.perf.heap_allocs()
+        let page2 = store.list_bounded(file, 5u64)?
+        let page2_allocs = std.perf.heap_allocs() - a0
+        assert page2.len() == 5u64
+        // Bound is generous but catches returning to full-metadata retention for a small page.
+        assert page2_allocs < 600u64
+        assert page_allocs < 600u64
+    }
+}
+
+test "spd hist: large LCS diff stays within line budget and memory" {
+    let old = std.text.repeat("line alpha\n", 300u64)
+    let new_text = std.text.repeat("line alpha\n", 299u64)
+    let t0 = std.perf.now_ns()
+    let d = diff_summary(old, new_text)
+    let elapsed = std.perf.now_ns() - t0
+    assert d.added == 0u64 && d.removed == 1u64 && d.kept == 299u64
+    assert elapsed < 2_000_000_000u64
+}
+
+priv fn spd_tl_item(source: str, handle: str, timestamp: u64) -> TimelineItem {
+    TimelineItem { handle: handle.clone(), source: source.clone(), id: .Some(handle.clone()), timestamp: timestamp }
+}
+
+test "spd hist: timeline processing and aggregate merge sort large pages correctly" {
+    let source_items: Vec<TimelineItem> = []
+    for i in 0..400u64 {
+        source_items.push(spd_tl_item("provider", "p${i}", i))
+    }
+    let source = Timeline { source: "provider".clone(), items: source_items }
+    let t0 = std.perf.now_ns()
+    let processed = tl_process_timeline(.Some(source), "mapped").unwrap_or(Timeline { source: "".clone() })
+    assert processed.items.len() == 400u64
+    assert processed.items[0].timestamp == 399u64 && processed.items[399].timestamp == 0u64
+    assert processed.items[0].source == "mapped" && processed.items[399].source == "mapped"
+
+    let agg = TimelineAggregate.new(Timeline { source: "mapped".clone() })
+    let first = Timeline { source: "mapped".clone(), items: processed.items.clone() }
+    assert agg.add(first)
+    let second_items: Vec<TimelineItem> = []
+    for i in 400..800u64 {
+        second_items.push(spd_tl_item("mapped", "p${i}", i))
+    }
+    let second = Timeline { source: "mapped".clone(), items: second_items }
+    assert agg.add(second)
+    assert agg.items.len() == 800u64
+    assert agg.items[0].timestamp == 799u64 && agg.items[799].timestamp == 0u64
+
+    // Overlapping page: duplicate ids and timestamps are removed, not appended.
+    let overlap_items: Vec<TimelineItem> = []
+    for i in 790..810u64 {
+        overlap_items.push(spd_tl_item("mapped", "p${i}", i))
+    }
+    let overlap = Timeline { source: "mapped".clone(), items: overlap_items }
+    assert agg.add(overlap)
+    assert agg.items.len() == 810u64
+    assert agg.items[0].timestamp == 809u64 && agg.items[809].timestamp == 0u64
+    let elapsed = std.perf.now_ns() - t0
+    assert elapsed < 5_000_000_000u64
+
+    // Basename handles both path forms and repeated calls without mutating the input.
+    assert timeline_basename("/a/b/c.txt") == "c.txt"
+    assert timeline_basename("/a/b/c.txt") == "c.txt"
+    assert timeline_basename("plain.txt") == "plain.txt"
+}

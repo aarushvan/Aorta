@@ -76,6 +76,9 @@ pub struct Autosave {
     completed: u64 = 0
     failed: u64 = 0
     stale: u64 = 0
+    dirty: u64 = 0
+    wake_at: Option<u64> = .None
+    wake_valid: bool = true
 }
 
 pub fn Autosave.new() -> Autosave {
@@ -118,6 +121,41 @@ priv fn has_path(e: Entry) -> bool {
     e.path.is_some()
 }
 
+priv fn entry_dirty(e: Entry) -> bool {
+    e.current > e.saved
+}
+
+/// Record an earlier deadline in the cached next-wake hint. The hint is always a lower bound:
+/// a stale earlier value only costs one rescan, never a missed write.
+priv fn note_deadline(mut s: Autosave, at_ms: u64) {
+    if !s.wake_valid { return }
+    match s.wake_at {
+        .Some(old) => if at_ms < old { s.wake_at = .Some(at_ms) }
+        .None => { s.wake_at = .Some(at_ms) }
+    }
+}
+
+priv fn adjust_dirty(mut s: Autosave, was: bool, now: bool) {
+    if was == now { return }
+    if now { s.dirty += 1 } else if s.dirty > 0 { s.dirty -= 1 }
+}
+
+/// Whether `path` normalizes to the already stored `existing` path without allocating.
+priv fn same_clean_path(path: Option<str>, existing: Option<str>) -> bool {
+    match path {
+        .Some(p) => {
+            if p.trim().is_empty() { existing.is_none() }
+            else {
+                match existing {
+                    .Some(e) => e == p
+                    .None => false
+                }
+            }
+        }
+        .None => existing.is_none()
+    }
+}
+
 priv fn index_of(s: Autosave, id: u64) -> Option<u64> {
     let i: u64 = 0
     while i < s.entries.len() {
@@ -137,7 +175,11 @@ pub fn open(mut s: Autosave, id: u64, path: Option<str>, revision: u64, read_onl
         retry_at: .None, failures: 0, failure: .None
     }
     match index_of(s, id) {
-        .Some(i) => { s.entries[i] = e }
+        .Some(i) => {
+            let was = entry_dirty(s.entries[i])
+            s.entries[i] = e
+            adjust_dirty(mut s, was, false)
+        }
         .None => { s.entries.push(e) }
     }
     true
@@ -149,11 +191,15 @@ pub fn open(mut s: Autosave, id: u64, path: Option<str>, revision: u64, read_onl
 pub fn edit(mut s: Autosave, id: u64, revision: u64, now_ms: u64) -> bool {
     let i = match index_of(s, id) { .Some(i) => i, .None => return false }
     if revision <= s.entries[i].current { return false }
+    let was = entry_dirty(s.entries[i])
     s.entries[i].current = revision
     s.entries[i].last_edit_ms = now_ms
+    adjust_dirty(mut s, was, entry_dirty(s.entries[i]))
     if s.mode == .AfterDelay {
-        s.entries[i].due_ms = .Some(after(now_ms, s.delay_ms))
+        let due = after(now_ms, s.delay_ms)
+        s.entries[i].due_ms = .Some(due)
         s.entries[i].pending_trigger = .Some(.Delay)
+        note_deadline(mut s, due)
     } else {
         s.entries[i].due_ms = .None
         s.entries[i].pending_trigger = .None
@@ -196,6 +242,7 @@ pub fn configure(mut s: Autosave, mode: Mode, delay_ms: u64, now_ms: u64) {
                     _ => {
                         s.entries[i].due_ms = .Some(want)
                         s.entries[i].pending_trigger = .Some(.Delay)
+                        note_deadline(mut s, want)
                     }
                 }
             }
@@ -223,13 +270,16 @@ priv fn wake(mut s: Autosave, i: u64, now_ms: u64) {
     }
     match s.mode {
         .AfterDelay => {
-            s.entries[i].due_ms = .Some(after(now_ms, s.delay_ms))
+            let due = after(now_ms, s.delay_ms)
+            s.entries[i].due_ms = .Some(due)
             s.entries[i].pending_trigger = .Some(.Delay)
+            note_deadline(mut s, due)
         }
         .OnFocusLoss => {
             if !s.focused {
                 s.entries[i].due_ms = .Some(now_ms)
                 s.entries[i].pending_trigger = .Some(.FocusLost)
+                note_deadline(mut s, now_ms)
             } else {
                 s.entries[i].due_ms = .None
                 s.entries[i].pending_trigger = .None
@@ -248,6 +298,7 @@ pub fn focus_lost(mut s: Autosave, now_ms: u64) {
     if !s.focused { return }
     s.focused = false
     if s.mode == .Off { return }
+    if s.dirty > 0 { note_deadline(mut s, now_ms) }
     let i: u64 = 0
     while i < s.entries.len() {
         if s.entries[i].current > s.entries[i].saved && !s.entries[i].read_only && has_path(s.entries[i]) {
@@ -271,6 +322,7 @@ pub fn window_changed(mut s: Autosave, window: u64, now_ms: u64) -> bool {
     if s.window == window { return false }
     s.window = window
     if s.mode == .Off { return true }
+    if s.dirty > 0 { note_deadline(mut s, now_ms) }
     let i: u64 = 0
     while i < s.entries.len() {
         if s.entries[i].current > s.entries[i].saved && !s.entries[i].read_only && has_path(s.entries[i]) {
@@ -312,16 +364,16 @@ pub fn set_read_only(mut s: Autosave, id: u64, read_only: bool, now_ms: u64) -> 
 /// titled dirty buffer is scheduled for the current mode.
 pub fn set_path(mut s: Autosave, id: u64, path: Option<str>, now_ms: u64) -> bool {
     let i = match index_of(s, id) { .Some(i) => i, .None => return false }
-    let clean = clean_path(path)
-    if clean == s.entries[i].path {
+    if same_clean_path(path, s.entries[i].path) {
         // Re-reporting the same path must not disturb an in-flight write or reschedule it.
         // An already-untitled buffer still cancels any stale schedule attached to it.
-        if clean.is_none() {
+        if s.entries[i].path.is_none() {
             s.entries[i].due_ms = .None
             s.entries[i].pending_trigger = .None
         }
         return true
     }
+    let clean = clean_path(path)
     let was_titled = has_path(s.entries[i])
     let now_titled = clean.is_some()
     if s.entries[i].in_flight is .Some(flight) {
@@ -350,8 +402,10 @@ pub fn set_path(mut s: Autosave, id: u64, path: Option<str>, now_ms: u64) -> boo
 pub fn close(mut s: Autosave, id: u64) -> bool {
     match index_of(s, id) {
         .Some(i) => {
+            let was = entry_dirty(s.entries[i])
             // Remove in place so registration order is preserved without cloning the tail.
             let _ = s.entries.try_remove(i)
+            adjust_dirty(mut s, was, false)
             true
         }
         .None => false
@@ -384,45 +438,63 @@ pub fn ready(mut s: Autosave, now_ms: u64) -> Vec<Write> {
 /// their due time, retry state, and failures untouched and are never marked in flight.
 pub fn ready_excluding(mut s: Autosave, now_ms: u64, excluded: Vec<u64>) -> Vec<Write> {
     let out: Vec<Write> = []
-    if s.mode == .Off { return out }
+    if s.mode == .Off || s.dirty == 0 { return out }
+    if s.wake_valid {
+        match s.wake_at {
+            .Some(at) => if now_ms < at { return out }
+            .None => return out
+        }
+    }
+    let has_excluded = excluded.len() > 0
+    let next_wake: Option<u64> = .None
     let i: u64 = 0
     while i < s.entries.len() {
         let id = s.entries[i].id
-        let has_excluded = excluded.len() > 0
-        let can = s.entries[i].current > s.entries[i].saved && !s.entries[i].read_only
+        let dirty = s.entries[i].current > s.entries[i].saved
+        let eligible = dirty && !s.entries[i].read_only
             && s.entries[i].in_flight.is_none() && s.entries[i].path.is_some()
-            && !(has_excluded && excluded_contains(excluded, id))
-        if can {
+        if dirty {
             match s.entries[i].due_ms {
-                .Some(due) => if due > now_ms { can = false }
-                .None => { can = false }
-            }
-        }
-        if can {
-            match s.entries[i].retry_at {
-                .Some(rt) => if rt > now_ms { can = false }
+                .Some(due) => {
+                    let rt = match s.entries[i].retry_at {
+                        .Some(r) => r
+                        .None => 0
+                    }
+                    let effective = if rt > due { rt } else { due }
+                    let can = eligible && due <= now_ms && rt <= now_ms
+                        && !(has_excluded && excluded_contains(excluded, id))
+                    if can {
+                        let rev = s.entries[i].current
+                        let trigger = if s.entries[i].retry_at.is_some() && s.entries[i].failures > 0 {
+                            Trigger.Retry
+                        } else {
+                            s.entries[i].pending_trigger.unwrap_or(.Delay)
+                        }
+                        let path = match s.entries[i].path {
+                            .Some(p) => p.clone()
+                            .None => ""
+                        }
+                        s.entries[i].in_flight = .Some(InFlight { revision: rev, trigger: trigger })
+                        s.entries[i].due_ms = .None
+                        s.entries[i].pending_trigger = .None
+                        s.issued += 1
+                        out.push(Write { buffer: id, path: path, revision: rev, trigger: trigger })
+                    } else {
+                        // Include in-flight entries: their pending due survives a completion and
+                        // becomes eligible the moment the flight clears without a new deadline.
+                        match next_wake {
+                            .Some(n) => if effective < n { next_wake = .Some(effective) }
+                            .None => { next_wake = .Some(effective) }
+                        }
+                    }
+                }
                 .None => {}
             }
         }
-        if can {
-            let rev = s.entries[i].current
-            let trigger = if s.entries[i].retry_at.is_some() && s.entries[i].failures > 0 {
-                Trigger.Retry
-            } else {
-                s.entries[i].pending_trigger.unwrap_or(.Delay)
-            }
-            let path = match s.entries[i].path {
-                .Some(p) => p.clone()
-                .None => ""
-            }
-            s.entries[i].in_flight = .Some(InFlight { revision: rev, trigger: trigger })
-            s.entries[i].due_ms = .None
-            s.entries[i].pending_trigger = .None
-            s.issued += 1
-            out.push(Write { buffer: id, path: path, revision: rev, trigger: trigger })
-        }
         i += 1
     }
+    s.wake_at = next_wake
+    s.wake_valid = true
     out
 }
 
@@ -448,9 +520,11 @@ pub fn complete(mut s: Autosave, id: u64, revision: u64, now_ms: u64) -> bool {
     }
     s.entries[i].in_flight = .None
     if flight.target_changed { s.stale += 1; return false }
+    let was = entry_dirty(s.entries[i])
     if revision > s.entries[i].saved && revision <= s.entries[i].current {
         s.entries[i].saved = revision
     }
+    adjust_dirty(mut s, was, entry_dirty(s.entries[i]))
     s.entries[i].failure = .None
     s.entries[i].failures = 0
     s.entries[i].retry_at = .None
@@ -458,7 +532,9 @@ pub fn complete(mut s: Autosave, id: u64, revision: u64, now_ms: u64) -> bool {
     if s.entries[i].current > s.entries[i].saved {
         if s.mode == .AfterDelay {
             if s.entries[i].due_ms.is_none() {
-                s.entries[i].due_ms = .Some(after(now_ms, s.delay_ms))
+                let due = after(now_ms, s.delay_ms)
+                s.entries[i].due_ms = .Some(due)
+                note_deadline(mut s, due)
             }
             if s.entries[i].pending_trigger.is_none() {
                 s.entries[i].pending_trigger = .Some(.Delay)
@@ -467,6 +543,7 @@ pub fn complete(mut s: Autosave, id: u64, revision: u64, now_ms: u64) -> bool {
             if s.entries[i].due_ms.is_none() && !s.focused {
                 s.entries[i].due_ms = .Some(now_ms)
                 s.entries[i].pending_trigger = .Some(.FocusLost)
+                note_deadline(mut s, now_ms)
             }
         } else {
             s.entries[i].due_ms = .None
@@ -512,8 +589,10 @@ pub fn write_failed(mut s: Autosave, id: u64, revision: u64, kind: Failure, now_
         s.entries[i].pending_trigger = .None
         return true
     }
-    s.entries[i].retry_at = .Some(after(now_ms, retry_delay(s.entries[i].failures)))
+    let retry = after(now_ms, retry_delay(s.entries[i].failures))
+    s.entries[i].retry_at = .Some(retry)
     s.entries[i].pending_trigger = .Some(.Retry)
+    note_deadline(mut s, retry)
     if s.entries[i].due_ms.is_none() {
         s.entries[i].due_ms = .Some(now_ms)
     }
@@ -530,7 +609,9 @@ pub fn mark_saved(mut s: Autosave, id: u64, revision: u64, now_ms: u64) -> bool 
     // A report at or below the already-saved revision cannot describe newer edits; leaving
     // failure and retry backoff untouched keeps a stale manual save from bypassing it.
     if saw <= s.entries[i].saved { return true }
+    let was = entry_dirty(s.entries[i])
     if saw > s.entries[i].saved { s.entries[i].saved = saw }
+    adjust_dirty(mut s, was, entry_dirty(s.entries[i]))
     s.entries[i].failure = .None
     s.entries[i].failures = 0
     s.entries[i].retry_at = .None

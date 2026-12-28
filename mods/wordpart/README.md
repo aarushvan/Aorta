@@ -77,10 +77,10 @@ tools\hb.ps1 -Lane wordpart check mods/wordpart
 ok: check
 
 tools\hb.ps1 -Lane wordpart test mods/wordpart --engine native
-ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0
+ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0
 ```
 
-The 19 tests cover: camelCase/snake_case/kebab-case/separator parts; acronym runs; plural
+The 22 tests cover: camelCase/snake_case/kebab-case/separator parts; acronym runs; plural
 acronym suffixes and following words; digits attached to the preceding part (version, HTML5,
 sha256, v2API, foo2Bar, 2Fast, A1B, A1B2C3); non-ASCII letters, combining marks, emoji and
 typographic separators; `parts`/`part_count`/`boundaries`/`Span` agreement; movement across
@@ -90,7 +90,7 @@ spans for camel, snake, kebab, separators, acronyms, plurals and digits; clampin
 of deletion spans; repeated `erase_left` and `erase_right`/`apply_*` chains; selection deletion
 in both directions, out-of-range and multi-byte selections; an exhaustive raw-offset invariant
 sweep over eleven fixtures (movement and deletion stay on part edges, spans equal the movement
-results, and applied edits agree); and `std.Storable` copies.
+results, and applied edits agree); `std.Storable` copies; parity between the ASCII byte-index fast path and a `next_grapheme` reference over mixed ASCII/Unicode/CRLF/emoji fixtures; and a 1 MiB ASCII identifier perf check.
 
 ## Known gaps
 

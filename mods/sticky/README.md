@@ -39,6 +39,11 @@ document lines plus a viewport `top` and `height` into the scope headers to pin 
 - `innermost(lines: [str], row: u64) -> Option<Scope>` - last entry of `enclosing`.
 - `compute(lines: [str], top: u64, height: u64) -> Vec<Scope>` - sticky headers for the viewport.
 - `compute_text(text: str, top: u64, height: u64) -> Vec<Scope>` - same from a whole string.
+- `struct StickyIndex` - reusable scope-stack index for scroll frames: `new`, `rebuild(lines)`,
+  `ensure(lines, revision) -> bool`, `all()`, `scope_count()`, `compute(top, height)`,
+  `enclosing(row)` and `innermost(row)`. Build/ensure once per document revision, then indexed
+  lookups binary-search sorted headers and walk a parent chain in O(log n + depth) with no line
+  rescan; `builds` counts full scans and does not change during lookups.
 
 A `Vec<str>` argument is accepted wherever `[str]` is declared (auto-borrow).
 
@@ -64,13 +69,14 @@ On exit: no cleanup call and no process or OS resource is held.
 
 There is no stateful object. `Scope` is `Copy`, and `Vec<Scope>` holds only integers and an enum,
 so both fit in the `S` type of `ui.app.Runner.next` (`std.Storable`); the app may cache the last
-`(text revision, top_row, visible_rows)` and its `Vec<Scope>` directly in `S`. Nothing needs to
-live outside it. Tests take the packages `aorta.sticky` and (through the test harness) `std.text`.
+`(text revision, top_row, visible_rows)` and its `Vec<Scope>` directly in `S`, or keep a
+`StickyIndex` and call `ensure` plus `compute` per scroll row. Nothing needs to live outside it. Tests take the packages `aorta.sticky` and (through the test harness) `std.text`.
 
 ## Known gaps
 
 - `compute`/`scopes` rescan all lines on every call, O(rows) with a small constant; for very large
-  documents cache the result per document revision and viewport as described above.
+  documents keep a `StickyIndex` built once per document revision, which turns scroll-frame lookups
+  into O(log n + depth) with zero rescans.
 - The brace scan is lexical, not a parser: braces in raw/multiline strings, heredocs, regex
   literals or preprocessor tricks are treated as code. `#if 0` style disabled blocks are not
   understood.
@@ -96,7 +102,7 @@ Real output:
 
 ```
 query-v2 test scope=workspace
-ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0
+ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0
 ```
 
 `tools\hb.ps1 -Lane sticky check mods/sticky` reports `ok: check`.

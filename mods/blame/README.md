@@ -65,6 +65,16 @@ Data and parsing:
 - `annotation_text(lines: [Line], row: u64) -> str`
 - `format_date(unix: i64, tz: str) -> str`
 
+Inline and hover presentation:
+- `clean_summary(text: str) -> str`, `truncate_summary(text: str, max_chars: u64) -> str`
+- `relative_time(unix: i64, now: i64) -> str`
+- `Annotation.inline_text(a, now) -> str`, `Annotation.inline_text_limited(a, now, max_summary) -> str`
+- `HoverAction { label, command, payload }` with label/command helpers;
+  `HoverCard { commit, short_commit, author, author_email, date, relative_time, subject, body,
+  body_lines, actions, uncommitted }`
+- `hover_card(a, now) -> HoverCard`, `hover_card_message(a, now, message) -> HoverCard`,
+  `HoverCard.meta(c) -> str`, `HoverCard.text(c) -> str`
+
 Cache:
 - `Stamp { len, modified_ns, changed_ns }` (`Copy`, `Eq`); `stamp(path) -> Option<Stamp>
   needs { std.sys.Fs }`

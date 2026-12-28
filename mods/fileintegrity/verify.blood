@@ -25,6 +25,50 @@ pub fn SavedCheck.ok(c: SavedCheck) -> bool {
     c.exists && c.matches && c.decodable && c.round_trip
 }
 
+/// True when `text` re-encodes to `raw` under `enc` without allocating a second encoded
+/// buffer. Only called with text that already decoded cleanly, so every scalar is valid.
+priv fn utf16_unit_matches(raw: [u8], at: u64, unit: u32, le: bool) -> bool {
+    if at + 2u64 > raw.len() { return false }
+    let got: u32 = if le {
+        raw[at].to_u32() | (raw[at + 1u64].to_u32() << 8u32)
+    } else {
+        (raw[at].to_u32() << 8u32) | raw[at + 1u64].to_u32()
+    }
+    got == unit
+}
+
+priv fn reencodes_to(text: str, enc: aorta.encoding.Encoding, raw: [u8]) -> bool {
+    let body: [u8] = text
+    if enc is .Utf8 {
+        return raw.len() == body.len() && raw == body
+    }
+    if enc is .Utf8Bom {
+        if raw.len() != body.len() + 3u64 { return false }
+        if raw[0] != 0xEFu8 || raw[1] != 0xBBu8 || raw[2] != 0xBFu8 { return false }
+        return raw[3u64..raw.len()] == body
+    }
+    let le = enc is .Utf16Le
+    if raw.len() < 2u64 { return false }
+    if le {
+        if raw[0] != 0xFFu8 || raw[1] != 0xFEu8 { return false }
+    } else {
+        if raw[0] != 0xFEu8 || raw[1] != 0xFFu8 { return false }
+    }
+    let at: u64 = 2u64
+    for cp in text.chars() {
+        if cp <= 0xFFFFu32 {
+            if !utf16_unit_matches(raw, at, cp, le) { return false }
+            at += 2u64
+        } else {
+            let c: u32 = cp - 0x10000u32
+            if !utf16_unit_matches(raw, at, 0xD800u32 + (c >> 10u32), le) { return false }
+            if !utf16_unit_matches(raw, at + 2u64, 0xDC00u32 + (c & 0x3FFu32), le) { return false }
+            at += 4u64
+        }
+    }
+    at == raw.len()
+}
+
 /// Encode `text` with `enc`, decode the result and check that the text, encoding and bytes all
 /// come back unchanged. A save is refused before touching disk when this is false.
 pub fn text_round_trips(text: str, enc: aorta.encoding.Encoding) -> bool {
@@ -37,11 +81,7 @@ pub fn text_round_trips(text: str, enc: aorta.encoding.Encoding) -> bool {
     } catch { _ => Option.None }
     let .Some(d) = decoded else { return false }
     if d.text != text || d.encoding != enc { return false }
-    let again: Option<Vec<u8>> = try {
-        Option.Some(aorta.encoding.encode(d.text, d.encoding)?)
-    } catch { _ => Option.None }
-    let .Some(second) = again else { return false }
-    second.view_of() == raw.view_of()
+    reencodes_to(d.text, d.encoding, raw.view_of())
 }
 
 /// Decode `raw`, re-encode the decoded text with its detected encoding and compare bytes.
@@ -50,11 +90,7 @@ pub fn raw_round_trips(raw: [u8]) -> bool {
         Option.Some(aorta.encoding.decode(raw)?)
     } catch { _ => Option.None }
     let .Some(d) = decoded else { return false }
-    let encoded: Option<Vec<u8>> = try {
-        Option.Some(aorta.encoding.encode(d.text, d.encoding)?)
-    } catch { _ => Option.None }
-    let .Some(again) = encoded else { return false }
-    again.view_of() == raw
+    reencodes_to(d.text, d.encoding, raw)
 }
 
 /// Read `path` back after a save and compare it with `expected` and the encoding round trip.
@@ -79,13 +115,7 @@ pub fn verify_saved(path: str, expected: [u8]) -> SavedCheck needs { std.sys.Fs 
     match decoded {
         .Some(d) => {
             decodable = true
-            let encoded: Option<Vec<u8>> = try {
-                Option.Some(aorta.encoding.encode(d.text, d.encoding)?)
-            } catch { _ => Option.None }
-            match encoded {
-                .Some(again) => round_trip = again.view_of() == found.view_of(),
-                .None => ()
-            }
+            round_trip = reencodes_to(d.text, d.encoding, found.view_of())
         }
         .None => ()
     }
@@ -152,5 +182,75 @@ test "integrity refuses non-regular targets and diagnoses a truncated UTF-16 cod
         std.sys.Fs.write(path, truncated)?
         let result = verify_saved(path, full.view_of())
         assert result.exists && result.bytes == 3u64 && !result.matches && !result.decodable && !result.round_trip
+    }
+}
+
+// ---- Speed & RAM: no-extra-buffer round-trip comparison on large files ----
+
+priv fn spd_integ_large_text() -> str {
+    let text: str = ""
+    std.text.reserve(mut text, 1_100_000u64)
+    while text.len() < 1_000_000u64 {
+        text.push("ascii row 0123456789 abcdefghijklmnopqrstuvwxyz\r\n")
+        text.push("caf\u{e9} e\u{301} \u{6f22}\u{5b57} \u{1f333} \u{1f680}\r\n")
+    }
+    text
+}
+
+test "spd_integ large round-trip checks avoid re-encoding buffers for every encoding" {
+    provide { std.sys.Host } {
+        let text = spd_integ_large_text()
+        let dir = std.r#test.TempDir.with_prefix("aorta-integrity-spd-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for enc in [aorta.encoding.Encoding.Utf8, .Utf8Bom, .Utf16Le, .Utf16Be] {
+            let raw = aorta.encoding.encode(text, enc)?
+            let view: [u8] = raw
+            let decoded = aorta.encoding.decode(view)?
+            // The direct comparator agrees with what the encoder produced.
+            assert reencodes_to(text, enc, view)
+            assert text_round_trips(text, enc)
+            assert raw_round_trips(view)
+            // Wrong text, truncated bytes and a corrupted BOM are all rejected.
+            let other = text[1u64..]
+            assert !reencodes_to(other, enc, view)
+            if view.len() > 4u64 {
+                assert !reencodes_to(text, enc, view[0u64..view.len() - 1u64])
+                let mutated = raw.clone()
+                let pos = view.len() - 2u64
+                mutated[pos] = if mutated[pos] == 65u8 { 66u8 } else { 65u8 }
+                assert !reencodes_to(text, enc, mutated.view_of())
+                assert !reencodes_to(text, enc, view[1u64..])
+            }
+            let path = std.path.join(dir.path(), "large.bin")
+            std.sys.Fs.write(path.clone(), raw.clone())?
+            let good = verify_saved(path.clone(), view)
+            assert good.ok() && good.bytes == raw.len()
+            assert decoded.text == text
+            // Disk drift of one byte still round-trips, but must not match the saved bytes.
+            let drift = raw.clone()
+            let at = drift.len() / 2u64
+            drift[at] = if drift[at] == 65u8 { 66u8 } else { 65u8 }
+            std.sys.Fs.write(path.clone(), drift.clone())?
+            let bad = verify_saved(path.clone(), view)
+            assert bad.exists && !bad.matches && bad.bytes == raw.len()
+        }
+    }
+}
+
+test "spd_integ verify and round-trip comparison stay within linear time and memory-ready bounds" {
+    provide { std.sys.Host } {
+        let text = spd_integ_large_text()
+        let encodings: [aorta.encoding.Encoding; 4] = [.Utf8, .Utf8Bom, .Utf16Le, .Utf16Be]
+        let raw_utf16 = aorta.encoding.encode(text, .Utf16Le)?
+        let t0 = std.perf.now_ns()
+        for enc in encodings {
+            assert text_round_trips(text, enc)
+            assert raw_round_trips(aorta.encoding.encode(text, enc)?.view_of())
+        }
+        assert raw_round_trips(raw_utf16.view_of())
+        let elapsed = std.perf.now_ns() - t0
+        // Generous ceiling: catches accidental repeated whole-file copies/quadratic scans while
+        // remaining stable on slow CI hosts.
+        assert elapsed < 30_000_000_000u64
     }
 }

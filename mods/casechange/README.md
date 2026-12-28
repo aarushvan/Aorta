@@ -58,7 +58,7 @@ tools\hb.ps1 -Lane casechange check mods/casechange
 ok: check
 
 tools\hb.ps1 -Lane casechange test mods/casechange --engine native
-ok listed=0 picked=16 executed=16 passed=16 failed=0 skipped=0 refused=0
+ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0
 ```
 
 Tests cover: command names and palette lookup; every acronym boundary (`HTTPServer`,
@@ -69,7 +69,7 @@ five outputs; all five styles for acronym, plural, digit and mixed identifiers; 
 dropping; non-ASCII preservation and UTF-8 boundary clamping; `word_range` at start, middle,
 end, whitespace, separator and past the end; selection conversion, chaining, reversed and
 out-of-range offsets, empty-caret conversion, no-op selection preservation, multi-byte text,
-and `std.Storable` state.
+and `std.Storable` state; plus large-input single-pass conversion parity and native timing regression tests.
 
 ## Known gaps
 

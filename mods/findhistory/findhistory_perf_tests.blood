@@ -1,0 +1,215 @@
+/// Native performance and regression tests for `aorta.findhistory`: in-place deduplication,
+/// bounded retention without over-capacity growth, lookup/order helpers and persistence must
+/// match a straightforward reference model across long workloads.
+namespace aorta.findhistory.perf_tests
+
+priv fn all_flags() -> Vec<aorta.findhistory.Flags> {
+    [
+        aorta.findhistory.Flags {},
+        aorta.findhistory.Flags { match_case: true },
+        aorta.findhistory.Flags { word: true },
+        aorta.findhistory.Flags { regex: true },
+        aorta.findhistory.Flags { match_case: true, word: true },
+        aorta.findhistory.Flags { match_case: true, regex: true },
+        aorta.findhistory.Flags { word: true, regex: true },
+        aorta.findhistory.Flags { match_case: true, word: true, regex: true },
+    ]
+}
+
+priv fn same_entry(a: aorta.findhistory.Entry, b: aorta.findhistory.Entry) -> bool {
+    a.term == b.term && a.replace == b.replace && a.flags == b.flags
+}
+
+priv fn same_list(a: Vec<aorta.findhistory.Entry>, b: Vec<aorta.findhistory.Entry>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_entry(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn model_index(m: Vec<aorta.findhistory.Entry>, term: str, flags: aorta.findhistory.Flags) -> Option<u64> {
+    for i in 0..m.len() {
+        if m[i].term == term && m[i].flags == flags { return .Some(i) }
+    }
+    .None
+}
+
+priv fn model_push(mut m: Vec<aorta.findhistory.Entry>, move e: aorta.findhistory.Entry, limit: u64) {
+    if e.term.is_empty() || limit == 0u64 { return }
+    if model_index(m, e.term, e.flags) is .Some(at) {
+        let _ = m.remove(at) ?? aorta.findhistory.Entry {}
+    }
+    m.push(move e)
+    while m.len() > limit {
+        let _ = m.remove(0u64) ?? aorta.findhistory.Entry {}
+    }
+}
+
+test "native perf: thousands of records with dedup and eviction match reference model" {
+    provide { std.sys.Clock.Live } {
+        let flags = all_flags()
+        let h = aorta.findhistory.FindHistory.new(50u64)
+        let model: Vec<aorta.findhistory.Entry> = []
+        let t0 = std.time.Timer.start()
+        for i in 0..4000u64 {
+            // Skewed term set so most operations hit an existing row, with periodic new terms.
+            let term = if i % 7u64 == 0u64 { "fresh-${i}" } else { "q-${i % 31u64}" }
+            let replace = "r-${i}"
+            let f = flags[i % 8u64]
+            assert h.record(term, replace, f)
+            model_push(mut model, aorta.findhistory.Entry { term: term.clone(), replace: replace.clone(), flags: f }, 50u64)
+            if i % 200u64 == 0u64 {
+                assert same_list(h.all(), model)
+                assert h.len() == model.len()
+            }
+        }
+        let elapsed_ms = t0.elapsed_ms()
+        assert elapsed_ms < 3_000u64
+        assert h.len() == 50u64
+        assert same_list(h.all(), model)
+        // Newest-first view is the exact reverse of oldest-first.
+        let rec = h.recent()
+        assert rec.len() == 50u64
+        for i in 0..50u64 {
+            assert same_entry(rec[i], model[49u64 - i])
+        }
+        assert same_entry(h.latest() ?? assert false, model[49u64])
+    }
+}
+
+test "native perf: in-place promotion never evicts and updates payload for every limit" {
+    let limits = [1u64, 2u64, 7u64, 50u64]
+    for li in 0..limits.len() {
+        let limit = limits[li]
+        let h = aorta.findhistory.FindHistory.new(limit)
+        for i in 0..400u64 {
+            assert h.record("t${i}", "v${i}", aorta.findhistory.Flags {})
+        }
+        assert h.len() == limit
+        // Every stored row is unique and the newest `limit` terms are retained.
+        let first = 400u64 - limit
+        let entries = h.all()
+        assert entries.len() == limit
+        for i in 0..limit {
+            assert entries[i].term == "t${first + i}"
+            assert entries[i].replace == "v${first + i}"
+        }
+        // Promote oldest -> middle -> newest in turn; length never changes and nothing is evicted.
+        for step in 0..limit {
+            let idx = if step % 2u64 == 0u64 { step } else { limit - 1u64 - step }
+            let term = "t${first + idx}"
+            let replacement = "promoted-${step}"
+            assert h.record(term, replacement, aorta.findhistory.Flags {})
+            assert h.len() == limit
+            assert h.latest() is .Some(e) && e.term == term && e.replace == replacement
+            assert h.find(term, aorta.findhistory.Flags {}) is .Some(e2) && e2.replace == replacement
+        }
+        // Updating the newest row repeatedly keeps the same count and content.
+        for i in 0..20u64 {
+            assert h.record("newest", "n${i}", aorta.findhistory.Flags {})
+            assert h.len() == limit
+            assert h.latest() is .Some(e) && e.replace == "n${i}"
+        }
+    }
+}
+
+test "native perf: large persistence round trip and duplicate collapsing stay exact" {
+    let flags = all_flags()
+    let h = aorta.findhistory.FindHistory.new(50u64)
+    let model: Vec<aorta.findhistory.Entry> = []
+    for i in 0..1200u64 {
+        let term = "term\t${i % 73u64}\n\\${i % 11u64}"
+        let replace = "rep\r\n${i % 19u64}\\\\"
+        let f = flags[i % 8u64]
+        assert h.record(term, replace, f)
+        model_push(mut model, aorta.findhistory.Entry { term: term.clone(), replace: replace.clone(), flags: f }, 50u64)
+    }
+    let text = h.to_lines()
+    assert same_list(h.all(), model)
+    let back = aorta.findhistory.FindHistory.from_lines(text, 50u64)
+    assert same_list(back.all(), h.all())
+    assert back.to_lines() == text
+    // Reload with a smaller limit keeps the newest rows and still matches the model.
+    let small = aorta.findhistory.FindHistory.from_lines(text, 9u64)
+    assert small.len() == 9u64
+    let base = model.len() - 9u64
+    for i in 0..9u64 {
+        assert same_entry(small.all()[i], model[base + i])
+    }
+    // An empty field and pure-Unicode payload survive the escaped format byte-for-byte.
+    let u = aorta.findhistory.FindHistory.new(5u64)
+    let uni = "caf\u{e9} \u{1f600} \u{0939}\u{093f}\u{0902}\u{0926}\u{0940}"
+    assert u.record(uni, "", flags[7])
+    assert u.record("plain", uni, flags[0])
+    let ur = aorta.findhistory.FindHistory.from_lines(u.to_lines(), 5u64)
+    assert same_list(ur.all(), u.all())
+}
+
+test "native perf: deep browsing over a full history restores drafts with no stale state" {
+    let h = aorta.findhistory.FindHistory.new(50u64)
+    for i in 0..50u64 {
+        assert h.record("q${i}", "r${i}", aorta.findhistory.Flags { match_case: i % 2u64 == 0u64 })
+    }
+    let draft = aorta.findhistory.Entry {
+        term: "draft",
+        replace: "keep",
+        flags: aorta.findhistory.Flags { word: true, regex: true },
+    }
+    for round in 0..40u64 {
+        let d = aorta.findhistory.Entry {
+            term: "draft-${round}",
+            replace: "keep-${round}",
+            flags: aorta.findhistory.Flags { word: true, regex: round % 2u64 == 1u64 },
+        }
+        assert h.prev(d) == .Some(aorta.findhistory.Entry { term: "q49", replace: "r49", flags: aorta.findhistory.Flags {} })
+        assert h.is_browsing() && h.position() == .Some(49u64)
+        // Walk to the oldest, clamping repeatedly without changing the saved draft.
+        for step in 0..60u64 {
+            let got = h.prev(aorta.findhistory.Entry { term: "ignored", replace: "x", flags: aorta.findhistory.Flags {} })
+            assert got is .Some(e) && e.term == "q${49u64 - if step < 49u64 { step + 1u64 } else { 49u64 }}"
+        }
+        assert h.position() == .Some(0u64)
+        assert h.saved_draft() == .Some(d.clone())
+        // Walk all the way newer and get the exact draft back once.
+        for step in 0..49u64 {
+            let got = h.next()
+            assert got is .Some(e) && e.term == "q${1u64 + step}"
+        }
+        assert h.next() == .Some(d.clone())
+        assert !h.is_browsing() && h.next().is_none() && h.cancel_browse().is_none()
+    }
+    // Saved-draft copies are independent, and cancel during browsing clears it.
+    assert h.prev(draft) is .Some(_)
+    let saved = h.saved_draft() ?? assert false
+    saved.term.push("!");
+    assert h.saved_draft() == .Some(draft.clone())
+    assert h.cancel_browse() == .Some(draft.clone())
+    assert !h.is_browsing() && h.saved_draft().is_none()
+}
+
+test "native perf: from_lines with many duplicates and escapes builds bounded history" {
+    provide { std.sys.Clock.Live } {
+        let text = ""
+        std.text.reserve(mut text, 200_000u64)
+        for i in 0..2000u64 {
+            // 100 distinct queries repeated 20 times; later lines win and move to newest.
+            text.push("v1\t001\tdedup\\t${i % 100u64}\trep\\\\${i}\n")
+        }
+        let t0 = std.time.Timer.start()
+        let h = aorta.findhistory.FindHistory.from_lines(text, 25u64)
+        let elapsed_ms = t0.elapsed_ms()
+        assert elapsed_ms < 2_000u64
+        assert h.len() == 25u64
+        let entries = h.all()
+        // The final cycle covers i = 1975..1999, i.e. terms dedup\t75..dedup\t99.
+        for i in 0..25u64 {
+            assert entries[i].term == "dedup\t${75u64 + i}"
+            assert entries[i].replace == "rep\\${1975u64 + i}"
+            assert entries[i].flags == aorta.findhistory.Flags { regex: true }
+        }
+        let round = h.to_lines()
+        let again = aorta.findhistory.FindHistory.from_lines(round, 25u64)
+        assert same_list(again.all(), entries)
+    }
+}

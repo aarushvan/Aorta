@@ -43,6 +43,18 @@ markers, evaluates conditions and talks to the debug adapter.
   `clear_all` removes everything.
 - **Input hook**: `on_input(b, file, key, line)` handles `.Toggle`, `.ToggleEnabled`, `.Remove`
   and `.ClearCondition` at the caret line and returns `Outcome { handled, changed }`.
+- **Visual state / badges**: `state_of(bp, verified)` and `badge_of(bp, verified)` classify
+  disabled, logpoint, hit-count, conditional, verified and unverified breakpoints (disabled wins).
+  `badge_for(state)` returns a `Badge { state, label, glyph, color }` with a distinct crisp
+  label, glyph and packed sRGB accent colour.
+- **Row presentation**: `row_of(bp, path, verified)` splits a path into `filename` and muted
+  `directory`, formats the right-aligned `:line` pill, badge and condition/hit/log subtitle
+  (`subtitle_of(bp)` joins `if ...`, `hits ...`, `log: ...` with ` · `). `split_path(path)`
+  exposes the filename/directory split.
+- **Geometry helpers**: `row_geometry(width, line_text, has_dir, has_subtitle)` returns
+  `RowGeometry` columns (badge, filename, directory, right-aligned line pill, subtitle) and
+  `row_height`, `line_pill_width`; `visible_start`, `max_scroll`, `row_index_at` provide list
+  scroll/pointer geometry.
 - **Storable**: `Breakpoints` is one `Vec` of plain records (numbers, bools, owned strings).
   `Breakpoint`, `Edit` and `Outcome` are plain owned values (`Breakpoint` is not `Copy` because of
   its condition text; clone it to keep it). `Breakpoints` works inside the `S` type of
@@ -54,12 +66,12 @@ markers, evaluates conditions and talks to the debug adapter.
 
 ```
 Aorta\tools\hb.ps1 -Lane breakpoints test mods/breakpoints --engine native
-ok listed=0 picked=15 executed=15 passed=15 failed=0 skipped=0 refused=0
+ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0
 ```
 
 `Aorta\tools\hb.ps1 -Lane breakpoints check mods/breakpoints` prints `ok: check`.
 
-Tests cover: `std.Storable` bound; add/duplicate add; remove and toggle including conditional
+Tests cover: visual state/badge priority, subtitles, row path splitting and pill formatting, row and list geometry helpers; `std.Storable` bound; add/duplicate add; remove and toggle including conditional
 state; file independence, ordering and same line number in two files; enabled flag and toggle;
 optional conditions, None/empty clearing and verbatim text; insertion; deletion including
 collapse and collision merge; deterministic earliest-original-line collision winner (run twice on

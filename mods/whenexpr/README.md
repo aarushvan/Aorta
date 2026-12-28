@@ -8,6 +8,12 @@ no file access and no capabilities.
 Files: `package.blood` (`aorta.whenexpr`, caps none, depends on the vendored `regex`
 package for `=~` / `!~`), `whenexpr.blood` (code and tests), `README.md`.
 
+Performance notes: tokens and AST nodes store byte spans into `WhenExpr.source` instead of
+owning a string per token/node; compiled regex matchers live in a shared `WhenExpr` table (not
+inline in every node); and nodes cache each context key's hash so evaluation probes the context
+map without recloning/rehashing keys. Scalar, equality, numeric and membership evaluations
+allocate nothing; parsing a 128-term clause does not allocate per key.
+
 ## Public API (namespace `aorta.whenexpr`)
 
 Types:
@@ -182,10 +188,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane whenexpr 
 ok listed=0 picked=13 executed=13 passed=13 failed=0 skipped=0 refused=0
 ```
 
-The 13 tests cover: logical precedence, grouping, `!` and constants; typed context values and
+The 20 tests cover: logical precedence, grouping, `!` and constants; typed context values and
 truthiness, `get` / `remove`; equality, inequality and loose scalar comparison; numeric
 comparisons and whitespace-sensitive `<` / `>` keys; regex matching, flags, `!~`, ignored `g`/`y`
 and invalid patterns; `in` / `not in` over typed lists, sets and list literals; platform keys and
 overrides; empty/whitespace clauses; 25 malformed clauses with offsets and messages; `keys()`
 collection; keyword values, unquoted paths and dotted keys; mixed clauses; `Value` helpers and
-`check`.
+`check`; zero-allocation evaluation, bounded-allocation parsing of large clauses and cached-hash
+lookup in a crowded context.

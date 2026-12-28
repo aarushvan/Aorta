@@ -51,14 +51,15 @@ tools\hb.ps1 -Lane sortlines check mods/sortlines
 ok: check
 
 tools\hb.ps1 -Lane sortlines test mods/sortlines --engine native
-ok listed=0 picked=16 executed=16 passed=16 failed=0 skipped=0 refused=0
+ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0
 ```
 
 Tests cover `file2`/`file10`, leading zeros, numbers wider than `u64`, mixed case under both
 case modes, global first-preserving dedupe, adjacent dedupe, trim, ascending/descending,
 reverse, deterministic shuffle (pinned output and seed change), CRLF with and without final
 newline, CR-only, mixed endings inside/outside the range, empty/blank texts, range clamping,
-empty/single-line/phantom-row ranges, exact changed spans, and `std.Storable` state.
+empty/single-line/phantom-row ranges, exact changed spans, `std.Storable` state, and native perf
+regressions for large sorts (bounded allocation count and O(bytes) tables) and trim/dedupe.
 
 ## Known gaps
 
@@ -73,8 +74,8 @@ empty/single-line/phantom-row ranges, exact changed spans, and `std.Storable` st
   cryptographic use); `order` is ignored when `shuffle` is set.
 - Only one dedupe mode per call; combining global and adjacent is not offered (global already
   removes every repeated line).
-- Very large selections are handled in memory with owned copies of each selected line; there
-  is no streaming path.
+- Very large selections are handled in memory with line byte ranges into the source text; only
+  dedupe keys and the output text are copied, and there is no streaming path.
 
 ## API
 

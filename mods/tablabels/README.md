@@ -45,6 +45,16 @@ network, views or handles.
 - `TabLabels`: `TabLabels.new() -> TabLabels`, `update(mut s, paths: [str]) -> bool`,
   `at(s, index) -> str`, `labels(s) -> Vec<str>`, `label_of(s, path) -> Option<str>`, `len(s)`,
   `is_empty(s)`.
+- **Splitting for muted detail**: `label_parts(path, others)` / `label_parts_in(...) -> TabLabelParts`
+  with `name` (primary file name) and `detail` (minimal parent suffix, empty when unique);
+  `TabLabelParts.display`, `display_with`, `detail_suffix`, `detail_suffix_with`; `label_detail`.
+- **UTF-8-safe truncation**: `truncate_left`, `truncate_middle` (keeps a trailing file extension
+  when it fits), `truncate(..., TruncateMode)`, `truncate_path`, plus helpers `utf8_len`,
+  `utf8_offset`, `utf8_tail_offset`, `utf8_next`, `utf8_prev`, `ellipsis`. Lengths count Unicode
+  code points including the ellipsis.
+- **Rich tooltips**: `tooltip_parts(path, others)` / `tooltip_parts_in(...) -> TabTooltip`
+  (`name`, `detail`, `path`), `TabTooltip.text` (label then full path), `tooltip`, `tooltip_in`,
+  `tooltip_path`, `tooltip_path_in`, and `tooltip_with_home` (POSIX `~` abbreviation).
 
 `update` returns `true` on the first call and whenever the stored path list differs; `at` returns
 `""` out of range or before the first `update`.
@@ -73,7 +83,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane tablabels
 ok: check
 
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane tablabels test mods/tablabels --engine native
-ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0
+ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0
 ```
 
 The 18 tests cover unique short names; one-parent and multi-parent collisions; three-way and
@@ -98,5 +108,5 @@ independent returned strings; `TabLabels` cache updates on open/close/empty chan
 - `TabLabels.update` compares the exact path sequence; reordering tabs with the same paths
   recomputes and returns `true`. Uncached `labels` is O(paths² × path depth) and allocates the
   result plus parsing scratch; use `TabLabels` or call on change only.
-- No tab drawing, tooltips, truncation/ellipsis, file icons or dirty markers are part of this
-  module; it only computes label text.
+- No tab drawing, file icons or dirty markers are part of this module; it computes label text,
+  label parts, truncation and tooltip data only.

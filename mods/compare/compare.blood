@@ -93,10 +93,10 @@ pub fn compare(left: str, right: str) -> Compare {
 pub fn compare_with(left: str, right: str, opt: Options) -> Compare {
     let was = split_lines(left)
     let fresh = split_lines(right)
-    let ids: Map<str, u64> = Map.new()
-    let a = number(mut ids, left, was)
-    let b = number(mut ids, right, fresh)
-    let (e, exact) = align(a, b, ids.len(), opt.max_edits)
+    let ids = Interner { heads: Map.new(), reps: [] }
+    let a = intern_lines(mut ids, left, right, left, was, false)
+    let b = intern_lines(mut ids, left, right, right, fresh, true)
+    let (e, exact) = align(a, b, ids.reps.len(), opt.max_edits)
     let rows = build_rows(left, right, was, fresh, e, opt)
     let hunks = build_hunks(rows, opt.hunk_gap)
     Compare { rows, hunks, budget_hit: !exact, active: .None }
@@ -186,16 +186,53 @@ priv fn split_lines(s: str) -> Vec<Line> {
     out
 }
 
-/// Give equal lines equal numbers.
-priv fn number(mut ids: Map<str, u64>, s: str, lines: Vec<Line>) -> Vec<u64> {
+/// One canonical line kept as a slice of the original input, never a copied string.
+@derive(Copy)
+priv struct LineRep { side: bool, lo: u64, hi: u64, next: u64 }
+
+/// Hash-chained line table. Equal lines share an id; colliding hashes are checked byte for byte
+/// against the original texts, so no line text is cloned just to number it.
+priv struct Interner {
+    heads: Map<u64, u64>,
+    reps: Vec<LineRep>
+}
+
+priv const NO_LINE_REF: u64 = 0xffff_ffff_ffff_ffffu64;
+priv const LINE_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15u64;
+
+/// Give equal lines equal numbers by hashing slices of the inputs and resolving collisions
+/// against the stored source ranges.
+priv fn intern_lines(mut ids: Interner, left: str, right: str, s: str, lines: Vec<Line>, side: bool) -> Vec<u64> {
     let out: Vec<u64> = Vec.with_capacity(lines.len())
     for i in 0..lines.len() {
-        let key: view str = s[lines[i].lo..lines[i].hi]
-        if ids.lookup_str(key) is .Some(id) { out.push(id) }
-        else {
-            let id = ids.len()
-            ids.insert(key.to_owned(), id)
-            out.push(id)
+        let ln = lines[i]
+        let key: str = s[ln.lo..ln.hi]
+        let hash = std.hash.wyhash(key, LINE_HASH_SEED)
+        let found: Option<u64> = .None
+        if ids.heads.lookup(hash) is .Some(head) {
+            let cur = head
+            while cur != NO_LINE_REF {
+                let rep = ids.reps[cur]
+                let txt: str = if rep.side { right[rep.lo..rep.hi] } else { left[rep.lo..rep.hi] }
+                if txt == key {
+                    found = .Some(cur)
+                    break
+                }
+                cur = rep.next
+            }
+        }
+        match found {
+            .Some(id) => out.push(id),
+            .None => {
+                let id = ids.reps.len()
+                let next = match ids.heads.lookup(hash) {
+                    .Some(head) => head,
+                    .None => NO_LINE_REF
+                }
+                ids.reps.push(LineRep { side, lo: ln.lo, hi: ln.hi, next })
+                ids.heads.insert(hash, id)
+                out.push(id)
+            }
         }
     }
     out
@@ -336,15 +373,15 @@ priv fn chars_of(s: str) -> Chars {
     Chars { ids, starts }
 }
 
-priv fn token_spans(marked: Vec<bool>, starts: Vec<u64>) -> Vec<Span> {
+priv fn token_spans(marked: Vec<bool>, starts: Vec<u64>, base: u64) -> Vec<Span> {
     let out: Vec<Span> = []
     let i: u64 = 0
     while i < marked.len() {
         if !marked[i] { i += 1; continue }
-        let from = starts[i]
+        let from = starts[i] + base
         let j = i
         while j < marked.len() && marked[j] { j += 1 }
-        out.push(Span { start: from, end: starts[j] })
+        out.push(Span { start: from, end: starts[j] + base })
         i = j
     }
     out
@@ -354,29 +391,41 @@ priv fn whole(len: u64) -> Vec<Span> {
     if len == 0 { [] } else { [Span { start: 0, end: len }] }
 }
 
-/// Changed character ranges of two unequal lines. When either line exceeds the inline byte limit
-/// or matching exceeds the inline edit limit, the unmatched middle is reported as whole.
+/// Byte bounds of the unequal middle after skipping the common prefix and suffix, widened so
+/// both sides start and end on UTF-8 scalar boundaries.
+priv fn changed_bounds(a: str, b: str) -> (u64, u64, u64, u64) {
+    let start = a.floor_char_boundary(std.bytes.common_prefix_len(a, b))
+    let ae = a.len()
+    let be = b.len()
+    while ae > start && be > start && a.byte(ae - 1) == b.byte(be - 1) {
+        ae -= 1
+        be -= 1
+    }
+    // A shared suffix can begin with the continuation byte of two different scalars.
+    while ae < a.len() && be < b.len() && (!a.is_char_boundary(ae) || !b.is_char_boundary(be)) {
+        ae += 1
+        be += 1
+    }
+    (start, ae, start, be)
+}
+
+/// Changed character ranges of two unequal lines. Common prefix and suffix bytes are skipped
+/// before decoding, and only the unequal middle is diffed character by character. When either
+/// line exceeds the inline byte limit or matching exceeds the inline edit limit, the unmatched
+/// middle is reported as whole.
 priv fn inline_changes(a: str, b: str, opt: Options) -> (Vec<Span>, Vec<Span>) {
     if a == b { return ([], []) }
+    let (a_lo, a_hi, b_lo, b_hi) = changed_bounds(a, b)
     if a.len() > opt.max_inline_bytes || b.len() > opt.max_inline_bytes || opt.max_inline_edits == 0 {
-        let start = a.floor_char_boundary(std.bytes.common_prefix_len(a, b))
-        let ae = a.len()
-        let be = b.len()
-        while ae > start && be > start && a.byte(ae - 1) == b.byte(be - 1) {
-            ae -= 1
-            be -= 1
-        }
-        // A shared suffix can begin with the continuation byte of two different scalars.
-        while !a.is_char_boundary(ae) || !b.is_char_boundary(be) { ae += 1; be += 1 }
-        let left: Vec<Span> = if ae == start { [] } else { [Span { start, end: ae }] }
-        let right: Vec<Span> = if be == start { [] } else { [Span { start, end: be }] }
+        let left: Vec<Span> = if a_hi == a_lo { [] } else { [Span { start: a_lo, end: a_hi }] }
+        let right: Vec<Span> = if b_hi == b_lo { [] } else { [Span { start: b_lo, end: b_hi }] }
         return (left, right)
     }
-    let ca = chars_of(a)
-    let cb = chars_of(b)
+    let ca = chars_of(a[a_lo..a_hi])
+    let cb = chars_of(b[b_lo..b_hi])
     let e = Edits { old: Vec.filled<bool>(ca.ids.len(), false), new: Vec.filled<bool>(cb.ids.len(), false) }
     shortest(ca.ids, 0, ca.ids.len(), cb.ids, 0, cb.ids.len(), opt.max_inline_edits, mut e)
-    (token_spans(e.old, ca.starts), token_spans(e.new, cb.starts))
+    (token_spans(e.old, ca.starts, a_lo), token_spans(e.new, cb.starts, b_lo))
 }
 
 priv fn build_rows(left: str, right: str, was: Vec<Line>, fresh: Vec<Line>, e: Edits, opt: Options) -> Vec<Row> {

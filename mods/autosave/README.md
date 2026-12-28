@@ -9,6 +9,9 @@ reports the result. No files, timers, tasks or handles are held.
 
 - `package.blood` — package `aorta.autosave`, no capabilities (`caps: []`).
 - `autosave.blood` — the whole public API and its native tests, namespace `aorta.autosave`.
+- `autosave_focus_loss_tests.blood`, `autosave_rapid_edits_tests.blood`,
+  `autosave_stale_revisions_tests.blood` — focused regression suites.
+- `autosave_perf_tests.blood` — idle-frame and deadline-tracking native perf/regression tests.
 
 ## Modes
 
@@ -199,10 +202,11 @@ Exact command, run from `Aorta`:
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane autosave test mods/autosave --engine native
 ```
 
-Real output (26 native tests):
+Real output (63 native tests, including 4 perf/regression tests in
+`autosave_perf_tests.blood`):
 
 ```text
-ok listed=0 picked=58 executed=58 passed=58 failed=0 skipped=0 refused=0
+ok listed=0 picked=63 executed=63 passed=63 failed=0 skipped=0 refused=0
 ```
 
 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane autosave check mods/autosave`

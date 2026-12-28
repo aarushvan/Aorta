@@ -176,6 +176,20 @@ copying of `Find`, `Match` and `Span`.
   Shift+F3, Enter (previous), Shift+Enter (next), Escape, and Alt+C / Alt+W / Alt+R. Search changes
   refresh on the app's 50 ms tick when terminal output advances the screen generation.
 
+## Floating overlay polish
+
+`overlay.blood` adds pure layout and colour tokens for the terminal find overlay without changing
+existing APIs:
+
+- `overlay_geometry(pane_w, count_text) -> OverlayGeometry` and `Find.overlay_geometry(f, pane_w)` -
+  top-right floating bar (`OVERLAY_RIGHT = 18`, `OVERLAY_TOP = 4`), crisp 1 pt border, `BAR_RADIUS =
+  6`, input/toggle/capsule positions, and responsive clamping. Narrow panes shrink the input first,
+  then drop the count capsule, navigation buttons, and toggle pills, always staying inside the pane.
+- `toggle_glyph(key)` - inline pill labels `Aa`, `ab`, `.*`.
+- `capsule_width(text)` and `capsule_tone(panel, ink, error, nope)` plus `Find.capsule_tone(...)` -
+  match-count capsule sizing and neutral/error tones; `Find.no_results()` reports the error state
+  for a non-empty query with zero matches.
+
 ## Known gaps
 
 - Case-insensitive matching folds ASCII `A`-`Z` only; non-ASCII scalars compare exactly. This

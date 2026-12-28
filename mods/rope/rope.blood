@@ -106,7 +106,10 @@ priv fn split_end(s: str, at: u64, target: u64) -> u64 {
 }
 
 priv fn chunk_capacity(n: u64) -> u64 {
-    if n == 0u64 { 0u64 } else { (n + CHUNK_TARGET - 1u64) / CHUNK_TARGET }
+    if n == 0u64 { 0u64 }
+    // A split can back off up to 3 bytes to avoid cutting a UTF-8 scalar, so size the vector for
+    // the worst case up front: pre-sizing avoids a geometric regrow (2x memory) on huge files.
+    else { (n + (CHUNK_TARGET - 3u64) - 1u64) / (CHUNK_TARGET - 3u64) }
 }
 
 /// Copy `text` into chunks of at most CHUNK_TARGET bytes on UTF-8 scalar boundaries (never
@@ -198,6 +201,9 @@ priv fn normalize_new(mut out: Vec<Chunk>) {
 priv fn Rope.reindex(mut r: Rope) {
     r.byte_prefix.clear()
     r.line_prefix.clear()
+    let need: u64 = r.chunks.len() + 1u64
+    r.byte_prefix.reserve(need)
+    r.line_prefix.reserve(need)
     r.byte_prefix.push(0u64)
     r.line_prefix.push(0u64)
     let bytes: u64 = 0u64
@@ -387,11 +393,17 @@ priv fn byte_raw(r: Rope, at: u64) -> Option<u8> {
 /// an offset inside a UTF-8 scalar.
 pub fn Rope.slice(r: Rope, start: u64, end: u64) -> Option<str> {
     if start > end || end > r.bytes { return .None }
-    if !r.is_boundary(start) || !r.is_boundary(end) { return .None }
-    if start == end { return .Some("") }
+    if start == end {
+        if !r.is_boundary(start) { return .None }
+        return .Some("")
+    }
+    let first: u64 = r.chunk_at(start)
+    if start > 0u64 && (r.chunks[first].text.byte(start - r.byte_prefix[first]) & 0xC0u8) == 0x80u8 {
+        return .None
+    }
+    if end < r.bytes && !r.is_boundary(end) { return .None }
     let out: str = ""
     std.text.reserve(mut out, end - start)
-    let first: u64 = r.chunk_at(start)
     let base: u64 = r.byte_prefix[first]
     let k: u64 = first
     while k < r.chunks.len() && base < end {
@@ -408,10 +420,13 @@ pub fn Rope.slice(r: Rope, start: u64, end: u64) -> Option<str> {
 /// Append `[start, end)` into `out`; returns false without writing for an invalid range.
 pub fn Rope.push_range(r: Rope, start: u64, end: u64, mut out: str) -> bool {
     if start > end || end > r.bytes { return false }
-    if !r.is_boundary(start) || !r.is_boundary(end) { return false }
-    if start == end { return true }
-    std.text.reserve(mut out, end - start)
+    if start == end { return r.is_boundary(start) }
     let first: u64 = r.chunk_at(start)
+    if start > 0u64 && (r.chunks[first].text.byte(start - r.byte_prefix[first]) & 0xC0u8) == 0x80u8 {
+        return false
+    }
+    if end < r.bytes && !r.is_boundary(end) { return false }
+    std.text.reserve(mut out, end - start)
     let base: u64 = r.byte_prefix[first]
     let k: u64 = first
     while k < r.chunks.len() && base < end {
@@ -435,15 +450,32 @@ pub fn Rope.line_of(r: Rope, offset: u64) -> u64 {
     r.line_prefix[i] + std.bytes.count_byte(bytes[0..take], 10u8)
 }
 
-/// Byte offset where zero-based `line` starts (including its terminator), or `.None` past
-/// the last line.
-pub fn Rope.line_start(r: Rope, line: u64) -> Option<u64> {
+/// One line located from the chunk index: content start, full span end (terminator included),
+/// and the chunk/offset of its terminating newline when `terminated` is true.
+priv struct LineProbe {
+    start: u64
+    end: u64
+    chunk: u64
+    nl_off: u64
+    start_chunk: u64
+    start_off: u64
+    terminated: bool
+}
+
+/// Locate the start of `line` with one prefix binary search and chunk-local newline scan.
+/// `chunk`/`nl_off` describe the newline that precedes `line` (for line 0, the start of chunk 0).
+priv fn Rope.probe_line_start(r: Rope, line: u64) -> Option<LineProbe> {
     if line >= r.line_count() { return .None }
-    if line == 0u64 { return .Some(0u64) }
+    if line == 0u64 {
+        return .Some(LineProbe {
+            start: 0u64, end: 0u64, chunk: 0u64, nl_off: 0u64,
+            start_chunk: 0u64, start_off: 0u64, terminated: false,
+        })
+    }
     if r.chunks.len() == 0u64 { return .None }
-    // First chunk whose cumulative newline count reaches `line`; it holds the line's newline.
+    let nchunks: u64 = r.chunks.len()
     let lo: u64 = 0u64
-    let hi: u64 = r.chunks.len() - 1u64
+    let hi: u64 = nchunks - 1u64
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
         if r.line_prefix[mid + 1u64] >= line {
@@ -454,16 +486,114 @@ pub fn Rope.line_start(r: Rope, line: u64) -> Option<u64> {
     }
     let text = r.chunks[lo].text
     let n: u64 = text.len()
-    let remaining: u64 = line - r.line_prefix[lo]
+    let left: u64 = line - r.line_prefix[lo]
+    let found: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
         let at = std.bytes.find_byte(text, i, n, 10u8)
         if at >= n { break }
-        remaining -= 1u64
-        if remaining == 0u64 { return .Some(r.byte_prefix[lo] + at + 1u64) }
+        found += 1u64
+        if found == left {
+            let nl_abs: u64 = r.byte_prefix[lo] + at
+            if nl_abs + 1u64 >= r.bytes {
+                return .Some(LineProbe {
+                    start: r.bytes,
+                    end: r.bytes,
+                    chunk: lo,
+                    nl_off: at,
+                    start_chunk: nchunks - 1u64,
+                    start_off: r.chunks[nchunks - 1u64].text.len(),
+                    terminated: true,
+                })
+            }
+            let sc: u64 = if at + 1u64 < n { lo } else { lo + 1u64 }
+            let so: u64 = if at + 1u64 < n { at + 1u64 } else { 0u64 }
+            return .Some(LineProbe {
+                start: nl_abs + 1u64,
+                end: nl_abs + 1u64,
+                chunk: lo,
+                nl_off: at,
+                start_chunk: sc,
+                start_off: so,
+                terminated: true,
+            })
+        }
         i = at + 1u64
     }
-    .Some(r.bytes)
+    .Some(LineProbe {
+        start: r.bytes,
+        end: r.bytes,
+        chunk: lo,
+        nl_off: n,
+        start_chunk: nchunks - 1u64,
+        start_off: r.chunks[nchunks - 1u64].text.len(),
+        terminated: false,
+    })
+}
+
+/// Full line probe: start from `probe_line_start`, then scan forward for its terminating newline.
+/// `line_span`, `line_full_span` and `line_text` share this one binary search.
+priv fn Rope.probe_line(r: Rope, line: u64) -> Option<LineProbe> {
+    let .Some(p) = r.probe_line_start(line) else { return .None }
+    let nchunks: u64 = r.chunks.len()
+    let k: u64 = p.start_chunk
+    let off: u64 = p.start_off
+    let scan: u64 = if p.start >= r.bytes { nchunks } else { k }
+    let kk: u64 = scan
+    if kk < nchunks {
+        let text = r.chunks[kk].text
+        let n: u64 = text.len()
+        let at = std.bytes.find_byte(text, off, n, 10u8)
+        if at < n {
+            let nl_abs: u64 = r.byte_prefix[kk] + at
+            return .Some(LineProbe {
+                start: p.start,
+                end: nl_abs + 1u64,
+                chunk: kk,
+                nl_off: at,
+                start_chunk: p.start_chunk,
+                start_off: p.start_off,
+                terminated: true,
+            })
+        }
+    }
+    let ck: u64 = kk + 1u64
+    while ck < nchunks {
+        let text = r.chunks[ck].text
+        let n: u64 = text.len()
+        let at = std.bytes.find_byte(text, 0u64, n, 10u8)
+        if at < n {
+            let nl_abs: u64 = r.byte_prefix[ck] + at
+            return .Some(LineProbe {
+                start: p.start,
+                end: nl_abs + 1u64,
+                chunk: ck,
+                nl_off: at,
+                start_chunk: p.start_chunk,
+                start_off: p.start_off,
+                terminated: true,
+            })
+        }
+        ck += 1u64
+    }
+    .Some(LineProbe {
+        start: p.start,
+        end: r.bytes,
+        chunk: k,
+        nl_off: 0u64,
+        start_chunk: p.start_chunk,
+        start_off: p.start_off,
+        terminated: false,
+    })
+}
+
+/// Byte offset where zero-based `line` starts (including its terminator), or `.None` past
+/// the last line.
+pub fn Rope.line_start(r: Rope, line: u64) -> Option<u64> {
+    match r.probe_line_start(line) {
+        .Some(p) => .Some(p.start),
+        .None => .None,
+    }
 }
 
 /// Bounded zero-alloc byte equality check of rope slice `[start, end)` against `text`.
@@ -472,7 +602,18 @@ pub fn Rope.line_start(r: Rope, line: u64) -> Option<u64> {
 @budget(max_heap_allocs: 0)
 pub fn Rope.range_eq(r: Rope, start: u64, end: u64, text: str) -> bool {
     if start > end || end > r.bytes || end - start != text.len() { return false }
-    if !r.is_boundary(start) || !r.is_boundary(end) { return false }
+    if start == end { return r.is_boundary(start) }
+    let first: u64 = r.chunk_at(start)
+    if start > 0u64 && (r.chunks[first].text.byte(start - r.byte_prefix[first]) & 0xC0u8) == 0x80u8 {
+        return false
+    }
+    if end < r.bytes && !r.is_boundary(end) { return false }
+    range_eq_validated(r, start, end, text)
+}
+
+/// Equality for callers that already validated bounds and UTF-8 boundaries.
+@budget(max_heap_allocs: 0)
+priv fn range_eq_validated(r: Rope, start: u64, end: u64, text: str) -> bool {
     if start == end { return true }
     let first: u64 = r.chunk_at(start)
     let base: u64 = r.byte_prefix[first]
@@ -495,38 +636,29 @@ pub fn Rope.range_eq(r: Rope, start: u64, end: u64, text: str) -> bool {
 
 /// Full line span including its terminator (`\n` or `\r\n` when present).
 pub fn Rope.line_full_span(r: Rope, line: u64) -> Option<LineSpan> {
-    let .Some(start) = r.line_start(line) else { return .None }
-    if line + 1u64 >= r.line_count() {
-        return .Some(LineSpan { start, end: r.bytes })
+    match r.probe_line(line) {
+        .Some(p) => .Some(LineSpan { start: p.start, end: p.end }),
+        .None => .None,
     }
-    // Scan forward from `start` for the next `\n` to avoid a second binary search.
-    let k: u64 = r.chunk_at(start)
-    let off: u64 = start - r.byte_prefix[k]
-    while k < r.chunks.len() {
-        let c = r.chunks[k]
-        if c.newlines > 0u64 {
-            let n: u64 = c.text.len()
-            let at = std.bytes.find_byte(c.text, off, n, 10u8)
-            if at < n {
-                return .Some(LineSpan { start, end: r.byte_prefix[k] + at + 1u64 })
-            }
-        }
-        off = 0u64
-        k += 1u64
-    }
-    .Some(LineSpan { start, end: r.bytes })
 }
 
 /// Line content span with the trailing `\n` and one preceding `\r` stripped, matching the
-/// `std.bytes.next_line` convention. O(chunks + line bytes) for a single line.
+/// `std.bytes.next_line` convention. One prefix search and one chunk scan; zero allocations.
 pub fn Rope.line_span(r: Rope, line: u64) -> Option<LineSpan> {
-    let .Some(full) = r.line_full_span(line) else { return .None }
-    let end: u64 = full.end
-    if end > full.start && byte_raw(r, end - 1u64) == .Some(10u8) {
+    let .Some(p) = r.probe_line(line) else { return .None }
+    let end: u64 = p.end
+    if p.terminated && end > p.start {
         end -= 1u64
-        if end > full.start && byte_raw(r, end - 1u64) == .Some(13u8) { end -= 1u64 }
+        if end > p.start {
+            if p.nl_off > 0u64 {
+                if r.chunks[p.chunk].text.byte(p.nl_off - 1u64) == 13u8 { end -= 1u64 }
+            } else if p.chunk > 0u64 {
+                let prev = r.chunks[p.chunk - 1u64].text
+                if prev.byte(prev.len() - 1u64) == 13u8 { end -= 1u64 }
+            }
+        }
     }
-    .Some(LineSpan { start: full.start, end })
+    .Some(LineSpan { start: p.start, end })
 }
 
 /// Copy one line's content (terminator stripped) without flattening the rope.
@@ -568,14 +700,9 @@ pub fn LineReader.seek(mut c: LineReader, r: Rope, row: u64) -> bool {
         c.valid = true
         return true
     }
-    let at: u64 = r.line_start(row) ?? r.bytes
-    if at >= r.bytes {
-        c.chunk = r.chunks.len() - 1u64
-        c.off = r.chunks[c.chunk].text.len()
-    } else {
-        c.chunk = r.chunk_at(at)
-        c.off = at - r.byte_prefix[c.chunk]
-    }
+    let .Some(p) = r.probe_line_start(row) else { return false }
+    c.chunk = p.start_chunk
+    c.off = p.start_off
     c.row = row
     c.valid = true
     true
@@ -657,7 +784,7 @@ pub fn Rope.replace(mut r: Rope, at: u64, end: u64, text: str) -> Option<Delta> 
     if at > end || end > r.bytes { return .None }
     if !r.is_boundary(at) || !r.is_boundary(end) { return .None }
     let del: u64 = end - at
-    if del == text.len() && r.range_eq(at, end, text) { return .None }
+    if del == text.len() && range_eq_validated(r, at, end, text) { return .None }
     let rev: u64 = r.rev + 1u64
     let size = del + text.len()
     let keep_history = r.limit.edits > 0 && !r.pending_discarded

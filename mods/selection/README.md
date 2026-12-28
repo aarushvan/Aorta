@@ -51,10 +51,10 @@ tools\hb.ps1 -Lane selection check mods/selection
 ok: check
 
 tools\hb.ps1 -Lane selection test mods/selection --engine native
-ok listed=0 picked=15 executed=15 passed=15 failed=0 skipped=0 refused=0
+ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0
 ```
 
-Covered (15 tests): `std.Storable` + copy; words from caret/partial/end/boundary/whitespace and
+Covered (18 tests): `std.Storable` + copy; words from caret/partial/end/boundary/whitespace and
 identifier bytes; nested brackets with full history round-trip and root no-op; mixed bracket
 types with spaces and curly braces; call/index ranges, whitespace separation; strings
 double/single with words → content → literal → bracket and history round-trip; brackets inside
@@ -74,8 +74,9 @@ CRLF and trailing newline.
   stops at the word.
 - Block comments do not nest (`/* /* */` ends at the first `*/`). Comment content is inert, so
   expanding a caret on a word inside a comment does nothing.
-- Each call rescans the whole text (O(n) time, O(candidates) temporary Vec). Fine for ordinary
-  buffers; on very large documents it is done once per key press.
+- Each call rescans the whole text once in a single pass and keeps only the best matching range,
+  with no candidate-list allocation. Fine for ordinary buffers; on very large documents it is
+  done once per key press. Large-document exactness and native perf regression tests cover this.
 - `expand` returns forward-facing ranges (`anchor = lo`, `head = hi`); it does not preserve a
   reversed direction on a no-op except through `normalized`, which keeps direction.
 - Shrink fallback chooses the largest candidate strictly inside the selection; when two words

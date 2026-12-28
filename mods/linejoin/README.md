@@ -76,7 +76,7 @@ tools\hb.ps1 -Lane linejoin check mods/linejoin
 ok: check
 
 tools\hb.ps1 -Lane linejoin test mods/linejoin --engine native
-ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0
+ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0
 ```
 
 Tests cover: command names/ids/titles and dispatch; `std.Storable` types and outcome round trip;
@@ -86,6 +86,8 @@ trailing terminators and missing final newlines; last-row and empty-text no-ops;
 and adjacent selections; overlapping merges (including transitively overlapping requests) with
 all selections mapped; duplicate carets and
 contained selections; insertion at carets and text boundaries; non-empty delimiter replacement;
+large multi-line joins with mixed endings and many disjoint join/split selections; native perf
+budgets for a 1 MiB join and many-caret split;
 overlapping, duplicate, contained, touching and adjacent split selections; UTF-8, CRLF snapping
 and out-of-range clamping; selecting an existing ending as a no-op; and replaying every change
 list right-to-left against the original text.

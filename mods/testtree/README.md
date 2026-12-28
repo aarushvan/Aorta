@@ -52,12 +52,13 @@ that actually runs tests outside `S` as the app already does for jobs; pass resu
   `begin(plan)` marks planned cases `Running`, clears duration and message, keeps ids/selection,
   skips ids that no longer exist, and returns how many were marked.
 - **Status**: `Status.label()` and `Status.is_terminal()`.
+- **Presentation**: `badge_for(status)` / `badge_for_kind` / `queued_badge()` give crisp pass/fail/running/skipped/queued badges (`Badge.fg`/`bg`, `Badge.contrast()` verified >= 4.5); `format_duration(ms)` renders `12 ms` / `1.4 s` and `duration_pill(ms, row_width)` places the right-aligned pill; `summary_bar(counts, x, y, width)` returns contiguous progress segments; `empty_state(explorer, filter)` distinguishes an empty model from a filter hiding every case.
 
 ## Test command and output
 
 ```
 Aorta\tools\hb.ps1 -Lane testtree test mods/testtree --engine native
-ok listed=0 picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0
+ok listed=0 picked=15 executed=15 passed=15 failed=0 skipped=0 refused=0
 ```
 
 ```
@@ -67,7 +68,7 @@ ok: check
 
 Tests are in `testtree.blood` in this folder and cover upserts, replacement and id/selection
 preservation, removal and subtree boundaries, selection, filters and counts, tree ordering,
-depths, parents, counts and filtered-away suites, all four rerun modes, stale plans, and lookups.
+depths, parents, counts and filtered-away suites, all four rerun modes, stale plans, lookups, status badges and contrast, duration formatting/pills, summary bar geometry and empty states.
 
 ## Known gaps
 

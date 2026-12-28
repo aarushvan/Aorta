@@ -41,12 +41,12 @@ live "rename both as you type" UI. Not wired into `app/` here.
 
 ```
 Aorta\tools\hb.ps1 -Lane linkededit test mods/linkededit --engine native
-ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0
+ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0
 ```
 
 `Aorta\tools\hb.ps1 -Lane linkededit check mods/linkededit` prints `ok: check`.
 
-Tests are in `linked_tests.blood` (18 cases): nested same-name tags (two and three levels),
+Tests are in `linked_tests.blood` (18 cases) and `linked_perf_tests.blood` (5 native perf/regression cases): nested same-name tags (two and three levels),
 attributes with `>`, `/` and `</div>` inside quoted values and multi-line tags, self-closing
 tags in both modes, HTML void elements versus XML, unmatched open/close, malformed tags and
 quotes, comments/doctype/PI/CDATA, cursor on open/close names and at exact name boundaries

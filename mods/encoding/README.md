@@ -75,14 +75,16 @@ Aorta\tools\hb.ps1 -Lane encoding check mods/encoding
 ok: check
 
 Aorta\tools\hb.ps1 -Lane encoding test mods/encoding --engine native
-ok listed=0 picked=45 executed=45 passed=45 failed=0 skipped=0 refused=0
+ok listed=0 picked=53 executed=53 passed=53 failed=0 skipped=0 refused=0
 ```
 
 Tests cover BOM detection and default, plain UTF-8/BOM/UTF-16 LE/BE exact round trips (including
 non-BMP, highest code point and interior BOM), BOM-only and empty input, malformed UTF-8 and
 UTF-16 (overlong, surrogate, out-of-range, truncated, odd length, unpaired), UTF-32 BOM refusal,
-binary controls in every encoding, encode-side refusal, CRLF/LF/CR preservation, and every BMP
-scalar except forbidden controls through both UTF-16 encodings.
+binary controls in every encoding, encode-side refusal, CRLF/LF/CR preservation, every BMP
+scalar except forbidden controls through both UTF-16 encodings, SIMD/word boundary scans for
+UTF-8 validation and control detection, large mixed-EOL `Utf8Stream` hash/EOL parity across chunk
+sizes, and large exact-capacity Latin-1 and UTF-16 round trips.
 
 ## Known gaps
 

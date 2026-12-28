@@ -1,16 +1,17 @@
 # aorta.todos
 
-TODO/FIXME comment index for Blood source text: scan one file's `//` and `///` comments,
-store findings for many files, filter by tag or text, and navigate with wrap-around from either
-the active selection or a caret position. Pure owned logic and state; no files, tasks, drawing or
-UI toolkit are touched.
+TODO/FIXME/HACK/BUG/NOTE/XXX comment index for Blood source text: scan one file's `//` and `///`
+comments, store findings for many files, filter by tag or text, navigate with wrap-around from
+either the active selection or a caret position, and turn findings into polished panel view
+models (semantic pills, file-group headers and truncated preview rows). Pure owned logic and
+state; no files, tasks, drawing or UI handles are touched.
 
 ## What works
 
 - **Literal-aware scanning (`scan(file, text)`, `scan_text(text)`)** — returns one `Todo` for the
-  first `TODO` or `FIXME` in each comment. A tag must be exact uppercase ASCII on a word
-  boundary: `TODO: x`, `(TODO) x`, `FIXME! x`, `TODO-fix` match; `todo`, `TODOs`, `myTODO`,
-  `TODO_ITEM` and `FIXME2` do not. The message is the comment text after the tag with blanks,
+  first `TODO`, `FIXME`, `HACK`, `BUG`, `NOTE` or `XXX` in each comment. A tag must be exact
+  uppercase ASCII on a word boundary: `TODO: x`, `(TODO) x`, `FIXME! x`, `TODO-fix` match;
+  `todo`, `TODOs`, `myTODO`, `TODO_ITEM` and `FIXME2` do not. The message is the text after the tag with blanks,
   one optional `:` and directly attached closing punctuation (`)`, `]`, `}`, `!`, `-`, `,`,
   `.`, `;`, `?`) removed and trailing blanks trimmed. Later tags in the same comment stay in the
   message and are not separate entries.
@@ -40,6 +41,10 @@ UI toolkit are touched.
   after** the position, so a caret on a tag's `col` skips that tag; `prev_from` is strictly
   before. Unknown files behave like before-all / after-all. Empty filter results clear the
   active id and return `.None`. `focus`, `blur` and `active` support panel clicks.
+- **Panel view models (`todos_ui`)** — six distinct semantic `TagPill` styles with text + ARIA
+  labels for TODO/FIXME/HACK/BUG/NOTE/XXX, `FileGroup` headers with right-aligned count pills
+  and per-tag totals, and `PreviewRow` single-line previews that normalize whitespace and
+  truncate on UTF-8 character boundaries with an ellipsis.
 - **`std.Storable`** — `Index`, `Todo`, `Filter`, `Counts` and `Tag` are plain owned values (no
   handles, views, closures or linear resources), so they work inside the `S` type of
   `ui.app.Runner.next`; a test checks the bound at compile time.
@@ -56,13 +61,13 @@ file text the app passes, so call it when a file is opened, saved or changes rev
 
 ### Types
 
-- `@derive(Copy, Eq, Show) pub enum Tag { Todo, Fixme }`; `Tag.label(tag) -> str` gives
-  `"TODO"` / `"FIXME"`.
+- `@derive(Copy, Eq, Show) pub enum Tag { Todo, Fixme, Hack, Bug, Note, Xxx }`;
+  `Tag.label(tag) -> str` gives the uppercase label and `Tag.all()` lists all six in display order.
 - `@derive(Eq) pub struct Todo { id = 0, file = "", tag = .Todo, line = 0, col = 0,
   comment_col = 0, end_col = 0, message = "" }` — `id` is 0 from `scan` and assigned by `Index`.
-- `pub struct Filter { todo = true, fixme = true, query = "" }`; `Filter.all()`,
+- `pub struct Filter { todo = true, fixme = true, query = "", hack = true, bug = true, note = true, xxx = true }`; `Filter.all()`,
   `Filter.only(tag)`, `Filter.enable(tag)`, `Filter.disable(tag)`, `Filter.tag_on(tag)`.
-- `@derive(Copy, Eq) pub struct Counts { todo, fixme, total: u64 }`.
+- `@derive(Copy, Eq) pub struct Counts { todo, fixme, hack, bug, note, xxx, total: u64 }`.
 - `pub struct Index` — flat owned table; create with `Index.new()`.
 
 ### Pure scanning
@@ -93,6 +98,18 @@ file text the app passes, so call it when a file is opened, saved or changes rev
 | `idx.next(f)` / `idx.prev(f)` | `Option<Todo>` | Step from active with wrap and select the result. |
 | `idx.next_from(f, file, line, col)` | `Option<Todo>` | Select first passing entry after `(file, line, col)`, wrapping. |
 | `idx.prev_from(f, file, line, col)` | `Option<Todo>` | Select last passing entry before `(file, line, col)`, wrapping. |
+
+### Panel view models (`todos_ui.blood`)
+
+| Call | Returns | Meaning |
+|---|---|---|
+| `tag_pills(counts, filter, dark)` | `Vec<TagPill>` | Six semantic pills with count, enabled state, text, colors and aria label. |
+| `tag_pill(tag, count, enabled, dark)` | `TagPill` | One pill; `tag_pill_style(tag, dark)` exposes palette, label and meaning. |
+| `file_header(file, root, count)` | `FileHeader` | File name, muted directory, count pill caption and aria label. |
+| `grouped_rows(idx, filter, root, dark, max_chars)` | `Vec<FileGroup>` | Filtered file groups in navigation order with count pills, per-tag totals and preview rows. |
+| `preview_row(todo, max_chars, dark)` | `PreviewRow` | Compact row with tag style, sanitized message, truncated preview, 1-based location and aria label. |
+| `normalize_message(text)` / `preview_message(text, max_chars)` | `str` / `Preview` | Single-line whitespace cleanup and UTF-8-safe ellipsis truncation. |
+| `path_basename`, `path_dirname`, `relative_path`, `char_count`, `char_prefix` | helpers | Separator-tolerant paths and Unicode scalar boundaries. |
 
 ## App integration
 
@@ -158,24 +175,26 @@ tools\hb.ps1 -Lane todos check mods/todos
 ok: check
 
 tools\hb.ps1 -Lane todos test mods/todos --engine native
-ok listed=0 picked=14 executed=14 passed=14 failed=0 skipped=0 refused=0
+ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0
 ```
 
-The 14 native tests cover the `std.Storable` bounds and empty index, exact scan positions and
+The 23 native tests cover the `std.Storable` bounds and empty index, exact scan positions and
 messages, uppercase/word-boundary tag rules, ordinary/escaped/continued/block/raw/byte/C strings
 and interpolation holes (including `$$` literal-dollar escapes), CRLF/lone-CR/EOF handling and
 UTF-8 byte columns, non-comments and
 `/* */` being ignored, per-file replacement and id/group order, filter toggles and multi-term
 queries, active wrap-around and stale/hidden recovery, caret-relative jumps across files, and
-updates/removals keeping jumps valid. No files are read or written and no temporary directories
-are needed.
+updates/removals keeping jumps valid; the seven panel tests add distinct semantic pill palettes
+and ARIA labels for all six tags, path/header count pills, filtered file grouping, whitespace and
+UTF-8 preview truncation, preview-row styling and layout metrics. No files are read or written and
+no temporary directories are needed.
 
 ## Known gaps
 
 - Blood has only `//` and `///` comments; `/* ... */` is not a Blood comment and is deliberately
   not indexed. TODO/FIXME inside such text is ignored.
-- Only exact uppercase `TODO` and `FIXME` are tags. Custom tags, case-insensitive matching and
-  priority tags are not supported.
+- Only exact uppercase `TODO`, `FIXME`, `HACK`, `BUG`, `NOTE` and `XXX` are tags. Custom tags,
+  case-insensitive matching and priority ordering are not supported.
 - One entry per comment: only the first tag in a comment is indexed, and multi-line comment text
   is not joined.
 - The scanner accepts the common Blood literal forms but is a lightweight lexer, not the

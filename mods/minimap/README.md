@@ -105,6 +105,25 @@ overlay(top: u64, visible: u64, doc_rows: u64, map_rows: u64, height: f32, min_p
 Minimap.overlay(m: Minimap, top: u64, visible: u64, height: f32, min_px: f32) -> Overlay
 ```
 
+## Visual polish helpers (`visuals.blood`)
+
+Pure palette and geometry helpers used by the minimap renderer:
+
+- `slider_fill(state)`, `slider_outline(state)` and `slider_style(state)` for `SliderState`
+  `.Resting`, `.Hover`, `.Dragging`: fill alpha rises `0x85 < 0x90 < 0x9C` and outline alpha
+  rises `0x1A < 0x33 < 0x4D`, with a crisp 1 px edge and compact corner radius.
+- `slider_rect(ov, panel_width, state)` returns the pixel band over an `Overlay`.
+- `left_border_color()` and `left_border_rect(panel_height)` describe the subtle 1 px left
+  separator.
+- `DecorationKind` (`.Error`, `.Warning`, `.SearchHit`, `.GitAdded`, `.GitModified`,
+  `.GitDeleted`), `decoration_lane`, `decoration_color` and `decoration_rect` place pixel-snapped
+  overview markers: errors/warnings on the right rail, search hits across the width, git marks
+  in the left gutter just inside the separator. Markers are at least `MARKER_MIN_PX = 2` px tall
+  and clamped inside the panel. `map_row_of` and `line_decoration_rect` address markers by
+  document line.
+- `section_header_color()` and `section_header_rect(...)` return the subtle 1 px section rule
+  aligned to the top of the map row containing the section line.
+
 ## State and `std.Storable`
 
 `Minimap` holds only `u64`/`bool` fields and a `Vec<Block>` of plain `u64`/`Kind` fields, so it

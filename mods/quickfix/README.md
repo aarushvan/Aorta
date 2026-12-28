@@ -13,6 +13,12 @@ converts the reply, and draws and applies the chosen action.
   `Setting`), save reasons, execution plans (`Plan`, `plan_on_save`, `plan_focus_change`),
   subset removal (`create_code_actions_on_save`), exclusions (`excluded_kinds`,
   `excludes_action`, `is_excluded`) and action filtering (`kind_allowed`).
+- `menu_ui.blood` - pure presentation model for the code-actions menu: dark/light `MenuLook`
+  palette, action-kind icon badges (`ActionKind`, `BadgeGlyph`, `kind_badge_colors`), preferred
+  star pill, group section headers (`menu_sections`), keyboard-focus highlight pill
+  (`focus_pill_rect`/`focus_pill_for`), row/badge layout helpers and viewport-clamped popover
+  placement (`menu_geometry`).
+- `menu_ui_tests.blood` - native tests for the menu presentation helpers.
 - `quickfix_tests.blood` - in-memory native tests for the quick-fix menu rules below.
 - `code_actions_on_save_tests.blood` - in-memory native tests for on-save configuration parsing,
   kind hierarchy, ordering, exclusions and focus-change triggering.
@@ -175,7 +181,7 @@ Real output:
 
 ```
 ok: check
-ok listed=0 picked=142 executed=142 passed=142 failed=0 skipped=0 refused=0
+ok listed=0 picked=151 executed=151 passed=151 failed=0 skipped=0 refused=0
 ```
 
 Tests cover kind hierarchy and boundary cases, filter unions and `hiding_disabled`, dropping
@@ -193,7 +199,8 @@ wrapping Up/Down plus Home/End/Page Up/Page Down navigation and live `menu()` se
 - No LSP request/response building/parsing: the app converts `CodeAction`/`Command` to `Action`
   and applies the workspace edit or runs the command for the chosen `origin`.
 - No user-level disabling by title or kind beyond `Filter.only` and `Filter.hiding_disabled`, no
-  text search or ranking beyond preferred-first, and no grouping/headers in the menu.
+  text search or ranking beyond preferred-first. `menu_ui.blood` supplies grouping/header and
+  popover geometry helpers; the app still owns actual painting.
 - One editor-wide menu and one pending request per `QuickFix`; separate split views need separate
   `QuickFix` values.
 - `at` is an opaque value compared only for equality; the module does not convert positions.

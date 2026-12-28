@@ -4,8 +4,8 @@ Detect whether a document indents with spaces or tabs and which tab size it uses
 bounded sample of its first non-blank lines. Pure Blood over a `str`; the module reads no
 files, starts no processes and owns no handles.
 
-Files: `package.blood` (`aorta.indentdetect`), `indentdetect.blood` (code and tests),
-`README.md`. No package capabilities are needed (`caps` is empty).
+Files: `package.blood` (`aorta.indentdetect`), `indentdetect.blood` (code and unit tests),
+`indentdetect_perf_tests.blood` (SIMD-boundary regression and native perf tests), `README.md`. No package capabilities are needed (`caps` is empty).
 
 ## How detection works
 
@@ -169,7 +169,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane indentdet
 Real test output:
 
 ```
-ok listed=0 picked=13 executed=13 passed=13 failed=0 skipped=0 refused=0
+ok listed=0 picked=16 executed=16 passed=16 failed=0 skipped=0 refused=0
 ```
 
 Real check output:
@@ -178,7 +178,7 @@ Real check output:
 ok: check
 ```
 
-The 13 native tests (in `indentdetect.blood`) cover: empty, whitespace-only and unindented
+The 16 native tests (13 in `indentdetect.blood` and 3 in `indentdetect_perf_tests.blood`) cover: empty, whitespace-only and unindented
 text falling back to the defaults and to custom `Options` defaults; a realistic four-space
 source file with comments and blank lines; one-, two-, three- and eight-space indentation;
 mixed line deltas where the mode wins and rounded confidence (71 percent, 67 percent);
@@ -191,4 +191,6 @@ lines not consuming budget, zero caps, tab-heavy text beyond the cap and a cap b
 LF; non-ASCII whitespace treated as content; large jumps ignored, `min_tab_size` filtering,
 inverted bounds, raising `max_tab_size` to count a 12-column delta, and normalization of
 `default_tab_size` and confidence thresholds; and `std.Storable` satisfaction plus a copy
-round trip of `Detection`.
+round trip of `Detection`. The extra 3 cover the SIMD/word line-break scan and word space
+counter against the byte-at-a-time reference at every SIMD/word boundary and cap, plus bounded
+native timings for a 1 MiB indented source and a 1 MiB single-line document.

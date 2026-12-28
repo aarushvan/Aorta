@@ -26,12 +26,15 @@ control sends an `Action` value for the app to carry out. It has no dependency o
   depth/row guards against cyclic references, and sanitized display text. Expandable rows emit
   `LoadVariables { reference, key }` when folded and `Collapse { key }` when open.
 - **Side bar layout**: full-width 22px section headers (uppercase small semibold text, canvas
-  chevron arrows, hover colours) and compact 22px rows. Sections stack tightly at their natural
-  content height; only when the total would overflow do they shrink proportionally (each still
-  scrolls independently). VARIABLES rows colour name, value and type separately from
-  `Look.name` / `Look.value` / `Look.type_name`. CALL STACK frame rows place the frame name on the
-  left and `file:line` right-aligned. Breakpoint rows use a drawn switch checkbox (box with check
-  mark when enabled, `ui.describe_switch`) and a red dot marker next to the location.
+  chevron arrows, hover colours, rounded count pills that stay visible when collapsed and hide at
+  zero) and compact 22px rows. Sections stack tightly at their natural content height; only when
+  the total would overflow do they shrink proportionally (each still scrolls independently).
+  VARIABLES rows use a clear hierarchy: indented medium-weight names in `Look.name`, muted `=`,
+  monospace values in `Look.value`, and right-aligned smaller types in `Look.type_name`, computed
+  by the `variable_columns` row helper. CALL STACK frame rows place the frame name on the left and
+  `file:line` right-aligned; while stopped, the selected frame carries a 2x12px `Look.accent`
+  paused-frame strip. Breakpoint rows use a drawn switch checkbox (box with check mark when
+  enabled, `ui.describe_switch`) and a red dot marker next to the location.
 - **Watch** (`add_watch`, `edit_watch`, `remove_watch`, `set_watch_result`, `watch_text`,
   `begin_add_watch`, `begin_edit_watch`, `set_watch_draft`, `cancel_watch_edit`): blank
   expressions are refused, editing clears the old result/error, removing an earlier watch fixes
@@ -49,10 +52,12 @@ control sends an `Action` value for the app to carry out. It has no dependency o
   `can_start` is false) beside a full-width select-like dropdown showing the configuration name
   with a canvas chevron. Config list rows emit `SelectConfig`; empty states cover no
   `launch.json` (with `CreateLaunchJson`) and a `launch.json` with no configurations.
-- **Floating toolbar**: a compact row of 24x24 icon buttons with tooltips and accessible names:
-  Continue/Pause, Step Over, Step Into, Step Out, Restart and Stop, each enabled only when the
-  session state allows it (`capabilities`). Icons are original canvas line/shape drawings and
-  are marked decorative so assistive tools see the named hit buttons. Hovering an enabled button
+- **Floating toolbar**: a crisp pill-shaped card (16px radius, 4px inset, 24px icon buttons with
+  2px spacing and 1x14px group separators before Restart and Stop) with tooltips and accessible
+  names: Continue/Pause, Step Over, Step Into, Step Out, Restart and Stop, each enabled only when
+  the session state allows it (`capabilities`, via `toolbar_slot_enabled`). Icons are original
+  canvas line/shape drawings and are marked decorative so assistive tools see the named hit
+  buttons. Hovering an enabled button
   draws its shortcut tooltip: Continue (F5), Pause (F6), Step Over (F10), Step Into (F11), Step
   Out (Shift+F11), Restart (Ctrl+Shift+F5), Stop (Shift+F5). Hovering a disabled button does not.
 - **Debug console**: designed for a bottom-panel slot with the host's own "Debug Console" tab:
@@ -78,7 +83,7 @@ Aorta\tools\hb.ps1 -Lane debugview check mods/debugview
 ok: check
 
 Aorta\tools\hb.ps1 -Lane debugview test mods/debugview --engine native
-ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0
+ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0
 ```
 
 Tests cover: `std.Storable` bound for every app-held type; sanitize for control characters,
