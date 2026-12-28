@@ -39,12 +39,14 @@ PowerShell one-liner (downloads the installer, verifies its SHA-256, then runs i
 irm https://aarush.tech/Aorta/install.ps1 | iex
 ```
 
-Scoop:
+To install with Scoop and keep settings across updates, run the following commands. Use `scoop update aorta` for new versions.
 
 ```powershell
 scoop bucket add aorta https://github.com/aarushvan/scoop-bucket
 scoop install aorta/aorta
 ```
+
+The [PowerShell installer](install.ps1) supports `-Uninstall` and `-Force`. For portable installs, include `-Portable` when updating or removing Aorta.
 
 **macOS 15+ · Apple silicon** — **[DMG download (6.29 MiB, unsigned preview)](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-0.1.0-macos-arm64-unsigned.dmg)**
 
