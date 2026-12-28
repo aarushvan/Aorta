@@ -66,6 +66,12 @@ Seti per-language file icons still need an app-side hook.
 - Clicking a result opens the file as a preview tab, selects the match and centres its line.
   F4 / Shift+F4 (`SearchStep`) walk visible matches in result order with wrap-around, expanding
   the file/folder and opening the picked match in the preview slot.
+- Result-list keyboard navigation: F7 / Shift+F7 move one row, Page Down / Page Up move one
+  visible page, and Home / End are available through `Act.StepEdge`. The row index is cached
+  on `Panel` (binary-searched by row offset in flat view, full row cache in tree view), so
+  jumping through tens of thousands of results does not walk or rebuild the list per keystroke.
+  The selected row is kept inside the viewport after stepping, paging, folding, dismissing,
+  collapsing, or a sidebar resize.
 - File rows use the real Seti icon through the `file_icon: |str, bool| -> FileGlyph` callback
   (`app/search.blood` `search_file_glyph` uses `aorta.icons.file_icon`).
 - Replace All asks first through `aorta.chrome.confirm` with VS Code's

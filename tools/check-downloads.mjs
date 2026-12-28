@@ -15,14 +15,14 @@ const source = fs.readFileSync(scriptPath, "utf8");
 const compiled = new vm.Script(source, { filename: scriptPath });
 
 const RELEASE_PREFIX = "https://github.com/aarushvan/Aorta/releases/download/";
-const FALLBACK_RELEASE = RELEASE_PREFIX + "v0.1.3/";
+const FALLBACK_RELEASE = RELEASE_PREFIX + "v0.1.3.5/";
 const LATEST_API = "https://api.github.com/repos/aarushvan/Aorta/releases/latest";
 
 const STATIC_LINKS = {
-  exe: FALLBACK_RELEASE + "Aorta-Setup-0.1.3-x64.exe",
-  zip: FALLBACK_RELEASE + "Aorta-0.1.3-windows-x64.zip",
-  dmg: FALLBACK_RELEASE + "Aorta-0.1.3-macos-arm64-unsigned.dmg",
-  source: FALLBACK_RELEASE + "Aorta-0.1.3-source.zip",
+  exe: FALLBACK_RELEASE + "Aorta-Setup-0.1.3.5-x64.exe",
+  zip: FALLBACK_RELEASE + "Aorta-0.1.3.5-windows-x64.zip",
+  dmg: FALLBACK_RELEASE + "Aorta-0.1.3.5-macos-arm64-unsigned.dmg",
+  source: FALLBACK_RELEASE + "Aorta-0.1.3.5-source.zip",
   sums: FALLBACK_RELEASE + "SHA256SUMS.txt",
 };
 
@@ -41,7 +41,7 @@ const UNIVERSAL_MAC_NOTE =
 const UNIVERSAL_UNSIGNED_MAC_NOTE =
   "detected macos · universal dmg · ad-hoc signed, not notarized";
 const STATIC_MAC_TITLE =
-  "Aorta 0.1.3 DMG preview for macOS 15+ on Apple silicon (ad-hoc signed, not notarized)";
+  "Aorta 0.1.3.5 DMG preview for macOS 15+ on Apple silicon (ad-hoc signed, not notarized)";
 const NON_UNSIGNED_MAC_TITLE =
   "Aorta {version} DMG for macOS 15+ on Apple silicon (signing and notarization not confirmed)";
 const UNIVERSAL_MAC_TITLE =
@@ -78,7 +78,7 @@ const UNIVERSAL_COPY = {
   panelHead: "macOS 15+ on Apple silicon and Intel.",
   req: "macOS 15 (Sequoia) or later, with a Universal DMG for Apple silicon and Intel Macs.",
   faqHead: "macOS 15+ on Apple silicon and Intel:",
-  intelFaq: "Yes, when the release includes the Universal DMG: it runs on both Apple silicon and Intel Macs. Linux x86_64 preview builds (AppImage, .deb, .tar.gz) are live in v0.1.3.",
+  intelFaq: "Yes, when the release includes the Universal DMG: it runs on both Apple silicon and Intel Macs. Linux x86_64 preview builds (AppImage, .deb, .tar.gz) are live in v0.1.3.5.",
 };
 
 const STATIC_COPY = {
@@ -87,7 +87,7 @@ const STATIC_COPY = {
   panelHead: "macOS 15+ on Apple silicon.",
   req: "macOS 15 (Sequoia) or later on Apple silicon (arm64). No Intel or Universal build.",
   faqHead: "macOS 15+ on Apple silicon:",
-  intelFaq: "Not on Intel Macs today — the macOS preview is Apple silicon (arm64) only. Linux x86_64 preview builds (AppImage, .deb, .tar.gz) are live in v0.1.3.",
+  intelFaq: "Not on Intel Macs today — the macOS preview is Apple silicon (arm64) only. Linux x86_64 preview builds (AppImage, .deb, .tar.gz) are live in v0.1.3.5.",
 };
 
 const META = {
@@ -523,7 +523,7 @@ test("Linux x64 offers the AppImage directly", async () => {
   assert.equal(res.root.dataset.os, "linux");
   assert.equal(res.tabLinux.clicks, 1);
   for (const link of res.downloadLinks) {
-    assert.equal(link.href, FALLBACK_RELEASE + "Aorta-0.1.3-x86_64.AppImage");
+    assert.equal(link.href, FALLBACK_RELEASE + "Aorta-0.1.3.5-x86_64.AppImage");
     assert.equal(link.download, "");
   }
 });
@@ -559,6 +559,18 @@ test("offline fetch failure keeps static links and sizes", async () => {
     assert.match(link.title, /0\.1\.3/);
   }
   assertStaticReleaseIntact(res);
+});
+
+test("four-part releases update Linux downloads when all packages exist", async () => {
+  const version = "0.1.3.6";
+  const files = ["Aorta-0.1.3.6-x86_64.AppImage", "Aorta-0.1.3.6-linux-x86_64.tar.gz", "aorta_0.1.3.6_amd64.deb"];
+  const res = await runScenario({
+    navigator: { platform: "Linux x86_64" },
+    fetchImpl: async () => makeResponse({ body: completeRelease(version, {
+      extraAssets: files.map(name => ({ name, size: 1000 })),
+    }) }),
+  });
+  for (const link of res.downloadLinks) assert.equal(link.href, RELEASE_PREFIX + "v" + version + "/" + files[0]);
 });
 
 test("non-OK GitHub response keeps static links and sizes", async () => {
@@ -706,7 +718,7 @@ test("stale API releases never downgrade static links or metadata", async () => 
 });
 
 test("equal-version API release keeps static links and metadata", async () => {
-  for (const version of ["0.1.2"]) {
+  for (const version of ["0.1.3.5"]) {
     const res = await runScenario({
       navigator: {
         platform: "MacIntel",

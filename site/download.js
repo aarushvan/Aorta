@@ -12,7 +12,7 @@
  * malformed API releases are ignored.
  */
 (() => {
-  const FALLBACK_VERSION = '0.1.3';
+  const FALLBACK_VERSION = '0.1.3.5';
   const ASSETS = 'https://github.com/aarushvan/Aorta/releases/download/v' + FALLBACK_VERSION + '/';
 
   function dmgMetadata(version, filename) {
@@ -55,7 +55,7 @@
         panelHead: 'macOS 15+ on Apple silicon and Intel.',
         req: 'macOS 15 (Sequoia) or later, with a Universal DMG for Apple silicon and Intel Macs.',
         faqHead: 'macOS 15+ on Apple silicon and Intel:',
-        intelFaq: 'Yes, when the release includes the Universal DMG: it runs on both Apple silicon and Intel Macs. Linux x86_64 preview builds (AppImage, .deb, .tar.gz) are live in v0.1.3.',
+        intelFaq: 'Yes, when the release includes the Universal DMG: it runs on both Apple silicon and Intel Macs. Linux x86_64 preview builds (AppImage, .deb, .tar.gz) are live in v0.1.3.5.',
       },
       meta: {
         description: 'Aorta is a tiny native code editor for Windows, Apple-silicon and Intel macOS, written in Blood. VS Code shortcuts, themes and settings. No Electron, webview or JavaScript runtime.',
@@ -208,7 +208,7 @@
       if (link.title) {
         link.title = key === 'dmg'
           ? meta.title
-          : link.title.replace(/\b\d+\.\d+\.\d+\b/, v);
+          : link.title.replace(/\b\d+\.\d+\.\d+(?:\.\d+)?\b/, v);
       }
     });
     document.querySelectorAll('[data-size]').forEach((el) => {
@@ -259,14 +259,14 @@
   }
 
   function parseVersion(tag) {
-    const match = /^v(\d+)\.(\d+)\.(\d+)$/.exec(tag || '');
+    const match = /^v(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$/.exec(tag || '');
     if (!match) return null;
-    const parts = match.slice(1).map(Number);
+    const parts = match.slice(1).map(part => Number(part ?? 0));
     return parts.every(Number.isSafeInteger) ? parts : null;
   }
 
   function isNewer(a, b) {
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < a.length; i++) {
       if (a[i] !== b[i]) return a[i] > b[i];
     }
     return false;
