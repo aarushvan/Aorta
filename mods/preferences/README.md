@@ -28,6 +28,8 @@ file. The package is pure Blood (`mods/preferences/package.blood`, `jsonc.blood`
   | `files.trimTrailingWhitespace` | `trim_trailing_whitespace: bool` | `false` | `true` or `false` |
   | `files.insertFinalNewline` | `insert_final_newline: bool` | `false` | `true` or `false` |
   | `files.eol` | `eol: Eol` | `.Auto` | `"auto"`, `"\n"`, `"\r\n"` |
+  | `terminal.integrated.fontSize` | `terminal_font_size: f32` | `14.0` | number 6 to 100 |
+  | `terminal.integrated.mouseWheelZoom` | `terminal_mouse_wheel_zoom: bool` | `false` | `true` or `false` |
 
   It also parses all `editor.unicodeHighlight.*` settings into `Preferences.unicode`
   (`aorta.unicodehl.RawSettings`, upstream defaults): `nonBasicASCII`, `invisibleCharacters`,

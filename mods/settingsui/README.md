@@ -71,9 +71,10 @@ Code (MIT) and RSCode (Apache-2.0); source credits are in `THIRD-PARTY-NOTICES.m
 - **Contents**: `supported_settings()` lists only the settings the app really obeys, with VS Code's
   exact ids, texts and defaults:
   `editor.fontSize` (14), `editor.insertSpaces` (true), `editor.lineNumbers` ("on"),
-  `editor.tabSize` (4), `editor.wordWrap` ("off"), `editor.wordWrapColumn` (80).
+  `editor.tabSize` (4), `editor.wordWrap` ("off"), `editor.wordWrapColumn` (80),
+  `terminal.integrated.fontSize` (14) and `terminal.integrated.mouseWheelZoom` (false).
   The accepted ranges follow `aorta.preferences` (`editor.tabSize` 1..16, `editor.fontSize` 6..72,
-  `editor.wordWrapColumn` 1..1000). "Backup and Sync Settings" and settings the editor does not apply
+  `editor.wordWrapColumn` 1..1000, `terminal.integrated.fontSize` 6..100). "Backup and Sync Settings" and settings the editor does not apply
   (`editor.fontFamily`, `editor.renderWhitespace`, `editor.trimAutoWhitespace`,
   `files.trimTrailingWhitespace`, `files.insertFinalNewline`, `files.eol`) are left out.
 - **Edits**: keep every comment, unknown key, ordering, indentation style, trailing-comma style,

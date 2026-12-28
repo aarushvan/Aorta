@@ -754,6 +754,7 @@ test "Cmd+W and Cmd+Q edges handle empty windows, open menus, and vanished closi
 
 /// How often open files are checked for changes made outside the editor.
 priv const LIVE_MS: u64 = 250
+priv const MAINTENANCE_NS: u64 = 2_000_000_000u64
 
 priv fn default_code_font() -> str {
     if std.os.target_os() == 1u8 { "Menlo-Regular" }
@@ -802,8 +803,6 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     s.hist_dir = if hist_env.is_empty() { std.path.join(store.root, "history") } else { hist_env }
     s.sug_data_dir = store.root.clone()
     let live: aorta.live.Live = try { aorta.app.live_open()? } catch { std.sys.IoError { .. } => return 1 }
-    // keybindings integration: load the user's VS Code keybindings before input starts.
-    s.load_keybindings_startup()
     // --- session/store integration (see session.blood) ---
     let _ = s.session_surface_store_problem(store)
     let claim = aorta.store.claim(mut store)
@@ -827,7 +826,6 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
         s.cell = 0.0
         s.ux.font_cell_base = 0.0
     }
-    if !s.root.is_empty() { s.session_note_folder(store, s.root.clone()) }
     s.welcome_startup(store)
     s.session_surface_startup_warning(store)
     let link = aorta.term.Link.open()
@@ -853,8 +851,6 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     // <<< explorer integration
     // debugger integration: the adapter process lives in this task, started only on user action.
     let dap_link = aorta.dap.Link.new()
-    let windows_root = std.sys.Env.var("SystemRoot") ?? ""
-    let local_app_data = std.sys.Env.var("LOCALAPPDATA") ?? ""
     let update_events = std.sync.Channel.new<UpdaterEvent>(0)
     let update_jobs = std.sync.Channel.new<UpdaterRequest>(0)
     let check_release = update_auto_check_enabled(std.sys.Env.var("AORTA_NO_UPDATE_CHECK") ?? "")
@@ -862,27 +858,38 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     let update_explicit = false
     let auto_update = check_release
     let update_due_ms: u64 = 0
-    let git_tool = aorta.git.locate()
-    let blame_tool = aorta.blame.locate()
-    let update_host = aorta.app.update_resolve_host()
+    // Tool discovery (PATH and env walks) and worker startup wait for the first painted frame.
+    // The channels carry the main-thread resolved values to their workers; the other workers
+    // park on the barrier until the first frame is on screen.
+    let git_tool_ch = std.sync.Channel.new<Option<aorta.git.Git>>(1)
+    let blame_tool_ch = std.sync.Channel.new<Option<aorta.blame.Git>>(1)
+    let update_host_ch = std.sync.Channel.new<UpdaterHost>(1)
+    let workers_go = std.sync.Barrier.new(8u64)
     scope {
     let update_task = fork {
-        aorta.app.update_worker(update_host, update_jobs, update_events)
+        let got: Option<UpdaterHost> = try { .Some(update_host_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        if got is .Some(host) { aorta.app.update_worker(host, update_jobs, update_events) }
     }
-    let shells = fork { link.serve() }
-    let lsp_task = fork { aorta.lsp.serve(lsp_link) }
-    let dap_task = fork { aorta.dap.serve(dap_link) }
+    let shells = fork { let _ = workers_go.wait(); link.serve() }
+    let lsp_task = fork { let _ = workers_go.wait(); aorta.lsp.serve(lsp_link) }
+    let dap_task = fork { let _ = workers_go.wait(); aorta.dap.serve(dap_link) }
     let sh = search.core.share()
     let search_files = aorta.search.Files.new()
-    let search_lane = fork { aorta.search.serve_search(sh.share()) }
-    let git_task = fork { aorta.git.serve(git_tool, git_jobs, git_replies) }
-    let blame_task = fork { aorta.blame.serve(blame_tool, blame_jobs, blame_replies) }
-    let syntax_task = fork { syntax_worker(syntax_jobs, syntax_replies) }
+    let search_lane = fork { let _ = workers_go.wait(); aorta.search.serve_search(sh.share()) }
+    let git_task = fork {
+        let got: Option<Option<aorta.git.Git>> = try { .Some(git_tool_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        if got is .Some(tool) { aorta.git.serve(tool, git_jobs, git_replies) }
+    }
+    let blame_task = fork {
+        let got: Option<Option<aorta.blame.Git>> = try { .Some(blame_tool_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        if got is .Some(tool) { aorta.blame.serve(tool, blame_jobs, blame_replies) }
+    }
+    let syntax_task = fork { let _ = workers_go.wait(); syntax_worker(syntax_jobs, syntax_replies) }
     // diffmerge begin
-    let diff_task = fork { aorta.diffview.serve(diff_jobs, diff_replies) }
+    let diff_task = fork { let _ = workers_go.wait(); aorta.diffview.serve(diff_jobs, diff_replies) }
     // diffmerge end
     // >>> explorer integration: one worker task for Explorer file jobs
-    let explorer_task = fork { aorta.app.explorer_worker(explorer_jobs, explorer_replies) }
+    let explorer_task = fork { let _ = workers_go.wait(); aorta.app.explorer_worker(explorer_jobs, explorer_replies) }
     // <<< explorer integration
     s.sync_frame()
     let first = true
@@ -890,8 +897,7 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     let last_search: u64 = 0
     let last_live: u64 = 0
     let live_delay = LIVE_MS
-    let last_theme_poll: u64 = 0
-    let last_motion_poll: u64 = 0
+    let last_maintenance: u64 = 0
     while r.next(mut s, shell, |_w, s, mut v| { draw(s, mut v) }, |mut s, move msg, mut cmds| {
         let pt = s.perf_begin()
         if s.perf.on { s.perf.event_ns = pt }
@@ -947,6 +953,11 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
             // Arm the startup settle window now that the first frame has painted.
             let painted_ms = r.now_ns() / 1_000_000
             s.startup_arm(painted_ms)
+            // Release the parked workers and resolve their tools now that the window is visible.
+            let _ = git_tool_ch.send(aorta.git.locate())
+            let _ = blame_tool_ch.send(aorta.blame.locate())
+            let _ = update_host_ch.send(aorta.app.update_resolve_host())
+            let _ = workers_go.wait()
             if auto_update { update_due_ms = painted_ms + 5_000u64 }
             let mark = frame_mark()
             let metrics = s.terms.metrics
@@ -963,6 +974,12 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
             if s.panel { s.terms.set_look(terminal_look(s)) }
             s.welcome_italic = italic_ok
             if italic_ok { r.invalidate(ui.app.MAIN) }
+            // Deferred startup I/O: after the first painted frame, before input turns.
+            s.load_keybindings_startup()
+            if !s.root.is_empty() {
+                s.session_note_folder(store, s.root.clone())
+                s.welcome_refresh_recent()
+            }
             let _ = r.send(mut s, ui.app.MAIN, .Nothing, |mut _s, move _m, mut cmds| { cmds.focus(code_id()) })
         }
         if s.file_index.is_scanning() && s.advance_index() && s.palette.open && s.palette.mode() is .Files {
@@ -988,13 +1005,15 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
             }
         }
         let now = r.now_ns()
-        if now >= last_motion_poll + 1_000_000_000u64 {
-            last_motion_poll = now
+        if now >= last_maintenance + MAINTENANCE_NS {
+            last_maintenance = now
             let pref = ui.system_motion()
             if pref != s.motion_pref {
                 s.motion_pref = pref
                 r.set_window_motion(ui.app.MAIN, pref)
             }
+            if s.theme_should_poll_system() && s.theme_os_scheme(system_dark_now()) { r.invalidate(ui.app.MAIN) }
+            if s.trust_tick_settings(now / 1_000_000) { r.invalidate(ui.app.MAIN) }
         }
         if s.wheel_tick(now) { r.invalidate(ui.app.MAIN) }
         // Release deferred Quick Open, active Search and Git work after the first paint settles.
@@ -1003,17 +1022,9 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
             live_delay = LIVE_MS
             r.invalidate(ui.app.MAIN)
         }
-        // --- theme: follow Windows light/dark live when window.autoDetectColorScheme is on ---
-        if s.theme_should_poll_system() && now >= last_theme_poll + 1_000_000_000u64 {
-            last_theme_poll = now
-            if s.theme_os_scheme(system_dark_now()) { r.invalidate(ui.app.MAIN) }
-        }
-        // --- end theme OS polling ---
         // --- search integration: search-on-type debounce tick ---
         if s.search_tick(now) { s.chores.push(.SearchRun) }
         // --- end search integration ---
-        // --- workspace trust: live security.workspace.trust.* settings from settings.json ---
-        if s.trust_tick_settings(now / 1_000_000) { r.invalidate(ui.app.MAIN) }
         // --- history/live integration: reconcile open files and poll external changes ---
         // Reconciling compares whole files, so it runs a few times a second, not every frame.
         if now >= last_live + live_delay * 1_000_000 && s.live_work_pending() {
@@ -1308,6 +1319,10 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
             let remaining = if deadline > now { (deadline - now + 999_999) / 1_000_000 } else { 1u64 }
             if remaining < wait_ms { wait_ms = remaining }
         }
+        // Wake for the coalesced maintenance polls (motion, system theme, trust settings).
+        let maint_deadline = last_maintenance + MAINTENANCE_NS
+        let maint_remaining = if maint_deadline > now { (maint_deadline - now + 999_999) / 1_000_000 } else { 1u64 }
+        if maint_remaining < wait_ms { wait_ms = maint_remaining }
         // --- findbox: wake for the next search slice or the options hint deadline ---
         if s.findbox_wait_ms(now / 1_000_000) is .Some(due) && due < wait_ms { wait_ms = due }
         // Wake exactly at the end of the startup settle window while folder work is parked.
@@ -1579,6 +1594,12 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     s.session_flush(store)
     r.close()
     jobs.close()
+    if first {
+        let _ = workers_go.wait()
+        std.sync.Channel.close(git_tool_ch)
+        std.sync.Channel.close(blame_tool_ch)
+        std.sync.Channel.close(update_host_ch)
+    }
     std.sync.Channel.close(git_jobs)
     std.tasks.Task.join_ok(move git_task)
     std.sync.Channel.close(blame_jobs)
@@ -1615,6 +1636,9 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
     }
     std.sync.Channel.release(move update_jobs)
     std.sync.Channel.release(move update_events)
+    std.sync.Channel.release(move git_tool_ch)
+    std.sync.Channel.release(move blame_tool_ch)
+    std.sync.Channel.release(move update_host_ch)
     std.sync.Channel.release(move git_jobs)
     std.sync.Channel.release(move git_replies)
     std.sync.Channel.release(move blame_jobs)
@@ -1637,12 +1661,13 @@ priv fn run(dir: str, exe: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, st
 
 /// Back off after quiet scans. Resume quick polling after an external change.
 priv fn live_poll_delay(previous: u64, changed: bool) -> u64 {
-    if changed { LIVE_MS } else if previous >= 500 { 1000 } else { previous * 2 }
+    if changed { LIVE_MS } else if previous >= 1000 { 2000 } else { previous * 2 }
 }
 
 test "idle watcher backs off and promptly resumes after changes" {
     assert live_poll_delay(LIVE_MS, false) == 500
     assert live_poll_delay(500, false) == 1000
-    assert live_poll_delay(1000, false) == 1000
-    assert live_poll_delay(1000, true) == LIVE_MS
+    assert live_poll_delay(1000, false) == 2000
+    assert live_poll_delay(2000, false) == 2000
+    assert live_poll_delay(2000, true) == LIVE_MS
 }
