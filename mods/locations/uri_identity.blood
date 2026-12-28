@@ -1,0 +1,1816 @@
+/// VS Code `platform/uriIdentity` and `base/common/resources` (`ExtUri`) port for
+/// `aorta.locations`. Pure, disk-free, and deterministic: models `URI`, `ExtUri`
+/// (case-sensitive and case-insensitive equality, `is_equal_or_parent`, `relative_path`,
+/// `resolve_path`, `normalize_path`, `dirname`, `basename`, `extname`), and
+/// `UriIdentityService` (canonical URI interning with LRU median trimming and scheme
+/// casing cache invalidation).
+namespace aorta.locations
+
+/// Capability mask bit matching VS Code `FileSystemProviderCapabilities.None`.
+pub const FS_CAP_NONE: u64 = 0
+/// Capability mask bit matching VS Code `FileSystemProviderCapabilities.PathCaseSensitive` (1 << 10).
+pub const FS_CAP_PATH_CASE_SENSITIVE: u64 = 1024
+
+/// URI scheme for local files on disk.
+pub const SCHEMA_FILE: str = "file"
+/// URI scheme for VS Code remote files.
+pub const SCHEMA_VSCODE_REMOTE: str = "vscode-remote"
+
+/// Target operating system semantics for path operations.
+@derive(Copy, Eq, Show)
+pub enum OperatingSystem {
+    Windows
+    Macintosh
+    Linux
+}
+
+/// Default `UriIdentityService` cache limit matching VS Code (`2 ** 16`).
+pub const URI_IDENTITY_CACHE_LIMIT: u64 = 65536
+
+// ---- small byte/ASCII helpers (prefixed `ui_` to avoid clashes with `locations.blood`) ----
+
+priv fn ui_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn ui_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        out.push_byte(ui_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ui_eq_ignore_ascii(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ui_lower_byte(a.byte(i)) != ui_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ui_starts_with_ignore_ascii(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
+    for i in 0..prefix.len() {
+        if ui_lower_byte(s.byte(i)) != ui_lower_byte(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ui_is_win_drive_letter(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn ui_is_path_sep(c: u8) -> bool {
+    c == 47u8 || c == 92u8
+}
+
+priv fn ui_is_posix_sep(c: u8) -> bool {
+    c == 47u8
+}
+
+priv fn ui_hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn ui_unhex(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None
+}
+
+priv fn ui_find_byte(s: str, needle: u8, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ui_rfind_byte(s: str, needle: u8) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ui_contains_byte(s: str, needle: u8) -> bool {
+    ui_find_byte(s, needle, 0).is_some()
+}
+
+priv fn ui_str_cmp(a: str, b: str) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+priv fn ui_bytes_push_hex(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(37u8)
+    out.push_byte(ui_hex_upper(b >> 4u8))
+    out.push_byte(ui_hex_upper(b & 15u8))
+}
+
+priv fn ui_is_uri_unreserved(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) ||
+        c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+}
+
+/// Matches VS Code `encodeURIComponentFast` (with `isPath`/`isAuthority` flags).
+priv fn ui_encode_component(s: str, is_path: bool, is_authority: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if ui_is_uri_unreserved(c)
+            || (is_path && c == 47u8)
+            || (is_authority && (c == 91u8 || c == 93u8 || c == 58u8))
+        {
+            out.push_byte(c)
+        } else {
+            ui_bytes_push_hex(mut out, c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Matches VS Code `encodeURIComponentMinimal` (only encodes `?` and `#`).
+priv fn ui_encode_minimal(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 35u8 {
+            out.push_str("%23")
+        } else if c == 63u8 {
+            out.push_str("%3F")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Decode a run of percent-encoded triplets gracefully (matching VS Code
+/// `decodeURIComponentGraceful`): valid UTF-8 runs decode; invalid triplets remain literal.
+priv fn ui_percent_decode(s: str) -> str {
+    if !ui_contains_byte(s, 37u8) { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 37u8 && i + 2 < s.len() {
+            let ha = ui_unhex(s.byte(i + 1))
+            let hb = ui_unhex(s.byte(i + 2))
+            match (ha, hb) {
+                (.Some(_), .Some(_)) => {
+                    // Collect maximal consecutive %XX run.
+                    let run_start = i
+                    let run_bytes = std.bytes.Bytes.new()
+                    let j = i
+                    while j + 2 < s.len() && s.byte(j) == 37u8 {
+                        let a = ui_unhex(s.byte(j + 1))
+                        let b = ui_unhex(s.byte(j + 2))
+                        match (a, b) {
+                            (.Some(va), .Some(vb)) => {
+                                run_bytes.push_byte(va * 16u8 + vb)
+                                j += 3
+                            }
+                            _ => { break }
+                        }
+                    }
+                    let decoded = try { run_bytes.to_str()? } catch { std.Malformed { .. } => "" }
+                    if decoded.len() > 0 || run_bytes.len() == 0 {
+                        out.push_str(decoded)
+                        i = j
+                    } else {
+                        // Graceful fallback: keep this triplet literal and retry from next.
+                        out.push_byte(s.byte(run_start))
+                        out.push_byte(s.byte(run_start + 1))
+                        out.push_byte(s.byte(run_start + 2))
+                        i = run_start + 3
+                    }
+                }
+                _ => {
+                    out.push_byte(c)
+                    i += 1
+                }
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ui_reference_resolution(scheme: str, path: str) -> str {
+    if scheme == "https" || scheme == "http" || scheme == "file" {
+        if path.len() == 0 { return "/" }
+        if path.byte(0) != 47u8 { return std.text.concat("/", path) }
+    }
+    path.clone()
+}
+
+priv fn ui_is_scheme_char(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) ||
+        c == 43u8 || c == 45u8 || c == 46u8 || c == 95u8
+}
+
+priv fn ui_get_u64(m: std.Map<str, u64>, key: str) -> Option<u64> {
+    match m.get_view_str(key) {
+        .Some(v) => {
+            let out: u64 = v.to_owned()
+            .Some(out)
+        }
+        .None => .None,
+    }
+}
+
+priv fn ui_get_bool(m: std.Map<str, bool>, key: str) -> Option<bool> {
+    match m.get_view_str(key) {
+        .Some(v) => {
+            let out: bool = v.to_owned()
+            .Some(out)
+        }
+        .None => .None,
+    }
+}
+// ---- URI ----
+
+/// A parsed URI matching VS Code's `URI` components (`scheme`, `authority`, `path`, `query`,
+/// `fragment`).
+@derive(Eq, Show)
+pub struct Uri {
+    pub scheme: str
+    pub authority: str
+    pub path: str
+    pub query: str
+    pub fragment: str
+}
+
+/// Construct a URI from components with reference resolution (empty scheme defaults to `file`).
+pub fn Uri.from(scheme: str, authority: str, path: str, query: str, fragment: str) -> Uri {
+    let s = if scheme.len() == 0 { "file" } else { scheme.clone() }
+    let p = ui_reference_resolution(s, path)
+    Uri {
+        scheme: s,
+        authority: authority.clone(),
+        path: p,
+        query: query.clone(),
+        fragment: fragment.clone(),
+    }
+}
+
+/// Parse a string URI following VS Code's `URI.parse` regex
+/// `^(([^:/?#]+?):)?(\/\/([^/?#]*))?([^?#]*)(\?([^#]*))?(#(.*))?`.
+pub fn Uri.parse(value: str) -> Uri {
+    let n = value.len()
+    let pos: u64 = 0
+    let scheme: str = ""
+    let authority: str = ""
+    let path: str = ""
+    let query: str = ""
+    let fragment: str = ""
+
+    // Scheme: non-empty prefix before ':' containing no '/', '?', or '#'.
+    let i = pos
+    while i < n {
+        let c = value.byte(i)
+        if c == 58u8 {
+            if i > pos {
+                let ok = true
+                for k in pos..i {
+                    if !ui_is_scheme_char(value.byte(k)) { ok = false; break }
+                }
+                if ok {
+                    scheme = value[pos..i].clone()
+                    pos = i + 1
+                }
+            }
+            break
+        }
+        if c == 47u8 || c == 63u8 || c == 35u8 { break }
+        i += 1
+    }
+
+    // Authority: optional `//([^/?#]*)`.
+    if pos + 1 < n && value.byte(pos) == 47u8 && value.byte(pos + 1) == 47u8 {
+        pos += 2
+        let auth_start = pos
+        while pos < n {
+            let c = value.byte(pos)
+            if c == 47u8 || c == 63u8 || c == 35u8 { break }
+            pos += 1
+        }
+        authority = value[auth_start..pos].clone()
+    }
+
+    // Path: `([^?#]*)`.
+    let path_start = pos
+    while pos < n {
+        let c = value.byte(pos)
+        if c == 63u8 || c == 35u8 { break }
+        pos += 1
+    }
+    path = value[path_start..pos].clone()
+
+    // Query: optional `?([^#]*)`.
+    if pos < n && value.byte(pos) == 63u8 {
+        pos += 1
+        let q_start = pos
+        while pos < n && value.byte(pos) != 35u8 { pos += 1 }
+        query = value[q_start..pos].clone()
+    }
+
+    // Fragment: optional `#(.*)`.
+    if pos < n && value.byte(pos) == 35u8 {
+        pos += 1
+        fragment = value[pos..n].clone()
+    }
+
+    Uri.from(
+        scheme,
+        ui_percent_decode(authority),
+        ui_percent_decode(path),
+        ui_percent_decode(query),
+        ui_percent_decode(fragment),
+    )
+}
+
+/// Create a `file:` URI from a filesystem path for the given OS (matching `URI.file`).
+pub fn Uri.file_for_os(raw_path: str, is_windows: bool) -> Uri {
+    let p = if is_windows { raw_path.replace("\\", "/") } else { raw_path.clone() }
+    let authority: str = ""
+    if p.len() >= 2 && p.byte(0) == 47u8 && p.byte(1) == 47u8 {
+        match ui_find_byte(p, 47u8, 2) {
+            .Some(idx) => {
+                authority = p[2..idx].clone()
+                p = if idx < p.len() { p[idx..p.len()].clone() } else { "/" }
+            }
+            .None => {
+                authority = p[2..p.len()].clone()
+                p = "/"
+            }
+        }
+    }
+    Uri.from(SCHEMA_FILE, authority, p, "", "")
+}
+
+/// Create a `file:` URI using POSIX slash semantics (matching `URI.file` on POSIX).
+pub fn Uri.file(raw_path: str) -> Uri {
+    Uri.file_for_os(raw_path, false)
+}
+
+/// Create a copy of `u` with updated `path`.
+pub fn Uri.with_path(u: Uri, path: str) -> Uri {
+    if path == u.path { return u.clone() }
+    Uri {
+        scheme: u.scheme.clone(),
+        authority: u.authority.clone(),
+        path: path.clone(),
+        query: u.query.clone(),
+        fragment: u.fragment.clone(),
+    }
+}
+
+/// Create a copy of `u` with updated `authority`.
+pub fn Uri.with_authority(u: Uri, authority: str) -> Uri {
+    if authority == u.authority { return u.clone() }
+    Uri {
+        scheme: u.scheme.clone(),
+        authority: authority.clone(),
+        path: u.path.clone(),
+        query: u.query.clone(),
+        fragment: u.fragment.clone(),
+    }
+}
+
+/// Create a copy of `u` with updated `fragment`.
+pub fn Uri.with_fragment(u: Uri, fragment: str) -> Uri {
+    if fragment == u.fragment { return u.clone() }
+    Uri {
+        scheme: u.scheme.clone(),
+        authority: u.authority.clone(),
+        path: u.path.clone(),
+        query: u.query.clone(),
+        fragment: fragment.clone(),
+    }
+}
+
+/// Create a copy of `u` with updated `scheme`, `authority`, `path`, `query`, and `fragment`.
+/// Passing `.None` leaves the corresponding component unchanged.
+pub fn Uri.with_parts(
+    u: Uri,
+    scheme: Option<str>,
+    authority: Option<str>,
+    path: Option<str>,
+    query: Option<str>,
+    fragment: Option<str>,
+) -> Uri {
+    Uri {
+        scheme: match scheme { .Some(v) => v.clone(), .None => u.scheme.clone() },
+        authority: match authority { .Some(v) => v.clone(), .None => u.authority.clone() },
+        path: match path { .Some(v) => v.clone(), .None => u.path.clone() },
+        query: match query { .Some(v) => v.clone(), .None => u.query.clone() },
+        fragment: match fragment { .Some(v) => v.clone(), .None => u.fragment.clone() },
+    }
+}
+
+/// Compute `uriToFsPath(uri, keepDriveLetterCasing)` matching VS Code `uri.ts`.
+pub fn ui_uri_to_fs_path(u: Uri, keep_drive_letter_casing: bool, is_windows: bool) -> str {
+    let value = if u.authority.len() > 0 && u.path.len() > 1 && u.scheme == SCHEMA_FILE {
+        std.text.concat(std.text.concat("//", u.authority), u.path)
+    } else if u.path.len() >= 3
+        && u.path.byte(0) == 47u8
+        && ui_is_win_drive_letter(u.path.byte(1))
+        && u.path.byte(2) == 58u8
+    {
+        if !keep_drive_letter_casing {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(ui_lower_byte(u.path.byte(1)))
+            out.push_str(u.path[2..u.path.len()])
+            out.to_str() ?? ""
+        } else {
+            u.path[1..u.path.len()].clone()
+        }
+    } else {
+        u.path.clone()
+    }
+    if is_windows { value.replace("/", "\\") } else { value }
+}
+
+/// Matching VS Code `originalFSPath(uri)` for explicit OS semantics.
+pub fn Uri.original_fs_path_for_os(u: Uri, is_windows: bool) -> str {
+    ui_uri_to_fs_path(u, true, is_windows)
+}
+
+/// Matching VS Code `originalFSPath(uri)` using POSIX separators.
+pub fn Uri.original_fs_path(u: Uri) -> str {
+    ui_uri_to_fs_path(u, true, false)
+}
+
+/// Matching VS Code `uri.fsPath` for explicit OS semantics.
+pub fn Uri.fs_path_for_os(u: Uri, is_windows: bool) -> str {
+    ui_uri_to_fs_path(u, false, is_windows)
+}
+
+/// Matching VS Code `uri.fsPath` using POSIX separators.
+pub fn Uri.fs_path(u: Uri) -> str {
+    ui_uri_to_fs_path(u, false, false)
+}
+
+priv fn ui_format(u: Uri, skip_encoding: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if u.scheme.len() > 0 {
+        out.push_str(u.scheme)
+        out.push_byte(58u8)
+    }
+    if u.authority.len() > 0 || u.scheme == SCHEMA_FILE {
+        out.push_str("//")
+    }
+    if u.authority.len() > 0 {
+        let auth = u.authority.clone()
+        let host_auth = auth.clone()
+        match ui_find_byte(auth, 64u8, 0) {
+            .Some(at_idx) => {
+                let userinfo = auth[0..at_idx].clone()
+                host_auth = auth[at_idx + 1..auth.len()].clone()
+                match ui_find_byte(userinfo, 58u8, 0) {
+                    .Some(colon_idx) => {
+                        let user = userinfo[0..colon_idx].clone()
+                        let pass = userinfo[colon_idx + 1..userinfo.len()].clone()
+                        out.push_str(if skip_encoding { ui_encode_minimal(user) } else { ui_encode_component(user, false, false) })
+                        out.push_byte(58u8)
+                        out.push_str(if skip_encoding { ui_encode_minimal(pass) } else { ui_encode_component(pass, false, false) })
+                    }
+                    .None => {
+                        out.push_str(if skip_encoding { ui_encode_minimal(userinfo) } else { ui_encode_component(userinfo, false, false) })
+                    }
+                }
+                out.push_byte(64u8)
+            }
+            .None => ()
+        }
+        let lower_auth = ui_lower_ascii(host_auth)
+        match ui_rfind_byte(lower_auth, 58u8) {
+            .Some(port_idx) => {
+                let host = lower_auth[0..port_idx]
+                let port = lower_auth[port_idx..lower_auth.len()]
+                out.push_str(if skip_encoding { ui_encode_minimal(host) } else { ui_encode_component(host, false, true) })
+                out.push_str(port)
+            }
+            .None => {
+                out.push_str(if skip_encoding { ui_encode_minimal(lower_auth) } else { ui_encode_component(lower_auth, false, true) })
+            }
+        }
+    }
+    if u.path.len() > 0 {
+        let lower_scheme = ui_lower_ascii(u.scheme)
+        let p = u.path.clone()
+        if lower_scheme != "http" && lower_scheme != "https" {
+            if p.len() >= 3 && p.byte(0) == 47u8 && p.byte(2) == 58u8 && p.byte(1) >= 65u8 && p.byte(1) <= 90u8 {
+                let buf = std.bytes.Bytes.new()
+                buf.push_byte(47u8)
+                buf.push_byte(p.byte(1) + 32u8)
+                buf.push_byte(58u8)
+                buf.push_str(p[3..p.len()])
+                p = buf.to_str() ?? ""
+            } else if p.len() >= 2 && p.byte(1) == 58u8 && p.byte(0) >= 65u8 && p.byte(0) <= 90u8 {
+                let buf = std.bytes.Bytes.new()
+                buf.push_byte(p.byte(0) + 32u8)
+                buf.push_byte(58u8)
+                buf.push_str(p[2..p.len()])
+                p = buf.to_str() ?? ""
+            }
+        }
+        out.push_str(if skip_encoding { ui_encode_minimal(p) } else { ui_encode_component(p, true, false) })
+    }
+    if u.query.len() > 0 {
+        out.push_byte(63u8)
+        out.push_str(if skip_encoding { ui_encode_minimal(u.query) } else { ui_encode_component(u.query, false, false) })
+    }
+    if u.fragment.len() > 0 {
+        out.push_byte(35u8)
+        out.push_str(if skip_encoding { u.fragment.clone() } else { ui_encode_component(u.fragment, false, false) })
+    }
+    out.to_str() ?? ""
+}
+
+/// Format this URI with percent encoding (matching `URI.toString()`).
+pub fn Uri.to_string(u: Uri) -> str {
+    ui_format(u, false)
+}
+
+/// Format this URI skipping encoding except minimal `?`/`#` escaping
+/// (matching `URI.toString(true)`).
+pub fn Uri.to_string_skip_encoding(u: Uri) -> str {
+    ui_format(u, true)
+}
+
+// ---- path normalization / math (faithful to VS Code `base/common/path.ts` & `extpath.ts`) ----
+
+priv fn ui_normalize_string(path: str, allow_above_root: bool, separator: str, is_win_sep: bool) -> str {
+    let res = std.bytes.Bytes.new()
+    let last_segment_length: u64 = 0
+    let last_slash_set = false
+    let last_slash: u64 = 0
+    let dots: i32 = 0
+    let prev_code: u8 = 0
+    let sep_byte = separator.byte(0)
+    let len = path.len()
+
+    let i: u64 = 0
+    while i <= len {
+        let code: u8 = 47u8
+        if i < len {
+            code = path.byte(i)
+            prev_code = code
+        } else if (if is_win_sep { ui_is_path_sep(prev_code) } else { ui_is_posix_sep(prev_code) }) {
+            break
+        } else {
+            code = 47u8
+        }
+
+        let is_sep = if is_win_sep { ui_is_path_sep(code) } else { ui_is_posix_sep(code) }
+        if is_sep {
+            let adj_prev = (last_slash_set && last_slash + 1 == i) || (!last_slash_set && i == 0)
+            if adj_prev || dots == 1 {
+                // NOOP
+            } else if dots == 2 {
+                let rlen = res.len()
+                let is_dotdot = rlen >= 2 && last_segment_length == 2
+                    && res.byte(rlen - 1) == 46u8 && res.byte(rlen - 2) == 46u8
+                if !is_dotdot {
+                    if rlen > 2 {
+                        let cur = res.to_str() ?? ""
+                        match ui_rfind_byte(cur, sep_byte) {
+                            .None => {
+                                res = std.bytes.Bytes.new()
+                                last_segment_length = 0
+                            }
+                            .Some(idx) => {
+                                let sliced = cur[0..idx]
+                                res = std.bytes.Bytes.new()
+                                res.push_str(sliced)
+                                match ui_rfind_byte(sliced, sep_byte) {
+                                    .Some(prev_sep) => { last_segment_length = sliced.len() - 1 - prev_sep }
+                                    .None => { last_segment_length = sliced.len() }
+                                }
+                            }
+                        }
+                        last_slash = i
+                        last_slash_set = true
+                        dots = 0
+                        i += 1
+                        continue
+                    } else if rlen != 0 {
+                        res = std.bytes.Bytes.new()
+                        last_segment_length = 0
+                        last_slash = i
+                        last_slash_set = true
+                        dots = 0
+                        i += 1
+                        continue
+                    }
+                }
+                if allow_above_root {
+                    if res.len() > 0 { res.push_str(separator) }
+                    res.push_str("..")
+                    last_segment_length = 2
+                }
+            } else {
+                let start = if last_slash_set { last_slash + 1 } else { 0 }
+                if res.len() > 0 { res.push_str(separator) }
+                res.push_str(path[start..i])
+                last_segment_length = i - start
+            }
+            last_slash = i
+            last_slash_set = true
+            dots = 0
+        } else if code == 46u8 && dots != -1 {
+            dots += 1
+        } else {
+            dots = -1
+        }
+        i += 1
+    }
+    res.to_str() ?? ""
+}
+
+/// POSIX `path.normalize`.
+pub fn posix_normalize(path: str) -> str {
+    if path.len() == 0 { return "." }
+    let is_abs = path.byte(0) == 47u8
+    let trailing_sep = path.byte(path.len() - 1) == 47u8
+    let norm = ui_normalize_string(path, !is_abs, "/", false)
+    if norm.len() == 0 {
+        if is_abs { return "/" }
+        if trailing_sep { return "./" }
+        return "."
+    }
+    let out = std.bytes.Bytes.new()
+    if is_abs { out.push_byte(47u8) }
+    out.push_str(norm)
+    if trailing_sep { out.push_byte(47u8) }
+    out.to_str() ?? ""
+}
+
+/// Win32 `path.normalize`.
+pub fn win32_normalize(path: str) -> str {
+    let len = path.len()
+    if len == 0 { return "." }
+    let root_end: u64 = 0
+    let device = std.bytes.Bytes.new()
+    let is_abs = false
+    let c0 = path.byte(0)
+
+    if len == 1 {
+        if ui_is_path_sep(c0) { return "\\" }
+        return path.clone()
+    }
+    if ui_is_path_sep(c0) {
+        is_abs = true
+        if ui_is_path_sep(path.byte(1)) {
+            let j: u64 = 2
+            let last = j
+            while j < len && !ui_is_path_sep(path.byte(j)) { j += 1 }
+            if j < len && j != last {
+                let first_part = path[last..j]
+                last = j
+                while j < len && ui_is_path_sep(path.byte(j)) { j += 1 }
+                if j < len && j != last {
+                    last = j
+                    while j < len && !ui_is_path_sep(path.byte(j)) { j += 1 }
+                    if j == len {
+                        return std.text.concat(
+                            std.text.concat("\\\\", first_part),
+                            std.text.concat("\\", std.text.concat(path[last..j], "\\")),
+                        )
+                    }
+                    if j != last {
+                        device.push_str("\\\\")
+                        device.push_str(first_part)
+                        device.push_byte(92u8)
+                        device.push_str(path[last..j])
+                        root_end = j
+                    }
+                }
+            }
+        } else {
+            root_end = 1
+        }
+    } else if ui_is_win_drive_letter(c0) && path.byte(1) == 58u8 {
+        device.push_str(path[0..2])
+        root_end = 2
+        if len > 2 && ui_is_path_sep(path.byte(2)) {
+            is_abs = true
+            root_end = 3
+        }
+    }
+
+    let tail = if root_end < len {
+        ui_normalize_string(path[root_end..len], !is_abs, "\\", true)
+    } else {
+        ""
+    }
+    if tail.len() == 0 && !is_abs { tail = "." }
+    if tail.len() > 0 && ui_is_path_sep(path.byte(len - 1)) {
+        tail = std.text.concat(tail, "\\")
+    }
+    let dev = device.to_str() ?? ""
+    if dev.len() == 0 {
+        if is_abs { return std.text.concat("\\", tail) }
+        return tail
+    }
+    if is_abs {
+        return std.text.concat(dev, std.text.concat("\\", tail))
+    }
+    std.text.concat(dev, tail)
+}
+
+/// POSIX `path.resolve(base, target)`.
+pub fn posix_resolve(base: str, target: str) -> str {
+    let resolved_path: str = ""
+    let resolved_abs = false
+    for step in 0..2 {
+        let p = if step == 0 { target } else { base }
+        if p.len() == 0 { continue }
+        resolved_path = if resolved_path.len() == 0 {
+            p.clone()
+        } else {
+            std.text.concat(p, std.text.concat("/", resolved_path))
+        }
+        resolved_abs = p.byte(0) == 47u8
+        if resolved_abs { break }
+    }
+    let norm = ui_normalize_string(resolved_path, !resolved_abs, "/", false)
+    if resolved_abs { return std.text.concat("/", norm) }
+    if norm.len() > 0 { norm } else { "." }
+}
+
+/// Win32 `path.resolve(base, target)`.
+pub fn win32_resolve(base: str, target: str) -> str {
+    let resolved_device: str = ""
+    let resolved_tail: str = ""
+    let resolved_abs = false
+
+    for step in 0..2 {
+        let p = if step == 0 { target } else { base }
+        let len = p.len()
+        if len == 0 { continue }
+        let root_end: u64 = 0
+        let device: str = ""
+        let is_abs = false
+        let c0 = p.byte(0)
+
+        if len == 1 {
+            if ui_is_path_sep(c0) {
+                root_end = 1
+                is_abs = true
+            }
+        } else if ui_is_path_sep(c0) {
+            is_abs = true
+            if ui_is_path_sep(p.byte(1)) {
+                let j: u64 = 2
+                let last = j
+                while j < len && !ui_is_path_sep(p.byte(j)) { j += 1 }
+                if j < len && j != last {
+                    let first_part = p[last..j]
+                    last = j
+                    while j < len && ui_is_path_sep(p.byte(j)) { j += 1 }
+                    if j < len && j != last {
+                        last = j
+                        while j < len && !ui_is_path_sep(p.byte(j)) { j += 1 }
+                        if j == len || j != last {
+                            device = std.text.concat(
+                                std.text.concat("\\\\", first_part),
+                                std.text.concat("\\", p[last..j]),
+                            )
+                            root_end = j
+                        }
+                    }
+                }
+            } else {
+                root_end = 1
+            }
+        } else if ui_is_win_drive_letter(c0) && p.byte(1) == 58u8 {
+            device = p[0..2].clone()
+            root_end = 2
+            if len > 2 && ui_is_path_sep(p.byte(2)) {
+                is_abs = true
+                root_end = 3
+            }
+        }
+
+        if device.len() > 0 {
+            if resolved_device.len() > 0 {
+                if !ui_eq_ignore_ascii(device, resolved_device) { continue }
+            } else {
+                resolved_device = device
+            }
+        }
+        if resolved_abs {
+            if resolved_device.len() > 0 { break }
+        } else {
+            resolved_tail = std.text.concat(p[root_end..len], std.text.concat("\\", resolved_tail))
+            resolved_abs = is_abs
+            if is_abs && resolved_device.len() > 0 { break }
+        }
+    }
+
+    let tail = ui_normalize_string(resolved_tail, !resolved_abs, "\\", true)
+    let out = if resolved_abs {
+        std.text.concat(resolved_device, std.text.concat("\\", tail))
+    } else {
+        std.text.concat(resolved_device, tail)
+    }
+    if out.len() > 0 { out } else { "." }
+}
+
+/// POSIX `path.relative(from, to)`.
+pub fn posix_relative(from_raw: str, to_raw: str) -> str {
+    if from_raw == to_raw { return "" }
+    let from = posix_resolve("", from_raw)
+    let to = posix_resolve("", to_raw)
+    if from == to { return "" }
+
+    let from_start: u64 = 1
+    let from_end = from.len()
+    let from_len = from_end - from_start
+    let to_start: u64 = 1
+    let to_len = to.len() - to_start
+    let length = if from_len < to_len { from_len } else { to_len }
+
+    let last_common_sep: i64 = -1
+    let i: u64 = 0
+    while i < length {
+        let from_code = from.byte(from_start + i)
+        if from_code != to.byte(to_start + i) { break }
+        if from_code == 47u8 { last_common_sep = i.to_i64() }
+        i += 1
+    }
+    if i == length {
+        if to_len > length {
+            if to.byte(to_start + i) == 47u8 {
+                return to[to_start + i + 1..to.len()].clone()
+            }
+            if i == 0 {
+                return to[to_start + i..to.len()].clone()
+            }
+        } else if from_len > length {
+            if from.byte(from_start + i) == 47u8 {
+                last_common_sep = i.to_i64()
+            } else if i == 0 {
+                last_common_sep = 0
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let k = from_start + (last_common_sep + 1).to_u64()
+    while k <= from_end {
+        if k == from_end || from.byte(k) == 47u8 {
+            if out.len() == 0 { out.push_str("..") } else { out.push_str("/..") }
+        }
+        k += 1
+    }
+    let tail_start = to_start + (last_common_sep + 1).to_u64()
+    if tail_start < to.len() {
+        let tail = to[tail_start..to.len()]
+        if out.len() > 0 && tail.len() > 0 && tail.byte(0) != 47u8 {
+            out.push_byte(47u8)
+        }
+        out.push_str(tail)
+    }
+    out.to_str() ?? ""
+}
+
+/// Win32 `path.relative(from, to)`.
+pub fn win32_relative(from_raw: str, to_raw: str) -> str {
+    if from_raw == to_raw { return "" }
+    let from_orig = win32_resolve("", from_raw)
+    let to_orig = win32_resolve("", to_raw)
+    if from_orig == to_orig { return "" }
+
+    let from = ui_lower_ascii(from_orig)
+    let to = ui_lower_ascii(to_orig)
+    if from == to { return "" }
+
+    let from_start: u64 = 0
+    while from_start < from.len() && from.byte(from_start) == 92u8 { from_start += 1 }
+    let from_end = from.len()
+    while from_end > from_start && from.byte(from_end - 1) == 92u8 { from_end -= 1 }
+    let from_len = from_end - from_start
+
+    let to_start: u64 = 0
+    while to_start < to.len() && to.byte(to_start) == 92u8 { to_start += 1 }
+    let to_end = to.len()
+    while to_end > to_start && to.byte(to_end - 1) == 92u8 { to_end -= 1 }
+    let to_len = to_end - to_start
+
+    let length = if from_len < to_len { from_len } else { to_len }
+    let last_common_sep: i64 = -1
+    let i: u64 = 0
+    while i < length {
+        let fc = from.byte(from_start + i)
+        if fc != to.byte(to_start + i) { break }
+        if fc == 92u8 { last_common_sep = i.to_i64() }
+        i += 1
+    }
+
+    if i != length {
+        if last_common_sep == -1 { return to_orig }
+    } else {
+        if to_len > length {
+            if to.byte(to_start + i) == 92u8 {
+                return to_orig[to_start + i + 1..to_orig.len()].clone()
+            }
+            if i == 2 {
+                return to_orig[to_start + i..to_orig.len()].clone()
+            }
+        }
+        if from_len > length {
+            if from.byte(from_start + i) == 92u8 {
+                last_common_sep = i.to_i64()
+            } else if i == 2 {
+                last_common_sep = 3
+            }
+        }
+        if last_common_sep == -1 { last_common_sep = 0 }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let k = from_start + (last_common_sep + 1).to_u64()
+    while k <= from_end {
+        if k == from_end || from.byte(k) == 92u8 {
+            if out.len() == 0 { out.push_str("..") } else { out.push_str("\\..") }
+        }
+        k += 1
+    }
+    let to_off = to_start + (last_common_sep + 1).to_u64()
+    if out.len() > 0 && to_off < to_end {
+        out.push_byte(92u8)
+        out.push_str(to_orig[to_off..to_end])
+        return out.to_str() ?? ""
+    }
+    if out.len() > 0 { return out.to_str() ?? "" }
+    while to_off < to_end && to_orig.byte(to_off) == 92u8 { to_off += 1 }
+    if to_off < to_end { return to_orig[to_off..to_end].clone() }
+    ""
+}
+
+/// POSIX `path.basename`.
+pub fn posix_basename(path: str) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let matched_slash = true
+    let has_end = false
+    if path.len() == 0 { return "" }
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47u8 {
+            if !matched_slash {
+                start = i + 1
+                break
+            }
+        } else if !has_end {
+            matched_slash = false
+            end = i + 1
+            has_end = true
+        }
+    }
+    if !has_end { return "" }
+    path[start..end].clone()
+}
+
+/// POSIX `path.dirname`.
+pub fn posix_dirname(path: str) -> str {
+    if path.len() == 0 { return "." }
+    let has_root = path.byte(0) == 47u8
+    let end: u64 = 0
+    let has_end = false
+    let matched_slash = true
+    let i = path.len() - 1
+    while i >= 1 {
+        if path.byte(i) == 47u8 {
+            if !matched_slash {
+                end = i
+                has_end = true
+                break
+            }
+        } else {
+            matched_slash = false
+        }
+        i -= 1
+    }
+    if !has_end { return if has_root { "/" } else { "." } }
+    if has_root && end == 1 { return "//" }
+    path[0..end].clone()
+}
+
+/// Win32 `path.dirname`.
+pub fn win32_dirname(path: str) -> str {
+    let len = path.len()
+    if len == 0 { return "." }
+    let root_end: u64 = 0
+    let has_root_end = false
+    let offset: u64 = 0
+    let c0 = path.byte(0)
+
+    if len == 1 {
+        return if ui_is_path_sep(c0) { path.clone() } else { "." }
+    }
+    if ui_is_path_sep(c0) {
+        offset = 1
+        root_end = 1
+        has_root_end = true
+        if ui_is_path_sep(path.byte(1)) {
+            let j: u64 = 2
+            let last = j
+            while j < len && !ui_is_path_sep(path.byte(j)) { j += 1 }
+            if j < len && j != last {
+                last = j
+                while j < len && ui_is_path_sep(path.byte(j)) { j += 1 }
+                if j < len && j != last {
+                    last = j
+                    while j < len && !ui_is_path_sep(path.byte(j)) { j += 1 }
+                    if j == len { return path.clone() }
+                    if j != last {
+                        root_end = j + 1
+                        offset = j + 1
+                    }
+                }
+            }
+        }
+    } else if ui_is_win_drive_letter(c0) && path.byte(1) == 58u8 {
+        root_end = if len > 2 && ui_is_path_sep(path.byte(2)) { 3 } else { 2 }
+        has_root_end = true
+        offset = root_end
+    }
+
+    let end: u64 = 0
+    let has_end = false
+    let matched_slash = true
+    let i = len
+    while i > offset {
+        i -= 1
+        if ui_is_path_sep(path.byte(i)) {
+            if !matched_slash {
+                end = i
+                has_end = true
+                break
+            }
+        } else {
+            matched_slash = false
+        }
+    }
+    if !has_end {
+        if !has_root_end { return "." }
+        return path[0..root_end].clone()
+    }
+    path[0..end].clone()
+}
+
+/// POSIX `path.extname`.
+pub fn posix_extname(path: str) -> str {
+    let start_dot: u64 = 0
+    let has_dot = false
+    let start_part: u64 = 0
+    let end: u64 = 0
+    let has_end = false
+    let matched_slash = true
+    let pre_dot_state: i32 = 0
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let c = path.byte(i)
+        if c == 47u8 {
+            if !matched_slash {
+                start_part = i + 1
+                break
+            }
+            continue
+        }
+        if !has_end {
+            matched_slash = false
+            end = i + 1
+            has_end = true
+        }
+        if c == 46u8 {
+            if !has_dot {
+                start_dot = i
+                has_dot = true
+            } else if pre_dot_state != 1 {
+                pre_dot_state = 1
+            }
+        } else if has_dot {
+            pre_dot_state = -1
+        }
+    }
+    if !has_dot || !has_end || pre_dot_state == 0
+        || (pre_dot_state == 1 && start_dot == end - 1 && start_dot == start_part + 1)
+    {
+        return ""
+    }
+    path[start_dot..end].clone()
+}
+
+/// Replace all backslashes and forward slashes with `/`.
+pub fn ext_to_slashes(os_path: str) -> str {
+    os_path.replace("\\", "/")
+}
+
+/// Convert a Windows path into a POSIX-style path (matching `extpath.toPosixPath`).
+pub fn ext_to_posix_path(os_path: str) -> str {
+    let p = if !ui_contains_byte(os_path, 47u8) { ext_to_slashes(os_path) } else { os_path.clone() }
+    if p.len() >= 2 && ui_is_win_drive_letter(p.byte(0)) && p.byte(1) == 58u8 {
+        if p.len() == 2 || p.byte(2) == 47u8 {
+            return std.text.concat("/", p)
+        }
+    }
+    p
+}
+
+/// Compute the root of a path (matching `extpath.getRoot`).
+pub fn ext_get_root(path: str, sep: str) -> str {
+    let len = path.len()
+    if len == 0 { return "" }
+    let c0 = path.byte(0)
+    if ui_is_path_sep(c0) {
+        if len > 1 && ui_is_path_sep(path.byte(1)) && (len <= 2 || !ui_is_path_sep(path.byte(2))) {
+            let pos: u64 = 3
+            let start = pos
+            while pos < len && !ui_is_path_sep(path.byte(pos)) { pos += 1 }
+            if start != pos && pos + 1 < len && !ui_is_path_sep(path.byte(pos + 1)) {
+                pos += 1
+                while pos < len {
+                    if ui_is_path_sep(path.byte(pos)) {
+                        return path[0..pos + 1].clone().replace("\\", sep).replace("/", sep)
+                    }
+                    pos += 1
+                }
+            }
+        }
+        return sep.clone()
+    } else if len >= 2 && ui_is_win_drive_letter(c0) && path.byte(1) == 58u8 {
+        if len >= 3 && ui_is_path_sep(path.byte(2)) {
+            return std.text.concat(path[0..2], sep)
+        }
+        return path[0..2].clone()
+    }
+    // Check URI `scheme://authority/path`
+    for i in 0..len {
+        if i + 2 < len && path.byte(i) == 58u8 && path.byte(i + 1) == 47u8 && path.byte(i + 2) == 47u8 {
+            let j = i + 3
+            while j < len {
+                if ui_is_path_sep(path.byte(j)) { return path[0..j + 1].clone() }
+                j += 1
+            }
+            break
+        }
+    }
+    ""
+}
+
+priv fn ui_contains_dotdot(s: str) -> bool {
+    if s.len() < 2 { return false }
+    for i in 0..s.len() - 1 {
+        if s.byte(i) == 46u8 && s.byte(i + 1) == 46u8 { return true }
+    }
+    false
+}
+
+/// Matching `extpath.isEqualOrParent`.
+pub fn ext_is_equal_or_parent(
+    base_raw: str,
+    candidate_raw: str,
+    ignore_case: bool,
+    force_posix_semantics: bool,
+    is_windows: bool,
+) -> bool {
+    let use_posix = force_posix_semantics || !is_windows
+    let separator: str = if use_posix { "/" } else { "\\" }
+    let sep_byte = separator.byte(0)
+    if base_raw == candidate_raw { return true }
+    if base_raw.len() == 0 || candidate_raw.len() == 0 { return false }
+
+    let base = base_raw.clone()
+    let candidate = candidate_raw.clone()
+    if ui_contains_dotdot(base) || ui_contains_dotdot(candidate) {
+        base = if use_posix { posix_normalize(base) } else { win32_normalize(base) }
+        candidate = if use_posix { posix_normalize(candidate) } else { win32_normalize(candidate) }
+    }
+    if candidate.len() > base.len() { return false }
+
+    if ignore_case {
+        if !ui_starts_with_ignore_ascii(base, candidate) { return false }
+        if candidate.len() == base.len() { return true }
+        let sep_offset = candidate.len()
+        if candidate.byte(candidate.len() - 1) == sep_byte {
+            sep_offset -= 1
+        }
+        return base.byte(sep_offset) == sep_byte
+    }
+
+    if candidate.byte(candidate.len() - 1) != sep_byte {
+        candidate = std.text.concat(candidate, separator)
+    }
+    base.starts_with(candidate)
+}
+
+priv fn ui_is_windows_forbidden_name(name: str) -> bool {
+    let dot_idx = ui_find_byte(name, 46u8, 0)
+    let stem = match dot_idx {
+        .Some(idx) => name[0..idx],
+        .None => name[0..name.len()],
+    }
+    let low = ui_lower_ascii(stem)
+    if low == "con" || low == "prn" || low == "aux" || low == "clock$" || low == "nul" {
+        return true
+    }
+    if low.len() == 4 {
+        let last = low.byte(3)
+        if last >= 48u8 && last <= 57u8 {
+            let pfx = low[0..3]
+            if pfx == "lpt" || pfx == "com" { return true }
+        }
+    }
+    false
+}
+
+priv fn ui_is_all_whitespace(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 && c != 11u8 && c != 12u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Matching VS Code `extpath.isValidBasename`.
+pub fn ext_is_valid_basename(name: str, is_windows_os: bool) -> bool {
+    if name.len() == 0 || ui_is_all_whitespace(name) { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if is_windows_os {
+            if c == 92u8 || c == 47u8 || c == 58u8 || c == 42u8
+                || c == 63u8 || c == 34u8 || c == 60u8 || c == 62u8 || c == 124u8
+            {
+                return false
+            }
+        } else if c == 47u8 {
+            return false
+        }
+    }
+    if is_windows_os && ui_is_windows_forbidden_name(name) { return false }
+    if name == "." || name == ".." { return false }
+    if is_windows_os && name.byte(name.len() - 1) == 46u8 { return false }
+    if is_windows_os && name.len() != name.trim().len() { return false }
+    if name.len() > 255 { return false }
+    true
+}
+
+// ---- ExtUri ----
+
+/// Case-aware URI utility matching VS Code's `ExtUri` / `IExtUri`.
+pub struct ExtUri {
+    priv default_ignore: bool
+    priv scheme_overrides: Map<str, bool>
+    pub is_windows: bool
+}
+
+/// Create an `ExtUri` with a uniform `ignore_path_casing` policy.
+pub fn ExtUri.new(default_ignore: bool) -> ExtUri {
+    ExtUri {
+        default_ignore,
+        scheme_overrides: Map.new<str, bool>(),
+        is_windows: false,
+    }
+}
+
+/// Unbiased `ExtUri` that never ignores path casing (matches VS Code `extUri`).
+pub fn ExtUri.unbiased() -> ExtUri {
+    ExtUri.new(false)
+}
+
+/// Biased `ExtUri` that always ignores path casing (matches VS Code `extUriIgnorePathCase`).
+pub fn ExtUri.ignore_all() -> ExtUri {
+    ExtUri.new(true)
+}
+
+/// Create an `ExtUri` with explicit per-scheme `ignore_path_casing` overrides.
+pub fn ExtUri.with_scheme_overrides(default_ignore: bool, overrides: Map<str, bool>, is_windows: bool) -> ExtUri {
+    ExtUri {
+        default_ignore,
+        scheme_overrides: overrides.clone(),
+        is_windows,
+    }
+}
+
+/// Override whether `scheme` ignores path casing.
+pub fn ExtUri.set_scheme_ignore(mut e: ExtUri, scheme: str, ignore: bool) {
+    e.scheme_overrides.insert(scheme.clone(), ignore)
+}
+
+/// Whether the casing of `uri.path` should be ignored.
+pub fn ExtUri.ignore_path_casing(e: ExtUri, uri: Uri) -> bool {
+    match ui_get_bool(e.scheme_overrides, uri.scheme) {
+        .Some(v) => v,
+        .None => e.default_ignore,
+    }
+}
+
+/// Whether two URI authorities are equal (ASCII case-insensitive).
+pub fn ExtUri.is_equal_authority(a1: str, a2: str) -> bool {
+    a1 == a2 || ui_eq_ignore_ascii(a1, a2)
+}
+
+/// Creates a comparison key string matching `ExtUri.getComparisonKey`.
+pub fn ExtUri.get_comparison_key(e: ExtUri, uri: Uri, ignore_fragment: bool) -> str {
+    let ignore = e.ignore_path_casing(uri)
+    let p = if ignore { ui_lower_ascii(uri.path) } else { uri.path.clone() }
+    let frag = if ignore_fragment { "" } else { uri.fragment.clone() }
+    let keyed = Uri {
+        scheme: uri.scheme.clone(),
+        authority: uri.authority.clone(),
+        path: p,
+        query: uri.query.clone(),
+        fragment: frag,
+    }
+    keyed.to_string()
+}
+
+/// Compares two URIs by comparison key (returns -1, 0, or 1).
+pub fn ExtUri.compare(e: ExtUri, uri1: Uri, uri2: Uri, ignore_fragment: bool) -> i32 {
+    if uri1 == uri2 { return 0 }
+    ui_str_cmp(e.get_comparison_key(uri1, ignore_fragment), e.get_comparison_key(uri2, ignore_fragment))
+}
+
+/// Tests whether two URIs are equal under this `ExtUri`'s casing policy.
+pub fn ExtUri.is_equal(e: ExtUri, uri1: Uri, uri2: Uri, ignore_fragment: bool) -> bool {
+    if uri1 == uri2 { return true }
+    e.get_comparison_key(uri1, ignore_fragment) == e.get_comparison_key(uri2, ignore_fragment)
+}
+
+/// Optional-URI variant of `ExtUri.is_equal`.
+pub fn ExtUri.is_equal_opt(e: ExtUri, uri1: Option<Uri>, uri2: Option<Uri>, ignore_fragment: bool) -> bool {
+    match (uri1, uri2) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => e.is_equal(a, b, ignore_fragment),
+        _ => false,
+    }
+}
+
+/// Tests whether `parent_candidate` is equal to or a parent of `base`.
+/// Mirrors VS Code `ExtUri.isEqualOrParent`.
+pub fn ExtUri.is_equal_or_parent(
+    e: ExtUri,
+    base: Uri,
+    parent_candidate: Uri,
+    ignore_fragment: bool,
+    force_posix_semantics: bool,
+) -> bool {
+    if base.scheme != parent_candidate.scheme { return false }
+    let ignore_case = e.ignore_path_casing(base)
+    if base.scheme == SCHEMA_FILE {
+        return ext_is_equal_or_parent(
+            base.original_fs_path_for_os(e.is_windows),
+            parent_candidate.original_fs_path_for_os(e.is_windows),
+            ignore_case,
+            false,
+            e.is_windows,
+        ) && base.query == parent_candidate.query
+            && (ignore_fragment || base.fragment == parent_candidate.fragment)
+    }
+    if !ExtUri.is_equal_authority(base.authority, parent_candidate.authority) { return false }
+    if !ext_is_equal_or_parent(base.path, parent_candidate.path, ignore_case, true, e.is_windows) {
+        return false
+    }
+    if !force_posix_semantics && (ui_contains_byte(base.path, 92u8) || ui_contains_byte(parent_candidate.path, 92u8)) {
+        let base_p = ext_to_slashes(win32_normalize(base.original_fs_path_for_os(e.is_windows)))
+        let parent_p = ext_to_slashes(win32_normalize(parent_candidate.original_fs_path_for_os(e.is_windows)))
+        if !ext_is_equal_or_parent(base_p, parent_p, ignore_case, true, e.is_windows) {
+            return false
+        }
+    }
+    base.query == parent_candidate.query && (ignore_fragment || base.fragment == parent_candidate.fragment)
+}
+
+/// Returns the basename of the URI path.
+pub fn ExtUri.basename(_e: ExtUri, uri: Uri) -> str {
+    posix_basename(uri.path)
+}
+
+/// Returns the basename of the URI path, or its authority if the basename is empty.
+pub fn ExtUri.basename_or_authority(e: ExtUri, uri: Uri) -> str {
+    let b = e.basename(uri)
+    if b.len() > 0 { b } else { uri.authority.clone() }
+}
+
+/// Returns the extension of the URI path.
+pub fn ExtUri.extname(_e: ExtUri, uri: Uri) -> str {
+    posix_extname(uri.path)
+}
+
+/// Returns a URI representing the directory of `uri`.
+pub fn ExtUri.dirname(e: ExtUri, uri: Uri) -> Uri {
+    if uri.path.len() == 0 { return uri.clone() }
+    let dir = if uri.scheme == SCHEMA_FILE {
+        let fs = uri.original_fs_path_for_os(e.is_windows)
+        let d = if e.is_windows { win32_dirname(fs) } else { posix_dirname(fs) }
+        Uri.file_for_os(d, e.is_windows).path
+    } else {
+        let d = posix_dirname(uri.path)
+        if uri.authority.len() > 0 && d.len() > 0 && d.byte(0) != 47u8 {
+            "/"
+        } else {
+            d
+        }
+    }
+    uri.with_path(dir)
+}
+
+/// Normalizes the path component of `uri` (resolving `.` and `..`).
+pub fn ExtUri.normalize_path(e: ExtUri, uri: Uri) -> Uri {
+    if uri.path.len() == 0 { return uri.clone() }
+    let norm = if uri.scheme == SCHEMA_FILE {
+        let fs = uri.original_fs_path_for_os(e.is_windows)
+        let n = if e.is_windows { win32_normalize(fs) } else { posix_normalize(fs) }
+        Uri.file_for_os(n, e.is_windows).path
+    } else {
+        posix_normalize(uri.path)
+    }
+    uri.with_path(norm)
+}
+
+/// Returns the relative path from `from` to `to`, or `.None` if schemes or authorities differ.
+pub fn ExtUri.relative_path(e: ExtUri, from: Uri, to: Uri) -> Option<str> {
+    if from.scheme != to.scheme || !ExtUri.is_equal_authority(from.authority, to.authority) {
+        return .None
+    }
+    if from.scheme == SCHEMA_FILE {
+        let f = from.original_fs_path_for_os(e.is_windows)
+        let t = to.original_fs_path_for_os(e.is_windows)
+        let rel = if e.is_windows {
+            ext_to_slashes(win32_relative(f, t))
+        } else {
+            posix_relative(f, t)
+        }
+        return .Some(rel)
+    }
+    let from_path = if from.path.len() > 0 { from.path.clone() } else { "/" }
+    let to_path = if to.path.len() > 0 { to.path.clone() } else { "/" }
+    if e.ignore_path_casing(from) {
+        let min_len = if from_path.len() < to_path.len() { from_path.len() } else { to_path.len() }
+        let i: u64 = 0
+        while i < min_len {
+            let fc = from_path.byte(i)
+            let tc = to_path.byte(i)
+            if fc != tc && ui_lower_byte(fc) != ui_lower_byte(tc) {
+                break
+            }
+            i += 1
+        }
+        from_path = std.text.concat(to_path[0..i], from_path[i..from_path.len()])
+    }
+    .Some(posix_relative(from_path, to_path))
+}
+
+/// Resolves an absolute or relative path (POSIX or Windows) against `base`.
+pub fn ExtUri.resolve_path(e: ExtUri, base: Uri, path: str) -> Uri {
+    if base.scheme == SCHEMA_FILE {
+        let resolved_fs = if e.is_windows {
+            win32_resolve(base.original_fs_path_for_os(true), path)
+        } else {
+            posix_resolve(base.original_fs_path_for_os(false), path)
+        }
+        let next = Uri.file_for_os(resolved_fs, e.is_windows)
+        return Uri {
+            scheme: base.scheme.clone(),
+            authority: next.authority,
+            path: next.path,
+            query: base.query.clone(),
+            fragment: base.fragment.clone(),
+        }
+    }
+    let p = ext_to_posix_path(path)
+    base.with_path(posix_resolve(base.path, p))
+}
+
+/// Returns true if `uri.path` starts with `/`.
+pub fn ExtUri.is_absolute_path(_e: ExtUri, uri: Uri) -> bool {
+    uri.path.len() > 0 && uri.path.byte(0) == 47u8
+}
+
+/// Returns true if `uri.path` has a trailing path separator (excluding root).
+pub fn ExtUri.has_trailing_path_separator(e: ExtUri, uri: Uri, sep: str) -> bool {
+    let s = if sep.len() > 0 { sep.clone() } else if e.is_windows { "\\" } else { "/" }
+    if uri.scheme == SCHEMA_FILE {
+        let fsp = uri.original_fs_path_for_os(e.is_windows)
+        let root_len = ext_get_root(fsp, s).len()
+        return fsp.len() > root_len && fsp.ends_with(s)
+    }
+    let p = uri.path
+    if p.len() <= 1 || p.byte(p.len() - 1) != 47u8 { return false }
+    // Ignore drive roots like `c:/` or `c:\`.
+    let fsp = uri.fs_path_for_os(e.is_windows)
+    if fsp.len() == 3 && ui_is_win_drive_letter(fsp.byte(0)) && fsp.byte(1) == 58u8 && ui_is_path_sep(fsp.byte(2)) {
+        return false
+    }
+    true
+}
+
+/// Removes a trailing path separator when present and not a root.
+pub fn ExtUri.remove_trailing_path_separator(e: ExtUri, uri: Uri, sep: str) -> Uri {
+    if e.has_trailing_path_separator(uri, sep) {
+        return uri.with_path(uri.path[0..uri.path.len() - 1].clone())
+    }
+    uri.clone()
+}
+
+/// Adds a trailing path separator when absent and not already a root.
+pub fn ExtUri.add_trailing_path_separator(e: ExtUri, uri: Uri, sep: str) -> Uri {
+    let s = if sep.len() > 0 { sep.clone() } else if e.is_windows { "\\" } else { "/" }
+    let is_root_sep = if uri.scheme == SCHEMA_FILE {
+        let fsp = uri.original_fs_path_for_os(e.is_windows)
+        let root_len = ext_get_root(fsp, s).len()
+        fsp.len() == root_len && fsp.ends_with(s)
+    } else {
+        s = "/"
+        uri.path.len() == 1 && uri.path.byte(0) == 47u8
+    }
+    if !is_root_sep && !e.has_trailing_path_separator(uri, s) {
+        return uri.with_path(std.text.concat(uri.path, "/"))
+    }
+    uri.clone()
+}
+
+// ---- quickselect (iterative 3-way partition so equal keys never hit O(n^2)) ----
+
+priv fn ui_quick_select_u64(nth: u64, mut data: Vec<u64>) -> u64 {
+    let lo: u64 = 0
+    let hi = data.len()
+    let target = nth
+    while hi > lo {
+        let mid = lo + (hi - lo) / 2
+        let pivot = data[mid]
+        // 3-way Dutch National Flag partition on [lo, hi).
+        let lt = lo
+        let i = lo
+        let gt = hi
+        while i < gt {
+            let v = data[i]
+            if v < pivot {
+                let tmp = data[lt]
+                data[lt] = v
+                data[i] = tmp
+                lt += 1
+                i += 1
+            } else if v > pivot {
+                gt -= 1
+                let tmp = data[gt]
+                data[gt] = v
+                data[i] = tmp
+            } else {
+                i += 1
+            }
+        }
+        if target < lt {
+            hi = lt
+        } else if target < gt {
+            return pivot
+        } else {
+            lo = gt
+        }
+    }
+    data[target]
+}
+
+// ---- UriIdentityService ----
+
+struct CanonicalEntry {
+    uri: Uri
+    time: u64
+    seq: u64
+}
+
+/// Port of VS Code's `UriIdentityService`: maintains canonical URI identity per scheme
+/// respecting `FS_CAP_PATH_CASE_SENSITIVE` provider capabilities, normalizes paths when a
+/// provider is registered, preserves fragments on lookup, and trims least-recently-used entries
+/// via median `quick_select` when cache size reaches `limit`.
+pub struct UriIdentityService {
+    priv providers: Map<str, u64>
+    priv scheme_ignores_path_casing_cache: Map<str, bool>
+    priv canonical_uris: Map<str, u64>
+    priv entries: Vec<CanonicalEntry>
+    priv clock: u64
+    priv next_seq: u64
+    priv limit: u64
+    pub is_windows: bool
+}
+
+/// Construct a `UriIdentityService` with VS Code's default cache limit (`2 ** 16`).
+pub fn UriIdentityService.new() -> UriIdentityService {
+    UriIdentityService.with_limit(URI_IDENTITY_CACHE_LIMIT)
+}
+
+/// Construct a `UriIdentityService` with an explicit cache limit.
+pub fn UriIdentityService.with_limit(limit: u64) -> UriIdentityService {
+    UriIdentityService {
+        providers: Map.new<str, u64>(),
+        scheme_ignores_path_casing_cache: Map.new<str, bool>(),
+        canonical_uris: Map.new<str, u64>(),
+        entries: Vec.new<CanonicalEntry>(),
+        clock: 0,
+        next_seq: 1,
+        limit,
+        is_windows: false,
+    }
+}
+
+priv fn UriIdentityService.invalidate_scheme_cache(mut s: UriIdentityService, scheme: str) {
+    let old_opt = ui_get_bool(s.scheme_ignores_path_casing_cache, scheme)
+    match old_opt {
+        .None => return,
+        .Some(old_val) => {
+            let _ = s.scheme_ignores_path_casing_cache.remove(scheme.clone())
+            let probe = Uri.from(scheme, "", "/", "", "")
+            let new_val = s.ignore_path_casing(probe)
+            if new_val == old_val { return }
+            let target_scheme = scheme.clone()
+            let keys = s.canonical_uris.keys_view()
+            let vals = s.canonical_uris.values_view()
+            let drop_keys: Vec<str> = Vec.new()
+            for i in 0..keys.len() {
+                let entry_idx = vals[i]
+                if s.entries[entry_idx].uri.scheme == target_scheme {
+                    drop_keys.push(keys[i].clone())
+                }
+            }
+            for i in 0..drop_keys.len() {
+                let _ = s.canonical_uris.remove(drop_keys[i].clone())
+            }
+        }
+    }
+}
+
+/// Register a filesystem provider for `scheme` with capability mask `caps`.
+pub fn UriIdentityService.register_provider(mut s: UriIdentityService, scheme: str, caps: u64) {
+    s.providers.insert(scheme.clone(), caps)
+    s.invalidate_scheme_cache(scheme)
+}
+
+/// Update capabilities for an already-registered provider `scheme`.
+pub fn UriIdentityService.set_provider_capabilities(mut s: UriIdentityService, scheme: str, caps: u64) {
+    if s.providers.contains_str(scheme) {
+        s.providers.insert(scheme.clone(), caps)
+        s.invalidate_scheme_cache(scheme)
+    }
+}
+
+/// Unregister the filesystem provider for `scheme`.
+pub fn UriIdentityService.unregister_provider(mut s: UriIdentityService, scheme: str) {
+    let _ = s.providers.remove(scheme.clone())
+    s.invalidate_scheme_cache(scheme)
+}
+
+/// Whether a provider is registered for `uri.scheme`.
+pub fn UriIdentityService.has_provider(s: UriIdentityService, uri: Uri) -> bool {
+    s.providers.contains_str(uri.scheme)
+}
+
+/// Whether the provider for `uri.scheme` advertises capability bit `flag`.
+pub fn UriIdentityService.has_capability(s: UriIdentityService, uri: Uri, flag: u64) -> bool {
+    match ui_get_u64(s.providers, uri.scheme) {
+        .Some(mask) => (mask & flag) != 0,
+        .None => false,
+    }
+}
+
+/// Whether path casing should be ignored for `uri` (cached per scheme until provider changes).
+pub fn UriIdentityService.ignore_path_casing(mut s: UriIdentityService, uri: Uri) -> bool {
+    match ui_get_bool(s.scheme_ignores_path_casing_cache, uri.scheme) {
+        .Some(v) => v,
+        .None => {
+            let ignore = s.has_provider(uri) && !s.has_capability(uri, FS_CAP_PATH_CASE_SENSITIVE)
+            s.scheme_ignores_path_casing_cache.insert(uri.scheme.clone(), ignore)
+            ignore
+        }
+    }
+}
+
+/// Snapshot an `ExtUri` configured with the current provider casing policies.
+pub fn UriIdentityService.ext_uri(s: UriIdentityService) -> ExtUri {
+    let overrides: Map<str, bool> = Map.new<str, bool>()
+    let keys = s.providers.keys_view()
+    for i in 0..keys.len() {
+        let scheme = keys[i]
+        let mask = ui_get_u64(s.providers, scheme) ?? FS_CAP_NONE
+        let ignore = (mask & FS_CAP_PATH_CASE_SENSITIVE) == 0
+        overrides.insert(scheme.clone(), ignore)
+    }
+    ExtUri.with_scheme_overrides(false, overrides.clone(), s.is_windows)
+}
+
+/// Number of canonical entries currently cached.
+pub fn UriIdentityService.cache_len(s: UriIdentityService) -> u64 {
+    s.canonical_uris.len()
+}
+
+/// Clear all cached entries and reset scheme casing cache (matching `dispose()`).
+pub fn UriIdentityService.dispose(mut s: UriIdentityService) {
+    s.canonical_uris.clear()
+    s.entries.clear()
+    s.scheme_ignores_path_casing_cache.clear()
+}
+
+priv fn UriIdentityService.check_trim(mut s: UriIdentityService) {
+    if s.canonical_uris.len() < s.limit { return }
+    s.clock = 1
+    let keys = s.canonical_uris.keys_view()
+    let vals = s.canonical_uris.values_view()
+    let times: Vec<u64> = Vec.with_capacity(vals.len())
+    let all_keys: Vec<str> = Vec.with_capacity(keys.len())
+    let all_idx: Vec<u64> = Vec.with_capacity(vals.len())
+    let all_times: Vec<u64> = Vec.with_capacity(vals.len())
+    for i in 0..vals.len() {
+        let entry_idx = vals[i]
+        let t = s.entries[entry_idx].time
+        times.push(t)
+        all_keys.push(keys[i].clone())
+        all_idx.push(entry_idx)
+        all_times.push(t)
+    }
+    let median = ui_quick_select_u64(times.len() / 2, mut times)
+    for i in 0..all_keys.len() {
+        if all_times[i] <= median {
+            let _ = s.canonical_uris.remove(all_keys[i].clone())
+        } else {
+            let entry_idx = all_idx[i]
+            s.entries[entry_idx].time = 0
+        }
+    }
+}
+
+/// Returns `(canonical_uri, entry_id)` where `entry_id` identifies the cached entry instance
+/// (mirroring JS object reference identity `===` in VS Code's cache eviction tests).
+pub fn UriIdentityService.as_canonical_uri_with_id(mut s: UriIdentityService, raw_uri: Uri) -> (Uri, u64) {
+    // (1) normalize URI when backed by a registered provider
+    let uri = if s.has_provider(raw_uri) {
+        s.ext_uri().normalize_path(raw_uri)
+    } else {
+        raw_uri.clone()
+    }
+
+    // (2) find the URI in its canonical form or establish it
+    let ignore = s.ignore_path_casing(uri)
+    let keyed_path = if ignore { ui_lower_ascii(uri.path) } else { uri.path.clone() }
+    let uri_key = Uri {
+        scheme: uri.scheme.clone(),
+        authority: uri.authority.clone(),
+        path: keyed_path,
+        query: uri.query.clone(),
+        fragment: "",
+    }.to_string()
+
+    match ui_get_u64(s.canonical_uris, uri_key) {
+        .Some(entry_idx) => {
+            let t = s.clock
+            s.clock += 1
+            let seq = s.entries[entry_idx].seq
+            let out_uri = s.entries[entry_idx].uri.with_fragment(uri.fragment)
+            s.entries[entry_idx].time = t
+            return (out_uri, seq)
+        }
+        .None => ()
+    }
+
+    let t = s.clock
+    s.clock += 1
+    let seq = s.next_seq
+    s.next_seq += 1
+    let entry_idx = s.entries.len()
+    let entry = CanonicalEntry {
+        uri: uri.clone(),
+        time: t,
+        seq,
+    }
+    s.entries.push(entry)
+    s.canonical_uris.insert(uri_key, entry_idx)
+    s.check_trim()
+    (uri, seq)
+}
+
+/// Returns the canonical URI for `uri` (matching `IUriIdentityService.asCanonicalUri`).
+pub fn UriIdentityService.as_canonical_uri(mut s: UriIdentityService, uri: Uri) -> Uri {
+    let (canonical, _id) = s.as_canonical_uri_with_id(uri)
+    canonical
+}

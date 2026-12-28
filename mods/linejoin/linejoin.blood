@@ -1,0 +1,570 @@
+/// Line joining and splitting commands over UTF-8 text.
+///
+/// Two commands share one small model:
+/// - `JoinLines` joins the selected rows (or the caret's row and the next one) the same way
+///   Code OSS Join Lines does: following rows lose their leading spaces/tabs and join with one
+///   space, except that a blank row adds nothing and trailing whitespace collapses to one space.
+///   Only the line breaks between joined rows are removed; the break after the last joined row
+///   and every byte outside the join stay exactly as they were.
+/// - `SplitAtSelections` inserts a line ending at every empty caret and replaces every non-empty
+///   selection with a line ending, so the selected delimiters become breaks. Each inserted break
+///   copies the nearest line ending at that position (`\r\n`, `\r` or `\n`), or `\n` when the
+///   line has none. Existing endings are never rewritten.
+///
+/// Every call returns the whole next text, one mapped selection per input selection (in the same
+/// order, so the primary selection stays last), and an ordered list of exact `Change` splices in
+/// original-text coordinates. The changes are the undo ranges: they are disjoint, sorted by `at`,
+/// can be replayed right-to-left to produce `text` from the old text, and each maps directly to a
+/// `Change { at, removed, inserted }` splice inside one app undo group.
+namespace aorta.linejoin
+
+/// The command names the palette or a keybinding can dispatch.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    JoinLines
+    SplitAtSelections
+}
+
+/// Half-open selection in UTF-8 byte offsets. Direction is preserved on output.
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub anchor: u64
+    pub caret: u64
+}
+
+pub fn Selection.new(anchor: u64, caret: u64) -> Selection {
+    Selection { anchor: anchor, caret: caret }
+}
+
+/// Smaller endpoint of a selection.
+pub fn Selection.lo(s: Selection) -> u64 {
+    if s.anchor <= s.caret { s.anchor } else { s.caret }
+}
+
+/// Larger endpoint of a selection.
+pub fn Selection.hi(s: Selection) -> u64 {
+    if s.anchor <= s.caret { s.caret } else { s.anchor }
+}
+
+pub fn Selection.is_empty(s: Selection) -> bool { s.anchor == s.caret }
+
+pub fn Selection.collapsed(at: u64) -> Selection {
+    Selection { anchor: at, caret: at }
+}
+
+/// One exact undo range: replace the original bytes `[at, at + removed.len)` with `inserted`.
+/// Changes in an `Outcome` are sorted by `at` and never overlap (touching ranges are allowed).
+@derive(Eq, Show)
+pub struct Change {
+    pub at: u64
+    pub removed: str
+    pub inserted: str
+}
+
+/// Original-text end offset of a change's removed range.
+pub fn Change.end(c: Change) -> u64 { c.at + c.removed.len() }
+
+/// Result of either command. `selections` has one entry per input selection, same order.
+/// `changes` is empty when `changed` is false and contains no no-op splices.
+@derive(Eq)
+pub struct Outcome {
+    pub text: str
+    pub changed: bool
+    pub selections: Vec<Selection>
+    pub changes: Vec<Change>
+}
+
+pub fn commands() -> [Command; 2] {
+    [.JoinLines, .SplitAtSelections]
+}
+
+/// Palette title.
+pub fn Command.title(c: Command) -> str {
+    match c {
+        .JoinLines => "Join Lines"
+        .SplitAtSelections => "Split at Selections"
+    }
+}
+
+/// Stable command id.
+pub fn Command.id(c: Command) -> str {
+    match c {
+        .JoinLines => "editor.action.joinLines"
+        .SplitAtSelections => "linejoin.splitAtSelections"
+    }
+}
+
+/// Lowercase identifier for options, tests and keybinding tables.
+pub fn Command.name(c: Command) -> str {
+    match c {
+        .JoinLines => "join_lines"
+        .SplitAtSelections => "split_at_selections"
+    }
+}
+
+/// Look up a command by id, canonical name, palette title or lowercase title with spaces
+/// (`"join_lines"`, `"Join Lines"`, `"join lines"`, `"editor.action.joinLines"` and likewise
+/// for split at selections).
+pub fn Command.from_command(name: str) -> Option<Command> {
+    if name == "join_lines" || name == "join lines" || name == "Join Lines"
+        || name == "editor.action.joinLines" || name == "editor.action.joinlines"
+    {
+        return .Some(.JoinLines)
+    }
+    if name == "split_at_selections" || name == "split at selections"
+        || name == "Split at Selections" || name == "linejoin.splitAtSelections"
+    {
+        return .Some(.SplitAtSelections)
+    }
+    .None
+}
+
+/// Run one of the two commands.
+pub fn run(text: str, selections: Vec<Selection>, command: Command) -> Outcome {
+    match command {
+        .JoinLines => join_lines(text, selections)
+        .SplitAtSelections => split_at_selections(text, selections)
+    }
+}
+
+/// Join selected rows (or the caret's row with the next row).
+pub fn join_lines(text: str, selections: Vec<Selection>) -> Outcome {
+    let n = selections.len()
+    if n == 0 { return unchanged(text, selections) }
+
+    let index = aorta.LineIndex.new(text)
+    let rows = index.line_count()
+    let norm = normalised(text, selections)
+
+    // One join request per selection. `start_row > end_row` marks a no-op selection.
+    let starts: Vec<u64> = Vec.with_capacity(n)
+    let ends: Vec<u64> = Vec.with_capacity(n)
+    for s in norm {
+        let sr = index.row_of(s.lo()) ?? 0
+        let er_sel = index.row_of(s.hi()) ?? 0
+        let end_row = sr
+        let ok = false
+        if s.lo() == s.hi() || sr == er_sel {
+            if sr + 1 < rows {
+                end_row = sr + 1
+                ok = true
+            }
+        } else {
+            end_row = er_sel
+            ok = true
+        }
+        if ok {
+            starts.push(sr)
+            ends.push(end_row)
+        } else {
+            starts.push(1)
+            ends.push(0)
+        }
+    }
+
+    // Sort request indices by the byte interval they would replace.
+    let order: Vec<u64> = sorted_requests(text, index, starts, ends)
+    let groups: Vec<Group> = []
+    let k: u64 = 0
+    while k < order.len() {
+        let i = order[k]
+        let full_start_row = starts[i]
+        let full_end_row = ends[i]
+        let from = index.line_start(full_start_row) ?? 0
+        k += 1
+        // Requests sharing a row overlap even when that row has no content.
+        while k < order.len() {
+            let j = order[k]
+            if starts[j] > full_end_row { break }
+            if ends[j] > full_end_row { full_end_row = ends[j] }
+            k += 1
+        }
+        let to2 = index.line_end(text, full_end_row) ?? text.len()
+        groups.push(build_group(text, index, full_start_row, full_end_row, from, to2))
+    }
+
+    // Build the sorted change list and cumulative new-text offsets.
+    let changes: Vec<Change> = Vec.with_capacity(groups.len())
+    let removed_before: u64 = 0
+    let inserted_before: u64 = 0
+    for gi in 0..groups.len() {
+        let from = groups[gi].from
+        let to = groups[gi].to
+        let joined_len = groups[gi].joined_len
+        groups[gi].new_from = from - removed_before + inserted_before
+        changes.push(Change {
+            at: from
+            removed: text[from..to].clone()
+            inserted: groups[gi].joined.clone()
+        })
+        removed_before += to - from
+        inserted_before += joined_len
+    }
+
+    // Map every original selection, in input order.
+    let out_sel: Vec<Selection> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s = norm[i]
+        if starts[i] > ends[i] {
+            let lo = map_offset(s.lo(), false, changes)
+            let hi = map_offset(s.hi(), true, changes)
+            out_sel.push(from_lo_hi(lo, hi, s.anchor <= s.caret))
+            continue
+        }
+        let gi: u64 = 0
+        while gi + 1 < groups.len() {
+            if groups[gi + 1].start_row <= starts[i] { gi += 1 } else { break }
+        }
+        let g = groups[gi]
+        if s.lo() == s.hi() {
+            let rel = g.seam[starts[i] - g.start_row]
+            let at = g.new_from + rel
+            out_sel.push(Selection.collapsed(at))
+            continue
+        }
+        // Non-empty selections map from their own start/end rows, not the join end row:
+        // a single-line selection joins its row with the next one but still ends on its row.
+        let er_sel = index.row_of(s.hi()) ?? starts[i]
+        let a_idx = starts[i] - g.start_row
+        let b_idx = er_sel - g.start_row
+        let a_delta = s.lo() - (index.line_start(starts[i]) ?? 0)
+        let b_delta = s.hi() - (index.line_start(er_sel) ?? 0)
+        let a_pos = content_pos(g, a_idx, a_delta)
+        let b_pos = content_pos(g, b_idx, b_delta)
+        out_sel.push(from_lo_hi(a_pos, b_pos, s.anchor <= s.caret))
+    }
+
+    let next = apply_changes(text, changes)
+    Outcome {
+        changed: !changes.is_empty()
+        text: next
+        selections: out_sel
+        changes: changes
+    }
+}
+
+/// Insert a line ending at each empty caret and replace every non-empty selection with one.
+pub fn split_at_selections(text: str, selections: Vec<Selection>) -> Outcome {
+    let n = selections.len()
+    if n == 0 { return unchanged(text, selections) }
+
+    let norm = normalised(text, selections)
+    // Spans sorted by start then end.
+    let order: Vec<u64> = sorted_spans(norm)
+    let spans: Vec<Pair> = []
+    let k: u64 = 0
+    while k < order.len() {
+        let i = order[k]
+        let lo = norm[i].lo()
+        let hi = norm[i].hi()
+        k += 1
+        while k < order.len() {
+            let j = order[k]
+            let nlo = norm[j].lo()
+            let nhi = norm[j].hi()
+            let joins = if nlo < hi {
+                true
+            } else if nlo == hi && (lo == hi || nlo == nhi) {
+                true
+            } else {
+                lo == hi && lo == nlo
+            }
+            if !joins { break }
+            if nhi > hi { hi = nhi }
+            k += 1
+        }
+        spans.push(Pair { lo: lo, hi: hi })
+    }
+
+    // One replacement per merged span; track its new-text end independent of no-op filtering.
+    let changes: Vec<Change> = Vec.with_capacity(spans.len())
+    let span_new_end: Vec<u64> = Vec.with_capacity(spans.len())
+    let removed_before: u64 = 0
+    let inserted_before: u64 = 0
+    for sp in spans {
+        let eol = aorta.newline_at(text, sp.lo)
+        let removed = text[sp.lo..sp.hi].clone()
+        let new_end = sp.lo - removed_before + inserted_before + eol.len()
+        span_new_end.push(new_end)
+        if removed != eol {
+            changes.push(Change { at: sp.lo, removed: removed, inserted: eol.clone() })
+            removed_before += sp.hi - sp.lo
+            inserted_before += eol.len()
+        }
+        // If removed == eol the span is already split; advance neither counter.
+    }
+
+    let out_sel: Vec<Selection> = Vec.with_capacity(n)
+    for i in 0..n {
+        let lo = norm[i].lo()
+        let hi = norm[i].hi()
+        let idx: u64 = 0
+        while idx < spans.len() {
+            if spans[idx].lo <= lo && hi <= spans[idx].hi { break }
+            idx += 1
+        }
+        if idx < spans.len() {
+            out_sel.push(Selection.collapsed(span_new_end[idx]))
+        } else {
+            // Every input span was merged into a group, so this is only a defensive fallback.
+            let mapped = map_offset(lo, true, changes)
+            out_sel.push(Selection.collapsed(mapped))
+        }
+    }
+
+    let next = apply_changes(text, changes)
+    Outcome {
+        changed: !changes.is_empty()
+        text: next
+        selections: out_sel
+        changes: changes
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Internals
+
+priv struct Pair {
+    lo: u64
+    hi: u64
+}
+
+priv struct Group {
+    start_row: u64
+    end_row: u64
+    from: u64
+    to: u64
+    new_from: u64 = 0
+    joined: str = ""
+    joined_len: u64 = 0
+    /// Position in `joined` where each row's kept content starts.
+    content_start: Vec<u64>
+    /// Position in `joined` just after each row's kept content ends.
+    content_end: Vec<u64>
+    /// Leading spaces/tabs removed from each row (0 for the first row of the group).
+    lead: Vec<u64>
+    /// For each row before `end_row`, the seam where a caret joining that row with the next
+    /// one sits (after trailing-whitespace trimming and before the separator/rest of the next).
+    seam: Vec<u64>
+}
+
+priv fn unchanged(text: str, selections: Vec<Selection>) -> Outcome {
+    Outcome { text: text.clone(), changed: false, selections: selections.clone(), changes: [] }
+}
+
+priv fn from_lo_hi(lo: u64, hi: u64, forward: bool) -> Selection {
+    if forward {
+        Selection { anchor: lo, caret: hi }
+    } else {
+        Selection { anchor: hi, caret: lo }
+    }
+}
+
+/// Clamp both endpoints and snap them left to extended grapheme boundaries.
+priv fn normalised(text: str, selections: Vec<Selection>) -> Vec<Selection> {
+    let out: Vec<Selection> = Vec.with_capacity(selections.len())
+    for s in selections {
+        out.push(Selection { anchor: snap(text, s.anchor), caret: snap(text, s.caret) })
+    }
+    out
+}
+
+/// Largest extended grapheme boundary at or before `at`, clamped to the text length.
+priv fn snap(text: str, at: u64) -> u64 {
+    aorta.graphemes.snap_left(text, at)
+}
+
+priv fn is_indent_byte(b: u8) -> bool { b == 32u8 || b == 9u8 }
+
+/// Byte offset before trailing JS whitespace (`[\s\uFEFF\xA0]+$`) at the end of a builder.
+priv fn trailing_ws_start(b: std.text.Builder) -> u64 {
+    let i = b.len()
+    while i > 0 {
+        let last = b.byte(i - 1)
+        if last == 32u8 || last == 9u8 || last == 11u8 || last == 12u8 {
+            i -= 1
+        } else if i >= 2 && b.byte(i - 2) == 194u8 && last == 160u8 {
+            i -= 2
+        } else if i >= 3 {
+            let b0 = b.byte(i - 3)
+            let b1 = b.byte(i - 2)
+            if (b0 == 225u8 && b1 == 154u8 && last == 128u8)
+                || (b0 == 226u8 && b1 == 128u8 && ((last >= 128u8 && last <= 138u8) || last == 168u8 || last == 169u8 || last == 175u8))
+                || (b0 == 226u8 && b1 == 129u8 && last == 159u8)
+                || (b0 == 227u8 && b1 == 128u8 && last == 128u8)
+                || (b0 == 239u8 && b1 == 187u8 && last == 191u8)
+            {
+                i -= 3
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Sort join request indices by their replacement interval's start, then end.
+priv fn sorted_requests(text: str, index: aorta.LineIndex, starts: Vec<u64>, ends: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(starts.len())
+    for i in 0..starts.len() {
+        if starts[i] > ends[i] { continue }
+        out.push(i)
+    }
+    // Insertion sort on (from, to).
+    let i: u64 = 1
+    while i < out.len() {
+        let key = out[i]
+        let kf = index.line_start(starts[key]) ?? 0
+        let kt = index.line_end(text, ends[key]) ?? text.len()
+        let j = i
+        while j > 0 {
+            let prev = out[j - 1]
+            let pf = index.line_start(starts[prev]) ?? 0
+            let pt = index.line_end(text, ends[prev]) ?? text.len()
+            if pf < kf || (pf == kf && pt <= kt) { break }
+            out[j] = prev
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    out
+}
+
+/// Insertion sort of indices into `norm` by (lo, hi).
+priv fn sorted_spans(norm: Vec<Selection>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(norm.len())
+    for i in 0..norm.len() { out.push(i) }
+    let i: u64 = 1
+    while i < out.len() {
+        let key = out[i]
+        let klo = norm[key].lo()
+        let khi = norm[key].hi()
+        let j = i
+        while j > 0 {
+            let prev = out[j - 1]
+            let plo = norm[prev].lo()
+            let phi = norm[prev].hi()
+            if plo < klo || (plo == klo && phi <= khi) { break }
+            out[j] = prev
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    out
+}
+
+/// Build the joined text and position tables for rows `start_row..=end_row`.
+priv fn build_group(text: str, index: aorta.LineIndex, start_row: u64, end_row: u64, from: u64, to: u64) -> Group {
+    let count = end_row - start_row + 1
+    let content_start: Vec<u64> = Vec.with_capacity(count)
+    let content_end: Vec<u64> = Vec.with_capacity(count)
+    let lead: Vec<u64> = Vec.with_capacity(count)
+    let seam: Vec<u64> = Vec.with_capacity(count - 1)
+
+    let b = std.text.Builder.with_capacity(to - from)
+    let first_lo = index.line_start(start_row) ?? 0
+    let first_hi = index.line_end(text, start_row) ?? text.len()
+    b.push_str(text[first_lo..first_hi])
+    content_start.push(0)
+    content_end.push(b.len())
+    lead.push(0)
+
+    let k: u64 = 1
+    while k < count {
+        let row = start_row + k
+        let rlo = index.line_start(row) ?? text.len()
+        let rhi = index.line_end(text, row) ?? text.len()
+        let first = rlo
+        while first < rhi && is_indent_byte(text.byte(first)) { first += 1 }
+        if first < rhi {
+            let insert_space = b.len() > 0
+            if insert_space && is_indent_byte(b.byte(b.len() - 1)) {
+                insert_space = false
+                let trim = trailing_ws_start(b)
+                b.truncate(trim)
+                b.push_byte(32u8)
+            }
+            seam.push(b.len())
+            if insert_space { b.push_byte(32u8) }
+            content_start.push(b.len())
+            lead.push(first - rlo)
+            b.push_str(text[first..rhi])
+            content_end.push(b.len())
+        } else {
+            seam.push(b.len())
+            content_start.push(b.len())
+            lead.push(rhi - rlo)
+            content_end.push(b.len())
+        }
+        k += 1
+    }
+
+    let joined = b.finish()
+    let joined_len = joined.len()
+    Group {
+        start_row: start_row
+        end_row: end_row
+        from: from
+        to: to
+        joined: joined
+        joined_len: joined_len
+        content_start: content_start
+        content_end: content_end
+        lead: lead
+        seam: seam
+    }
+}
+
+/// Position in a group's joined text for an original offset inside row `idx`'s row content.
+/// Indentation removed from a following row maps to the start of its kept content.
+priv fn content_pos(g: Group, idx: u64, delta: u64) -> u64 {
+    let cstart = g.content_start[idx]
+    let kept = g.content_end[idx] - cstart
+    let lead = g.lead[idx]
+    let raw = if delta > lead { delta - lead } else { 0 }
+    let d = if raw > kept { kept } else { raw }
+    g.new_from + cstart + d
+}
+
+/// Replay changes on the original text.
+priv fn apply_changes(text: str, changes: Vec<Change>) -> str {
+    let out = std.text.Builder.with_capacity(text.len())
+    let at: u64 = 0
+    for c in changes {
+        if c.at > at { out.push_str(text[at..c.at]) }
+        out.push_str(c.inserted)
+        at = c.at + c.removed.len()
+    }
+    if at < text.len() { out.push_str(text[at..text.len()]) }
+    out.finish()
+}
+
+/// Map an original offset through non-overlapping sorted changes. `after` controls whether an
+/// offset exactly at a change's start sits after its insertion or before it.
+priv fn map_offset(at: u64, after: bool, changes: Vec<Change>) -> u64 {
+    let removed_before: u64 = 0
+    let inserted_before: u64 = 0
+    for c in changes {
+        let cend = c.at + c.removed.len()
+        if at < c.at { return at - removed_before + inserted_before }
+        if at == c.at {
+            let base = c.at - removed_before + inserted_before
+            if after { return base + c.inserted.len() } else { return base }
+        }
+        if at < cend {
+            let base = c.at - removed_before + inserted_before
+            if after { return base + c.inserted.len() } else { return base }
+        }
+        if at == cend {
+            return cend - removed_before - c.removed.len() + inserted_before + c.inserted.len()
+        }
+        removed_before += c.removed.len()
+        inserted_before += c.inserted.len()
+    }
+    at - removed_before + inserted_before
+}
+

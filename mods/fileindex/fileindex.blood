@@ -1,0 +1,226 @@
+/// Incremental Quick Open file index.
+///
+/// The index is plain owned data kept in the app state. `start` opens a walk, `step` advances it
+/// by a bounded number of entries and `cancel` abandons it. A first scan grows `paths` as files are
+/// found; a refresh of the same root keeps the old `paths` visible and swaps in the new list only
+/// when it finishes. Nothing here blocks waiting for a worker, and no handle outlives the call.
+namespace aorta.fileindex
+
+/// File cap used by `Index.new` when the caller does not choose one. Large enough for a
+/// 100,000-file monorepo; raise it or use zero (no cap) for bigger trees.
+pub const DEFAULT_MAX: u64 = 100_000
+/// Entries visited by `Index.step` when it is passed zero.
+pub const DEFAULT_STEP: u64 = 256
+/// Longest slice `Index.step_for` walks between two clock reads, so a huge directory listing does
+/// not overrun the frame budget.
+pub const SLICE_ENTRIES: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub enum State { Idle, Scanning, Ready, Cancelled }
+
+/// What one `Index.step` call did.
+@derive(Copy, Eq, Show)
+pub struct Step {
+    /// Walk entries consumed by this call.
+    pub visited: u64 = 0
+    /// File paths this call added (to `paths`, or to the pending refresh list).
+    pub added: u64 = 0
+    /// This call finished the pass and moved to `.Ready`.
+    pub finished: bool = false
+    pub state: State = .Idle
+}
+
+/// Quick Open file list and the walk that feeds it. Plain data; keep it in `S`.
+pub struct Index {
+    /// Folder being indexed, as passed to `start`.
+    pub root: str = ""
+    /// Workspace-relative file paths with `/` separators. Safe to read on any frame.
+    pub paths: Vec<str> = []
+    pub state: State = .Idle
+    /// Files collected by the current pass.
+    pub scanned: u64 = 0
+    /// Unreadable directories or roots recorded by the current pass.
+    pub errors: u64 = 0
+    /// The pass stopped at `max_files`; there may be more files.
+    pub full: bool = false
+    /// Rises whenever the visible `paths` list changes (growth, swap or clear).
+    pub rev: u64 = 0
+    /// File cap for one pass. Zero means no cap.
+    pub max_files: u64 = DEFAULT_MAX
+    priv active_max_files: u64 = 0
+    priv pending: Vec<str> = []
+    priv refreshing: bool = false
+    priv walker: Option<walk.Walk> = .None
+}
+
+pub fn Index.new() -> Index { Index {} }
+
+/// Choose the file cap for later passes. Does not affect a pass already running.
+pub fn Index.set_max_files(mut idx: Index, max_files: u64) { idx.max_files = max_files }
+
+pub fn Index.is_scanning(idx: Index) -> bool { idx.state is .Scanning }
+/// A refresh atomically replaces the visible paths at completion, unlike initial growth.
+pub fn Index.is_refreshing(idx: Index) -> bool { idx.refreshing }
+pub fn Index.is_ready(idx: Index) -> bool { idx.state is .Ready }
+pub fn Index.is_idle(idx: Index) -> bool { idx.state is .Idle }
+pub fn Index.is_cancelled(idx: Index) -> bool { idx.state is .Cancelled }
+pub fn Index.len(idx: Index) -> u64 { idx.paths.len() }
+
+priv fn make_walker(root: str) -> walk.Walk {
+    let o = walk.Options.new([root.clone()])
+    o.gitignore = .Always
+    o.hidden = true
+    o.sorted = false
+    walk.Walk.new(o)
+}
+
+/// Start indexing `root`, replacing any pass already running.
+///
+/// A different root clears `paths` at once. The same root keeps the visible list and fills a
+/// pending list, which replaces `paths` together when the pass finishes. An empty root resets to
+/// `.Idle` and clears the list.
+pub fn Index.start(mut idx: Index, root: str) {
+    idx.walker = .None
+    idx.pending = []
+    idx.scanned = 0
+    idx.errors = 0
+    idx.full = false
+    idx.active_max_files = idx.max_files
+    if root.is_empty() {
+        idx.refreshing = false
+        idx.root = ""
+        idx.state = .Idle
+        if idx.paths.len() > 0 {
+            idx.paths = []
+            idx.rev += 1
+        }
+        return
+    }
+    let same = idx.root == root
+    idx.root = root.clone()
+    idx.state = .Scanning
+    if same {
+        idx.refreshing = true
+    } else {
+        idx.refreshing = false
+        if idx.paths.len() > 0 {
+            idx.paths = []
+            idx.rev += 1
+        }
+    }
+    idx.walker = .Some(make_walker(root))
+}
+
+/// Advance the running pass by at most `budget` walk entries (zero selects [[DEFAULT_STEP]]).
+///
+/// A file that is found is appended immediately on a first scan, so Quick Open can use partial
+/// results. During a refresh it goes to a pending list instead. The pass ends as `.Ready` when the
+/// walk is exhausted or `max_files` is reached (then `full` is true).
+pub fn Index.step(mut idx: Index, budget: u64) -> Step needs { std.sys.Fs } {
+    let out = Step { state: idx.state }
+    if !(idx.state is .Scanning) { return out }
+    let limit = if budget == 0 { DEFAULT_STEP } else { budget }
+    let held = std.mem.take(mut idx.walker)
+    let .Some(w0) = move held else {
+        finish(mut idx, mut out)
+        return out
+    }
+    let w = move w0
+    while out.visited < limit {
+        let found = w.next()
+        let .Some(entry) = move found else {
+            idx.walker = .Some(move w)
+            finish(mut idx, mut out)
+            return out
+        }
+        out.visited += 1
+        if entry.kind is .File {
+            let walk.Entry { rel, .. } = move entry
+            if rel.is_empty() {
+                // The walk yields a regular-file root with no relative path.
+                idx.errors += 1
+                continue
+            }
+            if idx.refreshing { idx.pending.push(move rel) } else { idx.paths.push(move rel) }
+            idx.scanned += 1
+            out.added += 1
+            if idx.active_max_files > 0 && idx.scanned >= idx.active_max_files {
+                idx.walker = .Some(move w)
+                idx.full = true
+                finish(mut idx, mut out)
+                return out
+            }
+        }
+    }
+    idx.walker = .Some(move w)
+    if !idx.refreshing && out.added > 0 { idx.rev += 1 }
+    out.state = idx.state
+    out
+}
+
+/// Advance the running pass for about `budget_ns` nanoseconds (at least one entry), reading the
+/// clock between small slices. Use it once per frame instead of `step(256)` when the folder may
+/// hold 100,000 files: Quick Open keeps showing what was found, and the frame never waits for the
+/// whole walk. `budget_ns == 0` means one [[SLICE_ENTRIES]] slice.
+pub fn Index.step_for(mut idx: Index, budget_ns: u64) -> Step needs { std.sys.Fs } {
+    let total = Step { state: idx.state }
+    if !(idx.state is .Scanning) { return total }
+    // Zero selects exactly one slice without reading the clock.
+    if budget_ns == 0 { return idx.step(SLICE_ENTRIES) }
+    let start = std.perf.now_ns()
+    while idx.state is .Scanning {
+        let part = idx.step(SLICE_ENTRIES)
+        total.visited += part.visited
+        total.added += part.added
+        total.finished = part.finished
+        total.state = part.state
+        if part.finished || part.visited == 0 { break }
+        if std.perf.now_ns() - start >= budget_ns { break }
+    }
+    total
+}
+
+priv fn finish(mut idx: Index, mut out: Step) {
+    let held = std.mem.take(mut idx.walker)
+    match move held {
+        .Some(w) => { idx.errors += w.errors.len() }
+        .None => ()
+    }
+    if idx.refreshing {
+        idx.paths = std.mem.take(mut idx.pending)
+        idx.rev += 1
+    } else if out.added > 0 {
+        idx.rev += 1
+    }
+    idx.refreshing = false
+    idx.pending = []
+    idx.state = .Ready
+    out.finished = true
+    out.state = .Ready
+}
+
+/// Abandon the running pass. Partial results of a first scan stay visible; a cancelled refresh
+/// leaves the previous list untouched. Does nothing when no pass is running.
+pub fn Index.cancel(mut idx: Index) {
+    if !(idx.state is .Scanning) { return }
+    idx.walker = .None
+    idx.pending = []
+    idx.refreshing = false
+    idx.state = .Cancelled
+}
+
+/// Abandon any pass and clear the index to `.Idle`.
+pub fn Index.reset(mut idx: Index) {
+    idx.walker = .None
+    idx.pending = []
+    idx.refreshing = false
+    idx.root = ""
+    idx.state = .Idle
+    idx.scanned = 0
+    idx.errors = 0
+    idx.full = false
+    if idx.paths.len() > 0 {
+        idx.paths = []
+        idx.rev += 1
+    }
+}

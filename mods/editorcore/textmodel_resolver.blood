@@ -1,0 +1,713 @@
+/// Ported from VS Code 1.151.0
+/// src/vs/workbench/services/textmodelResolver/common/textModelResolverService.ts.
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// Headless port of `TextModelResolverService` and its inner `ResourceModelCollection`:
+/// reference counting, `createModelReference`, `createSyntheticDocument`, per-scheme custom
+/// content providers (LIFO registration, disposable handles), deferred provider resolution,
+/// pending-disposal tracking with re-acquisition, dirty file/untitled disposal guards,
+/// untitled/file/in-memory URI resolution and synthetic documents.
+///
+/// No callbacks are stored. Providers are plain data describing the text content they return;
+/// asynchronous provider calls are explicit: `begin_model_reference` returns a pending request,
+/// `finish_pending_load` materializes the model and `resolve_pending` hands out the reference.
+/// Disposal is asynchronous upstream; here `dispose_reference` schedules it and
+/// `flush_disposals` runs the pending cleanup (the equivalent of upstream's `await timeout(0)`).
+/// Synthetic UUIDs are deterministic (`/synthetic/<n>`) so tests are reproducible.
+namespace aorta.editorcore
+
+/// Minimal `URI` value: scheme, authority, path, query and fragment.
+@derive(Eq)
+pub struct Uri {
+    pub scheme: str = ""
+    pub authority: str = ""
+    pub path: str = ""
+    pub query: str = ""
+    pub fragment: str = ""
+}
+
+pub fn make_uri(scheme: str, authority: str, path: str) -> Uri {
+    Uri { scheme: scheme.clone(), authority: authority.clone(), path: path.clone(), query: "", fragment: "" }
+}
+
+/// `URI.parse`: parses `scheme://authority/path?query#fragment` and `scheme:/path`.
+pub fn parse_uri(input: str) -> Uri {
+    let n = input.len()
+    let colon = n
+    let i: u64 = 0
+    while i < n {
+        let b = input.byte(i)
+        if b == 58u8 { colon = i; break }
+        if b == 47u8 || b == 63u8 || b == 35u8 { break }
+        i += 1
+    }
+    let scheme = if colon < n { input[0..colon].clone() } else { "" }
+    let rest_start = if colon < n { colon + 1 } else { 0 }
+    let frag_start = n
+    i = rest_start
+    while i < n {
+        if input.byte(i) == 35u8 { frag_start = i; break }
+        i += 1
+    }
+    let query_start = frag_start
+    i = rest_start
+    while i < frag_start {
+        if input.byte(i) == 63u8 { query_start = i; break }
+        i += 1
+    }
+    let query = if query_start < frag_start { input[query_start + 1..frag_start].clone() } else { "" }
+    let fragment = if frag_start < n { input[frag_start + 1..n].clone() } else { "" }
+    let authority = ""
+    let path = ""
+    if rest_start + 1 < query_start && input.byte(rest_start) == 47u8 && input.byte(rest_start + 1) == 47u8 {
+        let auth_start = rest_start + 2
+        let auth_end = auth_start
+        while auth_end < query_start && input.byte(auth_end) != 47u8 { auth_end += 1 }
+        authority = input[auth_start..auth_end].clone()
+        path = input[auth_end..query_start].clone()
+    } else {
+        path = input[rest_start..query_start].clone()
+    }
+    Uri { scheme: scheme, authority: authority, path: path, query: query, fragment: fragment }
+}
+
+/// `URI.toString`.
+pub fn uri_to_string(u: Uri) -> str {
+    let out = ""
+    if !u.scheme.is_empty() { out.push(u.scheme.clone()); out.push(":") }
+    if !u.authority.is_empty() {
+        out.push("//")
+        out.push(u.authority.clone())
+        out.push(u.path.clone())
+    } else if u.path.starts_with("/") || u.scheme.is_empty() {
+        out.push(u.path.clone())
+    } else {
+        out.push("/")
+        out.push(u.path.clone())
+    }
+    if !u.query.is_empty() {
+        out.push("?")
+        out.push(u.query.clone())
+    }
+    if !u.fragment.is_empty() {
+        out.push("#")
+        out.push(u.fragment.clone())
+    }
+    out
+}
+
+priv fn lower_ascii(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+/// `uriIdentityService.asCanonicalUri`: lower-cases scheme/authority, normalizes backslashes and
+/// the drive letter casing of file paths.
+pub fn canonical_uri(u: Uri) -> Uri {
+    let raw = u.path
+    let path = raw.replace("\\", "/")
+    if path.len() >= 3 && path.byte(0) == 47u8 && path.byte(2) == 58u8 {
+        let b = path.byte(1)
+        if b >= 65u8 && b <= 90u8 {
+            let fixed = "/"
+            fixed.push_byte(b + 32u8)
+            fixed.push(path[2..path.len()])
+            path = fixed
+        }
+    }
+    Uri {
+        scheme: u.scheme.clone(),
+        authority: lower_ascii(u.authority.clone()),
+        path: path,
+        query: u.query.clone(),
+        fragment: u.fragment.clone(),
+    }
+}
+
+@derive(Eq, Copy)
+pub enum ModelKind {
+    File
+    Untitled
+    InMemory
+    Content
+    Synthetic
+}
+
+/// One live (or disposed, kept for inspection) text model.
+@derive(Eq)
+pub struct ModelRecord {
+    pub uri: str = ""
+    pub kind: ModelKind = ModelKind.Content
+    pub content: str = ""
+    pub language_id: str = ""
+    pub dirty: bool = false
+    pub disposed: bool = false
+    pub disposal_count: u64 = 0
+    pub will_dispose_events: u64 = 0
+}
+
+/// One reference returned by `createModelReference` / `createSyntheticDocument`.
+@derive(Eq, Copy)
+pub struct Reference {
+    pub token: u64 = 0
+    pub model: u64 = 0
+}
+
+/// Result of starting a reference acquisition. `ready` is false while a deferred provider runs.
+@derive(Eq, Copy)
+pub struct PendingRequest {
+    pub token: u64 = 0
+    pub ready: bool = false
+}
+
+/// Why a resource could not be resolved.
+@derive(Eq)
+pub struct ResolveError {
+    pub message: str = ""
+}
+
+/// Plain-data description of an `ITextModelContentProvider`. `content` None means the provider
+/// returns `null` (the next provider for the scheme is tried); `deferred` means its model
+/// materializes at `finish_pending_load`.
+@derive(Eq)
+pub struct ContentProviderSpec {
+    pub content: Option<str> = .None
+    pub language_id: str = ""
+    pub deferred: bool = false
+}
+
+priv struct ProviderEntry {
+    id: u64,
+    spec: ContentProviderSpec,
+}
+
+priv struct RefState {
+    key: str,
+    model: u64 = 0,
+    ready: bool = false,
+    disposed: bool = false,
+}
+
+priv struct PendingLoad {
+    key: str,
+    content: str,
+    language_id: str,
+}
+
+/// The resolver service and its resource model collection in one plain-data value.
+pub struct TextModelResolverService {
+    priv providers: Map<str, Vec<ProviderEntry>> = Map.new()
+    priv file_schemes: Vec<str> = ["file", "vscode-remote"]
+    priv models: Map<str, u64> = Map.new()
+    priv records: Vec<ModelRecord> = []
+    priv refs: Vec<RefState> = []
+    priv counts: Map<str, u64> = Map.new()
+    priv pending_dispose: Vec<str> = []
+    priv pending_loads: Vec<PendingLoad> = []
+    priv next_provider: u64 = 1
+    priv next_model: u64 = 1
+    priv synthetic_counter: u64 = 0
+    /// When true the next synthetic creation also acquires a second reference as if an
+    /// `onModelAdded` listener called `createModelReference` during creation.
+    pub auto_added_acquire: bool = false
+    /// The reference produced by the simulated `onModelAdded` callback.
+    pub auto_added_ref: Option<Reference> = .None
+    /// When true the next synthetic wrapper construction fails after the text model exists.
+    pub fail_next_wrapper: bool = false
+}
+
+pub fn TextModelResolverService.new() -> TextModelResolverService {
+    TextModelResolverService {}
+}
+
+// ---- provider registry ---------------------------------------------------------------------
+
+/// `registerTextModelContentProvider`: newest provider for a scheme is tried first. Returns a
+/// handle for `unregister_text_model_content_provider`.
+pub fn TextModelResolverService.register_text_model_content_provider(mut s: TextModelResolverService, scheme: str, spec: ContentProviderSpec) -> u64 {
+    let id = s.next_provider
+    s.next_provider += 1
+    let key = lower_ascii(scheme.clone())
+    let list: Vec<ProviderEntry> = match s.providers.lookup(key.clone()) {
+        .Some(v) => v.clone(),
+        .None => [],
+    }
+    list.push(ProviderEntry { id, spec: spec.clone() })
+    s.providers.insert(key, list)
+    id
+}
+
+pub fn TextModelResolverService.unregister_text_model_content_provider(mut s: TextModelResolverService, scheme: str, handle: u64) {
+    let key = lower_ascii(scheme.clone())
+    match s.providers.lookup(key.clone()) {
+        .Some(list) => {
+            let kept: Vec<ProviderEntry> = []
+            for p in list {
+                if p.id != handle { kept.push(p.clone()) }
+            }
+            if kept.len() == 0 {
+                let _ = s.providers.remove(key.clone())
+            } else {
+                s.providers.insert(key.clone(), kept)
+            }
+        }
+        .None => ()
+    }
+}
+
+pub fn TextModelResolverService.has_text_model_content_provider(s: TextModelResolverService, scheme: str) -> bool {
+    match s.providers.lookup(lower_ascii(scheme.clone())) {
+        .Some(list) => list.len() > 0,
+        .None => false,
+    }
+}
+
+pub fn TextModelResolverService.has_provider(s: TextModelResolverService, u: Uri) -> bool {
+    let scheme = lower_ascii(u.scheme.clone())
+    for fs in s.file_schemes {
+        if fs == scheme { return true }
+    }
+    false
+}
+
+/// `canHandleResource`: file/remote, untitled, inMemory or a scheme with a content provider.
+pub fn TextModelResolverService.can_handle_resource(s: TextModelResolverService, u: Uri) -> bool {
+    let scheme = lower_ascii(u.scheme.clone())
+    if s.has_provider(u.clone()) || scheme == "untitled" || scheme == "inmemory" {
+        return true
+    }
+    s.has_text_model_content_provider(scheme)
+}
+
+// ---- model records -------------------------------------------------------------------------
+
+priv fn TextModelResolverService.find_live_model(s: TextModelResolverService, key: str) -> Option<u64> {
+    match s.models.lookup(key) {
+        .Some(id) => {
+            let idx = id - 1
+            if idx < s.records.len() && !s.records[idx].disposed { .Some(id) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+pub fn TextModelResolverService.model_by_uri(s: TextModelResolverService, resource: Uri) -> Option<u64> {
+    let key = uri_to_string(canonical_uri(resource))
+    s.find_live_model(key)
+}
+
+pub fn TextModelResolverService.model_uri(s: TextModelResolverService, model: u64) -> str {
+    if model == 0 || model > s.records.len() { return "" }
+    s.records[model - 1].uri.clone()
+}
+
+pub fn TextModelResolverService.model_value(s: TextModelResolverService, model: u64) -> str {
+    if model == 0 || model > s.records.len() { return "" }
+    s.records[model - 1].content.clone()
+}
+
+pub fn TextModelResolverService.model_language_id(s: TextModelResolverService, model: u64) -> str {
+    if model == 0 || model > s.records.len() { return "" }
+    s.records[model - 1].language_id.clone()
+}
+
+pub fn TextModelResolverService.model_uri_value(s: TextModelResolverService, model: u64) -> Uri {
+    parse_uri(s.model_uri(model))
+}
+
+pub fn TextModelResolverService.model_is_disposed(s: TextModelResolverService, model: u64) -> bool {
+    if model == 0 || model > s.records.len() { return true }
+    s.records[model - 1].disposed
+}
+
+pub fn TextModelResolverService.model_disposal_count(s: TextModelResolverService, model: u64) -> u64 {
+    if model == 0 || model > s.records.len() { return 0 }
+    s.records[model - 1].disposal_count
+}
+
+pub fn TextModelResolverService.model_will_dispose_events(s: TextModelResolverService, model: u64) -> u64 {
+    if model == 0 || model > s.records.len() { return 0 }
+    s.records[model - 1].will_dispose_events
+}
+
+pub fn TextModelResolverService.model_dirty(s: TextModelResolverService, model: u64) -> bool {
+    if model == 0 || model > s.records.len() { return false }
+    s.records[model - 1].dirty
+}
+
+/// Live models (the equivalent of `modelService.getModels()`).
+pub fn TextModelResolverService.get_models(s: TextModelResolverService) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in 1..s.records.len() + 1 {
+        if !s.records[id - 1].disposed { out.push(id) }
+    }
+    out
+}
+
+pub fn TextModelResolverService.reference_count(s: TextModelResolverService, resource: Uri) -> u64 {
+    let key = uri_to_string(canonical_uri(resource))
+    match s.counts.lookup(key) {
+        .Some(c) => c,
+        .None => 0,
+    }
+}
+
+priv fn TextModelResolverService.new_model_record(mut s: TextModelResolverService, resource: Uri, kind: ModelKind, content: str, language_id: str) -> u64 {
+    let key = uri_to_string(canonical_uri(resource.clone()))
+    let id = s.next_model
+    s.next_model += 1
+    s.records.push(ModelRecord {
+        uri: key.clone(),
+        kind: kind,
+        content: content.clone(),
+        language_id: language_id.clone(),
+        dirty: false,
+        disposed: false,
+        disposal_count: 0,
+        will_dispose_events: 0,
+    })
+    s.models.insert(key, id)
+    id
+}
+
+priv fn TextModelResolverService.dispose_record(mut s: TextModelResolverService, id: u64) {
+    if id == 0 || id > s.records.len() { return }
+    let idx = id - 1
+    if s.records[idx].disposed { return }
+    s.records[idx].disposed = true
+    s.records[idx].disposal_count += 1
+    s.records[idx].will_dispose_events += 1
+    let key = s.records[idx].uri.clone()
+    match s.models.lookup(key.clone()) {
+        .Some(mapped) => if mapped == id { let _ = s.models.remove(key.clone()) },
+        .None => ()
+    }
+}
+
+/// Pre-registers a file model (the caller's `TextFileEditorModel` before resolving a reference).
+pub fn TextModelResolverService.add_file_model(mut s: TextModelResolverService, resource: Uri, content: str, language_id: str) -> u64 {
+    s.new_model_record(resource, .File, content, language_id)
+}
+
+/// Pre-registers an untitled model.
+pub fn TextModelResolverService.add_untitled_model(mut s: TextModelResolverService, resource: Uri, content: str, language_id: str) -> u64 {
+    s.new_model_record(resource, .Untitled, content, language_id)
+}
+
+/// `modelService.createModel`: pre-registers an in-memory model.
+pub fn TextModelResolverService.create_in_memory_model(mut s: TextModelResolverService, resource: Uri, content: str, language_id: str) -> u64 {
+    s.new_model_record(resource, .InMemory, content, language_id)
+}
+
+/// Marks a file model dirty and replaces its text (`updateTextEditorModel`).
+pub fn TextModelResolverService.update_file_model(mut s: TextModelResolverService, resource: Uri, content: str) -> bool {
+    let key = uri_to_string(canonical_uri(resource))
+    match s.find_live_model(key.clone()) {
+        .Some(id) => {
+            let idx = id - 1
+            s.records[idx].content = content.clone()
+            s.records[idx].dirty = true
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Reverts a file model to clean (`textModel.revert()`); disposal can now proceed.
+pub fn TextModelResolverService.revert_file_model(mut s: TextModelResolverService, resource: Uri) -> bool {
+    let key = uri_to_string(canonical_uri(resource))
+    match s.find_live_model(key.clone()) {
+        .Some(id) => {
+            let idx = id - 1
+            s.records[idx].dirty = false
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn TextModelResolverService.set_model_dirty(mut s: TextModelResolverService, resource: Uri, dirty: bool) -> bool {
+    let key = uri_to_string(canonical_uri(resource))
+    match s.find_live_model(key.clone()) {
+        .Some(id) => { s.records[id - 1].dirty = dirty; true }
+        .None => false,
+    }
+}
+
+// ---- reference counting --------------------------------------------------------------------
+
+priv fn TextModelResolverService.count_of(s: TextModelResolverService, key: str) -> u64 {
+    match s.counts.lookup(key) {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+priv fn TextModelResolverService.inc_count(mut s: TextModelResolverService, key: str) {
+    let c = s.count_of(key.clone())
+    s.counts.insert(key.clone(), c + 1)
+}
+
+priv fn TextModelResolverService.dec_count(mut s: TextModelResolverService, key: str) -> u64 {
+    let c = s.count_of(key.clone())
+    if c == 0 { return 0 }
+    let next = c - 1
+    if next == 0 {
+        let _ = s.counts.remove(key.clone())
+        return 0
+    }
+    s.counts.insert(key.clone(), next)
+    next
+}
+
+priv fn TextModelResolverService.mark_pending_dispose(mut s: TextModelResolverService, key: str) {
+    if s.pending_dispose.contains(key.clone()) { return }
+    s.pending_dispose.push(key.clone())
+}
+
+priv fn TextModelResolverService.cancel_pending_dispose(mut s: TextModelResolverService, key: str) {
+    let kept: Vec<str> = []
+    for k in s.pending_dispose {
+        if k != key { kept.push(k.clone()) }
+    }
+    s.pending_dispose = kept
+}
+
+priv fn TextModelResolverService.pending_load_index(s: TextModelResolverService, key: str) -> Option<u64> {
+    for i in 0..s.pending_loads.len() {
+        if s.pending_loads[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn TextModelResolverService.abort_ref(mut s: TextModelResolverService, token: u64) {
+    if token == 0 || token > s.refs.len() { return }
+    let idx = token - 1
+    if s.refs[idx].disposed { return }
+    s.refs[idx].disposed = true
+    let key = s.refs[idx].key.clone()
+    let _ = s.dec_count(key)
+}
+
+priv fn TextModelResolverService.attach_ref(mut s: TextModelResolverService, token: u64, model: u64) {
+    let idx = token - 1
+    s.refs[idx].model = model
+    s.refs[idx].ready = true
+}
+
+priv fn TextModelResolverService.select_provider(s: TextModelResolverService, scheme: str) -> Option<ContentProviderSpec> {
+    match s.providers.lookup(scheme) {
+        .Some(list) => {
+            let i = list.len()
+            while i > 0 {
+                i -= 1
+                match list[i].spec.content {
+                    .Some(_) => return .Some(list[i].spec.clone()),
+                    .None => ()
+                }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+/// Starts `createModelReference`. Immediate resources return `ready: true`; a deferred content
+/// provider returns `ready: false` until `finish_pending_load`.
+pub fn TextModelResolverService.begin_model_reference(mut s: TextModelResolverService, resource: Uri) -> PendingRequest fails { ResolveError } {
+    let cu = canonical_uri(resource)
+    let key = uri_to_string(cu.clone())
+    let token = s.refs.len() + 1
+    s.refs.push(RefState { key: key.clone(), model: 0, ready: false, disposed: false })
+    s.inc_count(key.clone())
+
+    // Existing live model: reuse it and cancel any pending disposal.
+    match s.find_live_model(key.clone()) {
+        .Some(id) => {
+            s.cancel_pending_dispose(key.clone())
+            s.attach_ref(token, id)
+            return PendingRequest { token: token, ready: true }
+        }
+        .None => ()
+    }
+
+    // Resolution already in flight for this key: join it.
+    if s.pending_load_index(key.clone()) is .Some(_) {
+        return PendingRequest { token: token, ready: false }
+    }
+
+    let scheme = lower_ascii(cu.scheme.clone())
+    if scheme == "untitled" {
+        let id = s.new_model_record(cu.clone(), .Untitled, "", "plaintext")
+        s.attach_ref(token, id)
+        return PendingRequest { token: token, ready: true }
+    }
+
+    if s.has_provider(cu.clone()) {
+        let id = s.new_model_record(cu.clone(), .File, "", "plaintext")
+        s.attach_ref(token, id)
+        return PendingRequest { token: token, ready: true }
+    }
+
+    if scheme == "inmemory" {
+        // No pre-registered in-memory model: same failure as ensureResolvedTextModelContent.
+        s.abort_ref(token)
+        fail ResolveError { message: "Unable to resolve text model content for resource ${key}" }
+    }
+
+    if s.has_text_model_content_provider(scheme.clone()) {
+        match s.select_provider(scheme.clone()) {
+            .Some(spec) => {
+                if spec.deferred {
+                    let content = match spec.content { .Some(c) => c.clone(), .None => "" }
+                    s.pending_loads.push(PendingLoad { key: key.clone(), content: content, language_id: spec.language_id.clone() })
+                    return PendingRequest { token: token, ready: false }
+                }
+                let content = match spec.content { .Some(c) => c.clone(), .None => "" }
+                let id = s.new_model_record(cu.clone(), .Content, content, spec.language_id.clone())
+                s.attach_ref(token, id)
+                return PendingRequest { token: token, ready: true }
+            }
+            .None => {
+                s.abort_ref(token)
+                fail ResolveError { message: "Unable to resolve text model content for resource ${key}" }
+            }
+        }
+    }
+
+    s.abort_ref(token)
+    fail ResolveError { message: "Unable to resolve resource ${key}" }
+}
+
+/// Completes the deferred provider load for `resource`, creating the model and waking every
+/// pending request for it. Returns false when nothing was pending.
+pub fn TextModelResolverService.finish_pending_load(mut s: TextModelResolverService, resource: Uri) -> bool {
+    let cu = canonical_uri(resource)
+    let key = uri_to_string(cu.clone())
+    match s.pending_load_index(key.clone()) {
+        .Some(idx) => {
+            let load = s.pending_loads[idx].clone()
+            let kept: Vec<PendingLoad> = []
+            for i in 0..s.pending_loads.len() {
+                if i != idx { kept.push(s.pending_loads[i].clone()) }
+            }
+            s.pending_loads = kept
+            if s.count_of(key.clone()) == 0 {
+                return true
+            }
+            let id = s.new_model_record(cu.clone(), .Content, load.content.clone(), load.language_id.clone())
+            for i in 0..s.refs.len() {
+                if s.refs[i].key == key && !s.refs[i].disposed && !s.refs[i].ready {
+                    s.refs[i].model = id
+                    s.refs[i].ready = true
+                }
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn TextModelResolverService.resolve_pending(s: TextModelResolverService, request: PendingRequest) -> Reference fails { ResolveError } {
+    if request.token == 0 || request.token > s.refs.len() {
+        fail ResolveError { message: "Invalid model reference" }
+    }
+    let state = s.refs[request.token - 1]
+    if state.disposed {
+        fail ResolveError { message: "Model reference has been disposed" }
+    }
+    if !state.ready {
+        fail ResolveError { message: "Unable to resolve resource ${state.key}: request is still pending" }
+    }
+    Reference { token: request.token, model: state.model }
+}
+
+/// `createModelReference`: canonicalizes the URI and acquires a counted reference.
+pub fn TextModelResolverService.create_model_reference(mut s: TextModelResolverService, resource: Uri) -> Reference fails { ResolveError } {
+    let request = s.begin_model_reference(resource)?
+    if !request.ready {
+        fail ResolveError { message: "Reference resolution is pending" }
+    }
+    s.resolve_pending(request)?
+}
+
+/// Releases one reference. The model is queued for asynchronous disposal when the last
+/// reference goes away; `flush_disposals` performs the cleanup.
+pub fn TextModelResolverService.dispose_reference(mut s: TextModelResolverService, reference: Reference) {
+    if reference.token == 0 || reference.token > s.refs.len() { return }
+    let idx = reference.token - 1
+    if s.refs[idx].disposed { return }
+    s.refs[idx].disposed = true
+    let key = s.refs[idx].key.clone()
+    let left = s.dec_count(key.clone())
+    if left > 0 { return }
+    match s.find_live_model(key.clone()) {
+        .Some(_) => s.mark_pending_dispose(key.clone()),
+        .None => ()
+    }
+}
+
+/// Runs pending disposals, the equivalent of upstream's `await timeout(0)` after releasing a
+/// reference. Dirty file/untitled models stay pending until reverted; re-acquiring a reference
+/// cancels the pending disposal.
+pub fn TextModelResolverService.flush_disposals(mut s: TextModelResolverService) {
+    let work = s.pending_dispose.clone()
+    s.pending_dispose = []
+    let leftover: Vec<str> = []
+    for key in work {
+        if s.count_of(key.clone()) > 0 { continue }
+        if leftover.contains(key.clone()) { continue }
+        match s.find_live_model(key.clone()) {
+            .Some(id) => {
+                let idx = id - 1
+                let guarded = (s.records[idx].kind == .File || s.records[idx].kind == .Untitled) && s.records[idx].dirty
+                if guarded {
+                    leftover.push(key.clone())
+                } else {
+                    s.dispose_record(id)
+                }
+            }
+            .None => ()
+        }
+    }
+    s.pending_dispose = leftover
+}
+
+pub fn TextModelResolverService.has_pending_disposal(s: TextModelResolverService, resource: Uri) -> bool {
+    let key = uri_to_string(canonical_uri(resource))
+    s.pending_dispose.contains(key)
+}
+
+// ---- synthetic documents -------------------------------------------------------------------
+
+/// `createSyntheticDocument`: creates a fresh in-memory synthetic document and returns its
+/// creator reference. If wrapper construction is configured to fail, the text model is released
+/// and the construction error is returned.
+pub fn TextModelResolverService.create_synthetic_document(mut s: TextModelResolverService, value: str, language_id: Option<str>) -> Reference fails { ResolveError } {
+    s.synthetic_counter += 1
+    let path = "/synthetic/${s.synthetic_counter}"
+    let resource = Uri { scheme: "inMemory", authority: "", path: path, query: "", fragment: "" }
+    let lang = match language_id { .Some(l) => l.clone(), .None => "plaintext" }
+    let id = s.new_model_record(resource.clone(), .Synthetic, value.clone(), lang)
+
+    if s.fail_next_wrapper {
+        s.fail_next_wrapper = false
+        s.dispose_record(id)
+        fail ResolveError { message: "Wrapper construction failed" }
+    }
+
+    let token = s.refs.len() + 1
+    let key = uri_to_string(canonical_uri(resource.clone()))
+    s.refs.push(RefState { key: key.clone(), model: id, ready: true, disposed: false })
+    s.inc_count(key.clone())
+    let owner = Reference { token: token, model: id }
+
+    // Establish the creator reference before the simulated onModelAdded notification.
+    if s.auto_added_acquire {
+        s.auto_added_acquire = false
+        let request = s.begin_model_reference(resource.clone())?
+        let added = s.resolve_pending(request)?
+        s.auto_added_ref = .Some(added)
+    }
+
+    owner
+}

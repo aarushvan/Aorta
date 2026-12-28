@@ -1,0 +1,416 @@
+/// JSON contribution registry and compressed schema content.
+///
+/// Ported from VS Code 1.151.0:
+/// - `src/vs/platform/jsonschemas/common/jsonContributionRegistry.ts`
+///   (Extensions.JSONContribution, normalizeId, JSONContributionRegistry:
+///   registerSchema, registerSchemaAssociation, notifySchemaChanged,
+///   getSchemaContributions, getSchemaContent, hasSchemaContent, getSchemaAssociations)
+/// - `src/vs/base/common/jsonSchema.ts` (getCompressedContent, traverseNodes)
+///
+/// Blood has no first-class closures, so `DisposableStore.add(toDisposable(...))` is modelled
+/// by a registration token returned from `register_schema` / `register_schema_association`
+/// and passed to `dispose_schema` / `dispose_association`. Events are queued in the registry
+/// and drained with `take_schema_events` / `take_association_events`, with running totals
+/// available too (the same pending-event model as `ContextKeyService` in `context.blood`).
+///
+/// Copyright (c) Microsoft Corporation. MIT License.
+namespace aorta.registry
+
+pub const EXTENSIONS_JSON_CONTRIBUTION: str = "base.contributions.json"
+
+/// All schemas currently registered, keyed by normalized schema id.
+pub struct SchemaContributions {
+    pub schemas: Map<str, CfgVal>
+}
+
+@derive(Eq)
+struct SchemaReg {
+    active: bool
+    normalized_uri: str
+    uri: str
+}
+
+@derive(Eq)
+struct AssociationReg {
+    active: bool
+    normalized_uri: str
+    glob: str
+}
+
+pub struct JSONContributionRegistry {
+    priv schemas_by_id: Map<str, CfgVal> = Map.new<str, CfgVal>()
+    priv schema_associations: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    priv schema_regs: Vec<SchemaReg> = []
+    priv association_regs: Vec<AssociationReg> = []
+    /// Pending `onDidChangeSchema` payloads, in firing order.
+    priv schema_events: Vec<str> = []
+    /// Number of pending `onDidChangeSchemaAssociations` events (payload is void).
+    priv association_events: u64 = 0
+    /// Total number of schema change events fired since construction.
+    pub schema_event_total: u64 = 0
+    /// Total number of association change events fired since construction.
+    pub association_event_total: u64 = 0
+}
+
+pub fn JSONContributionRegistry.new() -> JSONContributionRegistry {
+    JSONContributionRegistry {}
+}
+
+/// `normalizeId`: removes one trailing `#` (only one, as upstream).
+pub fn normalize_schema_id(id: str) -> str {
+    if id.len() > 0 && id.byte(id.len() - 1) == 35u8 {
+        return id[0..id.len() - 1].clone()
+    }
+    id.clone()
+}
+
+priv fn fire_schema_changed(mut r: JSONContributionRegistry, uri: str) {
+    r.schema_events.push(uri.clone())
+    r.schema_event_total += 1
+}
+
+priv fn fire_associations_changed(mut r: JSONContributionRegistry) {
+    r.association_events += 1
+    r.association_event_total += 1
+}
+
+/// Registers (or replaces) a schema. The id is normalized (trailing `#` removed) for storage,
+/// while `onDidChangeSchema` fires with the original `uri` as passed.
+/// Returns a registration token usable with `dispose_schema` (the `store` disposal).
+pub fn JSONContributionRegistry.register_schema(mut r: JSONContributionRegistry, uri: str, schema: CfgVal) -> u64 {
+    let normalized_uri = normalize_schema_id(uri)
+    r.schemas_by_id.insert(normalized_uri.clone(), schema.clone())
+    fire_schema_changed(mut r, uri.clone())
+    let token = r.schema_regs.len()
+    r.schema_regs.push(SchemaReg { active: true, normalized_uri, uri: uri.clone() })
+    token
+}
+
+/// Disposes one schema registration (the `store.add(toDisposable(...))` callback): deletes the
+/// schema at its normalized id (even if a later registration replaced it, as upstream does)
+/// and fires `onDidChangeSchema` with the original uri. Disposing twice is a no-op.
+pub fn JSONContributionRegistry.dispose_schema(mut r: JSONContributionRegistry, token: u64) {
+    if token >= r.schema_regs.len() { return }
+    if !r.schema_regs[token].active { return }
+    r.schema_regs[token].active = false
+    let normalized_uri = r.schema_regs[token].normalized_uri.clone()
+    let uri = r.schema_regs[token].uri.clone()
+    r.schemas_by_id.remove(normalized_uri)
+    fire_schema_changed(mut r, uri)
+}
+
+/// Registers a glob association for a schema id. A glob already associated with the
+/// normalized id is not added again and fires no event. Returns a handle whose disposal
+/// removes the glob (and the uri entry when its list becomes empty) and fires an event only
+/// if the glob was present.
+pub fn JSONContributionRegistry.register_schema_association(mut r: JSONContributionRegistry, uri: str, glob: str) -> u64 {
+    let normalized_uri = normalize_schema_id(uri)
+    let existed = r.schema_associations.lookup(normalized_uri.clone())
+    let list: Vec<str> = match existed {
+        .Some(v) => v,
+        .None => [],
+    }
+    let found = false
+    for g in list.clone() {
+        if g == glob { found = true }
+    }
+    if !found {
+        list.push(glob.clone())
+        r.schema_associations.insert(normalized_uri.clone(), list)
+        fire_associations_changed(mut r)
+    }
+    let token = r.association_regs.len()
+    r.association_regs.push(AssociationReg { active: true, normalized_uri, glob: glob.clone() })
+    token
+}
+
+/// Disposes one association handle. If the glob is still associated with the normalized uri,
+/// removes it (deleting the uri entry when the list empties) and fires the associations event.
+/// Disposing twice is a no-op. As upstream, disposing a handle for a glob that was a duplicate
+/// still removes that glob's existing association.
+pub fn JSONContributionRegistry.dispose_association(mut r: JSONContributionRegistry, token: u64) {
+    if token >= r.association_regs.len() { return }
+    if !r.association_regs[token].active { return }
+    r.association_regs[token].active = false
+    let normalized_uri = r.association_regs[token].normalized_uri.clone()
+    let glob = r.association_regs[token].glob.clone()
+    let existing = r.schema_associations.lookup(normalized_uri.clone())
+    match existing {
+        .Some(list) => {
+            let kept: Vec<str> = []
+            let removed = false
+            for g in list.clone() {
+                if g == glob && !removed { removed = true } else { kept.push(g.clone()) }
+            }
+            // Upstream removes only the first matching index.
+            if removed {
+                if kept.len() == 0 {
+                    r.schema_associations.remove(normalized_uri)
+                } else {
+                    r.schema_associations.insert(normalized_uri, kept)
+                }
+                fire_associations_changed(mut r)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Fires `onDidChangeSchema` for `uri` without changing stored content.
+pub fn JSONContributionRegistry.notify_schema_changed(mut r: JSONContributionRegistry, uri: str) {
+    fire_schema_changed(mut r, uri)
+}
+
+/// A copy of all registered schemas (upstream returns `{ schemas: this.schemasById }`).
+pub fn JSONContributionRegistry.get_schema_contributions(r: JSONContributionRegistry) -> SchemaContributions {
+    let schemas: Map<str, CfgVal> = Map.new<str, CfgVal>()
+    for id in r.schemas_by_id.keys_view() {
+        match r.schemas_by_id.lookup(id.clone()) {
+            .Some(v) => schemas.insert(id.clone(), v),
+            .None => {}
+        }
+    }
+    SchemaContributions { schemas }
+}
+
+/// Number of registered schemas.
+pub fn JSONContributionRegistry.schema_count(r: JSONContributionRegistry) -> u64 {
+    r.schemas_by_id.len()
+}
+
+/// The compressed content of the schema at exactly `uri` (no normalization on lookup, as
+/// upstream's `this.schemasById[uri]`), or `.None`.
+pub fn JSONContributionRegistry.get_schema_content(r: JSONContributionRegistry, uri: str) -> Option<str> {
+    match r.schemas_by_id.lookup(uri) {
+        .Some(schema) => .Some(get_compressed_content(schema)),
+        .None => .None,
+    }
+}
+
+/// True iff a schema is registered under exactly `uri` (no normalization on lookup).
+pub fn JSONContributionRegistry.has_schema_content(r: JSONContributionRegistry, uri: str) -> bool {
+    r.schemas_by_id.lookup(uri) is .Some(_)
+}
+
+/// A copy of all schema associations (upstream returns the live map).
+pub fn JSONContributionRegistry.get_schema_associations(r: JSONContributionRegistry) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for id in r.schema_associations.keys_view() {
+        match r.schema_associations.lookup(id.clone()) {
+            .Some(v) => out.insert(id.clone(), v.clone()),
+            .None => {}
+        }
+    }
+    out
+}
+
+/// The globs associated with exactly `uri`, in registration order; empty when none.
+pub fn JSONContributionRegistry.associations_for(r: JSONContributionRegistry, uri: str) -> Vec<str> {
+    match r.schema_associations.lookup(uri) {
+        .Some(v) => v.clone(),
+        .None => [],
+    }
+}
+
+/// Drains pending schema change payloads in firing order.
+pub fn JSONContributionRegistry.take_schema_events(mut r: JSONContributionRegistry) -> Vec<str> {
+    let out = r.schema_events.clone()
+    r.schema_events = []
+    out
+}
+
+/// Number of pending schema change events (not yet taken).
+pub fn JSONContributionRegistry.pending_schema_events(r: JSONContributionRegistry) -> u64 {
+    r.schema_events.len()
+}
+
+/// Drains the pending association change event count.
+pub fn JSONContributionRegistry.take_association_events(mut r: JSONContributionRegistry) -> u64 {
+    let out = r.association_events
+    r.association_events = 0
+    out
+}
+
+// ---------------------------------------------------------------------------
+// getCompressedContent: replace duplicated schema subtrees with $$ref entries
+// ---------------------------------------------------------------------------
+
+struct DefState {
+    first: CfgVal
+    count: u64
+    id: Option<u64>
+}
+
+priv fn is_schema_object(v: CfgVal) -> bool {
+    v is .Obj(_)
+}
+
+
+/// Pushes the schema children of `node` onto `to_walk` in the same collection order as
+/// upstream `traverseNodes` (direct entries, map entries, array entries, then items).
+priv fn collect_schema_children(node: CfgVal, mut to_walk: Vec<CfgVal>) {
+    let direct_keys = [
+        "additionalItems", "additionalProperties", "not", "contains", "propertyNames",
+        "if", "then", "else", "unevaluatedItems", "unevaluatedProperties"
+    ]
+    for key in direct_keys {
+        match node.field(key) {
+            .Some(x) => { if is_schema_object(x) { to_walk.push(x.clone()) } }
+            .None => {}
+        }
+    }
+    let map_keys = ["definitions", "$$defs", "properties", "patternProperties", "dependencies", "dependentSchemas"]
+    for key in map_keys {
+        match node.field(key) {
+            .Some(.Obj(entries)) => {
+                for e in entries.clone() {
+                    if is_schema_object(e.val) { to_walk.push(e.val.clone()) }
+                }
+            }
+            _ => {}
+        }
+    }
+    let array_keys = ["anyOf", "allOf", "oneOf", "prefixItems"]
+    for key in array_keys {
+        match node.field(key) {
+            .Some(.Arr(items)) => {
+                for item in items.clone() {
+                    if is_schema_object(item) { to_walk.push(item.clone()) }
+                }
+            }
+            _ => {}
+        }
+    }
+    match node.field("items") {
+        .Some(.Arr(items)) => {
+            for item in items.clone() {
+                if is_schema_object(item) { to_walk.push(item.clone()) }
+            }
+        }
+        .Some(x) => {
+            if is_schema_object(x) { to_walk.push(x.clone()) }
+        }
+        .None => {}
+    }
+}
+
+/// Visits every schema node (excluding the root) and counts equal serialized subtrees with
+/// serialized length >= 30. Children of duplicate nodes are skipped, as upstream.
+priv fn collect_equal_schemas(root: CfgVal) -> (Map<str, DefState>, bool) {
+    let states: Map<str, DefState> = Map.new<str, DefState>()
+    let has_dups = false
+    let to_walk: Vec<CfgVal> = []
+    collect_schema_children(root, mut to_walk)
+    while to_walk.len() > 0 {
+        let next = to_walk[to_walk.len() - 1].clone()
+        let kept: Vec<CfgVal> = []
+        for i in 0..to_walk.len() - 1 { kept.push(to_walk[i].clone()) }
+        to_walk = kept
+        let val = next.to_json()
+        let traverse_children = true
+        if val.len() >= 30 {
+            match states.lookup(val.clone()) {
+                .Some(s) => {
+                    let updated = DefState { first: s.first.clone(), count: s.count + 1, id: s.id }
+                    states.insert(val.clone(), updated)
+                    has_dups = true
+                    traverse_children = false
+                }
+                .None => {
+                    states.insert(val.clone(), DefState { first: next.clone(), count: 1, id: .None })
+                }
+            }
+        }
+        if traverse_children {
+            collect_schema_children(next, mut to_walk)
+        }
+    }
+    (states, has_dups)
+}
+
+priv fn stringify_tracked(node: CfgVal, root: bool, states: Map<str, DefState>, defs: Vec<CfgVal>, def_node_name: str) -> (CfgVal, Map<str, DefState>, Vec<CfgVal>) {
+    let st = states.clone()
+    let df = defs.clone()
+    if !root {
+        let val = node.to_json()
+        match st.lookup(val.clone()) {
+            .Some(s) => {
+                if s.count > 1 {
+                    let id = match s.id {
+                        .Some(id) => id,
+                        .None => {
+                            let new_id = df.len()
+                            df.push(s.first.clone())
+                            st.insert(val.clone(), DefState { first: s.first.clone(), count: s.count, id: .Some(new_id) })
+                            new_id
+                        }
+                    }
+                    let replaced: CfgVal = .Obj([
+                        CfgEntry { key: "$$ref".clone(), val: .Str("#/${def_node_name}/_${id}") }
+                    ])
+                    return (replaced, st, df)
+                }
+            }
+            .None => {}
+        }
+    }
+    match node {
+        .Obj(entries) => {
+            let out: Vec<CfgEntry> = []
+            for e in entries.clone() {
+                let (child, next_st, next_df) = stringify_tracked(e.val.clone(), false, st, df, def_node_name)
+                st = next_st
+                df = next_df
+                out.push(CfgEntry { key: e.key.clone(), val: child })
+            }
+            (.Obj(out), st, df)
+        }
+        .Arr(items) => {
+            let out: Vec<CfgVal> = []
+            for item in items.clone() {
+                let (child, next_st, next_df) = stringify_tracked(item, false, st, df, def_node_name)
+                st = next_st
+                df = next_df
+                out.push(child)
+            }
+            (.Arr(out), st, df)
+        }
+        other => (other.clone(), st, df),
+    }
+}
+
+/// `getCompressedContent(schema)`: if no subtree serializes to 30+ chars twice, returns the
+/// compact JSON of the schema. Otherwise duplicate subtrees are replaced by
+/// `{"$$ref":"#/$$defs/_N"}` and the first occurrences are appended under `$$defs` (or `$$defs_`,
+/// `$$defs__`, ... when the schema already has that key), in the same order as VS Code.
+pub fn get_compressed_content(schema: CfgVal) -> str {
+    let (states, has_dups) = collect_equal_schemas(schema.clone())
+    if !has_dups {
+        return schema.to_json()
+    }
+    let def_node_name = "$$defs".clone()
+    while match schema.field(def_node_name.clone()) { .Some(_) => true, .None => false } {
+        def_node_name.push("_")
+    }
+    let (root_val, cur_states, cur_defs) = stringify_tracked(schema, true, states, [], def_node_name.clone())
+    let root_str = root_val.to_json()
+    let parts: Vec<str> = []
+    let j: u64 = 0
+    while j < cur_defs.len() {
+        let item = cur_defs[j].clone()
+        let (val, next_st, next_df) = stringify_tracked(item, true, cur_states, cur_defs, def_node_name.clone())
+        cur_states = next_st
+        cur_defs = next_df
+        parts.push("\"_${j}\":${val.to_json()}")
+        j += 1
+    }
+    if parts.len() > 0 {
+        let joined = ""
+        for k in 0..parts.len() {
+            if k > 0 { joined.push(",") }
+            joined.push(parts[k].clone())
+        }
+        return "${root_str[0..root_str.len() - 1]},\"${def_node_name}\":{${joined}}}"
+    }
+    root_str
+}

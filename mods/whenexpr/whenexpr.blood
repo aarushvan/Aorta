@@ -1,0 +1,1650 @@
+/// VS Code `when` clause (context key expression) parser and evaluator.
+///
+/// Grammar, from lowest to highest precedence:
+///   or     := and ( '||' and )*
+///   and    := term ( '&&' term )*
+///   term   := '!' ( KEY | 'true' | 'false' | '(' or ')' ) | primary
+///   primary:= 'true' | 'false' | '(' or ')' | KEY [ comparison ]
+///   comparison := '=~' /regex/flags | '!~' /regex/flags | 'not' 'in' rhs | 'in' rhs
+///               | ('==' | '!=' | '===' | '!==' | '<' | '<=' | '>' | '>=') value
+///   value  := KEY-token | 'true' | 'false' | 'in' | 'quoted string' | (missing = "")
+///   rhs    := value | '[' value ( ',' value )* ']'
+///
+/// The evaluator mirrors VS Code's `contextkey` parser and expression semantics for the
+/// operators it supports, with typed context values (`Value`) instead of JavaScript values.
+namespace aorta.whenexpr
+
+/// A typed context value.
+///
+/// - `Bool`, `Number`, `Text`: plain scalars.
+/// - `List`: array-like membership for `in` / `not in` (strict typed equality).
+/// - `Set`: object-like membership for `in` / `not in` (the text value must be one of the keys).
+@derive(Eq)
+pub enum Value {
+    Bool(bool)
+    Number(f64)
+    Text(str)
+    List(Vec<Value>)
+    Set(Vec<str>)
+}
+
+/// One problem found while parsing a clause. `offset` is a byte offset into the original text.
+@derive(Eq)
+pub struct Issue {
+    pub offset: u64
+    pub message: str
+}
+
+/// A parsed `when` clause.
+///
+/// - `valid` is false for malformed input or an unsupported construct; an invalid clause
+///   evaluates false and never traps.
+/// - `empty` is true for empty or whitespace-only text (always true), which is what a missing
+///   `when` on a shortcut means.
+/// - `errors` holds the first parse problem when `valid` is false.
+pub struct WhenExpr {
+    pub valid: bool = true
+    pub empty: bool = true
+    pub source: str = ""
+    pub errors: Vec<Issue> = []
+    priv root: Option<u64> = .None
+    priv nodes: Vec<Node> = []
+}
+
+/// A bag of context keys. Values are typed; unset keys are absent and false.
+pub struct Context {
+    priv values: Map<str, Value> = Map.new<str, Value>()
+}
+
+// ---------------------------------------------------------------------------
+// Context
+// ---------------------------------------------------------------------------
+
+pub fn Context.new() -> Context { Context {} }
+
+/// Set `name` to a text value.
+pub fn Context.set(mut c: Context, name: str, value: str) {
+    c.values.insert(name.clone(), Value.Text(value.clone()))
+}
+
+pub fn Context.set_bool(mut c: Context, name: str, value: bool) {
+    c.values.insert(name.clone(), Value.Bool(value))
+}
+
+pub fn Context.set_number(mut c: Context, name: str, value: f64) {
+    c.values.insert(name.clone(), Value.Number(value))
+}
+
+/// Set `name` to a list of text values (for `key in name`).
+pub fn Context.set_list(mut c: Context, name: str, items: [str]) {
+    let vals: Vec<Value> = []
+    for item in items { vals.push(Value.Text(item.clone())) }
+    c.values.insert(name.clone(), Value.List(vals))
+}
+
+/// Set `name` to a set of keys (object-style membership for `key in name`).
+pub fn Context.set_members(mut c: Context, name: str, keys: [str]) {
+    let owned: Vec<str> = []
+    for key in keys { owned.push(key.clone()) }
+    c.values.insert(name.clone(), Value.Set(owned))
+}
+
+/// Set `name` to any typed value.
+pub fn Context.set_value(mut c: Context, name: str, value: Value) {
+    c.values.insert(name.clone(), value.clone())
+}
+
+pub fn Context.get(c: Context, name: str) -> Option<Value> {
+    c.values.lookup(name)
+}
+
+pub fn Context.remove(mut c: Context, name: str) -> Option<Value> {
+    c.values.remove(name)
+}
+
+/// Missing keys are false. Otherwise JavaScript truthiness: false for `false`, zero and NaN
+/// numbers, and the empty string; true for every other scalar and for lists and sets.
+pub fn Context.truthy(c: Context, name: str) -> bool {
+    match c.values.get_view_str(name) {
+        .Some(value) => Value.truthy(value),
+        .None => false,
+    }
+}
+
+/// Seed the standard platform keys. The evaluator never hardcodes platform constants, so tests
+/// and simulations can set any of these explicitly afterwards.
+pub fn Context.for_platform(is_mac: bool, is_windows: bool, is_linux: bool) -> Context {
+    let c = Context {}
+    c.set_bool("isMac", is_mac)
+    c.set_bool("isWindows", is_windows)
+    c.set_bool("isLinux", is_linux)
+    c.set_bool("isWeb", false)
+    c.set_bool("isChromeOS", false)
+    c.set_bool("isMacNative", is_mac)
+    c.set_bool("isEdge", false)
+    c.set_bool("isFirefox", false)
+    c.set_bool("isChrome", false)
+    c.set_bool("isSafari", false)
+    c
+}
+
+pub fn Value.truthy(v: Value) -> bool {
+    match v {
+        .Bool(b) => b,
+        .Number(n) => n != 0.0 && !n.is_nan(),
+        .Text(t) => !t.is_empty(),
+        .List(_) => true,
+        .Set(_) => true,
+    }
+}
+
+/// Text form used by `in [...]`, regex matching and diagnostics. `List` joins scalar items
+/// with `,` (JavaScript `Array.prototype.toString`); `Set` has no scalar text form.
+pub fn Value.as_text(v: Value) -> Option<str> {
+    match v {
+        .Bool(b) => .Some(if b { "true".clone() } else { "false".clone() }),
+        .Number(n) => .Some(number_text(n)),
+        .Text(t) => .Some(t.clone()),
+        .List(items) => {
+            let parts: Vec<str> = []
+            for item in items {
+                match Value.as_text(item.clone()) {
+                    .Some(t) => parts.push(t.clone()),
+                    .None => return .None,
+                }
+            }
+            .Some(std.text.join(parts, ","))
+        }
+        .Set(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Numbers (JavaScript parseFloat / Number semantics, as far as when clauses use them)
+// ---------------------------------------------------------------------------
+
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+priv fn is_space(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 }
+
+/// Parse a decimal number prefix: optional space, sign, digits, fraction, exponent. Returns the
+/// value and the byte offset just past the number. `"12abc"` gives `(12.0, 2)`, like `parseFloat`.
+priv fn scan_number(text: str) -> Option<(f64, u64)> {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n && is_space(text.byte(i)) { i += 1 }
+    let negative = false
+    if i < n && (text.byte(i) == 43u8 || text.byte(i) == 45u8) {
+        negative = text.byte(i) == 45u8
+        i += 1
+    }
+    let mantissa: f64 = 0.0
+    let digits: u64 = 0
+    while i < n && is_digit(text.byte(i)) {
+        mantissa = mantissa * 10.0 + text.byte(i).to_f64() - 48.0
+        digits += 1
+        i += 1
+    }
+    let fraction: i64 = 0
+    if i < n && text.byte(i) == 46u8 {
+        let dot = i
+        i += 1
+        while i < n && is_digit(text.byte(i)) {
+            mantissa = mantissa * 10.0 + text.byte(i).to_f64() - 48.0
+            digits += 1
+            fraction += 1
+            i += 1
+        }
+        if digits == 0 { i = dot }
+    }
+    if digits == 0 { return .None }
+    let exponent: i64 = 0
+    if i < n && (text.byte(i) == 101u8 || text.byte(i) == 69u8) {
+        let j = i + 1
+        let exp_negative = false
+        if j < n && (text.byte(j) == 43u8 || text.byte(j) == 45u8) {
+            exp_negative = text.byte(j) == 45u8
+            j += 1
+        }
+        let exp_digits: u64 = 0
+        let e: i64 = 0
+        while j < n && is_digit(text.byte(j)) {
+            if e < 100000 { e = e * 10 + text.byte(j).to_i64() - 48 }
+            exp_digits += 1
+            j += 1
+        }
+        if exp_digits > 0 {
+            exponent = if exp_negative { -e } else { e }
+            i = j
+        }
+    }
+    let scale: i64 = exponent - fraction
+    if scale > 400 { scale = 400 }
+    if scale < -400 { scale = -400 }
+    let value = mantissa
+    let k: i64 = 0
+    while k < scale {
+        value *= 10.0
+        k += 1
+    }
+    while k > scale {
+        value /= 10.0
+        k -= 1
+    }
+    if negative { value = -value }
+    .Some((value, i))
+}
+
+/// `parseFloat(text)`: a numeric prefix is enough.
+priv fn parse_float_prefix(text: str) -> Option<f64> {
+    match scan_number(text) {
+        .Some(pair) => .Some(pair.0),
+        .None => .None,
+    }
+}
+
+/// JavaScript `String(number)`: integer-valued numbers print without a fraction (`42`, not
+/// `42.0`); everything else uses the language's shortest float form.
+priv fn number_text(n: f64) -> str {
+    if n == 0.0 { return "0" }
+    let i = n.to_i64()
+    if i.to_f64() == n { return std.text.show(i) }
+    std.text.show(n)
+}
+
+/// JavaScript `Number(text)`: surrounding space allowed, the whole text must be a number, and
+/// empty or blank text is zero.
+priv fn parse_number_whole(text: str) -> Option<f64> {
+    let n = text.len()
+    let i: u64 = 0
+    let blank = true
+    while i < n {
+        if !is_space(text.byte(i)) { blank = false }
+        i += 1
+    }
+    if blank { return .Some(0.0) }
+    match scan_number(text) {
+        .Some(pair) => {
+            let j = pair.1
+            while j < n && is_space(text.byte(j)) { j += 1 }
+            if j == n { .Some(pair.0) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AST
+// ---------------------------------------------------------------------------
+
+priv enum CmpOp { Lt, Le, Gt, Ge }
+
+priv enum Node {
+    True
+    False
+    Ref { key: str }
+    Not { child: u64 }
+    And { left: u64, right: u64 }
+    Or { left: u64, right: u64 }
+    Eq { key: str, value: str }
+    Ne { key: str, value: str }
+    Cmp { key: str, op: CmpOp, value: f64 }
+    Regex { key: str, matcher: regex.Matcher, negate: bool }
+    InList { key: str, items: Vec<str>, negate: bool }
+    InKey { key: str, source: str, negate: bool }
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum TokKind {
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Comma
+    Bang
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    RegexOp
+    NotRegexOp
+    TrueK
+    FalseK
+    InK
+    NotK
+    And
+    Or
+    Word
+    Quoted
+    Regex
+    Error
+    Eof
+}
+
+priv struct Token {
+    kind: TokKind
+    offset: u64
+    text: str = ""
+    flags: str = ""
+}
+
+priv struct Lexer {
+    s: str
+    at: u64 = 0
+    after_regex_op: bool = false
+    toks: Vec<Token> = []
+}
+
+priv fn kind_name(kind: TokKind) -> str {
+    match kind {
+        .LParen => "'('",
+        .RParen => "')'",
+        .LBracket => "'['",
+        .RBracket => "']'",
+        .Comma => "','",
+        .Bang => "'!'",
+        .Eq => "'=='",
+        .Ne => "'!='",
+        .Lt => "'<'",
+        .Le => "'<='",
+        .Gt => "'>'",
+        .Ge => "'>='",
+        .RegexOp => "'=~'",
+        .NotRegexOp => "'!~'",
+        .TrueK => "'true'",
+        .FalseK => "'false'",
+        .InK => "'in'",
+        .NotK => "'not'",
+        .And => "'&&'",
+        .Or => "'||'",
+        .Word => "a context key",
+        .Quoted => "a quoted string",
+        .Regex => "a regular expression",
+        .Error => "an invalid token",
+        .Eof => "end of expression",
+    }
+}
+
+/// Characters that may appear in a bare key or value word. `<` and `>` are word characters, so
+/// `foo<1` is one key name (like VS Code's scanner) while `foo < 1` compares. `[`, `]` and `,`
+/// are list punctuation here, so keys containing them are not supported.
+priv fn is_word_char(c: u8) -> bool {
+    if c >= 48u8 && c <= 57u8 { return true }
+    if c >= 65u8 && c <= 90u8 { return true }
+    if c >= 97u8 && c <= 122u8 { return true }
+    if c >= 128u8 { return true }
+    if c == 95u8 || c == 60u8 || c == 62u8 || c == 45u8 || c == 46u8 || c == 47u8 || c == 92u8 { return true }
+    if c == 58u8 || c == 42u8 || c == 63u8 || c == 43u8 || c == 94u8 || c == 35u8 || c == 64u8 { return true }
+    if c == 59u8 || c == 34u8 || c == 37u8 || c == 36u8 || c == 39u8 { return false }
+    false
+}
+
+priv fn is_regex_flag(c: u8) -> bool {
+    c == 105u8 || c == 103u8 || c == 115u8 || c == 109u8 || c == 121u8 || c == 117u8
+}
+
+priv fn is_blank(text: str) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if is_space(c) {
+            i += 1
+        } else if c == 0xC2u8 && i + 1 < n && text.byte(i + 1) == 0xA0u8 {
+            i += 2
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Lexer.push(mut l: Lexer, kind: TokKind, offset: u64, text: str, flags: str) {
+    l.toks.push(Token { kind, offset, text: text.clone(), flags: flags.clone() })
+    l.after_regex_op = (kind is .RegexOp) || (kind is .NotRegexOp)
+}
+
+priv fn Lexer.regex_literal(mut l: Lexer) {
+    let n = l.s.len()
+    let start = l.at
+    let p = l.at + 1
+    let escaped = false
+    let in_class = false
+    let closed = false
+    while p < n {
+        let ch = l.s.byte(p)
+        if escaped {
+            escaped = false
+        } else if ch == 47u8 && !in_class {
+            closed = true
+            p += 1
+            break
+        } else if ch == 91u8 {
+            in_class = true
+        } else if ch == 92u8 {
+            escaped = true
+        } else if ch == 93u8 {
+            in_class = false
+        }
+        p += 1
+    }
+    if !closed {
+        l.at = n
+        l.push(.Error, start, "unterminated regular expression; escape '/' as '\\/'", "")
+        return
+    }
+    let pattern = l.s[start + 1..p - 1].clone()
+    let q = p
+    while q < n && is_regex_flag(l.s.byte(q)) { q += 1 }
+    let flags = l.s[p..q].clone()
+    l.at = q
+    l.push(.Regex, start, pattern, flags)
+}
+
+priv fn Lexer.quoted(mut l: Lexer, start: u64) {
+    let n = l.s.len()
+    let p = start + 1
+    while p < n && l.s.byte(p) != 39u8 { p += 1 }
+    if p >= n {
+        l.at = n
+        l.push(.Error, start, "unterminated quoted string; add the closing quote", "")
+        return
+    }
+    let body = l.s[start + 1..p].clone()
+    l.at = p + 1
+    l.push(.Quoted, start, body, "")
+}
+
+priv fn Lexer.word(mut l: Lexer, start: u64) {
+    let n = l.s.len()
+    let p = start
+    while p < n && is_word_char(l.s.byte(p)) { p += 1 }
+    let raw = l.s[start..p].clone()
+    l.at = p
+    let kind: TokKind = if raw == "true" {
+        .TrueK
+    } else if raw == "false" {
+        .FalseK
+    } else if raw == "in" {
+        .InK
+    } else if raw == "not" {
+        .NotK
+    } else {
+        .Word
+    }
+    l.push(kind, start, raw, "")
+}
+
+priv fn lex(text: str) -> Vec<Token> {
+    let l = Lexer { s: text.clone(), at: 0, toks: [] }
+    let n = text.len()
+    while l.at < n {
+        let c = text.byte(l.at)
+        if is_space(c) {
+            l.at += 1
+            continue
+        }
+        if c == 0xC2u8 && l.at + 1 < n && text.byte(l.at + 1) == 0xA0u8 {
+            l.at += 2
+            continue
+        }
+        let start = l.at
+        if l.after_regex_op && c == 47u8 {
+            l.regex_literal()
+        } else if c == 40u8 {
+            l.at += 1
+            l.push(.LParen, start, "", "")
+        } else if c == 41u8 {
+            l.at += 1
+            l.push(.RParen, start, "", "")
+        } else if c == 91u8 {
+            l.at += 1
+            l.push(.LBracket, start, "", "")
+        } else if c == 93u8 {
+            l.at += 1
+            l.push(.RBracket, start, "", "")
+        } else if c == 44u8 {
+            l.at += 1
+            l.push(.Comma, start, "", "")
+        } else if c == 39u8 {
+            l.quoted(start)
+        } else if c == 33u8 {
+            if l.at + 1 < n && text.byte(l.at + 1) == 61u8 {
+                l.at += 2
+                if l.at < n && text.byte(l.at) == 61u8 { l.at += 1 }
+                l.push(.Ne, start, "", "")
+            } else if l.at + 1 < n && text.byte(l.at + 1) == 126u8 {
+                l.at += 2
+                l.push(.NotRegexOp, start, "", "")
+            } else {
+                l.at += 1
+                l.push(.Bang, start, "", "")
+            }
+        } else if c == 61u8 {
+            if l.at + 1 < n && text.byte(l.at + 1) == 61u8 {
+                l.at += 2
+                if l.at < n && text.byte(l.at) == 61u8 { l.at += 1 }
+                l.push(.Eq, start, "", "")
+            } else if l.at + 1 < n && text.byte(l.at + 1) == 126u8 {
+                l.at += 2
+                l.push(.RegexOp, start, "", "")
+            } else {
+                l.at += 1
+                l.push(.Error, start, "expected '==' or '=~'", "")
+            }
+        } else if c == 60u8 {
+            l.at += 1
+            if l.at < n && text.byte(l.at) == 61u8 {
+                l.at += 1
+                l.push(.Le, start, "", "")
+            } else {
+                l.push(.Lt, start, "", "")
+            }
+        } else if c == 62u8 {
+            l.at += 1
+            if l.at < n && text.byte(l.at) == 61u8 {
+                l.at += 1
+                l.push(.Ge, start, "", "")
+            } else {
+                l.push(.Gt, start, "", "")
+            }
+        } else if c == 38u8 {
+            if l.at + 1 < n && text.byte(l.at + 1) == 38u8 {
+                l.at += 2
+                l.push(.And, start, "", "")
+            } else {
+                l.at += 1
+                l.push(.Error, start, "expected '&&'", "")
+            }
+        } else if c == 124u8 {
+            if l.at + 1 < n && text.byte(l.at + 1) == 124u8 {
+                l.at += 2
+                l.push(.Or, start, "", "")
+            } else {
+                l.at += 1
+                l.push(.Error, start, "expected '||'", "")
+            }
+        } else if is_word_char(c) {
+            l.word(start)
+        } else {
+            l.at += 1
+            l.push(.Error, start, "unexpected character", "")
+        }
+    }
+    l.toks.push(Token { kind: .Eof, offset: n, text: "", flags: "" })
+    l.toks
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+priv enum ParseFail { Failed }
+
+priv enum ValKind { Word, Quoted, TrueV, FalseV, InV, Missing }
+
+priv struct ParsedValue {
+    kind: ValKind
+    text: str
+}
+
+priv const MAX_DEPTH: u64 = 128
+
+priv struct Parser {
+    toks: Vec<Token>
+    at: u64 = 0
+    nodes: Vec<Node> = []
+    err: Option<Issue> = .None
+    depth: u64 = 0
+}
+
+priv fn Parser.kind(p: Parser) -> TokKind { p.toks[p.at].kind }
+
+priv fn Parser.offset(p: Parser) -> u64 { p.toks[p.at].offset }
+
+priv fn Parser.text(p: Parser) -> str { p.toks[p.at].text.clone() }
+
+priv fn Parser.advance(mut p: Parser) {
+    if p.at + 1 < p.toks.len() { p.at += 1 }
+}
+
+priv fn Parser.push(mut p: Parser, move node: Node) -> u64 {
+    p.nodes.push(node)
+    p.nodes.len() - 1
+}
+
+priv fn Parser.fail(mut p: Parser, offset: u64, message: str) -> u64 fails { ParseFail } {
+    if p.err is .None {
+        p.err = .Some(Issue { offset, message: message.clone() })
+    }
+    fail .Failed
+}
+
+priv fn Parser.expect_rparen(mut p: Parser) fails { ParseFail } {
+    if p.kind() is .RParen {
+        p.advance()
+    } else {
+        let _ = p.fail(p.offset(), "expected ')'")?
+    }
+}
+
+priv fn Parser.unexpected(p: Parser) -> str {
+    let kind = p.kind()
+    if kind is .Error { return p.text() }
+    if kind is .Word || kind is .Quoted { return "unexpected token '${p.text()}'" }
+    "unexpected ${kind_name(kind)}"
+}
+
+priv fn Parser.parse_or(mut p: Parser) -> u64 fails { ParseFail } {
+    let first = p.parse_and()?
+    if !(p.kind() is .Or) { return first }
+    let terms: Vec<u64> = [first]
+    while p.kind() is .Or {
+        p.advance()
+        terms.push(p.parse_and()?)
+    }
+    // Right-associate the chain so evaluation can iterate through its continuation.
+    let right = terms.pop() ?? first
+    while terms.len() > 0u64 {
+        let left = terms.pop() ?? break
+        right = p.push(Node.Or { left, right })
+    }
+    right
+}
+
+priv fn Parser.parse_and(mut p: Parser) -> u64 fails { ParseFail } {
+    let first = p.parse_term()?
+    if !(p.kind() is .And) { return first }
+    let terms: Vec<u64> = [first]
+    while p.kind() is .And {
+        p.advance()
+        terms.push(p.parse_term()?)
+    }
+    // Right-associate the chain so evaluation can iterate through its continuation.
+    let right = terms.pop() ?? first
+    while terms.len() > 0u64 {
+        let left = terms.pop() ?? break
+        right = p.push(Node.And { left, right })
+    }
+    right
+}
+
+priv fn Parser.parse_term(mut p: Parser) -> u64 fails { ParseFail } {
+    if p.kind() is .Bang {
+        p.advance()
+        let kind = p.kind()
+        let off = p.offset()
+        if kind is .TrueK {
+            p.advance()
+            return p.push(Node.False)
+        }
+        if kind is .FalseK {
+            p.advance()
+            return p.push(Node.True)
+        }
+        if kind is .Word {
+            let key = p.text()
+            p.advance()
+            let child = p.push(Node.Ref { key })
+            return p.push(Node.Not { child })
+        }
+        if kind is .LParen {
+            p.advance()
+            p.depth += 1
+            if p.depth > MAX_DEPTH {
+                let _ = p.fail(off, "expression is nested too deeply")?
+            }
+            let inner = p.parse_or()?
+            p.expect_rparen()?
+            p.depth -= 1
+            return p.push(Node.Not { child: inner })
+        }
+        if kind is .Error {
+            let _ = p.fail(off, p.text())?
+        }
+        if kind is .Eof {
+            let _ = p.fail(off, "unexpected end of expression; expected a context key after '!'")?
+        }
+        let _ = p.fail(off, "expected a context key, 'true', 'false' or '(' after '!'")?
+    }
+    p.parse_primary()?
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> u64 fails { ParseFail } {
+    let kind = p.kind()
+    let off = p.offset()
+    if kind is .TrueK {
+        p.advance()
+        return p.push(Node.True)
+    }
+    if kind is .FalseK {
+        p.advance()
+        return p.push(Node.False)
+    }
+    if kind is .LParen {
+        p.advance()
+        p.depth += 1
+        if p.depth > MAX_DEPTH {
+            let _ = p.fail(off, "expression is nested too deeply")?
+        }
+        let inner = p.parse_or()?
+        p.expect_rparen()?
+        p.depth -= 1
+        return inner
+    }
+    if kind is .Word {
+        return p.parse_key()?
+    }
+    if kind is .Error {
+        let _ = p.fail(off, p.text())?
+    }
+    if kind is .Eof {
+        let _ = p.fail(off, "unexpected end of expression; expected a context key")?
+    }
+    let _ = p.fail(off, "expected a context key, 'true', 'false' or '(' but found ${kind_name(kind)}")?
+    0u64
+}
+
+/// A value on the right of a comparison. A token that cannot start a value means the empty
+/// string and is left for the caller (VS Code's `_value`, which lets `foo == ` mean `foo == ''`).
+priv fn Parser.parse_value(mut p: Parser) -> ParsedValue {
+    let kind = p.kind()
+    if kind is .Word {
+        let text = p.text()
+        p.advance()
+        return ParsedValue { kind: .Word, text }
+    }
+    if kind is .Quoted {
+        let text = p.text()
+        p.advance()
+        return ParsedValue { kind: .Quoted, text }
+    }
+    if kind is .TrueK {
+        p.advance()
+        return ParsedValue { kind: .TrueV, text: "true" }
+    }
+    if kind is .FalseK {
+        p.advance()
+        return ParsedValue { kind: .FalseV, text: "false" }
+    }
+    if kind is .InK {
+        p.advance()
+        return ParsedValue { kind: .InV, text: "in" }
+    }
+    ParsedValue { kind: .Missing, text: "" }
+}
+
+priv fn Parser.parse_list(mut p: Parser) -> Vec<str> fails { ParseFail } {
+    p.advance()
+    let items: Vec<str> = []
+    loop {
+        if p.kind() is .RBracket {
+            p.advance()
+            return items
+        }
+        if p.kind() is .Eof || p.kind() is .Error {
+            let _ = p.fail(p.offset(), "unterminated list; expected ']'")?
+        }
+        let value = p.parse_value()
+        if value.kind is .Missing {
+            let _ = p.fail(p.offset(), "expected a value in the list")?
+        }
+        items.push(value.text)
+        if p.kind() is .Comma {
+            p.advance()
+            continue
+        }
+        if p.kind() is .RBracket {
+            p.advance()
+            return items
+        }
+        let _ = p.fail(p.offset(), "expected ',' or ']' in the list")?
+    }
+    items
+}
+
+priv fn Parser.parse_in_rhs(mut p: Parser, key: str, negate: bool) -> u64 fails { ParseFail } {
+    if p.kind() is .LBracket {
+        let items = p.parse_list()?
+        return p.push(Node.InList { key: key.clone(), items, negate })
+    }
+    let value = p.parse_value()
+    p.push(Node.InKey { key: key.clone(), source: value.text, negate })
+}
+
+priv fn regex_source(pattern: str, flags: str) -> str {
+    let letters: Vec<str> = []
+    if flags.contains("i") { letters.push("i") }
+    if flags.contains("m") { letters.push("m") }
+    if flags.contains("s") { letters.push("s") }
+    if letters.is_empty() { return pattern.clone() }
+    "(?${std.text.join(letters, "")})${pattern}"
+}
+
+priv fn Parser.compile_regex(mut p: Parser, pattern: str, flags: str, offset: u64) -> regex.Matcher fails { ParseFail } {
+    let full = regex_source(pattern, flags)
+    let compiled: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile(full, regex.CompileOptions { budget: regex.BudgetMode.Runtime })?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+    let .Some(matcher) = compiled else {
+        let _ = p.fail(offset, "invalid or unsupported regular expression")?
+        fail .Failed
+    }
+    matcher
+}
+
+priv fn Parser.parse_key(mut p: Parser) -> u64 fails { ParseFail } {
+    let key = p.text()
+    p.advance()
+    let kind = p.kind()
+
+    if (kind is .RegexOp) || (kind is .NotRegexOp) {
+        let negate = kind is .NotRegexOp
+        p.advance()
+        if p.kind() is .Regex {
+            let roff = p.offset()
+            let pattern = p.text()
+            let flags = p.toks[p.at].flags.clone()
+            p.advance()
+            let matcher = p.compile_regex(pattern, flags, roff)?
+            return p.push(Node.Regex { key, matcher, negate })
+        }
+        let _ = p.fail(p.offset(), "expected a regular expression literal such as /pattern/flags")?
+    }
+
+    if kind is .NotK {
+        p.advance()
+        if p.kind() is .InK {
+            p.advance()
+            return p.parse_in_rhs(key, true)?
+        }
+        let _ = p.fail(p.offset(), "expected 'in' after 'not'")?
+    }
+
+    if kind is .InK {
+        p.advance()
+        return p.parse_in_rhs(key, false)?
+    }
+
+    if (kind is .Eq) || (kind is .Ne) {
+        let equal = kind is .Eq
+        p.advance()
+        let value = p.parse_value()
+        if value.kind is .TrueV {
+            // `key == true` tests truthiness; `key != true` is its negation.
+            let refnode = p.push(Node.Ref { key })
+            return if equal { refnode } else { p.push(Node.Not { child: refnode }) }
+        }
+        if value.kind is .FalseV {
+            // `key == false` tests falsiness; `key != false` is its negation.
+            let refnode = p.push(Node.Ref { key })
+            return if equal { p.push(Node.Not { child: refnode }) } else { refnode }
+        }
+        if equal {
+            return p.push(Node.Eq { key, value: value.text })
+        }
+        return p.push(Node.Ne { key, value: value.text })
+    }
+
+    if (kind is .Lt) || (kind is .Le) || (kind is .Gt) || (kind is .Ge) {
+        let op: CmpOp = if kind is .Lt {
+            .Lt
+        } else if kind is .Le {
+            .Le
+        } else if kind is .Gt {
+            .Gt
+        } else {
+            .Ge
+        }
+        p.advance()
+        let value = p.parse_value()
+        match parse_float_prefix(value.text) {
+            .Some(number) => return p.push(Node.Cmp { key, op, value: number }),
+            .None => return p.push(Node.False),
+        }
+    }
+
+    p.push(Node.Ref { key })
+}
+
+/// Parse a `when` clause. Never fails or traps: malformed or unsupported text yields a clause
+/// with `valid == false`, an entry in `errors`, and `eval` false. Empty text is always true.
+pub fn parse_when(text: str) -> WhenExpr {
+    if is_blank(text) {
+        return WhenExpr { valid: true, empty: true, source: text.clone(), errors: [], root: .None, nodes: [] }
+    }
+    let p = Parser { toks: lex(text), at: 0, nodes: [], err: .None, depth: 0 }
+    let root: Option<u64> = try {
+        let r = p.parse_or()?
+        if !(p.kind() is .Eof) {
+            let off = p.offset()
+            let message = p.unexpected()
+            let _ = p.fail(off, message)?
+        }
+        .Some(r)
+    } catch {
+        ParseFail.Failed => .None
+    }
+    match root {
+        .None => {
+            let errors: Vec<Issue> = []
+            match p.err {
+                .Some(issue) => errors.push(issue),
+                .None => errors.push(Issue { offset: 0, message: "could not parse the expression" }),
+            }
+            WhenExpr { valid: false, empty: false, source: text.clone(), errors, root: .None, nodes: [] }
+        }
+        .Some(index) => WhenExpr {
+            valid: true,
+            empty: false,
+            source: text.clone(),
+            errors: [],
+            root: .Some(index),
+            nodes: p.nodes,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------
+
+priv fn strict_equals(a: Value, b: Value) -> bool {
+    match a {
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Number(x) => match b { .Number(y) => x == y, _ => false },
+        .Text(x) => match b { .Text(y) => x == y, _ => false },
+        .List(_) => false,
+        .Set(_) => false,
+    }
+}
+
+/// JavaScript loose equality between a context value and the right-hand text of `==` / `!=`.
+/// Text compares as text; numbers compare numerically (`5 == "5"`); booleans compare as 1 / 0
+/// (`true == "1"`, `false == ""`). Composite values never equal text.
+priv fn loose_equals(value: Value, rhs: str) -> bool {
+    match value {
+        .Bool(b) => match parse_number_whole(rhs) {
+            .Some(n) => {
+                let bn: f64 = if b { 1.0 } else { 0.0 }
+                bn == n
+            }
+            .None => false,
+        },
+        .Number(n) => match parse_number_whole(rhs) {
+            .Some(m) => n == m,
+            .None => false,
+        },
+        .Text(t) => t == rhs,
+        .List(_) => false,
+        .Set(_) => false,
+    }
+}
+
+priv fn key_equals(ctx: Context, key: str, rhs: str) -> bool {
+    match ctx.values.get_view_str(key) {
+        .Some(value) => loose_equals(value, rhs),
+        .None => false,
+    }
+}
+
+/// `parseFloat(context value)`: numbers as-is, text by numeric prefix, others not a number.
+priv fn value_as_number(value: Value) -> Option<f64> {
+    match value {
+        .Number(n) => .Some(n),
+        .Text(t) => parse_float_prefix(t),
+        .Bool(_) => .None,
+        .List(_) => .None,
+        .Set(_) => .None,
+    }
+}
+
+priv fn key_compare(ctx: Context, key: str, op: CmpOp, rhs: f64) -> bool {
+    let lhs = match ctx.values.get_view_str(key) {
+        .Some(value) => match value_as_number(value) {
+            .Some(n) => n,
+            .None => return false,
+        },
+        .None => return false,
+    }
+    match op {
+        .Lt => lhs < rhs,
+        .Le => lhs <= rhs,
+        .Gt => lhs > rhs,
+        .Ge => lhs >= rhs,
+    }
+}
+
+/// JS `RegExp.test` stringifies the context value. Scalars and scalar lists have a text form;
+/// an absent key or a set never matches.
+priv fn key_regex(ctx: Context, key: str, matcher: regex.Matcher) -> bool {
+    match ctx.values.get_view_str(key) {
+        .None => false,
+        .Some(.Text(text)) => regex.is_match(matcher, text),
+        .Some(value) => match Value.as_text(value) {
+            .Some(text) => regex.is_match(matcher, text),
+            .None => false,
+        },
+    }
+}
+
+/// `key in items`: compare the key's text form to each literal item.
+priv fn key_in_list(ctx: Context, key: str, items: Vec<str>) -> bool {
+    let text = match ctx.values.get_view_str(key) {
+        .Some(value) => match Value.as_text(value) {
+            .Some(t) => t,
+            .None => return false,
+        },
+        .None => return false,
+    }
+    for item in items {
+        if item == text { return true }
+    }
+    false
+}
+
+/// VS Code `key in source`: `source` names another context key holding a `List` (array) or
+/// `Set` (object keys). Membership is strict for lists and text-keyed for sets.
+priv fn key_in_source(ctx: Context, key: str, source: str) -> bool {
+    if source.is_empty() { return false }
+    let item = ctx.values.get_view_str(key)
+    let container = ctx.values.get_view_str(source)
+    match container {
+        .None => false,
+        .Some(value) => match value {
+            .List(items) => match item {
+                .Some(needle) => {
+                    for candidate in items {
+                        if strict_equals(candidate, needle) { return true }
+                    }
+                    false
+                }
+                .None => false,
+            },
+            .Set(keys) => match item {
+                .Some(needle) => match needle {
+                    .Text(text) => {
+                        for candidate in keys {
+                            if candidate == text { return true }
+                        }
+                        false
+                    }
+                    _ => false,
+                },
+                .None => false,
+            },
+            .Bool(_) => false,
+            .Number(_) => false,
+            .Text(_) => false,
+        },
+    }
+}
+
+priv fn eval_node(nodes: Vec<Node>, at: u64, ctx: Context) -> bool {
+    let current = at
+    while current < nodes.len() {
+        return match nodes[current] {
+            .True => true,
+            .False => false,
+            .Ref { key } => ctx.truthy(key),
+            .Not { child } => !eval_node(nodes, child, ctx),
+            .And { left, right } => {
+                if !eval_node(nodes, left, ctx) { return false }
+                current = right
+                continue
+            }
+            .Or { left, right } => {
+                if eval_node(nodes, left, ctx) { return true }
+                current = right
+                continue
+            }
+            .Eq { key, value } => key_equals(ctx, key, value),
+            .Ne { key, value } => !key_equals(ctx, key, value),
+            .Cmp { key, op, value } => key_compare(ctx, key, op, value),
+            .Regex { key, matcher, negate } => {
+                let hit = key_regex(ctx, key, matcher)
+                if negate { !hit } else { hit }
+            }
+            .InList { key, items, negate } => {
+                let hit = key_in_list(ctx, key, items)
+                if negate { !hit } else { hit }
+            }
+            .InKey { key, source, negate } => {
+                let hit = key_in_source(ctx, key, source)
+                if negate { !hit } else { hit }
+            }
+        }
+    }
+    false
+}
+
+/// Evaluate the clause. Invalid clauses are false; empty clauses are true. `&&` and `||`
+/// short-circuit left to right.
+pub fn WhenExpr.eval(w: WhenExpr, ctx: Context) -> bool {
+    if !w.valid { return false }
+    if w.empty { return true }
+    match w.root {
+        .Some(root) => eval_node(w.nodes, root, ctx),
+        .None => false,
+    }
+}
+
+/// Every context key the clause reads, in first-seen order and without duplicates. The
+/// source key of `key in source` is included; literal list items are not keys.
+pub fn WhenExpr.keys(w: WhenExpr) -> Vec<str> {
+    let out: Vec<str> = []
+    if !w.valid { return out }
+    for i in 0..w.nodes.len() {
+        match w.nodes[i] {
+            .True => (),
+            .False => (),
+            .Not { .. } => (),
+            .And { .. } => (),
+            .Or { .. } => (),
+            .Ref { key } => add_key(mut out, key),
+            .Eq { key, .. } => add_key(mut out, key),
+            .Ne { key, .. } => add_key(mut out, key),
+            .Cmp { key, .. } => add_key(mut out, key),
+            .Regex { key, .. } => add_key(mut out, key),
+            .InList { key, .. } => add_key(mut out, key),
+            .InKey { key, source, .. } => {
+                add_key(mut out, key)
+                if !source.is_empty() { add_key(mut out, source) }
+            }
+        }
+    }
+    out
+}
+
+priv fn add_key(mut out: Vec<str>, key: str) {
+    if out.contains(key) { return }
+    out.push(key.clone())
+}
+
+/// Parse and evaluate in one call: empty text is true, invalid text is false.
+pub fn check(text: str, ctx: Context) -> bool {
+    let expr = parse_when(text)
+    expr.eval(ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "logical precedence, grouping and constants" {
+    let c = Context.new()
+    c.set_bool("a", true)
+    c.set_bool("b", false)
+    c.set_bool("c", true)
+
+    assert parse_when("a").eval(c)
+    assert !parse_when("b").eval(c)
+    assert parse_when("true").eval(c)
+    assert !parse_when("false").eval(c)
+    assert !parse_when("!true").eval(c)
+    assert parse_when("!false").eval(c)
+    assert parse_when("!b").eval(c)
+    assert !parse_when("!a").eval(c)
+
+    assert parse_when("a && c").eval(c)
+    assert !parse_when("a && b").eval(c)
+    assert parse_when("b || c").eval(c)
+    assert !parse_when("b || missing").eval(c)
+
+    // && binds tighter than ||: a || (b && missing), not (a || b) && missing.
+    assert parse_when("a || b && missing").eval(c)
+    assert !parse_when("(a || b) && missing").eval(c)
+    assert parse_when("b && missing || c").eval(c)
+    assert !parse_when("b && (missing || c)").eval(c)
+    assert parse_when("a && b || c && a").eval(c)
+    assert !parse_when("a && (b || c) && b").eval(c)
+
+    // ! binds tighter than && and applies to keys, constants and parenthesized groups.
+    assert !parse_when("!a && c").eval(c)
+    assert parse_when("!b && c").eval(c)
+    assert parse_when("!b || b").eval(c)
+    assert !parse_when("!(a || c)").eval(c)
+    assert parse_when("!(b || missing) && a").eval(c)
+    assert parse_when("!(a && c) || c").eval(c)
+    assert parse_when("!(a && b) && c").eval(c)
+
+    assert parse_when("a && c && a").eval(c)
+    assert !parse_when("a && c && b").eval(c)
+    assert parse_when("b || b || c").eval(c)
+    assert parse_when("!(!a || b)").eval(c)
+}
+
+test "typed context values and truthiness" {
+    let c = Context.new()
+    assert !parse_when("missing").eval(c)
+
+    c.set("empty", "")
+    c.set("word", "false")
+    c.set("zeroText", "0")
+    assert !parse_when("empty").eval(c)
+    // Text is truthy whenever it is non-empty, so "false" and "0" are true (JavaScript rules).
+    assert parse_when("word").eval(c)
+    assert parse_when("zeroText").eval(c)
+
+    c.set_bool("off", false)
+    c.set_bool("on", true)
+    assert !parse_when("off").eval(c)
+    assert parse_when("on").eval(c)
+
+    c.set_number("zero", 0.0)
+    c.set_number("one", 1.0)
+    c.set_number("negative", -2.5)
+    assert !parse_when("zero").eval(c)
+    assert parse_when("one").eval(c)
+    assert parse_when("negative").eval(c)
+
+    c.set_value("emptyList", Value.List([]))
+    c.set_value("emptySet", Value.Set([]))
+    c.set_list("someList", ["a"])
+    // Lists and sets are objects in JavaScript, so even empty ones are truthy.
+    assert parse_when("emptyList").eval(c)
+    assert parse_when("emptySet").eval(c)
+    assert parse_when("someList").eval(c)
+
+    assert c.get("word") == .Some(Value.Text("false"))
+    assert c.get("missing") == .None
+    assert c.remove("word") == .Some(Value.Text("false"))
+    assert c.get("word") == .None
+    assert !parse_when("word").eval(c)
+    assert Context.truthy(c, "on") && !Context.truthy(c, "off")
+}
+
+test "equality, inequality and loose scalar comparison" {
+    let c = Context.new()
+    c.set("lang", "rust")
+    c.set("title", "My New File.md")
+    c.set("empty", "")
+    c.set("word", "false")
+    c.set_bool("flag", true)
+    c.set_bool("off", false)
+    c.set_number("count", 5.0)
+    c.set("five", "5")
+
+    assert parse_when("lang == rust").eval(c)
+    assert parse_when("lang == 'rust'").eval(c)
+    assert parse_when("lang === rust").eval(c)
+    assert parse_when("lang != python").eval(c)
+    assert parse_when("lang !== python").eval(c)
+    assert !parse_when("lang != rust").eval(c)
+    assert !parse_when("lang == python").eval(c)
+    assert parse_when("title == 'My New File.md'").eval(c)
+    assert !parse_when("title == My").eval(c)
+
+    assert parse_when("missing != rust").eval(c)
+    assert !parse_when("missing == rust").eval(c)
+    assert !parse_when("missing == ''").eval(c)
+    assert !parse_when("missing == ").eval(c)
+    assert parse_when("empty == ''").eval(c)
+    assert parse_when("empty == ").eval(c)
+    assert !parse_when("empty == x").eval(c)
+
+    // Bare true/false test truthiness; quoted values compare text.
+    assert parse_when("flag == true").eval(c)
+    assert !parse_when("flag == false").eval(c)
+    assert !parse_when("flag != true").eval(c)
+    assert parse_when("flag != false").eval(c)
+    assert parse_when("off == false").eval(c)
+    assert parse_when("off != true").eval(c)
+    assert parse_when("off != false").eval(c) == false
+    assert parse_when("word == true").eval(c)
+    assert parse_when("word == 'false'").eval(c)
+    assert !parse_when("word == 'true'").eval(c)
+    assert !parse_when("off == 'false'").eval(c)
+    assert !parse_when("flag == 'true'").eval(c)
+    assert parse_when("flag == '1'").eval(c)
+    assert parse_when("off == ''").eval(c)
+
+    // Numbers compare loosely with bare text, text keys compare as text.
+    assert parse_when("count == 5").eval(c)
+    assert parse_when("count == '5'").eval(c)
+    assert parse_when("count == 5.0").eval(c)
+    assert parse_when("count == 05").eval(c)
+    assert !parse_when("count == 6").eval(c)
+    assert parse_when("count != 6").eval(c)
+    assert !parse_when("count == abc").eval(c)
+    assert parse_when("five == 5").eval(c)
+    assert parse_when("five == '5'").eval(c)
+    assert !parse_when("five == '05'").eval(c)
+}
+
+test "comparison operators and whitespace" {
+    let c = Context.new()
+    c.set_number("count", 5.0)
+    c.set("textCount", "12 files")
+    c.set("negative", "-2.5")
+    c.set_bool("flag", true)
+
+    assert parse_when("count > 4").eval(c)
+    assert !parse_when("count > 5").eval(c)
+    assert parse_when("count >= 5").eval(c)
+    assert parse_when("count >= 5.0").eval(c)
+    assert parse_when("count < 6").eval(c)
+    assert !parse_when("count < 5").eval(c)
+    assert parse_when("count <= 5").eval(c)
+    assert !parse_when("count <= 4.9").eval(c)
+
+    assert parse_when("textCount > 11").eval(c)
+    assert parse_when("textCount >= 12").eval(c)
+    assert !parse_when("textCount > 12").eval(c)
+    assert parse_when("negative < 0").eval(c)
+    assert parse_when("negative <= -2.5").eval(c)
+    assert !parse_when("negative > -2.4").eval(c)
+
+    assert !parse_when("flag > 0").eval(c)
+    assert !parse_when("missing > 0").eval(c)
+    assert !parse_when("count > abc").eval(c)
+    assert !parse_when("count < abc").eval(c)
+    assert parse_when("!(count > abc)").eval(c)
+    assert !parse_when("count > ").eval(c)
+
+    // `<` and `>` are key characters unless whitespace separates them.
+    assert !parse_when("count>4").eval(c)
+    c.set_bool("count>4", true)
+    assert parse_when("count>4").eval(c)
+    // Space before the operator ends the key; space after it is optional.
+    assert parse_when("count >4").eval(c)
+    assert !parse_when("count> 4").valid
+}
+
+test "regex match operator, flags and invalid patterns" {
+    let c = Context.new()
+    c.set("resourceFilename", "docker-compose.yml")
+    c.set("resourceScheme", "untitled")
+    c.set("resourceExtname", ".RS")
+    c.set("mixed", "a/b")
+    c.set("multiline", "first\nsecond")
+    c.set_number("count", 42.0)
+    c.set_bool("flag", true)
+
+    assert parse_when("resourceFilename =~ /docker/").eval(c)
+    assert parse_when("resourceFilename =~ /^docker/").eval(c)
+    assert !parse_when("resourceFilename =~ /^docker$/").eval(c)
+    assert parse_when("resourceScheme =~ /^untitled$|^file$/").eval(c)
+    assert parse_when("resourceFilename =~ /DOCKER/i").eval(c)
+    assert !parse_when("resourceFilename =~ /DOCKER/").eval(c)
+    assert !parse_when("resourceExtname =~ /^\\.rs$/").eval(c)
+    assert parse_when("resourceExtname =~ /^\\.rs$/i").eval(c)
+    assert parse_when("mixed =~ /a\\/b/").eval(c)
+    assert parse_when("multiline =~ /^second$/m").eval(c)
+    assert !parse_when("multiline =~ /^second$/").eval(c)
+    assert parse_when("multiline =~ /first.second/s").eval(c)
+    assert !parse_when("multiline =~ /first.second/").eval(c)
+    assert parse_when("count =~ /^42$/").eval(c)
+    assert parse_when("flag =~ /^true$/").eval(c)
+    assert !parse_when("missing =~ /.*/").eval(c)
+    assert parse_when("!(missing =~ /x/)").eval(c)
+    assert !parse_when("resourceFilename =~ /golang/").eval(c)
+    assert parse_when("resourceFilename !~ /golang/").eval(c)
+    assert !parse_when("resourceFilename !~ /docker/").eval(c)
+    // g and y are accepted and ignored, as in VS Code.
+    assert parse_when("resourceFilename =~ /docker/g").eval(c)
+    assert parse_when("resourceFilename =~ /docker/y").eval(c)
+    assert parse_when("resourceFilename =~ /docker/gy").eval(c)
+
+    let bad = parse_when("name =~ /(/")
+    assert !bad.valid
+    assert bad.errors.len() == 1
+    assert bad.errors[0].offset == 8
+    assert !bad.eval(c)
+
+    let bad2 = parse_when("name =~ /a/ && other =~ /[/")
+    assert !bad2.valid
+    assert !bad2.eval(c)
+}
+
+test "in and not in with lists, sets and list literals" {
+    let c = Context.new()
+    c.set("lang", "rust")
+    c.set_number("num", 5.0)
+    c.set_list("supported", ["rust", "go", "c++"])
+    c.set_value("mixed", Value.List([Value.Text("rust"), Value.Number(5.0), Value.Bool(true)]))
+    c.set_members("folders", ["src", "tests"])
+    c.set_bool("enabled", true)
+
+    assert parse_when("lang in supported").eval(c)
+    assert !parse_when("lang not in supported").eval(c)
+    c.set("lang", "python")
+    assert !parse_when("lang in supported").eval(c)
+    assert parse_when("lang not in supported").eval(c)
+    c.set("lang", "rust")
+
+    assert !parse_when("lang in missingHolder").eval(c)
+    assert parse_when("lang not in missingHolder").eval(c)
+    assert !parse_when("missing in supported").eval(c)
+    assert parse_when("missing not in supported").eval(c)
+    assert !parse_when("lang in ").eval(c)
+    assert parse_when("lang not in ").eval(c)
+
+    // Typed lists use strict equality: Number 5 is not Text "5".
+    assert parse_when("num in mixed").eval(c)
+    assert parse_when("lang in mixed").eval(c)
+    assert parse_when("enabled in mixed").eval(c)
+    c.set("numText", "5")
+    assert !parse_when("numText in mixed").eval(c)
+
+    // Object-style membership tests keys only.
+    c.set("file", "src")
+    assert parse_when("file in folders").eval(c)
+    c.set("file", "docs")
+    assert !parse_when("file in folders").eval(c)
+    assert parse_when("file not in folders").eval(c)
+    assert !parse_when("num in folders").eval(c)
+    assert !parse_when("missing in folders").eval(c)
+    assert parse_when("missing not in folders").eval(c)
+
+    // List literals are a Aorta extension used by mods/bindings.
+    assert parse_when("lang in [rust, go]").eval(c)
+    assert parse_when("lang in ['python', 'rust']").eval(c)
+    assert !parse_when("lang in [python, go]").eval(c)
+    assert parse_when("lang not in [python, go]").eval(c)
+    assert !parse_when("missing in [rust]").eval(c)
+    assert parse_when("missing not in [rust]").eval(c)
+    assert !parse_when("lang in []").eval(c)
+    assert parse_when("lang not in []").eval(c)
+    assert parse_when("lang in [rust,]").eval(c)
+    assert parse_when("enabled in [true]").eval(c)
+    assert parse_when("lang in ['rust', go] && !(num not in [5, 6])").eval(c)
+}
+
+test "platform keys and for_platform" {
+    let mac = Context.for_platform(true, false, false)
+    assert parse_when("isMac && !isWindows && !isLinux").eval(mac)
+    assert parse_when("isMacNative && !isWeb && !isChromeOS").eval(mac)
+    assert parse_when("isMac && !isEdge && !isFirefox && !isChrome && !isSafari").eval(mac)
+
+    let win = Context.for_platform(false, true, false)
+    assert parse_when("isWindows && !isMac && !isLinux").eval(win)
+    assert parse_when("isWindows && !isMacNative").eval(win)
+    assert !parse_when("isWeb").eval(win)
+    assert parse_when("isMac || isWindows || isLinux").eval(win)
+
+    let linux = Context.for_platform(false, false, true)
+    assert parse_when("isLinux && !isWindows && !isMac").eval(linux)
+
+    // Platform keys are ordinary context keys, not hardcoded constants.
+    mac.set_bool("isMac", false)
+    assert !parse_when("isMac").eval(mac)
+    assert parse_when("isLinux || isWindows").eval(linux)
+}
+
+test "empty clauses are always true and whitespace is ignored" {
+    let c = Context.new()
+    let e0 = parse_when("")
+    assert e0.valid && e0.empty && e0.errors.is_empty()
+    assert e0.eval(c)
+    let e1 = parse_when("   \t\n  ")
+    assert e1.valid && e1.empty && e1.eval(c)
+    assert !parse_when("missing").empty
+
+    c.set_bool("editorTextFocus", true)
+    assert parse_when("  editorTextFocus   ").eval(c)
+    assert parse_when("editorTextFocus &&\n\t!inQuickOpen").eval(c)
+    assert parse_when("(\teditorTextFocus\n)").eval(c)
+}
+
+test "invalid clauses are reported with offsets and never trap" {
+    let c = Context.new()
+    let cases = [
+        "editorTextFocus &&",
+        "(editorTextFocus",
+        "editorTextFocus editorLangId",
+        "editorTextFocus ||",
+        "&& editorTextFocus",
+        "()",
+        "editorTextFocus & editorLangId",
+        "editorLangId | editorLangId",
+        "editorLangId = rust",
+        "editorLangId == rust extra",
+        "editorLangId not rust",
+        "editorLangId in ['rust'",
+        "editorLangId in [rust",
+        "editorLangId in [rust go]",
+        "editorLangId in [rust,,go]",
+        "!editorTextFocus == true",
+        "!",
+        "editorLangId =~",
+        "editorLangId =~ foo",
+        "editorLangId =~ /rust",
+        "editorLangId =~ /[/",
+        "'unterminated",
+        "editorLangId == 'rust",
+        "editorLangId @ rust",
+        "~",
+    ]
+    for text in cases {
+        let w = parse_when(text)
+        assert !w.valid
+        assert !w.empty
+        assert !w.eval(c)
+        assert w.errors.len() == 1
+        assert !w.errors[0].message.is_empty()
+        assert WhenExpr.keys(w).is_empty()
+    }
+
+    assert parse_when("a &&").errors[0].offset == 4
+    assert parse_when("a &&").errors[0].message.contains("end of expression")
+    assert parse_when("(a").errors[0].offset == 2
+    assert parse_when("(a").errors[0].message.contains("')'")
+    assert parse_when("a b").errors[0].offset == 2
+    assert parse_when("a b").errors[0].message.contains("'b'")
+    assert parse_when("  a &&").errors[0].offset == 6
+    assert parse_when("a & b").errors[0].message.contains("'&&'")
+    assert parse_when("a =~ /(/").errors[0].message.contains("regular expression")
+    assert parse_when("a =~ /rust").errors[0].message.contains("regular expression")
+}
+
+test "keys lists referenced context keys once, in first-seen order" {
+    let w = parse_when("editorTextFocus && (editorLangId in supported || !inQuickOpen) && resourceExtname =~ /x/")
+    assert w.valid
+    assert WhenExpr.keys(w) == ["editorTextFocus", "editorLangId", "supported", "inQuickOpen", "resourceExtname"]
+
+    let w2 = parse_when("count >= 1 && same == 'x' && same != y && same in [same, other]")
+    assert WhenExpr.keys(w2) == ["count", "same"]
+
+    let w3 = parse_when("true || done")
+    assert WhenExpr.keys(w3) == ["done"]
+
+    assert WhenExpr.keys(parse_when("")).is_empty()
+    assert WhenExpr.keys(parse_when("a &&")).is_empty()
+}
+
+test "keyword values, unquoted paths and dotted keys" {
+    let c = Context.new()
+    c.set("languageId", "in")
+    assert parse_when("languageId == in").eval(c)
+    assert !parse_when("languageId != in").eval(c)
+    assert !parse_when("languageId == in extra").valid
+
+    c.set("resourceDirname", "/users/alice/project/src")
+    assert parse_when("resourceDirname == /users/alice/project/src").eval(c)
+
+    c.set("config.editor.tabCompletion", "on")
+    assert parse_when("config.editor.tabCompletion == on").eval(c)
+    c.set_bool("view.workbench.explorer.fileView.visible", true)
+    assert parse_when("view.workbench.explorer.fileView.visible").eval(c)
+    c.set("a-b:c", "v")
+    assert parse_when("a-b:c == v").eval(c)
+
+    assert !parse_when("empty == in").eval(c)
+    c.set("empty", "")
+    assert !parse_when("empty == in").eval(c)
+}
+
+test "mixed clauses combine comparisons, membership, regex and logic" {
+    let c = Context.new()
+    c.set("lang", "rust")
+    c.set_bool("focus", true)
+    c.set_number("n", 3.0)
+    c.set("file", "src/main.rs")
+    c.set_list("langs", ["rust", "go"])
+
+    assert parse_when("focus && lang == rust || n > 5").eval(c)
+    assert parse_when("!focus || lang == rust && n >= 3").eval(c)
+    assert !parse_when("focus && !(lang == rust && n >= 3)").eval(c)
+    assert parse_when("focus && !(lang == python || n < 0)").eval(c)
+    assert parse_when("(lang in langs && file =~ /\\.rs$/) && (n < 4 && !missing)").eval(c)
+    assert !parse_when("(lang in langs && file =~ /\\.ts$/) || (n < 0)").eval(c)
+    assert parse_when("lang not in [python, java] && n <= 3 && file !~ /\\.ts$/").eval(c)
+}
+
+test "Value helpers and check convenience" {
+    assert Value.truthy(Value.Bool(true)) && !Value.truthy(Value.Bool(false))
+    assert Value.truthy(Value.Text("x")) && !Value.truthy(Value.Text(""))
+    assert !Value.truthy(Value.Number(0.0)) && Value.truthy(Value.Number(0.5))
+    assert Value.truthy(Value.List([])) && Value.truthy(Value.Set([]))
+
+    assert Value.as_text(Value.Text("x")) == .Some("x")
+    assert Value.as_text(Value.Bool(false)) == .Some("false")
+    assert Value.as_text(Value.Number(12.0)) == .Some("12")
+    assert Value.as_text(Value.List([Value.Text("a"), Value.Number(2.0)])) == .Some("a,2")
+    assert Value.as_text(Value.Set(["a"])) == .None
+
+    let c = Context.new()
+    c.set_bool("ok", true)
+    assert check("ok && !missing", c)
+    assert !check("ok && missing", c)
+    assert check("", c)
+    assert check("   ", c)
+    assert !check("ok &&", c)
+    assert !check("not valid (", c)
+}
+
+
+test "long mixed chains evaluate without adding a stack frame per operand" {
+    let clause = std.text.Builder.new()
+    clause.push_str("false")
+    for _ in 0..2048u64 { clause.push_str(" || false") }
+    clause.push_str(" || (true")
+    for _ in 0..2048u64 { clause.push_str(" && true") }
+    clause.push_str(" && ready)")
+    let expr = parse_when(clause.finish())
+    let ctx = Context.new()
+    assert expr.valid && !expr.eval(ctx)
+    ctx.set_bool("ready", true)
+    assert expr.eval(ctx) && expr.keys() == ["ready"]
+}
+
+
+test "one parsed regex can be evaluated against changing context values" {
+    let expr = parse_when("file =~ /[.]md$/i")
+    let ctx = Context.new()
+    for _ in 0..16u64 {
+        ctx.set("file", "README.MD")
+        assert expr.eval(ctx)
+        ctx.set("file", "README.txt")
+        assert !expr.eval(ctx)
+    }
+}

@@ -1,0 +1,146 @@
+/// Runs store work away from the window's thread.
+///
+/// The app pushes jobs into a plain `Vec<Job>` in its state with `queue`, and its loop hands them
+/// to the worker with `pump`. `serve` runs in one forked task, so jobs finish in order.
+namespace aorta.store
+
+pub enum Job {
+    Snapshot { draft: Draft }
+    /// `revision` of this buffer reached its file.
+    Saved { key: str, revision: u64 }
+    Discard { key: str }
+    SaveSession { session: Session }
+    NoteRecent { kind: RecentKind, path: str }
+    ForgetRecent { kind: RecentKind, path: str }
+    ChangeSetting { change: Change }
+    Recover
+    ReadSnapshot { key: str }
+}
+
+pub enum Event {
+    /// A job without an answer worked.
+    Done
+    RecentChanged { recent: Recent }
+    SettingsChanged { file: SettingsFile }
+    RecoveredList { found: Recovered }
+    SnapshotText { key: str, text: Option<str> }
+    /// Show this once; the same sentence can repeat while the cause lasts.
+    Failed { message: str }
+}
+
+/// Adds a job. A newer snapshot of a buffer, or a newer session, replaces one still waiting.
+pub fn queue(mut jobs: Vec<Job>, move job: Job) {
+    jobs.retain { old => !replaces(job, old) }
+    jobs.push(move job)
+}
+
+priv fn replaces(job: Job, old: Job) -> bool {
+    match job {
+        .Snapshot { draft } => old is .Snapshot { draft: d } && d.key == draft.key
+        .Discard { key } => old is .Snapshot { draft: d } && d.key == key
+        .SaveSession { .. } => old is .SaveSession { .. }
+        _ => false
+    }
+}
+
+/// Hands waiting jobs to the worker without blocking. What does not fit stays for the next call.
+pub fn pump(mut jobs: Vec<Job>, to: std.sync.Channel<Job>) {
+    jobs.reverse()
+    while jobs.try_pop() is .Some(job) {
+        let sent = to.try_send(move job)
+        if move sent is .Err(back) {
+            match move back { .Full { item } => jobs.push(move item), .Closed { item } => jobs.push(move item) }
+            break
+        }
+    }
+    jobs.reverse()
+}
+/// The worker loop. Ends once `jobs` is closed and everything sent before that is done.
+pub fn serve(s: Store, jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>) needs { std.sys.Clock, std.sys.Fs } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        // The app reads events every frame; at exit nobody does, so never wait for room.
+        let _ = events.try_send(run_job(s, job))
+    }
+}
+
+/// Does one job now. `serve` calls this; at exit the app may too.
+pub fn run_job(s: Store, job: Job) -> Event needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        match job {
+            .Snapshot { draft } => { write_snapshot(s, draft)?; .Done }
+            .Saved { key, revision } => { saved(s, key, revision)?; .Done }
+            .Discard { key } => { discard(s, key)?; .Done }
+            .SaveSession { session } => { save_session(s, session)?; .Done }
+            .NoteRecent { kind, path } => .RecentChanged { recent: note_recent(s, kind, path)? }
+            .ForgetRecent { kind, path } => .RecentChanged { recent: forget_recent(s, kind, path)? }
+            .ChangeSetting { change } => .SettingsChanged { file: change_setting(s, change)? }
+            .Recover => .RecoveredList { found: recover(s) }
+            .ReadSnapshot { key } => .SnapshotText { key: key.clone(), text: read_snapshot(s, key)? }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Failed { message: "${task_name(job)}: ${kind.message()}." }
+        Limit { message } => .Failed { message }
+        Problem { line, column, key, message } =>
+            .Failed { message: if line == 0 { message } else { Problem { line, column, key, message }.format() } }
+    }
+}
+
+priv fn task_name(job: Job) -> str {
+    match job {
+        .Snapshot { draft } => "Unsaved changes in ${draft.name} are not kept for recovery"
+        .Saved { .. } | .Discard { .. } => "An old recovery copy could not be removed"
+        .SaveSession { .. } => "Your open tabs were not remembered"
+        .NoteRecent { .. } | .ForgetRecent { .. } => "The recent list was not updated"
+        .ChangeSetting { .. } => "The setting was not saved"
+        .Recover | .ReadSnapshot { .. } => "A recovery copy could not be read"
+    }
+}
+
+test "waiting jobs are merged without losing newer edits" {
+    let jobs: Vec<Job> = []
+    queue(mut jobs, .Snapshot { draft: Draft { key: "b1", name: "x", revision: 1, text: "1" } })
+    queue(mut jobs, .Snapshot { draft: Draft { key: "b2", name: "y", revision: 1, text: "1" } })
+    queue(mut jobs, .Snapshot { draft: Draft { key: "b1", name: "x", revision: 2, text: "2" } })
+    assert jobs.len() == 2 && jobs[1] is .Snapshot { draft } && draft.revision == 2
+    queue(mut jobs, .Saved { key: "b1", revision: 1 })
+    assert jobs.len() == 3
+    queue(mut jobs, .Discard { key: "b1" })
+    assert jobs.len() == 3
+    queue(mut jobs, .SaveSession { session: Session {} })
+    queue(mut jobs, .SaveSession { session: Session { folder: "x" } })
+    assert jobs.len() == 4
+}
+
+test "the worker does everything sent before it is closed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = open_store(temp.path())
+        let c = claim(mut s)
+        defer release(s, move c)
+        let jobs = std.sync.Channel.new<Job>(2)
+        defer std.sync.Channel.release(move jobs)
+        let events = std.sync.Channel.new<Event>(64)
+        defer std.sync.Channel.release(move events)
+        let waiting: Vec<Job> = []
+        for i in 0..6 { queue(mut waiting, .Snapshot { draft: Draft { key: buffer_key(i), name: "n", revision: 1, text: "t$i" } }) }
+        queue(mut waiting, .SaveSession { session: Session { folder: "f" } })
+        pump(mut waiting, jobs)
+        assert waiting.len() == 5
+        scope {
+            let work = fork { serve(s, jobs, events) }
+            while !waiting.is_empty() {
+                pump(mut waiting, jobs)
+                std.time.sleep(std.time.millis(1))
+            }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move work)
+        }
+        assert load_session(s).value.folder == "f"
+        for i in 0..6 { assert read_snapshot(s, buffer_key(i))? == .Some("t$i") }
+        assert events.len() == 7
+        assert run_job(s, .ReadSnapshot { key: "b0" }) is .SnapshotText { text: .Some(_), .. }
+        assert run_job(s, .ChangeSetting { change: .TabSize { value: 0 } }) is .Failed { message } && message == "tab_size must be a whole number from 1 to 16."
+    }
+}

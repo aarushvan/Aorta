@@ -1,0 +1,1142 @@
+/// Suggestions glue: connects `aorta.suggest` (VS Code's suggest model, controller and
+/// widget) to the editor. The suggestion sources stay in `mods/complete` (buffer words,
+/// snippets, keywords and the LSP slot); this file only converts their candidates into
+/// suggest items, decides when to ask for them and applies accepted insertions as one undo
+/// step. Typing only filters the model that is already open; a source is read only when the
+/// controller asks for a new request (quick suggest, trigger character, Ctrl+Space,
+/// backspace/new word), and late answers for an old request id are dropped.
+namespace aorta.app
+
+/// One edit in a multi-edit completion commit (main item text + additionalTextEdits).
+struct SuggestEdit {
+    lo: u64 = 0u64
+    hi: u64 = 0u64
+    text: str = ""
+    main: bool = false
+}
+
+/// The suggestion widget colours and font for the active theme (Dark 2026 / Light 2026
+/// suggestion colours, editor font for labels).
+pub fn suggest_look(s: App) -> aorta.suggest.Look {
+    aorta.suggest.look_for(s.pal.dark, CODE_FACE, CODE_FACE, s.code_font_size(), s.row_h())
+}
+
+/// Controller configuration: VS Code defaults with the app's font metrics. Trigger
+/// characters are `.` and `:` plus any characters registered by a language server source.
+pub fn App.suggest_config(s: App) -> aorta.suggest.Config {
+    let cfg = aorta.suggest.default_config()
+    cfg.trigger_characters = [".".clone(), ":".clone()]
+    for c in s.sug_server_triggers {
+        if !c.is_empty() {
+            let have = false
+            for t in cfg.trigger_characters { if t == c { have = true } }
+            if !have { cfg.trigger_characters.push(c.clone()) }
+        }
+    }
+    cfg.snippet_suggestions = "inline".clone()
+    cfg.options.reopen_on_delete = false
+    cfg.options.match_on_word_start_only = true
+    cfg.options.show_status_bar = false
+    cfg.options.show_inline_details = true
+    cfg.memory_mode = s.sug.memory.mode.clone()
+    cfg.font_size = s.code_font_size()
+    cfg.line_height = s.row_h()
+    cfg.page_rows = 12u64
+    cfg
+}
+
+/// Registers trigger characters from a server/source for the whole app (persist across
+/// suggestion sessions).
+pub fn App.suggest_set_server_triggers(mut s: App, chars: Vec<str>) {
+    for c in chars {
+        if !c.is_empty() {
+            let have = false
+            for t in s.sug_server_triggers { if t == c { have = true } }
+            if !have { s.sug_server_triggers.push(c.clone()) }
+        }
+    }
+}
+
+/// Current line content (small copy), caret byte offset inside it, and the line's byte start.
+fn App.suggest_line(s: App) -> (str, u64, u64) {
+    if !s.has_file() { return ("".clone(), 0u64, 0u64) }
+    let b = s.bufs[s.active]
+    let row = b.row_of(b.caret)
+    let (lo, hi) = b.row_span(row)
+    let line = b.slice(lo, hi)
+    let rel = if b.caret >= lo { b.caret - lo } else { 0u64 }
+    (line, rel, lo)
+}
+
+// ---- Suggest memory persistence (data folder) ----
+
+priv fn App.suggest_memory_dir(s: App) -> str {
+    if !s.session_dir.is_empty() { return s.session_dir.clone() }
+    s.sug_data_dir.clone()
+}
+
+priv fn App.suggest_memory_load(mut s: App) needs { std.sys.Fs } {
+    let dir = s.suggest_memory_dir()
+    if dir.is_empty() { return }
+    if s.sug_memory_loaded && s.sug_memory_dir == dir { return }
+    s.sug_memory_dir = dir.clone()
+    s.sug_memory_loaded = true
+    let file = std.path.join(dir, "suggest-memory.txt")
+    let exists = try { std.sys.Fs.exists(file.clone())? } catch { _ => false }
+    if exists {
+        let text = try { std.sys.Fs.read_text(file)? } catch { _ => "".clone() }
+        if !text.is_empty() { let _ = aorta.suggest.memory_from_text(mut s.sug.memory, text) }
+    }
+}
+
+priv fn App.suggest_memory_save(mut s: App) needs { std.sys.Fs } {
+    let dir = s.suggest_memory_dir()
+    if dir.is_empty() { return }
+    let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false }
+    let file = std.path.join(dir, "suggest-memory.txt")
+    let text = aorta.suggest.memory_to_text(s.sug.memory)
+    let ok = try { std.sys.write_text(file, text)?; true } catch { _ => false }
+    let _ = made
+    let _ = ok
+}
+
+/// Saves the suggest memory now (used by tests and on accept).
+pub fn App.suggest_save_memory(mut s: App) needs { std.sys.Fs } { s.suggest_memory_save() }
+
+/// Reloads suggest memory for the current session directory (called before the first
+/// request; a restart gets the picks from the previous run).
+pub fn App.suggest_load_memory(mut s: App) needs { std.sys.Fs } { s.suggest_memory_load() }
+
+// ---- Source items (server/local words/snippets) ----
+
+/// Source-neutral candidate from the old `aorta.complete` LSP slot (keeps its label,
+/// insert, detail, commit characters and sort).
+fn source_from_old_lsp(it: aorta.complete.LspItem, word_lo: u64, word_hi: u64) -> aorta.suggest.SourceItem {
+    aorta.suggest.SourceItem {
+        label: it.label.clone()
+        insert_text: if it.insert.is_empty() { it.label.clone() } else { it.insert.clone() }
+        detail: it.detail.clone()
+        kind: aorta.suggest.KIND_FUNCTION
+        provider: 1u64
+        edit_lo: word_lo, edit_hi: word_hi
+        is_snippet: it.snippet
+        commit_chars: it.commit_chars.clone()
+        sort_text: it.label.clone()
+    }
+}
+
+/// Converts `mods/lsp` server completion items (their own edit ranges, extra edits, kind,
+/// documentation and filter/sort text) to source items. Kept as a small adapter so the
+/// language-server branch only has to call [[App.suggest_deliver_source]].
+pub fn source_items_from_lsp(move items: Vec<aorta.lsp.Item>) -> Vec<aorta.suggest.SourceItem> {
+    let out: Vec<aorta.suggest.SourceItem> = []
+    for it in items {
+        let extra: Vec<aorta.suggest.TextChange> = []
+        for e in it.extra {
+            extra.push(aorta.suggest.TextChange { lo: e.lo, hi: e.hi, text: e.text.clone() })
+        }
+        out.push(aorta.suggest.SourceItem {
+            label: it.label.clone()
+            insert_text: it.edit.text.clone()
+            detail: it.detail.clone()
+            documentation: it.docs.clone()
+            filter_text: it.filter.clone()
+            sort_text: it.sort.clone()
+            kind: aorta.suggest.lsp_kind_icon(it.kind)
+            provider: 1u64
+            edit_lo: it.edit.lo, edit_hi: it.edit.hi
+            extra_edits: extra
+        })
+    }
+    out
+}
+
+/// The local word source for the popup: the words of the open files of this language, from the
+/// word index. A request reads a bounded amount, so a large backlog gives a partial list;
+/// `App.suggest_words_refresh` asks again once the rest has been read.
+pub fn App.suggest_word_items(mut s: App, word_lo: u64, word_hi: u64) -> Vec<aorta.suggest.SourceItem> {
+    let got = s.document_words("")
+    s.sug_words_partial = !got.complete
+    // Declaration kinds for the active document words ("fn", "type", "const", "var", "local").
+    let details: Map<str, str> = Map.new<str, str>()
+    if s.has_file() {
+        let ix = aorta.complete.analyze(s.bufs[s.active].full_text())
+        for wd in ix.words {
+            if wd.declared {
+                details.insert(std.text.ascii_lower_str(wd.text.clone()), aorta.complete.kind_detail(wd.kind))
+            }
+        }
+    }
+    let out: Vec<aorta.suggest.SourceItem> = []
+    for w in got.words {
+        let low = std.text.ascii_lower_str(w.clone())
+        let detail = match details.lookup(low) {
+            .Some(d) => d.clone(),
+            .None => "".clone()
+        }
+        out.push(aorta.suggest.SourceItem {
+            label: w.clone(), insert_text: w.clone()
+            detail: detail
+            kind: aorta.suggest.KIND_TEXT, provider: 2u64
+            edit_lo: word_lo, edit_hi: word_hi
+            filter_text: w.clone(), sort_text: w.clone()
+        })
+    }
+    out
+}
+
+/// Whether an open list is waiting for the word index to finish.
+pub fn App.suggest_waits_words(s: App) -> bool { s.sug_words_partial && s.sug.visible() }
+
+/// Ask again, once, after the index has read what a partial list was missing. True when the
+/// list was rebuilt.
+pub fn App.suggest_words_refresh(mut s: App) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !s.suggest_waits_words() || s.words_pending() || !s.has_file() { return false }
+    s.sug_words_partial = false
+    let (line, rel, lo) = s.suggest_line()
+    s.suggest_trigger_now(line, rel, lo, true, aorta.suggest.TRIGGER_INVOKE, "", true)
+    true
+}
+fn test_unescape_tsv(s: str) -> str {
+    let out = "".clone()
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 92u8 && i + 1u64 < s.len() {
+            let d = s.byte(i + 1u64)
+            if d == 110u8 { out.push("\n".clone()); i += 2u64; continue }
+            if d == 116u8 { out.push("\t".clone()); i += 2u64; continue }
+        }
+        let e = i + 1u64
+        out.push(s[i..e].clone())
+        i = e
+    }
+    out
+}
+
+/// UI-test hook: when AORTA_SUGGEST_SMOKE_ITEMS names a tab-separated fixture, those
+/// source items are delivered for the word at the caret (extra edits, docs, kind, commit
+/// and trigger characters) through the same delivery function as real servers.
+priv fn App.suggest_test_items(s: App, word_lo: u64, word_hi: u64) -> Vec<aorta.suggest.SourceItem> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<aorta.suggest.SourceItem> = []
+    let path = match std.sys.Env.var("AORTA_SUGGEST_SMOKE_ITEMS") { .Some(p) => p, .None => return out }
+    if path.is_empty() { return out }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => "".clone() }
+    let start = 0u64
+    let i = 0u64
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == 10u8 {
+            let end = i
+            let line = text[start..end].clone()
+            if !line.is_empty() {
+                let f: Vec<str> = []
+                let fs = 0u64
+                let k = 0u64
+                while k <= line.len() {
+                    if k == line.len() || line.byte(k) == 9u8 { f.push(line[fs..k].clone()); fs = k + 1u64 }
+                    k += 1u64
+                }
+                if f.len() >= 5u64 {
+                    let kind = try { std.num.parse_u64(f[4])? } catch { _ => 0u64 }
+                    let commits: Vec<str> = []
+                    if f.len() >= 6u64 && !f[5].is_empty() { commits.push(f[5].clone()) }
+                    let triggers: Vec<str> = []
+                    if f.len() >= 7u64 && !f[6].is_empty() { triggers.push(f[6].clone()) }
+                    let lazy = f.len() >= 8u64 && f[7] == "1"
+                    let rid = if f.len() >= 9u64 { try { std.num.parse_u64(f[8])? } catch { _ => 0u64 } } else { 0u64 }
+                    let extras: Vec<aorta.suggest.TextChange> = []
+                    if f.len() >= 12u64 && !f[9].is_empty() {
+                        let lo = try { std.num.parse_u64(f[9])? } catch { _ => 0u64 }
+                        let hi = try { std.num.parse_u64(f[10])? } catch { _ => lo }
+                        extras.push(aorta.suggest.TextChange { lo: lo, hi: hi, text: test_unescape_tsv(f[11].clone()) })
+                    }
+                    out.push(aorta.suggest.SourceItem {
+                        label: f[0].clone()
+                        insert_text: if f[1].is_empty() { f[0].clone() } else { f[1].clone() }
+                        detail: if f.len() >= 3u64 { test_unescape_tsv(f[2].clone()) } else { "".clone() }
+                        documentation: if f.len() >= 4u64 { test_unescape_tsv(f[3].clone()) } else { "".clone() }
+                        kind: kind, provider: 1u64, edit_lo: word_lo, edit_hi: word_hi
+                        commit_chars: commits, trigger_chars: triggers
+                        lazy_docs: lazy, resolve_id: rid, extra_edits: extras
+                    })
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+/// Gathers source items for the word at the caret: old LSP slot, local words (from the
+/// word index), snippets and keywords. Never reads the whole document for a key.
+priv fn App.suggest_gather(mut s: App, base: u64, line: str, rel: u64, language: str) -> Vec<aorta.suggest.SourceItem> needs { std.sys.Fs, std.sys.Env } {
+    let pos = aorta.suggest.Pos { line: 1u64, col: rel + 1u64 }
+    let wu = aorta.suggest.word_until_position(line, pos)
+    let word_lo = base + if wu.word_start_col > 0u64 { wu.word_start_col - 1u64 } else { 0u64 }
+    let word_hi = base + rel
+    let items: Vec<aorta.suggest.SourceItem> = []
+    if s.emmet_item(line,rel,base) is .Some(em) { items.push(move em) }
+    for l in s.comp.lsp_items() {
+        items.push(source_from_old_lsp(l, word_lo, word_hi))
+    }
+    let injected = s.suggest_test_items(word_lo, word_hi)
+    for tj in injected { items.push(tj.clone()) }
+    let words = s.suggest_word_items(word_lo, word_hi)
+    for w in words { items.push(w.clone()) }
+    let placement = s.comp.placement
+    if placement != .None {
+        let seen: Vec<str> = []
+        let scoped = aorta.complete.merge_scoped_snippets(s.comp.scoped.clone(), language.clone())
+        for sn in scoped {
+            let key = "${sn.prefix}\u{0}${sn.body}"
+            if seen.contains(key.clone()) { continue }
+            seen.push(key)
+            items.push(aorta.suggest.SourceItem {
+                label: sn.prefix.clone(), insert_text: sn.body.clone()
+                detail: if sn.description.is_empty() { "snippet".clone() } else { sn.description.clone() }
+                kind: aorta.suggest.KIND_SNIPPET, provider: 3u64
+                edit_lo: word_lo, edit_hi: word_hi
+                is_snippet: true, sort_text: sn.prefix.clone(), filter_text: sn.prefix.clone()
+            })
+        }
+        let dir = s.suggest_memory_dir()
+        if !dir.is_empty() { s.snippet_sync_dir(dir) }
+        let res_opt: Option<str> = if s.has_file() { snip_buffer_path(s.bufs[s.active]) } else { .None }
+        let svc_snips = s.snip.svc.get_snippets_sync(language.clone(), res_opt, aorta.snippet.GetOptions {})
+        for sn in svc_snips {
+            let key = "${sn.prefix}\u{0}${sn.code_snippet}"
+            if seen.contains(key.clone()) { continue }
+            seen.push(key)
+            let detail = if !sn.description.is_empty() { sn.description.clone() }
+                else if !sn.name.is_empty() { sn.name.clone() }
+                else { "snippet".clone() }
+            items.push(aorta.suggest.SourceItem {
+                label: sn.prefix.clone(), insert_text: sn.code_snippet.clone()
+                detail: detail
+                kind: aorta.suggest.KIND_SNIPPET, provider: 3u64
+                edit_lo: word_lo, edit_hi: word_hi
+                is_snippet: true, sort_text: sn.prefix.clone(), filter_text: sn.prefix.clone()
+            })
+        }
+        for sn in s.comp.snippets {
+            let key = "${sn.prefix}\u{0}${sn.body}"
+            if seen.contains(key.clone()) { continue }
+            seen.push(key)
+            items.push(aorta.suggest.SourceItem {
+                label: sn.prefix.clone(), insert_text: sn.body.clone()
+                detail: if sn.description.is_empty() { "snippet".clone() } else { sn.description.clone() }
+                kind: aorta.suggest.KIND_SNIPPET, provider: 3u64
+                edit_lo: word_lo, edit_hi: word_hi
+                is_snippet: true, sort_text: sn.prefix.clone(), filter_text: sn.prefix.clone()
+            })
+        }
+    }
+    for k in aorta.complete.keywords() {
+        items.push(aorta.suggest.SourceItem {
+            label: k.clone(), insert_text: k.clone(), detail: "keyword".clone()
+            kind: aorta.suggest.KIND_KEYWORD, provider: 4u64
+            edit_lo: word_lo, edit_hi: word_hi
+            sort_text: k.clone(), filter_text: k.clone()
+        })
+    }
+    let order = match placement {
+        .Top => "top".clone()
+        .Bottom => "bottom".clone()
+        _ => "inline".clone()
+    }
+    aorta.suggest.sort_source_items(move items, order)
+}
+
+/// One delivery function for sources (language servers, local words, snippets): converts
+/// source items with absolute byte ranges to the model, drops stale request ids through the
+/// request token, registers their trigger characters and mirrors the list for old tests.
+/// `base` is the document byte offset of `line`'s start and `rel` the caret offset in `line`.
+pub fn App.suggest_deliver_source(mut s: App, req: u64, base: u64, line: str, rel: u64,
+    language: str, items: Vec<aorta.suggest.SourceItem>) -> bool {
+    let triggers: Vec<str> = []
+    for it in items {
+        for c in it.trigger_chars { triggers.push(c.clone()) }
+    }
+    if triggers.len() > 0u64 { s.suggest_set_server_triggers(triggers) }
+    s.sug.config = s.suggest_config()
+    let ok = s.sug.complete_source_request(req, base, line.clone(), rel, language, items)
+    s.suggest_mirror(line, rel)
+    ok
+}
+
+/// Starts a request through the controller, gathers the source items and delivers them
+/// through the one source delivery function (stale ids are rejected there).
+priv fn App.suggest_trigger_now(mut s: App, line: str, rel: u64, row_lo: u64, auto: bool, kind: u8,
+    trigger_character: str, retrigger: bool) needs { std.sys.Fs, std.sys.Env } {
+    s.suggest_memory_load()
+    s.sug.config = s.suggest_config()
+    let id = s.sug.begin_trigger(line.clone(), rel, auto, kind, trigger_character, retrigger)
+    if !s.has_file() { return }
+    let b_id = s.bufs[s.active].id
+    let language = snip_language(s.bufs[s.active])
+    s.sug_buffer = b_id
+    s.comp_buffer = b_id
+    let items = s.suggest_gather(row_lo, line.clone(), rel, language.clone())
+    let _ = s.suggest_deliver_source(id, row_lo, line, rel, language, items)
+}
+
+/// Type of a candidate's symbol for the row detail / icon (kept for old candidates).
+priv fn suggest_kind_of(c: aorta.complete.Candidate) -> u64 {
+    match c.kind {
+        .Keyword => aorta.suggest.KIND_KEYWORD
+        .Snippet => aorta.suggest.KIND_SNIPPET
+        .Local => aorta.suggest.KIND_VARIABLE
+        .Lsp => aorta.suggest.KIND_FUNCTION
+        .Symbol => {
+            if c.detail == "fn" { aorta.suggest.KIND_FUNCTION }
+            else if c.detail == "type" { aorta.suggest.KIND_CLASS }
+            else if c.detail == "const" { aorta.suggest.KIND_CONSTANT }
+            else if c.detail == "var" || c.detail == "local" { aorta.suggest.KIND_VARIABLE }
+            else { aorta.suggest.KIND_FUNCTION }
+        }
+    }
+}
+
+/// Keeps the old `aorta.complete.Completion` fields in sync with the new model so the
+/// app's older completion tests keep reading the visible list through `s.comp`. Only the
+/// first 128 rows are mirrored; large lists stay in the suggest model only.
+priv fn App.suggest_mirror(mut s: App, line: str, rel: u64) {
+    if !s.has_file() { s.comp.close(); return }
+    let n = s.sug.len()
+    let cap = if n > 128u64 { 128u64 } else { n }
+    let cands: Vec<aorta.complete.Candidate> = Vec.with_capacity(cap)
+    let i = 0u64
+    while i < cap {
+        if s.sug.row_item(i) is .Some(it) {
+            let kind = if it.provider == 1u64 { aorta.complete.Kind.Lsp }
+                else if it.provider == 3u64 { aorta.complete.Kind.Snippet }
+                else if it.provider == 4u64 { aorta.complete.Kind.Keyword }
+                else if it.kind == aorta.suggest.KIND_VARIABLE { aorta.complete.Kind.Local }
+                else { aorta.complete.Kind.Symbol }
+            cands.push(aorta.complete.Candidate {
+                label: it.text_label.clone()
+                insert: it.insert_text.clone()
+                detail: it.detail.clone()
+                kind: kind
+                score: it.score.score
+                snippet: it.is_snippet || it.kind == aorta.suggest.KIND_SNIPPET
+                commit_chars: it.commit_chars.clone()
+            })
+        }
+        i += 1u64
+    }
+    s.sug_line = line.clone()
+    s.sug_col = rel + 1u64
+    s.comp.items = cands
+    s.comp.open = s.sug.has_list()
+    s.comp.sel = s.sug.focused
+    s.comp.top = s.sug.top
+    let p = aorta.suggest.Pos { line: 1u64, col: rel + 1u64 }
+    let wu = aorta.suggest.word_until_position(line, p)
+    s.comp.query = aorta.suggest.word_text_until(line, p)
+    let start_rel = wu.word_start_col - 1u64
+    let b = s.bufs[s.active]
+    if rel >= start_rel { s.comp.start = b.caret - (rel - start_rel) } else { s.comp.start = 0u64 }
+    s.comp.end = b.caret
+}
+
+/// Ctrl+Space (or the Command Palette's Trigger Suggest): open the list; when it is
+/// already open, toggle the documentation box (VS Code's Ctrl+Space binding).
+pub fn App.suggest_show(mut s: App) needs { std.sys.Fs, std.sys.Env } {
+    if !s.has_file() || s.bar_open() || s.palette.open || s.is_welcome_active() || s.is_trust_active() { return }
+    let (line, rel, lo) = s.suggest_line()
+    if s.sug.visible() {
+        if s.comp.is_open() && s.sug_line == line && s.sug_col == rel + 1u64 {
+            let _ = s.sug.toggle_details()
+            return
+        }
+        s.sug.cancel()
+        s.comp.close()
+    }
+    s.suggest_trigger_now(line, rel, lo, false, aorta.suggest.TRIGGER_INVOKE, "", false)
+}
+
+/// Closes the suggestion list (snippet Escape is handled by key rules); also closes the
+/// old completion state the tests read.
+pub fn App.suggest_hide(mut s: App) {
+    s.sug.cancel()
+    s.comp.close()
+}
+
+pub fn App.suggest_open(s: App) -> bool { s.sug.visible() }
+
+/// Close suggestions when the buffer changed, a bar opened or a tab switched.
+pub fn App.suggest_settle(mut s: App) {
+    if !s.has_file() {
+        if s.sug.visible() || s.sug.state() != aorta.suggest.STATE_IDLE { s.sug.cancel() }
+        return
+    }
+    if s.bufs[s.active].id != s.sug_buffer || s.bar_open() {
+        if s.sug.visible() || s.sug.state() != aorta.suggest.STATE_IDLE { s.sug.cancel() }
+    }
+}
+
+/// Commit character hook: returns true when the typed text was consumed by committing the
+/// focused suggestion (the typed character lands after the accepted text, one undo step).
+pub fn App.suggest_before_type(mut s: App, text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !s.has_file() || !s.sug.has_list() { return false }
+    let (line, rel, _) = s.suggest_line()
+    if s.sug.on_commit_character(line, rel, text.clone()) is .Some(ins) {
+        let _ = s.suggest_insertion(ins, text)
+        s.comp.close()
+        return true
+    }
+    false
+}
+
+/// Applies the main edit plus `extra_edits` as separate splices from the end, in one undo step:
+/// only the replaced ranges are read, and marks between them stay where they are. An edit that
+/// overlaps an earlier one is dropped. The caret goes after the main text.
+priv fn App.suggest_apply_edits(mut s: App, main_lo: u64, main_hi: u64, main_text: str,
+    extras: Vec<aorta.suggest.TextChange>) {
+    if !s.has_file() { return }
+    let ops: Vec<SuggestEdit> = []
+    ops.push(SuggestEdit { lo: main_lo, hi: main_hi, text: main_text.clone(), main: true })
+    for e in extras {
+        ops.push(SuggestEdit { lo: e.lo, hi: e.hi, text: e.text.clone(), main: false })
+    }
+    ops.sort_by { a: SuggestEdit, b: SuggestEdit =>
+        if a.lo < b.lo { .Less } else if a.lo > b.lo { .Greater } else if a.main && !b.main { .Greater }
+        else if !a.main && b.main { .Less } else { .Equal }
+    }
+    let i = s.active
+    let n = s.bufs[i].len()
+    let kept: Vec<SuggestEdit> = []
+    let cursor = 0u64
+    let added = 0u64
+    let removed = 0u64
+    let caret = 0u64
+    for op in ops {
+        let lo = if op.lo > n { n } else { op.lo }
+        let hi = if op.hi > n { n } else if op.hi < lo { lo } else { op.hi }
+        if lo < cursor { continue }
+        if op.main { caret = lo + added - removed + op.text.len() }
+        added += op.text.len()
+        removed += hi - lo
+        cursor = hi
+        kept.push(SuggestEdit { lo, hi, text: op.text.clone(), main: op.main })
+    }
+    let changed = false
+    let k = kept.len()
+    while k > 0u64 {
+        k -= 1u64
+        s.bufs[i].undo_merge = changed
+        if s.bufs[i].replace_exact(kept[k].lo, kept[k].hi, kept[k].text.clone()) { changed = true }
+    }
+    s.bufs[i].undo_merge = false
+    s.bufs[i].anchor = s.bufs[i].boundary(caret, .Before)
+    s.bufs[i].caret = s.bufs[i].anchor
+    s.bufs[i].goal = s.bufs[i].col_of(s.bufs[i].caret)
+    s.snippet.finish()
+    s.settle(true)
+}
+/// The one replaceable snippet insertion function: expands `body`, appends any commit
+/// character and starts a snippet session through the app's commit path. Replace this body
+/// when the snippet module's session API changes.
+pub fn App.suggest_commit_snippet(mut s: App, start_off: u64, end_off: u64, body: str, trailing: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !s.has_file() { return false }
+    let template = body.clone()
+    if !trailing.is_empty() { template.push(trailing.clone()) }
+    s.comp.close()
+    let ok = s.snippet_insert_commit(start_off, end_off, template)
+    if ok {
+        s.snippet_record_usage_by_template(body)
+        s.settle(true)
+    }
+    ok
+}
+
+/// Applies an insertion as one buffer replacement. Plain text and extra edits become one
+/// splice (`become_text`, one undo); snippets go through [[App.suggest_commit_snippet]].
+priv fn App.suggest_insertion(mut s: App, ins: aorta.suggest.Insertion, trailing: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !s.has_file() { return false }
+    let idx = s.active
+    let blen = s.bufs[idx].len()
+    let start_off = 0u64
+    let end_off = 0u64
+    if ins.start_off >= 0i64 {
+        start_off = ins.start_off.to_u64()
+        let req_caret = if ins.req_caret_off >= 0i64 { ins.req_caret_off } else { s.bufs[idx].caret.to_i64() }
+        let delta_abs = s.bufs[idx].caret.to_i64() - req_caret
+        let end_raw = if ins.end_off >= 0i64 { ins.end_off + delta_abs } else { ins.start_off }
+        let caret_now = s.bufs[idx].caret.to_i64()
+        end_off = if end_raw < caret_now { caret_now.to_u64() } else { end_raw.to_u64() }
+        if start_off > blen { start_off = blen }
+        if end_off > blen { end_off = blen }
+        if end_off < start_off { end_off = start_off }
+        start_off = s.bufs[idx].boundary(start_off, .Before)
+        end_off = s.bufs[idx].boundary(end_off, .After)
+    } else {
+        let caret = s.bufs[idx].caret
+        let row = s.bufs[idx].row_of(caret)
+        let (row_lo, row_hi) = s.bufs[idx].row_span(row)
+        start_off = row_lo + (if ins.start_col > 0u64 { ins.start_col - 1u64 } else { 0u64 })
+        end_off = row_lo + (if ins.end_col > 0u64 { ins.end_col - 1u64 } else { 0u64 })
+        if start_off > row_hi { start_off = row_hi }
+        if end_off > row_hi { end_off = row_hi }
+        if end_off < start_off { end_off = start_off }
+        start_off = s.bufs[idx].boundary(start_off, .Before)
+        end_off = s.bufs[idx].boundary(end_off, .After)
+    }
+    s.suggest_memory_save()
+    let raw = ins.text.clone()
+    if ins.snippet {
+        return s.suggest_commit_snippet(start_off, end_off, raw, trailing.clone())
+    }
+    let body = raw.clone()
+    if !trailing.is_empty() { body.push(trailing.clone()) }
+    if ins.extra_edits.len() == 0u64 {
+        let commit = aorta.complete.Commit { start: start_off, end: end_off, text: body, snippet: false, expansion: .None }
+        s.comp.close()
+        s.apply_commit(commit)
+    } else {
+        s.comp.close()
+        s.suggest_apply_edits(start_off, end_off, body, ins.extra_edits.clone())
+    }
+    true
+}
+
+/// After a buffer edit: update any snippet session, then ask the controller whether to
+/// trigger, refilter or cancel. Only a Trigger reads the suggestion sources; every other
+/// edit just refilters the open model using the current line.
+pub fn App.suggest_after_edit(mut s: App, at: u64, removed: u64, inserted: u64) needs { std.sys.Fs, std.sys.Env } {
+    if s.snippet.is_open() {
+        s.snippet.on_edit(at, removed, inserted)
+        // editor.suggest.snippetsPreventQuickSuggestions: no quick suggestions inside a snippet.
+        if s.sug.state() == aorta.suggest.STATE_IDLE { return }
+    }
+    if !s.has_file() { return }
+    // Ctrl+Space stays available, but typing prose should never start a popup.
+    let lang = s.bufs[s.active].lang
+    if (lang == "plaintext" || lang == "text" || lang.is_empty()) && !s.sug.visible() { return }
+    s.sug.config = s.suggest_config()
+    let idx = s.active
+    let caret = s.bufs[idx].caret
+    let row = s.bufs[idx].row_of(caret)
+    let (lo, hi) = s.bufs[idx].row_span(row)
+    let line = s.bufs[idx].slice(lo, hi)
+    let rel = if caret >= lo { caret - lo } else { 0u64 }
+    let ins_text = if inserted > 0u64 {
+        let end = at + inserted
+        let len = s.bufs[idx].len()
+        if end <= len { s.bufs[idx].slice(at, end) } else { "".clone() }
+    } else { "".clone() }
+    // Emmet edits change both the replacement range and the snippet body.
+    if s.emmet_item(line,rel,lo) is .Some(_) {
+        let retrigger = s.sug.visible()
+        s.suggest_trigger_now(line,rel,lo,true,aorta.suggest.TRIGGER_INVOKE,"",retrigger)
+        return
+    }
+    let step = s.sug.on_edit(line.clone(), rel, ins_text, removed)
+    match step {
+        aorta.suggest.Step.Trigger { auto, kind, trigger_character, retrigger } => {
+            s.suggest_trigger_now(line, rel, lo, auto, kind, trigger_character, retrigger)
+        }
+        aorta.suggest.Step.Cancel => {
+            s.comp.close()
+            s.suggest_mirror(line, rel)
+        }
+        aorta.suggest.Step.Refilter => s.suggest_mirror(line, rel)
+        aorta.suggest.Step.Idle => ()
+    }
+}
+
+/// Accepts the focused suggestion into the buffer.
+priv fn App.suggest_accept(mut s: App, line: str, rel: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.sug.accept(line, rel) is .Some(ins) {
+        let _ = s.suggest_insertion(ins, "".clone())
+        s.suggest_mirror("", 0u64)
+        true
+    } else {
+        s.comp.close()
+        s.suggest_mirror(line, rel)
+        false
+    }
+}
+
+/// Keys for the open suggestion list and for an active snippet session. Returns true when
+/// the key was handled (the editor must not process it).
+pub fn App.suggest_key(mut s: App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !s.has_file() { return false }
+    if s.sug.visible() {
+        let plain = !mods.cmd && !mods.ctrl && !mods.opt
+        if plain {
+            match key {
+                .Down => { if s.sug.has_list() { let _ = s.sug.select_next(); s.sug.prepare_focused() } else { return false }; s.mirror_line(); return true }
+                .Up => { if s.sug.has_list() { let _ = s.sug.select_prev(); s.sug.prepare_focused() } else { return false }; s.mirror_line(); return true }
+                .PageDown => { if s.sug.has_list() { let _ = s.sug.select_next_page(); s.sug.prepare_focused() } else { return false }; s.mirror_line(); return true }
+                .PageUp => { if s.sug.has_list() { let _ = s.sug.select_prev_page(); s.sug.prepare_focused() } else { return false }; s.mirror_line(); return true }
+                .Enter | .Tab => {
+                    if s.sug.has_list() {
+                        let (line, rel, _) = s.suggest_line()
+                        let _ = s.suggest_accept(line, rel)
+                    } else {
+                        s.sug.cancel()
+                        s.comp.close()
+                    }
+                    return true
+                }
+                .Escape => {
+                    s.sug.cancel()
+                    s.comp.close()
+                    return true
+                }
+                _ => ()
+            }
+        }
+        return false
+    }
+    if !mods.shift && !mods.cmd && !mods.ctrl && !mods.opt && !s.snippet.is_open() {
+        match key { .Tab => if s.emmet_tab() { return true }, _ => () }
+    }
+    if s.snippet.is_open() && !mods.cmd && !mods.ctrl && !mods.opt {
+        match key {
+            .Tab => {
+                let moved = if mods.shift { s.snippet.prev() } else { s.snippet.next() }
+                if moved && s.snippet.is_open() {
+                    if s.snippet.current() is .Some(span) {
+                        let i = s.active
+                        s.bufs[i].anchor = span.start
+                        s.bufs[i].caret = span.end
+                    }
+                }
+                return true
+            }
+            .Escape => { s.snippet.finish(); return true }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn App.mirror_line(mut s: App) {
+    if !s.has_file() { return }
+    let b = s.bufs[s.active]
+    let row = b.row_of(b.caret)
+    let (lo, hi) = b.row_span(row)
+    let line = b.slice(lo, hi)
+    let rel = if b.caret >= lo { b.caret - lo } else { 0u64 }
+    s.suggest_mirror(line, rel)
+}
+
+/// Widget messages (clicks, wheel, accept/cancel from buttons): apply through the
+/// controller and commit when a row was clicked or accepted.
+pub fn App.suggest_msg(mut s: App, move m: aorta.suggest.Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !s.has_file() { return }
+    let (line, rel, _) = s.suggest_line()
+    let row_h = s.row_h()
+    let out = s.sug.apply(move m, line.clone(), rel, row_h)
+    match out {
+        aorta.suggest.Outcome.Insert { ins } => {
+            let _ = s.suggest_insertion(ins, "".clone())
+            s.suggest_mirror("", 0u64)
+            cmds.focus(code_id())
+        }
+        aorta.suggest.Outcome.Closed => {
+            s.comp.close()
+            s.suggest_mirror(line, rel)
+            cmds.focus(code_id())
+        }
+        aorta.suggest.Outcome.None => { s.sug.prepare_focused(); s.suggest_mirror(line, rel) }
+    }
+}
+
+/// Compatibility for `aorta.complete.Msg` sent by the old popup tests and palette.
+pub fn App.suggest_legacy_msg(mut s: App, move m: aorta.complete.Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !s.has_file() { return }
+    let (line, rel, _) = s.suggest_line()
+    match move m {
+        aorta.complete.Msg.Accept => { let _ = s.suggest_accept(line, rel) }
+        aorta.complete.Msg.Close => {
+            s.sug.cancel()
+            s.comp.close()
+            s.suggest_mirror(line, rel)
+        }
+        aorta.complete.Msg.Move { delta } => {
+            if delta >= 0i64 {
+                let k = 0u64
+                while k < delta.to_u64() { let _ = s.sug.select_next(); k += 1u64 }
+            } else {
+                let k = 0u64
+                while k < (-delta).to_u64() { let _ = s.sug.select_prev(); k += 1u64 }
+            }
+            s.sug.prepare_focused()
+            s.suggest_mirror(line, rel)
+        }
+        aorta.complete.Msg.Page { delta, rows } => {
+            s.sug.page_rows = if rows == 0u64 { 1u64 } else { rows }
+            if delta >= 0i64 { let _ = s.sug.select_next_page() } else { let _ = s.sug.select_prev_page() }
+            s.sug.prepare_focused()
+            s.suggest_mirror(line, rel)
+        }
+        aorta.complete.Msg.Wheel { dy, rows } => {
+            let _ = s.sug.wheel(dy, s.row_h(), if rows == 0u64 { 1u64 } else { rows })
+            s.suggest_mirror(line, rel)
+        }
+        aorta.complete.Msg.Pick { index } => {
+            if s.sug.click(index, line, rel) is .Some(ins) {
+                let _ = s.suggest_insertion(ins, "".clone())
+                s.suggest_mirror("", 0u64)
+                cmds.focus(code_id())
+            } else { s.suggest_mirror(line, rel) }
+        }
+    }
+}
+
+/// Applies lazily resolved server documentation to the open model; returns true when an
+/// item with `resolve_id` was updated. Call this when completionItem/resolve answers.
+pub fn App.suggest_resolve_docs(mut s: App, resolve_id: u64, docs: str) -> bool {
+    s.sug.apply_resolved_docs(resolve_id, docs)
+}
+
+/// Resolve id that should be requested for the focused item (details box open, lazy docs),
+/// once per id. Returns None when nothing is pending.
+pub fn App.suggest_take_resolve(mut s: App) -> Option<u64> {
+    s.sug.take_resolve_request()
+}
+
+/// Draws the suggestions widget at the caret when it is open (called with the overlays).
+pub fn draw_suggest(s: App, mut v: ui.View<Msg>) {
+    if s.sug.visible() && s.has_file() && !s.palette.open && !s.bar_open() && !s.is_welcome_active() && !s.is_trust_active() {
+        let b = s.bufs[s.active]
+        let x = s.side_w() + gutter_w(b.rows(), s.cell) + b.col_of(b.caret).to_f32() * s.cell - b.left
+        let y = TITLE_H + TAB_H + CRUMB_H + b.row_of(b.caret).to_f32() * s.row_h() - b.top
+        if y >= TITLE_H + TAB_H + CRUMB_H && y < s.h - STATUS_H {
+            let anchor = aorta.suggest.Anchor { x: x, y: y, line_h: s.row_h() }
+            aorta.suggest.suggest_view(mut v, s.sug, anchor, suggest_look(s), |move m| .Suggest { m: move m })
+        }
+    }
+}
+test "plain text keeps words and punctuation literal and Enter inserts a newline" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        for t in ["a", "l", ".", "r", "e"] {
+            s.update(.Code { ev: .Type { text: t.clone() }, cell: 8.0 }, mut cmds)
+            assert !s.sug.visible()
+        }
+        s.update(.Code { ev: .Key { key: .Enter, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "al.re\n"
+    }
+}
+
+test "suggest popup: typing opens, narrows, Down+Enter inserts, Escape closes, one undo removes insertion" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.bufs[0].insert("fn alpha_one() {}\nfn alpha_two() {}\n")
+        s.bufs[0].lang = "blood"
+        // Typing 'a' opens quick suggestions from the buffer words.
+        s.update(.Code { ev: .Type { text: "a" }, cell: 8.0 }, mut cmds)
+        assert s.sug.visible()
+        assert s.sug.len() >= 2u64
+        let first = s.sug.items()
+        assert first[0].label == "alpha_one" || first[0].label == "assert"
+        // Typing more narrows the open list without asking the sources again.
+        s.update(.Code { ev: .Type { text: "l" }, cell: 8.0 }, mut cmds)
+        assert s.sug.visible() && s.sug.len() == 2u64
+        s.update(.Code { ev: .Type { text: "p" }, cell: 8.0 }, mut cmds)
+        assert s.sug.visible() && s.sug.len() == 2u64
+        let two = s.sug.items()
+        assert two[0].label == "alpha_one" && two[1].label == "alpha_two"
+        // Down selects the second row.
+        s.update(.Code { ev: .Key { key: .Down, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert s.sug.focused == 1u64
+        // Enter inserts "alpha_two" replacing the typed prefix "alp".
+        s.update(.Code { ev: .Key { key: .Enter, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert !s.sug.visible()
+        assert !s.comp.is_open()
+        assert s.bufs[0].full_text().ends_with("\nalpha_two")
+        assert s.bufs[0].dirty
+        // One undo removes the whole insertion (plain commit is one splice).
+        let undo_mods = ui.Mods { cmd: true }
+        s.update(.Code { ev: .Key { key: .Char { ch: 122 }, mods: undo_mods }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text().ends_with("\nalp")
+        // Ctrl+Space opens the list explicitly; Escape closes it.
+        s.update(.ShowComplete, mut cmds)
+        assert s.sug.visible()
+        s.update(.Escape, mut cmds)
+        assert !s.sug.visible()
+        s.update(.Code { ev: .Key { key: .Escape, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert !s.sug.visible()
+    }
+}
+
+test "suggest popup: Ctrl+Space toggles the documentation box while open" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.bufs[0].insert("fn alpha_tool() {}\nretur")
+        s.update(.ShowComplete, mut cmds)
+        assert s.sug.visible() && !s.sug.details_open
+        s.update(.ShowComplete, mut cmds)
+        assert s.sug.visible() && s.sug.details_open
+        s.update(.ShowComplete, mut cmds)
+        assert s.sug.visible() && !s.sug.details_open
+        s.update(.Escape, mut cmds)
+        assert !s.sug.visible()
+    }
+}
+
+test "suggest popup: commit character inserts item plus typed character in one undo step" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.comp.set_lsp([aorta.complete.LspItem {
+            label: "alpha", insert: "alpha", detail: "fn alpha()", commit_chars: [".".clone()]
+        }])
+        s.bufs[0].insert("al")
+        s.update(.ShowComplete, mut cmds)
+        assert s.sug.visible() && s.sug.len() >= 1u64
+        // Focus the LSP item (kind provider 1).
+        let items = s.sug.items()
+        let found = false
+        for i in 0u64..items.len() {
+            if items[i].label == "alpha" && items[i].commit_chars.len() > 0u64 {
+                s.sug.focused = i
+                found = true
+            }
+        }
+        assert found
+        // Typing '.' commits the item and keeps the '.' after it.
+        s.update(.Code { ev: .Type { text: "." }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "alpha."
+        assert !s.sug.visible()
+        // One undo restores the typed prefix.
+        let undo_mods = ui.Mods { cmd: true }
+        s.update(.Code { ev: .Key { key: .Char { ch: 122 }, mods: undo_mods }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "al"
+    }
+}
+
+test "suggest popup: snippet commit expands and starts snippet mode, Tab walks stops" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        let snip = aorta.complete.Snippet { prefix: "demo_snip", body: "let $${1:name} = $${2:0};", description: "demo" }
+        s.comp.set_snippets([move snip])
+        s.bufs[0].insert("demo_s")
+        s.update(.ShowComplete, mut cmds)
+        assert s.sug.visible()
+        let items = s.sug.items()
+        assert items[0].label == "demo_snip" && items[0].is_snippet
+        s.update(.Code { ev: .Key { key: .Enter, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert !s.sug.visible()
+        assert s.snip.active
+        assert s.bufs[0].full_text().starts_with("let name = 0;")
+        // First Tab selects the next placeholder.
+        s.update(.Code { ev: .Key { key: .Tab, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert s.snip.active
+        assert s.bufs[0].selected() == "0"
+    }
+}
+
+test "suggest popup: late answer for an old request is dropped" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.bufs[0].insert("fn alpha() {}\nal")
+        // A request starts, then the position changes (typing) cancels it.
+        let id = s.sug.begin_trigger("al", 2u64, true, aorta.suggest.TRIGGER_INVOKE, "", false)
+        s.sug.cancel()
+        let items: Vec<aorta.suggest.Item> = [aorta.suggest.make_item("alpha", 2u64, aorta.suggest.KIND_FUNCTION)]
+        assert !s.sug.complete_request(id, "al", 2u64, "blood", items)
+        assert !s.sug.visible() && s.sug.len() == 0u64
+        // A fresh request delivers only for its own id.
+        s.update(.ShowComplete, mut cmds)
+        assert s.sug.visible()
+        let id2 = s.sug.request_seq
+        assert !s.sug.complete_request(id2 - 1u64, "al", 2u64, "blood", [])
+        assert s.sug.visible()
+    }
+}
+test "suggest popup: emoji before caret is kept when accepting a word" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.bufs[0].lang = "blood"
+        s.bufs[0].insert("fn alpha_one() {}\n😀")
+        s.update(.Code { ev: .Type { text: "a" }, cell: 8.0 }, mut cmds)
+        assert s.sug.visible()
+        let items = s.sug.items()
+        let found = false
+        let i = 0u64
+        while i < items.len() {
+            if items[i].label == "alpha_one" { s.sug.focused = i; found = true }
+            i += 1u64
+        }
+        assert found
+        s.update(.Code { ev: .Key { key: .Enter, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "fn alpha_one() {}\n😀alpha_one"
+    }
+}
+
+test "suggest popup: server extra edits apply with the item in one undo step" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.bufs[0].insert("use x;\nfo")
+        let row_lo = 7u64
+        let line = "fo".clone()
+        let id = s.sug.begin_trigger(line.clone(), 2u64, false, aorta.suggest.TRIGGER_INVOKE, "", false)
+        let items: Vec<aorta.suggest.SourceItem> = [aorta.suggest.SourceItem {
+            label: "foo_bar", insert_text: "foo_bar"
+            kind: aorta.suggest.KIND_FUNCTION, provider: 1u64
+            edit_lo: row_lo, edit_hi: row_lo + 2u64
+            extra_edits: [aorta.suggest.TextChange { lo: 0u64, hi: 0u64, text: "use y;\n".clone() }]
+        }]
+        assert s.suggest_deliver_source(id, row_lo, line, 2u64, "blood", items)
+        assert s.sug.visible()
+        s.update(.Code { ev: .Key { key: .Enter, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "use y;\nuse x;\nfoo_bar"
+        let undo_mods = ui.Mods { cmd: true }
+        s.update(.Code { ev: .Key { key: .Char { ch: 122 }, mods: undo_mods }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "use x;\nfo"
+    }
+}
+
+test "suggest popup: lazy documentation resolves and fills the details box" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.bufs[0].insert("la")
+        let id = s.sug.begin_trigger("la".clone(), 2u64, false, aorta.suggest.TRIGGER_INVOKE, "", false)
+        let items: Vec<aorta.suggest.SourceItem> = [aorta.suggest.SourceItem {
+            label: "lazy_fn", insert_text: "lazy_fn", detail: "fn lazy_fn()"
+            kind: aorta.suggest.KIND_FUNCTION, provider: 1u64
+            edit_lo: 0u64, edit_hi: 2u64, lazy_docs: true, resolve_id: 42u64
+        }]
+        assert s.suggest_deliver_source(id, 0u64, "la".clone(), 2u64, "blood", items)
+        assert s.sug.visible()
+        s.update(.ShowComplete, mut cmds)
+        assert s.sug.details_open
+        assert s.suggest_take_resolve() == .Some(42u64)
+        assert s.suggest_resolve_docs(42u64, "Resolved documentation.")
+        let it = match s.sug.focused_item() { .Some(x) => x, .None => aorta.suggest.Item {} }
+        assert it.documentation == "Resolved documentation." && !it.lazy_docs
+        assert s.suggest_take_resolve() is .None
+    }
+}
+
+test "suggest popup: server kind, commit character and trigger character come from the source" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.new_file()
+        s.bufs[0].insert("al")
+        let id = s.sug.begin_trigger("al".clone(), 2u64, false, aorta.suggest.TRIGGER_INVOKE, "", false)
+        let items: Vec<aorta.suggest.SourceItem> = [aorta.suggest.SourceItem {
+            label: "alpha", insert_text: "alpha", detail: "class alpha"
+            kind: aorta.suggest.lsp_kind_icon(7u64), provider: 1u64
+            edit_lo: 0u64, edit_hi: 2u64
+            commit_chars: [".".clone()], trigger_chars: ["@".clone()]
+        }]
+        assert s.suggest_deliver_source(id, 0u64, "al".clone(), 2u64, "blood", items)
+        assert s.sug.visible()
+        let it = match s.sug.focused_item() { .Some(x) => x, .None => aorta.suggest.Item {} }
+        assert it.kind == aorta.suggest.KIND_CLASS
+        let has_at = false
+        for c in s.sug.config.trigger_characters { if c == "@" { has_at = true } }
+        assert has_at
+        // Typing the server commit character accepts alpha and keeps "."; one undo restores "al".
+        s.update(.Code { ev: .Type { text: "." }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "alpha."
+        let undo_mods = ui.Mods { cmd: true }
+        s.update(.Code { ev: .Key { key: .Char { ch: 122 }, mods: undo_mods }, cell: 8.0 }, mut cmds)
+        assert s.bufs[0].full_text() == "al"
+        // The server trigger character "@" opens the list in a fresh buffer.
+        s.new_file()
+        s.bufs[s.active].lang = "blood"
+        s.update(.Code { ev: .Type { text: "@" }, cell: 8.0 }, mut cmds)
+        assert s.sug.visible()
+    }
+}
+
+test "suggest popup: memory survives an app restart" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-sugmem")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data = temp.join("data")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let first = App {}
+        first.session_dir = data.clone()
+        first.new_file()
+        first.bufs[0].insert("fn alpha() {}\nfn alpine() {}\nal")
+        first.sug.memory.set_mode("recentlyUsedByPrefix")
+        let cmds = ui.Cmds.new<Msg>()
+        first.update(.ShowComplete, mut cmds)
+        assert first.sug.visible()
+        let items = first.sug.items()
+        let alpine = 0u64
+        let i = 0u64
+        while i < items.len() {
+            if items[i].label == "alpine" { alpine = i }
+            i += 1u64
+        }
+        first.sug.focused = alpine
+        first.update(.Code { ev: .Key { key: .Enter, mods: ui.Mods {} }, cell: 8.0 }, mut cmds)
+        let file = std.path.join(data.clone(), "suggest-memory.txt")
+        assert std.sys.Fs.exists(file)?
+        let second = App {}
+        second.session_dir = data.clone()
+        second.new_file()
+        second.bufs[0].insert("fn alpha() {}\nfn alpine() {}\nal")
+        let cmds2 = ui.Cmds.new<Msg>()
+        second.update(.ShowComplete, mut cmds2)
+        assert second.sug.visible()
+        assert second.sug.memory.mode == "recentlyUsedByPrefix"
+        assert second.sug.memory.prefix.entries.len() >= 1u64
+        let picked = match second.sug.focused_item() { .Some(x) => x.label.clone(), .None => "".clone() }
+        assert picked == "alpine"
+    }
+}
+
+test "suggest items from mods/lsp keep kind, docs, ranges and extra edits" {
+    let src = aorta.app.source_items_from_lsp([aorta.lsp.Item {
+        label: "server_fn".clone(), kind: 3u64, detail: "fn server_fn()".clone(), docs: "Server docs.".clone()
+        filter: "server_fn".clone(), sort: "0001".clone()
+        edit: aorta.lsp.Change { lo: 10u64, hi: 14u64, text: "server_fn".clone() }
+        extra: [aorta.lsp.Change { lo: 0u64, hi: 0u64, text: "use lib;\n".clone() }]
+    }])
+    assert src.len() == 1u64
+    assert src[0].kind == aorta.suggest.KIND_FUNCTION
+    assert src[0].documentation == "Server docs."
+    assert src[0].edit_lo == 10u64 && src[0].edit_hi == 14u64
+    assert src[0].extra_edits.len() == 1u64 && src[0].extra_edits[0].text == "use lib;\n"
+    assert src[0].sort_text == "0001"
+}
+
+test "suggest: a partial word list is asked for again once the index has caught up" {
+    provide { std.sys.Host } {
+        let text = "item_\n"
+        for i in 0..20000u64 { text.push("item_${i} = 1\n") }
+        let s = App {}
+        s.bufs.push(Buffer.new(1, .None, "big.rs", text))
+        s.active = 0
+        s.bufs[0].caret = 5
+        s.bufs[0].anchor = 5
+        s.suggest_show()
+        assert s.sug_words_partial && s.suggest_open()
+        assert !s.suggest_words_refresh()
+        while s.words_pending() {
+            s.words_wait_until = 0
+            s.words_slice()
+        }
+        assert s.suggest_words_refresh()
+        assert !s.sug_words_partial && s.suggest_open()
+        assert !s.suggest_words_refresh()
+    }
+}

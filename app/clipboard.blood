@@ -1,0 +1,428 @@
+/// Editor clipboard commands (Copy, Cut, Paste). The host clipboard is a window-bound resource,
+/// so the commands are split into a request half and an apply half that receives the host result.
+/// Cut never mutates the buffer until the host acknowledges the clipboard write; a failed write
+/// preserves the text and selection. Tests drive these halves with injected results (headless).
+namespace aorta.app
+
+fn App.can_edit_clipboard(s: App) -> bool {
+    s.has_file() && !s.is_welcome_active() && !s.is_trust_active()
+}
+
+/// Copy the active editor's clip text (selection, box selection, multi-cursor spans or whole row).
+pub fn App.clipboard_copy(mut s: App) -> bool {
+    if !s.can_edit_clipboard() { return false }
+    let text = s.bufs[s.active].clip()
+    s.chores.push(.Copy { text })
+    true
+}
+
+/// Request a cut. Only the clipboard write is scheduled here; finish_cut removes the text after
+/// the host reports whether the clipboard accepted it.
+pub fn App.clipboard_cut(mut s: App) -> bool {
+    if !s.can_edit_clipboard() { return false }
+    let i = s.active
+    let id = s.bufs[i].id
+    let text = s.bufs[i].clip()
+    s.cut_guard_push(i, text.clone())
+    s.chores.push(.Cut { id, text })
+    true
+}
+
+/// Apply a requested cut once the host clipboard result is known. A failed write (or a buffer
+/// that no longer matches the cut text) leaves the document untouched.
+pub fn App.finish_cut(mut s: App, id: u64, text: str, wrote: bool) -> bool {
+    if !wrote {
+        s.say("The clipboard could not be written; nothing was cut.", true)
+        return false
+    }
+    let .Some(g) = s.cut_guard_take(id, text) else { return false }
+    let .Some(i) = s.index_of(id) else { return false }
+    if !cut_guard_valid(s.bufs[i], g, text) { return false }
+    s.bufs[i].cut_clip()
+    true
+}
+
+/// Queue a paste for the active buffer. The identity is captured now so a tab switch later in
+/// the same window batch cannot redirect the pasted text into another document.
+pub fn App.clipboard_request_paste(mut s: App) -> bool {
+    if !s.can_edit_clipboard() { return false }
+    let id = s.bufs[s.active].id
+    s.chores.push(.Paste { id })
+    true
+}
+
+pub fn App.paste_pending(s: App, id: u64) -> bool {
+    for c in s.chores { if c is .Paste { id: pid } && pid == id { return true } }
+    false
+}
+
+/// Decide whether Save must wait for a queued paste of this buffer. Returns true when the save
+/// was deferred as a SaveAfterPaste chore (run only if that paste succeeds).
+pub fn App.defer_save_for_paste(mut s: App, id: u64) -> bool {
+    if !s.paste_pending(id) { return false }
+    // Only coalesce saves after the same paste. V S V S needs a second write.
+    let covered = false
+    for c in s.chores {
+        if c is .Paste { id: pid } && pid == id { covered = false }
+        if c is .SaveAfterPaste { id: sid } && sid == id { covered = true }
+    }
+    if covered { return true }
+    s.chores.push(.SaveAfterPaste { id })
+    true
+}
+
+/// Apply one host clipboard read to the buffer `id` that requested it. `.None` (clipboard
+/// unavailable/locked/empty at the host boundary) leaves every buffer untouched. Returned text
+/// is pasted verbatim through the existing paste pipeline (box select, multi-cursor and smart
+/// paste normalization) with the target buffer temporarily active, then the active tab restored.
+pub fn App.clipboard_paste(mut s: App, id: u64, got: Option<str>) -> bool {
+    let .Some(i) = s.index_of(id) else { return false }
+    let .Some(text) = got else {
+        s.say("The clipboard could not be read; nothing was pasted.", true)
+        return false
+    }
+    if is_welcome_buffer(s.bufs[i]) || is_trust_buffer(s.bufs[i]) { return false }
+    let previous = s.active
+    s.active = i
+    // [smart-edit:paste]
+    s.smart_paste(text)
+    s.settle(true)
+    if previous < s.bufs.len() && s.index_of(id) is .Some(_) { s.active = previous }
+    true
+}
+
+/// Run the save that was waiting on a paste. The target buffer must still exist; the save uses
+/// its own path/index, never whichever tab happens to be active now.
+pub fn App.clipboard_save_after_paste(mut s: App, id: u64) -> bool needs { std.sys.Fs } {
+    let .Some(i) = s.index_of(id) else { return false }
+    if s.bufs[i].path is .None {
+        // Untitled buffers cannot be written directly: after the paste lands, ask for a path.
+        s.chores.push(.SaveAs { id, close: false })
+        return true
+    }
+    s.save_at(i)
+}
+
+/// Failure state for the clipboard/save chores drained together in one window batch. A failed or
+/// stale cut leaves the old clipboard contents in place, so following pastes into that buffer are
+/// blocked and its deferred saves are dropped; a failed paste drops deferred saves too. Failures
+/// are tracked per buffer id, so another buffer in the same batch is unaffected.
+pub struct ClipboardBatch {
+    failed_cuts: Vec<u64> = []
+    failed_pastes: Vec<u64> = []
+}
+
+pub fn ClipboardBatch.new() -> ClipboardBatch {
+    ClipboardBatch {}
+}
+
+fn batch_has(ids: Vec<u64>, id: u64) -> bool {
+    for k in 0..ids.len() { if ids[k] == id { return true } }
+    false
+}
+
+/// True when a cut for this buffer failed or went stale earlier in the batch.
+pub fn paste_blocked(b: ClipboardBatch, id: u64) -> bool {
+    batch_has(b.failed_cuts, id)
+}
+
+/// True when a failed/stale cut or a failed paste for this buffer must cancel its deferred save.
+pub fn save_blocked(b: ClipboardBatch, id: u64) -> bool {
+    batch_has(b.failed_cuts, id) || batch_has(b.failed_pastes, id)
+}
+
+priv fn batch_cut_failed(mut b: ClipboardBatch, id: u64) {
+    if !batch_has(b.failed_cuts, id) { b.failed_cuts.push(id) }
+}
+
+priv fn batch_paste_failed(mut b: ClipboardBatch, id: u64) {
+    if !batch_has(b.failed_pastes, id) { b.failed_pastes.push(id) }
+}
+
+/// Apply a cut result through `finish_cut` and record failure/staleness for the rest of the batch.
+pub fn App.clipboard_batch_cut(mut s: App, mut b: ClipboardBatch, id: u64, text: str, wrote: bool) -> bool {
+    if s.finish_cut(id, text, wrote) { return true }
+    batch_cut_failed(mut b, id)
+    false
+}
+
+/// Apply a paste result, skipping buffers whose cut failed earlier in this batch.
+pub fn App.clipboard_batch_paste(mut s: App, mut b: ClipboardBatch, id: u64, got: Option<str>) -> bool {
+    if paste_blocked(b, id) { return false }
+    if s.clipboard_paste(id, got) { return true }
+    batch_paste_failed(mut b, id)
+    false
+}
+
+/// Run a deferred save only when no cut/paste for this buffer failed in this batch.
+pub fn App.clipboard_batch_save_after_paste(mut s: App, b: ClipboardBatch, id: u64) -> bool needs { std.sys.Fs } {
+    if save_blocked(b, id) { return false }
+    s.clipboard_save_after_paste(id)
+}
+
+test "repeated saves coalesce only until the next paste in the same buffer" {
+    let s = App {}
+    s.chores.push(.Paste { id: 1 })
+    assert s.defer_save_for_paste(1)
+    assert s.defer_save_for_paste(1)
+    assert s.chores.len() == 2
+    s.chores.push(.Paste { id: 1 })
+    assert s.defer_save_for_paste(1)
+    assert s.chores.len() == 4
+    assert s.chores[3] is .SaveAfterPaste { id: sid } && sid == 1
+}
+
+test "select all, cut, paste and save keeps the whole file" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-clipboard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "clip.txt")
+        let original = "alpha beta\ngamma\n"
+        std.sys.write_text(path.clone(), original)?
+        let s = App {}
+        s.open_path(path.clone())
+        let cmd = ui.Mods { cmd: true }
+        // Ctrl+A, Ctrl+X: the chore is queued, but the buffer is intact until the host result.
+        s.code(.Key { key: .Char { ch: 97u32 }, mods: cmd }, 8.0)
+        assert s.bufs[0].selected() == original
+        s.code(.Key { key: .Char { ch: 120u32 }, mods: cmd }, 8.0)
+        assert s.bufs[0].full_text() == original
+        assert s.chores.len() == 1u64
+        let cut_id = 0u64
+        let cut_text = ""
+        if s.chores[0] is .Cut { id, text } {
+            cut_id = id
+            cut_text = text.clone()
+        }
+        assert cut_text == original && cut_id == s.bufs[0].id
+        assert s.finish_cut(cut_id, cut_text, true)
+        assert s.bufs[0].full_text() == "" && s.bufs[0].caret == 0u64
+        // Ctrl+V: paste the exact clipboard text back, then Ctrl+S.
+        assert s.clipboard_paste(s.bufs[0].id, .Some(original.clone()))
+        assert s.bufs[0].full_text() == original
+        assert s.bufs[0].caret == original.len()
+        assert s.save_at(0)
+        assert std.sys.Fs.read_text(path)? == original
+    }
+}
+
+test "failed clipboard write preserves cut text, selection and dirty state" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.new_file()
+        s.bufs[0].insert("keep me\nsecond")
+        s.bufs[0].move_to(0, false)
+        s.bufs[0].move_to(7, true)
+        assert s.bufs[0].selected() == "keep me"
+        let before_dirty = s.bufs[0].dirty
+        let cmd = ui.Mods { cmd: true }
+        s.code(.Key { key: .Char { ch: 120u32 }, mods: cmd }, 8.0)
+        let cut_id = 0u64
+        let cut_text = ""
+        if s.chores[0] is .Cut { id, text } {
+            cut_id = id
+            cut_text = text.clone()
+        }
+        assert cut_text == "keep me"
+        assert !s.finish_cut(cut_id, cut_text, false)
+        assert s.bufs[0].full_text() == "keep me\nsecond"
+        assert s.bufs[0].selected() == "keep me"
+        assert s.bufs[0].dirty == before_dirty
+        assert s.bad && s.notice == "The clipboard could not be written; nothing was cut."
+    }
+}
+
+test "cut without a selection follows delete-line and failed write keeps the line" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.new_file()
+        s.bufs[0].insert("one\ntwo\n")
+        s.bufs[0].move_to(4, false)
+        let cmd = ui.Mods { cmd: true }
+        s.code(.Key { key: .Char { ch: 120u32 }, mods: cmd }, 8.0)
+        let cut_id = 0u64
+        let cut_text = ""
+        if s.chores[0] is .Cut { id, text } {
+            cut_id = id
+            cut_text = text.clone()
+        }
+        assert cut_text == "two\n"
+        assert !s.finish_cut(cut_id, cut_text, false)
+        assert s.bufs[0].full_text() == "one\ntwo\n"
+        assert s.finish_cut(cut_id, cut_text, true)
+        assert s.bufs[0].full_text() == "one\n"
+    }
+}
+
+test "paste applies exact multiline text, replaces selection and ignores unavailable clipboard" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.new_file()
+        s.bufs[0].insert("hello world")
+        s.bufs[0].move_to(6, false)
+        s.bufs[0].move_to(11, true)
+        let target = s.bufs[0].id
+        assert s.clipboard_paste(target, .Some("there\nfriend"))
+        assert s.bufs[0].full_text() == "hello there\nfriend"
+        assert s.bufs[0].caret == "hello there\nfriend".len()
+        // Unavailable clipboard leaves text and selection alone.
+        s.bufs[0].move_to(0, false)
+        s.bufs[0].move_to(5, true)
+        assert !s.clipboard_paste(target, .None)
+        assert s.bufs[0].full_text() == "hello there\nfriend"
+        assert s.bufs[0].selected() == "hello"
+        assert s.bad && s.notice == "The clipboard could not be read; nothing was pasted."
+        // Undo still removes the earlier paste in one step.
+        s.bufs[0].step_history(false)
+        assert s.bufs[0].full_text() == "hello world"
+    }
+}
+
+/// Headless stand-in for the window loop's clipboard/save chore pass: one clipboard read result
+/// feeds the queued Paste, and production ClipboardBatch rules skip pastes/saves after failures.
+priv fn clip_drain(mut s: App, got: Option<str>) -> bool needs { std.sys.Fs } {
+    let chores = std.mem.replace(mut s.chores, [])
+    let batch = ClipboardBatch.new()
+    let pasted = false
+    for chore in move chores {
+        match move chore {
+            .Paste { id } => {
+                if !paste_blocked(batch, id) {
+                    if s.clipboard_batch_paste(mut batch, id, got.clone()) { pasted = true }
+                }
+            }
+            .SaveAfterPaste { id } => { let _ = s.clipboard_batch_save_after_paste(batch, id) }
+            _ => ()
+        }
+    }
+    pasted
+}
+
+test "same batch V then S writes the pasted text to disk after a completed cut" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-clipboard-batch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "batch.txt")
+        let original = "alpha beta\ngamma\n"
+        std.sys.write_text(path.clone(), original.clone())?
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.open_path(path.clone())
+        let cmd = ui.Mods { cmd: true }
+        // Ctrl+A then Ctrl+X, with the host acknowledging the clipboard write.
+        s.update(.Code { ev: .Key { key: .Char { ch: 97u32 }, mods: cmd }, cell: 8.0 }, mut cmds)
+        s.update(.Code { ev: .Key { key: .Char { ch: 120u32 }, mods: cmd }, cell: 8.0 }, mut cmds)
+        let cut_id = 0u64
+        let cut_text = ""
+        if s.chores[0] is .Cut { id, text } { cut_id = id; cut_text = text.clone() }
+        s.chores.clear()
+        assert s.finish_cut(cut_id, cut_text, true)
+        assert s.bufs[0].full_text() == "" && s.bufs[0].dirty
+        // V and S arrive in the same batch before any clipboard chore runs.
+        s.update(.Code { ev: .Key { key: .Char { ch: 118u32 }, mods: cmd }, cell: 8.0 }, mut cmds)
+        s.update(.Save, mut cmds)
+        // Save must be deferred, not write the empty post-cut buffer.
+        assert std.sys.Fs.read_text(path.clone())? == original
+        assert s.chores.len() == 2u64
+        assert s.chores[0] is .Paste { id: _ } && s.chores[1] is .SaveAfterPaste { id: _ }
+        assert clip_drain(mut s, .Some(original.clone()))
+        assert s.bufs[0].full_text() == original
+        assert std.sys.Fs.read_text(path)? == original
+        assert !s.bufs[0].dirty
+    }
+}
+
+test "same batch V then S does not save when clipboard read fails" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-clipboard-readfail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "fail.txt")
+        let original = "keep this on disk\n"
+        std.sys.write_text(path.clone(), original.clone())?
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.open_path(path.clone())
+        let cmd = ui.Mods { cmd: true }
+        s.update(.Code { ev: .Key { key: .Char { ch: 97u32 }, mods: cmd }, cell: 8.0 }, mut cmds)
+        s.update(.Code { ev: .Key { key: .Char { ch: 120u32 }, mods: cmd }, cell: 8.0 }, mut cmds)
+        let cut_id = 0u64
+        let cut_text = ""
+        if s.chores[0] is .Cut { id, text } { cut_id = id; cut_text = text.clone() }
+        s.chores.clear()
+        assert s.finish_cut(cut_id, cut_text, true)
+        s.update(.Code { ev: .Key { key: .Char { ch: 118u32 }, mods: cmd }, cell: 8.0 }, mut cmds)
+        s.update(.Save, mut cmds)
+        assert s.chores.len() == 2u64 && s.chores[1] is .SaveAfterPaste { id: _ }
+        // The read fails: nothing is pasted and the deferred save is dropped, not written.
+        assert !clip_drain(mut s, .None)
+        assert s.bufs[0].full_text() == "" && s.bufs[0].dirty
+        assert std.sys.Fs.read_text(path)? == original
+        assert s.notice == "The clipboard could not be read; nothing was pasted."
+        assert s.chores.is_empty()
+    }
+}
+
+test "same batch V, S then tab switch pastes and saves the original buffer only" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-clipboard-tabs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_a = std.path.join(dir.path(), "a.txt")
+        let path_b = std.path.join(dir.path(), "b.txt")
+        let text_a = "alpha\n"
+        let text_b = "bravo\n"
+        std.sys.write_text(path_a.clone(), text_a.clone())?
+        std.sys.write_text(path_b.clone(), text_b.clone())?
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.open_path(path_a.clone())
+        s.open_path(path_b.clone())
+        let id_a = s.bufs[0].id
+        let id_b = s.bufs[1].id
+        assert id_a != id_b
+        // Work on tab A.
+        s.update(.Tab(id_a), mut cmds)
+        assert s.bufs[s.active].id == id_a
+        let cmd = ui.Mods { cmd: true }
+        s.update(.Code { ev: .Key { key: .Char { ch: 97u32 }, mods: cmd }, cell: 8.0 }, mut cmds)
+        s.update(.Code { ev: .Key { key: .Char { ch: 120u32 }, mods: cmd }, cell: 8.0 }, mut cmds)
+        let cut_id = 0u64
+        let cut_text = ""
+        if s.chores[0] is .Cut { id, text } { cut_id = id; cut_text = text.clone() }
+        s.chores.clear()
+        assert cut_id == id_a && s.finish_cut(cut_id, cut_text, true)
+        // V and S for A, then the user switches to tab B in the same batch before chores run.
+        s.update(.Code { ev: .Key { key: .Char { ch: 118u32 }, mods: cmd }, cell: 8.0 }, mut cmds)
+        s.update(.Save, mut cmds)
+        s.update(.Tab(id_b), mut cmds)
+        assert s.bufs[s.active].id == id_b
+        assert clip_drain(mut s, .Some(text_a.clone()))
+        // Paste targeted A and the deferred save wrote A, even though B stayed active.
+        assert s.bufs[s.active].id == id_b
+        assert s.bufs[0].full_text() == text_a && !s.bufs[0].dirty
+        assert s.bufs[1].full_text() == text_b && !s.bufs[1].dirty
+        assert std.sys.Fs.read_text(path_a)? == text_a
+        assert std.sys.Fs.read_text(path_b)? == text_b
+    }
+}
+
+test "cut stale buffer id does not delete from another tab" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.new_file()
+        s.bufs[0].insert("first")
+        let first_id = s.bufs[0].id
+        let cmd = ui.Mods { cmd: true }
+        s.code(.Key { key: .Char { ch: 97u32 }, mods: cmd }, 8.0)
+        s.code(.Key { key: .Char { ch: 120u32 }, mods: cmd }, 8.0)
+        let cut_text = ""
+        if s.chores[0] is .Cut { id: _, text } { cut_text = text.clone() }
+        s.bufs[0].move_to(1, false)
+        s.bufs[0].move_to(5, true)
+        // Selection changed since the request: do not apply a stale cut even if the write succeeded.
+        assert !s.finish_cut(first_id, cut_text, true)
+        assert s.bufs[0].full_text() == "first"
+        // Unknown ids are harmless too.
+        assert !s.finish_cut(first_id + 999u64, cut_text, true)
+        assert s.bufs[0].full_text() == "first"
+    }
+}

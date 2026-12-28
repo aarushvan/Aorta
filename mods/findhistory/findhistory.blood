@@ -1,0 +1,396 @@
+/// Most-recently-used find/replace queries with per-query flags, deduplication and draft
+/// restoration.
+///
+/// One `FindHistory` is a bounded MRU list of [[Entry]] values. Each entry pairs the search term
+/// and replacement text with the three find flags (`match_case`, `word`, `regex`) that were in
+/// effect when the query was used. Recalling an entry restores all of those fields together.
+///
+/// Query identity is `(term, flags)`: the replacement text is payload, not part of the key. A
+/// term that is reused with the same flags moves to the most recent position and takes the new
+/// replacement text instead of creating a duplicate row. The same term with different flags is a
+/// different query and gets its own row. Empty terms are never stored.
+///
+/// Ordering never varies: `entries` is stored **oldest..newest**. Index `0` is the oldest entry
+/// (the first to be evicted when the limit is exceeded); index `len() - 1` is the most recent
+/// entry, which Up ([[FindHistory.prev]]) returns first. [[FindHistory.all]] returns copies in
+/// oldest..newest order and [[FindHistory.recent]] returns copies most recent first.
+/// [[FindHistory.to_lines]] writes entries oldest..newest and [[FindHistory.from_lines]] reads
+/// them back in that order.
+///
+/// Browsing state: `cursor` is the index of the entry currently shown while browsing, or `.None`
+/// when the field is not browsing; `draft` is the whole [[Entry]] the find bar held when browsing
+/// began. [[FindHistory.prev]] starts browsing by saving `current` as the draft. [[FindHistory.next]]
+/// walks back toward newer entries and, past the newest one, restores the draft and ends
+/// browsing. [[FindHistory.cancel_browse]] ends browsing and returns the draft.
+///
+/// Everything is plain owned data (`str`, `u64`, `bool`, `Option`, `Vec`), so `FindHistory`,
+/// `Entry` and `Flags` satisfy `std.Storable` and may live inside the `S` type of
+/// `ui.app.Runner.next`. There are no handles, views, closures or files to keep outside it.
+namespace aorta.findhistory
+
+/// Entries kept by a history when no other limit is given.
+pub const DEFAULT_LIMIT: u64 = 50
+
+/// The find flags stored with every query. Defaults are the plain literal, case-insensitive,
+/// non-whole-word state (`false`, `false`, `false`); the module only stores and returns them.
+@derive(Copy, Eq, Show)
+pub struct Flags {
+    /// Match case exactly.
+    pub match_case: bool = false
+    /// Match whole words only.
+    pub word: bool = false
+    /// Treat the term as a regular expression instead of literal text.
+    pub regex: bool = false
+}
+
+/// One stored find/replace query: the search term, the replacement text and the find flags.
+///
+/// `replace` may be empty (a search without a replacement, or replacing with nothing), so the
+/// empty replacement is always stored and restored as-is. `term` is never empty in a stored entry.
+@derive(Eq, Show)
+pub struct Entry {
+    /// Search term, verbatim (never empty in a stored entry).
+    pub term: str = ""
+    /// Replacement text shown in the Replace field when this query is recalled.
+    pub replace: str = ""
+    /// Find flags that were active when this query was used.
+    pub flags: Flags = Flags {}
+}
+
+/// One bounded MRU list of find/replace queries plus its Up/Down browsing state.
+///
+/// `entries` is oldest..newest (index `0` oldest, last index most recent). `cursor` is the entry
+/// index currently shown while browsing, or `.None` when not browsing. `draft` is the whole
+/// entry the find bar held when browsing began, valid only while `cursor` is `.Some`; stepping
+/// past the newest entry with [[FindHistory.next]] or cancelling with
+/// [[FindHistory.cancel_browse]] restores it.
+pub struct FindHistory {
+    /// Recorded queries, oldest first and most recent last. Never contains an empty term and
+    /// never contains the same `(term, flags)` twice.
+    priv entries: Vec<Entry> = []
+    /// Maximum number of entries kept; pushing beyond it evicts from the oldest end.
+    priv limit: u64 = DEFAULT_LIMIT
+    /// Entry index shown while browsing, or `.None` when not browsing.
+    priv cursor: Option<u64> = .None
+    /// Entry being typed when browsing began; restored when browsing ends.
+    priv draft: Entry = Entry {}
+}
+
+/// Whether two entries denote the same query: equal term and equal flags. The replacement text
+/// is ignored. This is the identity [[FindHistory.push]] deduplicates on.
+pub fn same_query(a: Entry, b: Entry) -> bool {
+    a.term == b.term && a.flags == b.flags
+}
+
+/// An empty history that keeps at most `limit` entries. A `limit` of `0` stores nothing.
+pub fn FindHistory.new(limit: u64) -> FindHistory {
+    FindHistory { entries: [], limit: limit, cursor: .None, draft: Entry {} }
+}
+
+/// Maximum number of entries this history keeps (its configured limit).
+pub fn FindHistory.capacity(h: FindHistory) -> u64 { h.limit }
+
+/// Number of stored entries.
+pub fn FindHistory.len(h: FindHistory) -> u64 { h.entries.len() }
+
+/// Whether no entries are stored.
+pub fn FindHistory.is_empty(h: FindHistory) -> bool { h.entries.is_empty() }
+
+/// Copies of every stored entry, oldest first and most recent last.
+pub fn FindHistory.all(h: FindHistory) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for e in h.entries { out.push(e.clone()) }
+    out
+}
+
+/// Copies of every stored entry, most recent first (MRU order).
+pub fn FindHistory.recent(h: FindHistory) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let i = h.entries.len()
+    while i > 0 {
+        i -= 1
+        out.push(h.entries[i].clone())
+    }
+    out
+}
+
+/// Copy of the most recent entry, or `.None` when the history is empty.
+pub fn FindHistory.latest(h: FindHistory) -> Option<Entry> {
+    let n = h.entries.len()
+    if n == 0 { return .None }
+    .Some(h.entries[n - 1].clone())
+}
+
+/// Index of the entry with this `(term, flags)` in oldest..newest order, or `.None`.
+priv fn index_of(h: FindHistory, term: str, flags: Flags) -> Option<u64> {
+    for i in 0..h.entries.len() {
+        let e = h.entries[i]
+        if e.term == term && e.flags == flags { return .Some(i) }
+    }
+    .None
+}
+
+/// The stored entry for `(term, flags)`, with its latest replacement text, or `.None` when that
+/// query is not recorded. Empty terms are never stored, so `find(h, "", flags)` is always `.None`.
+pub fn FindHistory.find(h: FindHistory, term: str, flags: Flags) -> Option<Entry> {
+    let .Some(at) = index_of(h, term, flags) else { return .None }
+    .Some(h.entries[at].clone())
+}
+
+/// Whether `(term, flags)` is stored, compared exactly (case-sensitive term, exact flags).
+pub fn FindHistory.contains(h: FindHistory, term: str, flags: Flags) -> bool {
+    index_of(h, term, flags).is_some()
+}
+
+/// Record `entry` as the most recent query and return whether it was stored.
+///
+/// - An entry with an empty `term` is ignored: the history and any browsing state are left
+///   untouched and `false` is returned.
+/// - Otherwise an existing entry with the same `(term, flags)` (see [[same_query]]) is removed
+///   first, so pushing it again moves it to the most-recent end without duplicating it and
+///   replaces its `replace` text with the new one.
+/// - When `limit == 0` nothing is stored; any browsing in progress is ended and `false` is
+///   returned.
+/// - Otherwise the entry is appended at the newest end, then the oldest entries are evicted
+///   until `len() <= limit`.
+/// - Any browsing in progress is reset (`cursor` becomes `.None` and the draft is cleared).
+pub fn FindHistory.push(mut h: FindHistory, entry: Entry) -> bool {
+    if entry.term.is_empty() { return false }
+    if h.limit == 0 {
+        h.reset_browse()
+        return false
+    }
+    if index_of(h, entry.term, entry.flags) is .Some(at) {
+        let _ = h.entries.remove(at) ?? return false
+    }
+    h.entries.push(entry.clone())
+    while h.entries.len() > h.limit {
+        let _ = h.entries.remove(0u64) ?? return false
+    }
+    h.cursor = .None
+    h.draft = Entry {}
+    true
+}
+
+/// Convenience form of [[FindHistory.push]] that builds the entry from its fields. Returns
+/// whether the query was stored; empty terms and a zero limit return `false`.
+pub fn FindHistory.record(mut h: FindHistory, term: str, replace: str, flags: Flags) -> bool {
+    h.push(Entry { term: term.clone(), replace: replace.clone(), flags: flags })
+}
+
+/// Move one step older, as the Up arrow does, and return the entry to recall.
+///
+/// - When not browsing and the history is non-empty, `current` (term, replacement and flags) is
+///   saved as the draft, browsing starts at the most recent entry (`len() - 1`), and that entry is
+///   returned. The draft is restored by [[FindHistory.next]] past the newest entry or by
+///   [[FindHistory.cancel_browse]].
+/// - When already browsing, `current` is ignored and the cursor moves one index toward the
+///   oldest entry, so editing or flag changes while browsing never overwrite the saved draft.
+/// - At the oldest entry the cursor stays clamped at index `0` and returns that oldest entry
+///   again: there is no wrapping.
+/// - On an empty history this returns `.None` and leaves the history not browsing.
+pub fn FindHistory.prev(mut h: FindHistory, current: Entry) -> Option<Entry> {
+    let n = h.entries.len()
+    if n == 0 { return .None }
+    let drafting = h.cursor.is_none()
+    let at: u64 = match h.cursor {
+        .None => n - 1
+        .Some(c) => if c >= n { n - 1 } else if c > 0u64 { c - 1 } else { 0u64 }
+    }
+    if drafting { h.draft = current.clone() }
+    h.cursor = .Some(at)
+    .Some(h.entries[at].clone())
+}
+
+/// Move one step newer, as the Down arrow does, and return the entry to recall.
+///
+/// - When not browsing (`cursor` is `.None`), nothing happens and `.None` is returned.
+/// - While browsing below the newest entry, the cursor moves one index newer and that entry is
+///   returned.
+/// - At the newest entry the cursor steps past it: the saved draft is returned (as
+///   `.Some(draft)`, even when the draft has an empty term and default flags), browsing ends and
+///   the draft is cleared.
+pub fn FindHistory.next(mut h: FindHistory) -> Option<Entry> {
+    let n = h.entries.len()
+    let .Some(c) = h.cursor else { return .None }
+    if c + 1 < n {
+        h.cursor = .Some(c + 1)
+        return .Some(h.entries[c + 1].clone())
+    }
+    let restored = h.draft.clone()
+    h.cursor = .None
+    h.draft = Entry {}
+    .Some(restored)
+}
+
+/// Stop browsing and return the draft saved when browsing began.
+///
+/// Returns `.Some(draft)` and resets browsing when a browse is active. When not browsing there is
+/// no saved draft, so this returns `.None` and changes nothing. Use this for Escape/Cancel: the
+/// app restores the returned entry only when it is `.Some`.
+pub fn FindHistory.cancel_browse(mut h: FindHistory) -> Option<Entry> {
+    if h.cursor.is_none() { return .None }
+    let restored = h.draft.clone()
+    h.cursor = .None
+    h.draft = Entry {}
+    .Some(restored)
+}
+
+/// End browsing without returning the draft. Use when the user edits the term, replacement or
+/// flags while a history entry is shown, so the edited text becomes the new starting point: the
+/// next [[FindHistory.prev]] saves it as a fresh draft instead of continuing from the old cursor.
+pub fn FindHistory.reset_browse(mut h: FindHistory) {
+    h.cursor = .None
+    h.draft = Entry {}
+}
+
+/// Whether an entry is currently being shown from the history (Up/Down browsing is active).
+pub fn FindHistory.is_browsing(h: FindHistory) -> bool { h.cursor.is_some() }
+
+/// Index in oldest..newest order of the entry currently shown while browsing, or `.None` when
+/// not browsing.
+pub fn FindHistory.position(h: FindHistory) -> Option<u64> { h.cursor }
+
+/// Copy of the saved draft while browsing, or `.None` when not browsing.
+pub fn FindHistory.saved_draft(h: FindHistory) -> Option<Entry> {
+    if h.cursor.is_none() { return .None }
+    .Some(h.draft.clone())
+}
+
+/// Remove the entry for `(term, flags)` (exact term, exact flags) and return whether it was
+/// found. Removing an entry ends any browsing in progress and clears the draft. Removing an
+/// absent query changes nothing (including browsing state) and returns `false`.
+pub fn FindHistory.remove(mut h: FindHistory, term: str, flags: Flags) -> bool {
+    let .Some(at) = index_of(h, term, flags) else { return false }
+    let _ = h.entries.remove(at) ?? return false
+    h.cursor = .None
+    h.draft = Entry {}
+    true
+}
+
+/// Forget every entry and end any browsing in progress. The configured limit is kept.
+pub fn FindHistory.clear(mut h: FindHistory) {
+    h.entries.clear()
+    h.cursor = .None
+    h.draft = Entry {}
+}
+
+/// One stored (or draft) entry as a tab-separated line:
+/// `v1<TAB><flags><TAB><term><TAB><replace><LF>`, where `<flags>` is three characters
+/// (`0`/`1`) for match_case, word and regex in that order. In the term and replacement, `\`
+/// becomes `\\`, LF `\n`, CR `\r` and TAB `\t`; every other byte (including non-ASCII text) is
+/// copied unchanged.
+priv fn escape_field(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != 92u8 && c != 10u8 && c != 13u8 && c != 9u8 { continue }
+        out.push(s[from..i])
+        if c == 92u8 {
+            out.push("\\\\")
+        } else if c == 10u8 {
+            out.push("\\n")
+        } else if c == 13u8 {
+            out.push("\\r")
+        } else {
+            out.push("\\t")
+        }
+        from = i + 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// Inverse of [[escape_field]] for one field. Unknown escapes (such as `\x`) and a trailing
+/// lone `\` are kept verbatim, so text from another version is never lost or guessed at.
+priv fn unescape_field(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 92u8 && i + 1 < s.len() {
+            let d = s.byte(i + 1)
+            if d == 92u8 || d == 110u8 || d == 114u8 || d == 116u8 {
+                out.push(s[from..i])
+                if d == 92u8 {
+                    out.push("\\")
+                } else if d == 110u8 {
+                    out.push("\n")
+                } else if d == 114u8 {
+                    out.push("\r")
+                } else {
+                    out.push("\t")
+                }
+                i += 2
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+priv fn is_bit(c: u8) -> bool { c == 48u8 || c == 49u8 }
+
+priv fn flags_text(f: Flags) -> str {
+    let out = ""
+    out.push(if f.match_case { "1" } else { "0" })
+    out.push(if f.word { "1" } else { "0" })
+    out.push(if f.regex { "1" } else { "0" })
+    out
+}
+
+priv fn parse_flags(s: str) -> Option<Flags> {
+    if s.len() != 3u64 { return .None }
+    let a = s.byte(0)
+    let b = s.byte(1)
+    let c = s.byte(2)
+    if !is_bit(a) || !is_bit(b) || !is_bit(c) { return .None }
+    .Some(Flags { match_case: a == 49u8, word: b == 49u8, regex: c == 49u8 })
+}
+
+/// Persist the history as text: one escaped line per entry, in oldest..newest order, each
+/// terminated by `\n`. An empty history is `""`. Tabs, newlines, carriage returns and backslashes
+/// inside terms or replacements are escaped by [[escape_field]], so each entry occupies exactly
+/// one line and [[FindHistory.from_lines]] restores every field and flag byte-for-byte.
+pub fn FindHistory.to_lines(h: FindHistory) -> str {
+    let out = ""
+    for e in h.entries {
+        out.push("v1\t")
+        out.push(flags_text(e.flags))
+        out.push("\t")
+        out.push(escape_field(e.term))
+        out.push("\t")
+        out.push(escape_field(e.replace))
+        out.push("\n")
+    }
+    out
+}
+
+/// Load a history from text written by [[FindHistory.to_lines]] (or by hand in the same format).
+///
+/// Entries are read oldest..newest, so their order is preserved. Blank lines and malformed lines
+/// (wrong field count, unknown version tag, non-`0`/`1` flag characters, or an empty term) are
+/// skipped. Both LF and CRLF file line endings are accepted and the final newline is optional.
+/// Duplicate `(term, flags)` lines are deduplicated by [[FindHistory.push]], so the later line
+/// wins and moves to the newest end. A `limit` smaller than the number of valid lines keeps the
+/// newest `limit` entries, evicting the oldest. The returned history is not browsing and has no
+/// draft. Unknown escapes are kept verbatim.
+pub fn FindHistory.from_lines(text: str, limit: u64) -> FindHistory {
+    let h = FindHistory.new(limit)
+    let lines = text.lines()
+    for line in lines {
+        let f = line.split("\t")
+        if f.len() != 4u64 || f[0] != "v1" { continue }
+        let .Some(flags) = parse_flags(f[1]) else { continue }
+        let term = unescape_field(f[2])
+        if term.is_empty() { continue }
+        let replace = unescape_field(f[3])
+        let _ = h.push(Entry { term: move term, replace: move replace, flags: flags })
+    }
+    h
+}

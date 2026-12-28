@@ -1,0 +1,285 @@
+/// Headless tests for local history auto-snapshots, Explorer Timeline rows, preview/diff,
+/// safe restore with conflict detection, and per-file prune/delete.
+namespace aorta.app
+
+test "history timeline formats timestamps and diff summaries cleanly" {
+    assert format_history_time(0u64) == ""
+    assert format_history_time(1000u64) == "1970-01-01 00:00"
+    assert format_history_time(1_700_000_000_000u64) == "2023-11-14 22:13"
+    let same = aorta.history.diff_summary("a\nb\n", "a\nb\n")
+    assert format_diff_summary(same) == "no changes (2 kept)"
+    let changed = aorta.history.diff_summary("a\nb\n", "a\nc\nd\n")
+    assert format_diff_summary(changed) == "+2 -1 (1 kept)"
+    let bin = aorta.history.DiffSummary {
+        added: 0u64, removed: 0u64, kept: 0u64, old_lines: 0u64, new_lines: 0u64
+        same: false, binary: true
+    }
+    assert format_diff_summary(bin) == "binary"
+}
+
+test "history auto-record skips unnamed buffers, saves named files, and deduplicates identical bytes" {
+    provide { std.sys.Host, aorta.files.FilesShell, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-hist-auto")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store_dir = std.path.join(dir.path(), "history")
+        let path = std.path.join(dir.path(), "auto.txt")
+        std.sys.write_text(path, "v1\n")?
+
+        let s = App {}
+        assert s.set_history_dir(store_dir)
+
+        // Unnamed buffers never record snapshots.
+        s.new_file()
+        s.bufs[0].insert("unsaved")
+        assert s.history_record_saved(0u64, "save") is .None
+        s.drop_tab(s.bufs[0].id)
+        assert s.bufs.is_empty()
+
+        // Open a named file and record save v1.
+        s.open_path(path.clone())
+        let r1 = s.history_record_saved(0u64, "save")
+        assert r1 is .Some(snap) && snap.id == 1u64 && snap.label == "save"
+
+        // Recording identical bytes again reuses snapshot #1 (no duplicate).
+        let r1_dup = s.history_record_saved(0u64, "save")
+        assert r1_dup is .Some(snap) && snap.id == 1u64
+        let .Some(st) = s.history_store() else { assert false; return }
+        assert aorta.history.Store.list(st, path.clone())?.len() == 1u64
+
+        // Changing text and saving records snapshot #2.
+        let _ = s.bufs[0].become_text("v2\n", 0, 0)
+        assert s.save_at(0)
+        let r2 = s.history_record_saved(0u64, "save")
+        assert r2 is .Some(snap) && snap.id == 2u64
+        assert aorta.history.Store.list(st, path.clone())?.len() == 2u64
+
+        // Live sync auto-records when it observes a completed save on disk.
+        let live: aorta.live.Live = aorta.app.live_open()?
+        defer aorta.live.Live.close(move live)
+        aorta.live.Live.set_poll_ms(mut live, 10u64)
+        let _ = s.sync_live(mut live)
+        let _ = s.bufs[0].become_text("v3-live\n", 0, 0)
+        assert s.save_at(0)
+        let _ = s.sync_live(mut live)
+        let snaps = aorta.history.Store.list(st, path.clone())?
+        assert snaps.len() == 3u64 && snaps[0].id == 3u64 && snaps[0].label == "save"
+        // A second sync with no new bytes does not create a duplicate.
+        let _ = s.sync_live(mut live)
+        assert aorta.history.Store.list(st, path)?.len() == 3u64
+    }
+}
+
+test "history timeline sidebar populates newest-first rows, toggles, and runs actions" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-hist-side")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store_dir = std.path.join(dir.path(), "history")
+        let path = std.path.join(dir.path(), "notes.txt")
+        std.sys.write_text(path, "first\n")?
+
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        assert s.set_history_dir(store_dir)
+        s.open_path(path.clone())
+
+        let _ = s.history_record_saved_bytes(path.clone(), std.bytes.of_str("first\n"), 1_700_000_000_000u64, "save")
+        let _ = s.history_record_saved_bytes(path.clone(), std.bytes.of_str("second\n"), 1_700_000_060_000u64, "manual")
+
+        // Starts collapsed with no visible rows.
+        let tl_sec = explorer_timeline_section_index(s)
+        let side0 = explorer_sidebar(s)
+        assert side0.sections[tl_sec].id == "timeline"
+        assert side0.sections[tl_sec].title == "Timeline"
+        assert !side0.sections[tl_sec].expanded
+        assert side0.sections[tl_sec].rows.is_empty()
+
+        // Toggling Timeline open loads real snapshot rows newest-first with labels & timestamps.
+        s.look_side(.ToggleSection { section: tl_sec }, mut cmds)
+        let side1 = explorer_sidebar(s)
+        assert side1.sections[tl_sec].expanded
+        let rows = side1.sections[tl_sec].rows
+        assert rows.len() == 2u64
+        assert rows[0].id == "@tl:2" && rows[0].label.contains("Manual Snapshot") && rows[0].label.contains("2023-11-14 22:14")
+        assert rows[1].id == "@tl:1" && rows[1].label.contains("File Saved") && rows[1].label.contains("2023-11-14 22:13")
+        assert explorer_key_in_section(s, tl_sec, 0u64) == .Some("@tl:2")
+        assert explorer_key_in_section(s, tl_sec, 1u64) == .Some("@tl:1")
+        assert explorer_key_in_section(s, tl_sec, 2u64) is .None
+
+        // Section action 1 saves a new snapshot of changed buffer text and refreshes the list.
+        let _ = s.bufs[0].become_text("third\n", 0, 0)
+        s.look_side(.SectionAction { section: tl_sec, action: 1u64 }, mut cmds)
+        let side2 = explorer_sidebar(s)
+        assert side2.sections[tl_sec].rows.len() == 3u64
+        assert side2.sections[tl_sec].rows[0].id == "@tl:3"
+    }
+}
+
+test "history timeline preview and compare show decoded content and diff summaries" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-hist-diff")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store_dir = std.path.join(dir.path(), "history")
+        let path = std.path.join(dir.path(), "doc.txt")
+        std.sys.write_text(path, "alpha\nbeta\ngamma\n")?
+
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        assert s.set_history_dir(store_dir)
+        s.open_path(path.clone())
+        let _ = s.history_record_saved_bytes(path.clone(), std.bytes.of_str("alpha\nbeta\ngamma\n"), 1_700_000_000_000u64, "save")
+        let _ = s.bufs[0].become_text("alpha\nbeta2\ngamma\ndelta\n", 0, 0)
+        assert s.save_at(0)
+        let _ = s.history_record_saved_bytes(path.clone(), std.bytes.of_str("alpha\nbeta2\ngamma\ndelta\n"), 1_700_000_060_000u64, "save")
+
+        let tl_sec = explorer_timeline_section_index(s)
+        s.look_side(.ToggleSection { section: tl_sec }, mut cmds)
+
+        // Clicking row 1 (snapshot #1, older) previews its content and diffs against current file.
+        s.look_side(.Row { section: tl_sec, row: 1u64 }, mut cmds)
+        assert s.look.timeline.selected_id == 1u64
+        assert s.look.timeline.preview_id == 1u64
+        assert !s.look.timeline.preview_binary
+        assert s.look.timeline.preview_text == "alpha\nbeta\ngamma\n"
+        assert s.look.timeline.diff_label == "#1 vs file"
+        assert s.look.timeline.diff is .Some(d) && d.added == 2u64 && d.removed == 1u64 && d.kept == 2u64
+
+        // Select snapshot #1 for compare; sidebar marks it with "C".
+        assert s.timeline_select_for_compare(1u64)
+        let side = explorer_sidebar(s)
+        assert side.sections[tl_sec].rows[1].decoration.letter == "C"
+
+        // Clicking row 0 (snapshot #2) compares #1 vs #2.
+        s.look_side(.Row { section: tl_sec, row: 0u64 }, mut cmds)
+        assert s.look.timeline.diff_label == "#1 vs #2"
+        assert s.look.timeline.diff is .Some(d) && d.added == 2u64 && d.removed == 1u64 && d.kept == 2u64
+
+        // Missing snapshot fails cleanly without crashing.
+        assert !s.timeline_preview(999u64)
+        assert s.bad && s.look.timeline.preview_id == 0u64
+    }
+}
+
+test "history timeline preview handles UTF-16LE and binary snapshot bytes" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-hist-bin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store_dir = std.path.join(dir.path(), "history")
+        let path = std.path.join(dir.path(), "data.txt")
+        let u16_bytes = aorta.encoding.encode("hello\n", .Utf16Le)?
+        std.sys.Fs.write(path.clone(), u16_bytes.clone())?
+
+        let s = App {}
+        assert s.set_history_dir(store_dir)
+        s.open_path(path.clone())
+        let _ = s.history_record_saved_bytes(path.clone(), u16_bytes, 1_700_000_000_000u64, "save")
+        let bin_bytes: Vec<u8> = [0x00u8, 0x61u8, 0x62u8, 0x00u8]
+        let _ = s.history_record_saved_bytes(path.clone(), bin_bytes, 1_700_000_060_000u64, "save")
+
+        assert s.timeline_preview(1u64)
+        assert !s.look.timeline.preview_binary && s.look.timeline.preview_text == "hello\n"
+        assert s.timeline_preview(2u64)
+        assert s.look.timeline.preview_binary && s.look.timeline.preview_text == ""
+    }
+}
+
+test "history timeline restore backs up newer bytes and detects disk conflicts" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-hist-restore")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store_dir = std.path.join(dir.path(), "history")
+        let path = std.path.join(dir.path(), "main.txt")
+        std.sys.write_text(path, "one\n")?
+
+        let s = App {}
+        assert s.set_history_dir(store_dir)
+        s.open_path(path.clone())
+        let _ = s.history_record_saved_bytes(path.clone(), std.bytes.of_str("one\n"), 1_700_000_000_000u64, "save")
+        let _ = s.bufs[0].become_text("two\n", 0, 0)
+        assert s.save_at(0)
+        let _ = s.history_record_saved_bytes(path.clone(), std.bytes.of_str("two\n"), 1_700_000_060_000u64, "save")
+
+        // Dirty buffer refuses restore.
+        let _ = s.bufs[0].become_text("unsaved\n", 0, 0)
+        assert s.timeline_restore(1u64, false) is .None
+        assert s.bad && s.notice.contains("unsaved")
+
+        // Save back to clean "two\n"; now restoring #1 succeeds cleanly and reloads buffer.
+        let _ = s.bufs[0].become_text("two\n", 0, 0)
+        assert s.save_at(0)
+        let res1 = s.timeline_restore(1u64, false)
+        assert res1 is .Some(r) && r.status is .Restored && r.backup == .Some(2u64)
+        assert std.sys.Fs.read_text(path.clone())? == "one\n"
+        assert s.bufs[0].full_text() == "one\n" && !s.bufs[0].dirty
+        assert !s.look.timeline.last_conflict
+
+        // External disk edit causes conflict detection when force == false.
+        std.sys.write_text(path.clone(), "external change\n")?
+        let res_conflict = s.timeline_restore(1u64, false)
+        assert res_conflict is .Some(r) && r.status is .Conflict
+        assert s.look.timeline.last_conflict && s.bad && s.notice.contains("conflict")
+        assert std.sys.Fs.read_text(path.clone())? == "external change\n"
+        let .Some(st) = s.history_store() else { assert false; return }
+        assert aorta.history.Store.list(st, path.clone())?.len() == 2u64
+
+        // Forcing restore backs up the external bytes first as #3, restores #1, and reloads buffer.
+        let res_forced = s.timeline_restore(1u64, true)
+        assert res_forced is .Some(r) && r.status is .Restored && r.backup == .Some(3u64)
+        assert !s.look.timeline.last_conflict
+        assert std.sys.Fs.read_text(path.clone())? == "one\n"
+        assert s.bufs[0].full_text() == "one\n" && !s.bufs[0].dirty
+        let after = aorta.history.Store.list(st, path)?
+        assert after.len() == 3u64 && after[0].id == 3u64 && after[0].label == "before restore #1"
+    }
+}
+
+test "history timeline delete and prune isolate the active file and clear stale selection" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-hist-prune")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store_dir = std.path.join(dir.path(), "history")
+        let path_a = std.path.join(dir.path(), "a.txt")
+        let path_b = std.path.join(dir.path(), "b.txt")
+        std.sys.write_text(path_a, "a1\n")?
+        std.sys.write_text(path_b, "b1\n")?
+
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        assert s.set_history_dir(store_dir)
+        s.open_path(path_a.clone())
+
+        // Record 4 snapshots for a.txt and 2 snapshots for b.txt.
+        let _ = s.history_record_saved_bytes(path_a.clone(), std.bytes.of_str("a1\n"), 1000u64, "save")
+        let _ = s.history_record_saved_bytes(path_a.clone(), std.bytes.of_str("a2\n"), 2000u64, "save")
+        let _ = s.history_record_saved_bytes(path_a.clone(), std.bytes.of_str("a3\n"), 3000u64, "save")
+        let _ = s.history_record_saved_bytes(path_a.clone(), std.bytes.of_str("a4\n"), 4000u64, "save")
+        let _ = s.history_record_saved_bytes(path_b.clone(), std.bytes.of_str("b1\n"), 1000u64, "save")
+        let _ = s.history_record_saved_bytes(path_b.clone(), std.bytes.of_str("b2\n"), 2000u64, "save")
+
+        let tl_sec = explorer_timeline_section_index(s)
+        s.look_side(.ToggleSection { section: tl_sec }, mut cmds)
+        assert s.look.timeline.entries.len() == 4u64
+
+        // Preview and select #2 for compare, then delete #2.
+        assert s.timeline_preview(2u64)
+        assert s.timeline_select_for_compare(2u64)
+        assert s.timeline_delete(2u64)
+        assert s.look.timeline.entries.len() == 3u64
+        assert s.look.timeline.selected_id == 0u64
+        assert s.look.timeline.preview_id == 0u64
+        assert s.look.timeline.compare_id == 0u64
+        assert s.look.timeline.preview_text == ""
+        // Deleting a missing id fails cleanly.
+        assert !s.timeline_delete(2u64)
+
+        // Prune a.txt to keep newest 1 (#4).
+        let pruned = s.timeline_prune(1u64)
+        assert pruned is .Some(p) && p.removed == 2u64 && p.kept == 1u64
+        assert s.look.timeline.entries.len() == 1u64 && s.look.timeline.entries[0].id == 4u64
+        assert explorer_sidebar(s).sections[tl_sec].rows.len() == 1u64
+
+        // b.txt timeline is completely untouched.
+        let .Some(st) = s.history_store() else { assert false; return }
+        let b_snaps = aorta.history.Store.list(st, path_b)?
+        assert b_snaps.len() == 2u64 && b_snaps[0].id == 2u64 && b_snaps[1].id == 1u64
+    }
+}

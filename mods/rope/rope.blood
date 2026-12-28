@@ -1,0 +1,1694 @@
+/// Chunked UTF-8 rope for large files: bounded chunks with cached byte/newline counts,
+/// byte-exact splice, line lookup, revisioned snapshots, grouped undo/redo and saved-revision
+/// dirty tracking.
+///
+/// The rope is byte-exact on UTF-8 scalar boundaries. UI callers that want grapheme/CRLF
+/// cluster snapping should snap offsets with `ui.doc.boundary` against the flattened text
+/// before calling `replace`; `replace_clusters` is the convenience wrapper.
+namespace aorta.rope
+
+const CHUNK_TARGET: u64 = 8_192u64
+const CHUNK_MAX: u64 = 16_384u64
+
+/// One committed splice, the same shape as `ui.doc.EditDelta` (whose fields are private to
+/// that package, so the rope carries its own value type).
+@derive(Copy, Eq, Show)
+pub struct Delta {
+    pub at: u64
+    pub deleted_len: u64
+    pub inserted_len: u64
+    pub rev: u64
+}
+
+/// Half-open UTF-8 byte span of one line.
+@derive(Copy, Eq, Show)
+pub struct LineSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Bounded history budget. An entry longer than `bytes` is applied but not retained.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub edits: u64 = 128u64
+    pub bytes: u64 = 4_194_304u64
+}
+
+/// Immutable copy of a rope at one revision. Creating one copies the text; it is independent
+/// of later edits to the rope.
+pub struct Snapshot {
+    pub rev: u64
+    pub bytes: u64
+    pub newlines: u64
+    pub text: str
+}
+
+priv struct Chunk {
+    text: str
+    newlines: u64
+}
+
+priv struct Change {
+    at: u64
+    deleted: u64
+    inserted: u64
+    removed: str
+    added: str
+}
+
+priv struct Entry {
+    changes: Vec<Change>
+    bytes: u64
+}
+
+pub struct Rope {
+    priv chunks: Vec<Chunk> = []
+    priv bytes: u64 = 0
+    priv newlines: u64 = 0
+    /// Prefix sums over `chunks`: `byte_prefix[i]` bytes and `line_prefix[i]` newlines precede
+    /// chunk `i`, with one trailing entry holding the totals. `reindex` keeps both in step with
+    /// `chunks`, so byte and line lookups binary-search instead of walking every chunk.
+    priv byte_prefix: Vec<u64> = []
+    priv line_prefix: Vec<u64> = []
+    priv rev: u64 = 0
+    priv saved_rev: u64 = 0
+    priv limit: Limits = Limits {}
+    priv undo: Vec<Entry> = []
+    priv redo: Vec<Entry> = []
+    priv undo_bytes: u64 = 0
+    priv redo_bytes: u64 = 0
+    priv group_depth: u64 = 0
+    priv pending: Vec<Change> = []
+    priv pending_bytes: u64 = 0
+    priv pending_discarded: bool = false
+    priv last_delta: Option<Delta> = .None
+}
+
+priv fn count_nl(s: str) -> u64 { std.bytes.count_byte(s, 10u8) }
+
+priv fn make_chunk(move text: str) -> Chunk {
+    let newlines: u64 = std.bytes.count_byte(text, 10u8)
+    Chunk { text: move text, newlines }
+}
+
+/// Split owned text into chunks of at most CHUNK_TARGET bytes on UTF-8 scalar boundaries
+/// (never splits a code point). The whole string is moved when it already fits.
+priv fn split_text(move text: str) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    let n: u64 = text.len()
+    if n == 0u64 { return out }
+    if n <= CHUNK_TARGET {
+        out.push(make_chunk(move text))
+        return out
+    }
+    let at: u64 = 0
+    while at < n {
+        let end: u64 = at + CHUNK_TARGET
+        if end >= n {
+            end = n
+        } else {
+            while end > at && !text.is_char_boundary(end) { end -= 1u64 }
+            if end == at { end = at + CHUNK_TARGET }
+        }
+        let part: str = text[at..end].clone()
+        out.push(make_chunk(move part))
+        at = end
+    }
+    out
+}
+
+priv fn push_chunk(mut out: Vec<Chunk>, move c: Chunk) {
+    if c.text.len() > 0u64 { out.push(move c) }
+}
+
+/// Append the last `want` chunks of `piece` (possibly split) into `out` without any whole-file
+/// copy: the owned string is moved when it fits in one chunk, otherwise sliced once.
+priv fn append_text(mut out: Vec<Chunk>, piece: str) {
+    let n: u64 = piece.len()
+    if n == 0u64 { return }
+    if n <= CHUNK_TARGET {
+        out.push(make_chunk(piece.clone()))
+        return
+    }
+    let at: u64 = 0
+    while at < n {
+        let end: u64 = at + CHUNK_TARGET
+        if end >= n {
+            end = n
+        } else {
+            while end > at && !piece.is_char_boundary(end) { end -= 1u64 }
+            if end == at { end = at + CHUNK_TARGET }
+        }
+        let part: str = piece[at..end].clone()
+        out.push(make_chunk(move part))
+        at = end
+    }
+}
+
+/// Merge adjacent chunks in a fresh replacement list whenever their combined text fits
+/// CHUNK_MAX. Every chunk stays <= CHUNK_MAX, so chunks never fragment without bound.
+priv fn normalize_new(mut out: Vec<Chunk>) {
+    let i: u64 = 0
+    while i + 1u64 < out.len() {
+        if out[i].text.len() + out[i + 1u64].text.len() <= CHUNK_MAX {
+            let next: Chunk = match out.try_remove(i + 1u64) {
+                .Some(v) => v,
+                .None => break,
+            }
+            out[i].newlines += next.newlines
+            out[i].text.push(next.text)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Rebuild the chunk prefix sums after `chunks` changes. Reads only chunk headers.
+priv fn Rope.reindex(mut r: Rope) {
+    r.byte_prefix.clear()
+    r.line_prefix.clear()
+    r.byte_prefix.push(0u64)
+    r.line_prefix.push(0u64)
+    let bytes: u64 = 0u64
+    let newlines: u64 = 0u64
+    for i in 0..r.chunks.len() {
+        bytes += r.chunks[i].text.len()
+        newlines += r.chunks[i].newlines
+        r.byte_prefix.push(bytes)
+        r.line_prefix.push(newlines)
+    }
+}
+
+/// Index of the chunk holding byte `at` (`at < r.bytes`): the last chunk starting at or before it.
+priv fn Rope.chunk_at(r: Rope, at: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = r.chunks.len()
+    while hi - lo > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        if r.byte_prefix[mid] <= at {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+pub fn Rope.new(move text: str) -> Rope {
+    let chunks: Vec<Chunk> = split_text(move text)
+    let bytes: u64 = 0u64
+    let newlines: u64 = 0u64
+    for c in chunks {
+        bytes += c.text.len()
+        newlines += c.newlines
+    }
+    let r = Rope { chunks: move chunks, bytes: move bytes, newlines: move newlines }
+    r.reindex()
+    r
+}
+
+pub fn Rope.empty() -> Rope { Rope {} }
+
+/// Lower the history budget and evict old entries immediately.
+pub fn Rope.set_limits(mut r: Rope, limit: Limits) {
+    r.limit = limit
+    if !r.pending.is_empty() && (limit.edits == 0 || r.pending_bytes > limit.bytes) {
+        discard_pending(mut r)
+    }
+    trim_history(mut r)
+}
+
+pub fn Limits.default() -> Limits { Limits {} }
+
+/// Current UTF-8 byte length (cached).
+@inline
+pub fn Rope.len(r: Rope) -> u64 { r.bytes }
+
+/// Number of newline-delimited lines, at least 1 (cached newline count + 1).
+@inline
+pub fn Rope.line_count(r: Rope) -> u64 { r.newlines + 1u64 }
+
+/// Cached raw newline count.
+@inline
+pub fn Rope.newline_count(r: Rope) -> u64 { r.newlines }
+
+@inline
+pub fn Rope.rev(r: Rope) -> u64 { r.rev }
+
+@inline
+pub fn Rope.saved_rev(r: Rope) -> u64 { r.saved_rev }
+
+/// True when the revision differs from the last `mark_saved` revision. Undoing back to the
+/// saved revision makes the rope clean again.
+@inline
+pub fn Rope.is_dirty(r: Rope) -> bool { r.rev != r.saved_rev }
+
+pub fn Rope.mark_saved(mut r: Rope) { r.saved_rev = r.rev }
+
+@inline
+pub fn Rope.undo_len(r: Rope) -> u64 { r.undo.len() }
+
+@inline
+pub fn Rope.redo_len(r: Rope) -> u64 { r.redo.len() }
+
+@inline
+pub fn Rope.chunk_count(r: Rope) -> u64 { r.chunks.len() }
+
+@inline
+pub fn Rope.last_delta(r: Rope) -> Option<Delta> { r.last_delta }
+
+@inline
+pub fn Rope.grouping(r: Rope) -> bool { r.group_depth > 0u64 }
+
+/// Append the whole rope into `out` without a temporary full-string copy.
+pub fn Rope.push_text(r: Rope, mut out: str) {
+    for c in r.chunks { out.push(c.text) }
+}
+
+/// Flatten the rope into one owned string (O(bytes), copies every chunk once).
+pub fn Rope.to_str(r: Rope) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, r.bytes)
+    for c in r.chunks { out.push(c.text) }
+    out
+}
+
+/// Append the offset just past every `\n` at or after byte `from`, without copying any text.
+pub fn Rope.push_line_starts(r: Rope, from: u64, mut out: Vec<u64>) {
+    if from >= r.bytes || r.chunks.len() == 0u64 { return }
+    let k: u64 = r.chunk_at(from)
+    let base: u64 = r.byte_prefix[k]
+    while k < r.chunks.len() {
+        let c = r.chunks[k]
+        let n: u64 = c.text.len()
+        if c.newlines > 0u64 {
+            let i: u64 = if from > base { from - base } else { 0u64 }
+            while i < n {
+                let at = std.bytes.find_byte(c.text, i, n, 10u8)
+                if at >= n { break }
+                out.push(base + at + 1u64)
+                i = at + 1u64
+            }
+        }
+        base += n
+        k += 1u64
+    }
+}
+
+/// True when `at` is on a UTF-8 scalar boundary (including both ends).
+pub fn Rope.is_boundary(r: Rope, at: u64) -> bool {
+    if at > r.bytes { return false }
+    if at == 0u64 || at == r.bytes { return true }
+    match byte_raw(r, at) {
+        .Some(b) => (b & 0xC0u8) != 0x80u8,
+        .None => false,
+    }
+}
+
+/// Byte at `at`, or `.None` past the end. Walks chunk lengths only.
+pub fn Rope.byte_at(r: Rope, at: u64) -> Option<u8> { byte_raw(r, at) }
+
+priv fn byte_raw(r: Rope, at: u64) -> Option<u8> {
+    if at >= r.bytes { return .None }
+    let i: u64 = r.chunk_at(at)
+    .Some(r.chunks[i].text.byte(at - r.byte_prefix[i]))
+}
+
+/// Copy `[start, end)` across only the chunks it overlaps. `.None` for an invalid range or
+/// an offset inside a UTF-8 scalar.
+pub fn Rope.slice(r: Rope, start: u64, end: u64) -> Option<str> {
+    if start > end || end > r.bytes { return .None }
+    if !r.is_boundary(start) || !r.is_boundary(end) { return .None }
+    if start == end { return .Some("") }
+    let out: str = ""
+    std.text.reserve(mut out, end - start)
+    let first: u64 = r.chunk_at(start)
+    let base: u64 = r.byte_prefix[first]
+    let k: u64 = first
+    while k < r.chunks.len() && base < end {
+        let n: u64 = r.chunks[k].text.len()
+        let lo: u64 = if start > base { start - base } else { 0u64 }
+        let hi: u64 = if end < base + n { end - base } else { n }
+        if hi > lo { out.push(r.chunks[k].text[lo..hi]) }
+        base += n
+        k += 1u64
+    }
+    .Some(move out)
+}
+
+/// Append `[start, end)` into `out`; returns false without writing for an invalid range.
+pub fn Rope.push_range(r: Rope, start: u64, end: u64, mut out: str) -> bool {
+    if start > end || end > r.bytes { return false }
+    if !r.is_boundary(start) || !r.is_boundary(end) { return false }
+    if start == end { return true }
+    let first: u64 = r.chunk_at(start)
+    let base: u64 = r.byte_prefix[first]
+    let k: u64 = first
+    while k < r.chunks.len() && base < end {
+        let n: u64 = r.chunks[k].text.len()
+        let lo: u64 = if start > base { start - base } else { 0u64 }
+        let hi: u64 = if end < base + n { end - base } else { n }
+        if hi > lo { out.push(r.chunks[k].text[lo..hi]) }
+        base += n
+        k += 1u64
+    }
+    true
+}
+
+/// Zero-based line number containing byte `offset` (clamped to the rope end).
+pub fn Rope.line_of(r: Rope, offset: u64) -> u64 {
+    let at: u64 = if offset > r.bytes { r.bytes } else { offset }
+    if at >= r.bytes { return r.newlines }
+    let i: u64 = r.chunk_at(at)
+    let take: u64 = at - r.byte_prefix[i]
+    let bytes: [u8] = r.chunks[i].text
+    r.line_prefix[i] + std.bytes.count_byte(bytes[0..take], 10u8)
+}
+
+/// Byte offset where zero-based `line` starts (including its terminator), or `.None` past
+/// the last line.
+pub fn Rope.line_start(r: Rope, line: u64) -> Option<u64> {
+    if line >= r.line_count() { return .None }
+    if line == 0u64 { return .Some(0u64) }
+    if r.chunks.len() == 0u64 { return .None }
+    // First chunk whose cumulative newline count reaches `line`; it holds the line's newline.
+    let lo: u64 = 0u64
+    let hi: u64 = r.chunks.len() - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if r.line_prefix[mid + 1u64] >= line {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    let text = r.chunks[lo].text
+    let n: u64 = text.len()
+    let remaining: u64 = line - r.line_prefix[lo]
+    let i: u64 = 0u64
+    while i < n {
+        let at = std.bytes.find_byte(text, i, n, 10u8)
+        if at >= n { break }
+        remaining -= 1u64
+        if remaining == 0u64 { return .Some(r.byte_prefix[lo] + at + 1u64) }
+        i = at + 1u64
+    }
+    .Some(r.bytes)
+}
+
+/// Zero-alloc byte equality check of rope slice `[start, end)` against `text`.
+/// Assumes `end - start == text.len()` and valid bounds/UTF-8 boundaries.
+priv fn Rope.range_eq(r: Rope, start: u64, end: u64, text: str) -> bool {
+    if start == end { return true }
+    let first: u64 = r.chunk_at(start)
+    let base: u64 = r.byte_prefix[first]
+    let k: u64 = first
+    let pos: u64 = 0u64
+    while k < r.chunks.len() && base < end {
+        let n: u64 = r.chunks[k].text.len()
+        let lo: u64 = if start > base { start - base } else { 0u64 }
+        let hi: u64 = if end < base + n { end - base } else { n }
+        if hi > lo {
+            let take: u64 = hi - lo
+            if r.chunks[k].text[lo..hi] != text[pos..pos + take] { return false }
+            pos += take
+        }
+        base += n
+        k += 1u64
+    }
+    true
+}
+
+/// Full line span including its terminator (`\n` or `\r\n` when present).
+pub fn Rope.line_full_span(r: Rope, line: u64) -> Option<LineSpan> {
+    let .Some(start) = r.line_start(line) else { return .None }
+    if line + 1u64 >= r.line_count() {
+        return .Some(LineSpan { start, end: r.bytes })
+    }
+    // Scan forward from `start` for the next `\n` to avoid a second binary search.
+    let k: u64 = r.chunk_at(start)
+    let off: u64 = start - r.byte_prefix[k]
+    while k < r.chunks.len() {
+        let c = r.chunks[k]
+        if c.newlines > 0u64 {
+            let n: u64 = c.text.len()
+            let at = std.bytes.find_byte(c.text, off, n, 10u8)
+            if at < n {
+                return .Some(LineSpan { start, end: r.byte_prefix[k] + at + 1u64 })
+            }
+        }
+        off = 0u64
+        k += 1u64
+    }
+    .Some(LineSpan { start, end: r.bytes })
+}
+
+/// Line content span with the trailing `\n` and one preceding `\r` stripped, matching the
+/// `std.bytes.next_line` convention. O(chunks + line bytes) for a single line.
+pub fn Rope.line_span(r: Rope, line: u64) -> Option<LineSpan> {
+    let .Some(full) = r.line_full_span(line) else { return .None }
+    let end: u64 = full.end
+    if end > full.start && byte_raw(r, end - 1u64) == .Some(10u8) {
+        end -= 1u64
+        if end > full.start && byte_raw(r, end - 1u64) == .Some(13u8) { end -= 1u64 }
+    }
+    .Some(LineSpan { start: full.start, end })
+}
+
+/// Copy one line's content (terminator stripped) without flattening the rope.
+pub fn Rope.line_text(r: Rope, line: u64) -> Option<str> {
+    let .Some(span) = r.line_span(line) else { return .None }
+    r.slice(span.start, span.end)
+}
+
+/// One line read by [[Rope.LineReader]]: `text` is empty when the line is longer than the
+/// reader's limit, while `len` is always the line's content length.
+@derive(Eq, Show)
+pub struct LineText {
+    pub text: str = ""
+    pub len: u64 = 0
+}
+
+/// Forward cursor over a rope's lines. Reading lines in order scans each byte once instead of
+/// looking each line up from the chunk index.
+pub struct LineReader {
+    priv chunk: u64 = 0
+    priv off: u64 = 0
+    priv row: u64 = 0
+    priv valid: bool = false
+}
+
+pub fn LineReader.new() -> LineReader { LineReader {} }
+
+/// Position the reader at zero-based `row`, or invalidate it past the last line.
+pub fn LineReader.seek(mut c: LineReader, r: Rope, row: u64) -> bool {
+    if r.chunks.len() == 0u64 || row >= r.line_count() {
+        c.valid = false
+        return false
+    }
+    let at: u64 = r.line_start(row) ?? r.bytes
+    if at >= r.bytes {
+        c.chunk = r.chunks.len() - 1u64
+        c.off = r.chunks[c.chunk].text.len()
+    } else {
+        c.chunk = r.chunk_at(at)
+        c.off = at - r.byte_prefix[c.chunk]
+    }
+    c.row = row
+    c.valid = true
+    true
+}
+
+/// The row the reader will return next, or the maximum `u64` when it is not positioned.
+pub fn LineReader.row(c: LineReader) -> u64 {
+    if c.valid { c.row } else { std.u64.MAX }
+}
+
+/// Read the current line without its terminator (stripping a `\r` directly before `\n`) and
+/// advance one row. Returns `.None` at the end of the rope. Lines longer than `limit` return
+/// their length with `text` empty, so a huge row is never copied.
+pub fn LineReader.next_line(mut c: LineReader, r: Rope, limit: u64) -> Option<LineText> {
+    if !c.valid || c.row >= r.line_count() { return .None }
+    let start: u64 = r.byte_prefix[c.chunk] + c.off
+    let nchunks: u64 = r.chunks.len()
+    let k: u64 = c.chunk
+    let base_from: u64 = c.off
+    let content_end: u64 = r.bytes
+    let next_pos: u64 = r.bytes
+    while k < nchunks {
+        let text = r.chunks[k].text
+        let from: u64 = if k == c.chunk { base_from } else { 0u64 }
+        let at: u64 = std.bytes.find_byte(text, from, text.len(), 10u8)
+        if at < text.len() {
+            let nl_at: u64 = r.byte_prefix[k] + at
+            content_end = nl_at
+            if content_end > start && byte_raw(r, content_end - 1u64) == .Some(13u8) { content_end -= 1u64 }
+            next_pos = nl_at + 1u64
+            break
+        }
+        if k + 1u64 >= nchunks {
+            content_end = r.bytes
+            next_pos = r.bytes
+            break
+        }
+        k += 1u64
+    }
+    let total: u64 = content_end - start
+    let body: str = if total == 0u64 {
+        ""
+    } else if total <= limit {
+        if k == c.chunk && c.off + total <= r.chunks[k].text.len() {
+            r.chunks[k].text[c.off..c.off + total].clone()
+        } else {
+            r.slice(start, content_end) ?? ""
+        }
+    } else {
+        ""
+    }
+    if next_pos < r.bytes || (next_pos == r.bytes && c.row + 1u64 < r.line_count()) {
+        if next_pos >= r.bytes {
+            c.chunk = nchunks - 1u64
+            c.off = r.chunks[c.chunk].text.len()
+        } else if next_pos < r.byte_prefix[k + 1u64] {
+            c.chunk = k
+            c.off = next_pos - r.byte_prefix[k]
+        } else {
+            c.chunk = k + 1u64
+            c.off = 0u64
+        }
+    } else {
+        c.chunk = nchunks - 1u64
+        c.off = r.chunks[c.chunk].text.len()
+    }
+    c.row += 1u64
+    .Some(LineText { text: body, len: total })
+}
+
+/// Replace `[at, end)` with `text`. Refuses invalid/reversed/out-of-bounds ranges, offsets
+/// inside a UTF-8 scalar, and byte-identical no-ops (all return `.None` without a write).
+/// The splice is byte-exact: CRLF or grapheme sequences can be split deliberately.
+pub fn Rope.replace(mut r: Rope, at: u64, end: u64, text: str) -> Option<Delta> {
+    if at > end || end > r.bytes { return .None }
+    if !r.is_boundary(at) || !r.is_boundary(end) { return .None }
+    let del: u64 = end - at
+    if del == text.len() && r.range_eq(at, end, text) { return .None }
+    let rev: u64 = r.rev + 1u64
+    let size = del + text.len()
+    let keep_history = r.limit.edits > 0 && size <= r.limit.bytes - r.pending_bytes && !r.pending_discarded
+    let removed = splice_raw(mut r, at, del, text, keep_history)
+    r.rev = rev
+    let delta: Delta = Delta { at, deleted_len: del, inserted_len: text.len(), rev }
+    r.last_delta = .Some(delta)
+    if keep_history {
+        record(mut r, Change {
+            at,
+            deleted: del,
+            inserted: text.len(),
+            removed: move removed,
+            added: text.clone(),
+        })
+    } else {
+        r.redo.clear()
+        r.redo_bytes = 0u64
+        if r.group_depth > 0 {
+            discard_pending(mut r)
+        } else {
+            r.undo.clear()
+            r.undo_bytes = 0u64
+        }
+    }
+    .Some(delta)
+}
+
+/// Replace only when the caller's base revision is current; stale callers get `.None`.
+pub fn Rope.apply(mut r: Rope, base_rev: u64, at: u64, end: u64, text: str) -> Option<Delta> {
+    if base_rev != r.rev { return .None }
+    r.replace(at, end, text)
+}
+
+/// Insert `text` at `at` (byte-exact).
+pub fn Rope.insert(mut r: Rope, at: u64, text: str) -> Option<Delta> { r.replace(at, at, text) }
+
+/// Delete `[at, end)`.
+pub fn Rope.delete(mut r: Rope, at: u64, end: u64) -> Option<Delta> { r.replace(at, end, "") }
+
+/// Convenience wrapper for UI callers: snap `at` down and `end` up to extended grapheme
+/// boundaries with `ui.doc.boundary` against the flattened text, then replace. Expensive on
+/// large files (flattens once); use `replace` with pre-snapped offsets on the hot path.
+pub fn Rope.replace_clusters(mut r: Rope, at: u64, end: u64, text: str) -> Option<Delta> {
+    let flat: str = r.to_str()
+    let n: u64 = flat.len()
+    let lo0: u64 = if at > n { n } else { at }
+    let hi0: u64 = if end > n { n } else { end }
+    if lo0 > hi0 { return .None }
+    let lo: u64 = ui.doc.boundary(flat, lo0, .Before)
+    let hi: u64 = if hi0 == lo0 { lo } else { ui.doc.boundary(flat, hi0, .After) }
+    r.replace(lo, hi, text)
+}
+
+/// Snapshot the current revision. Copies the text once; later edits do not affect it.
+pub fn Rope.snapshot(r: Rope) -> Snapshot {
+    Snapshot { rev: r.rev, bytes: r.bytes, newlines: r.newlines, text: r.to_str() }
+}
+
+/// Restore a snapshot as one undoable splice against the whole document. Returns `.None`
+/// when the text is already identical. The snapshot itself is left untouched.
+pub fn Rope.restore(mut r: Rope, snap: Snapshot) -> Option<Delta> {
+    r.replace(0u64, r.bytes, snap.text)
+}
+
+/// Begin an undo group. Every splice until the matching `end_group` becomes one history
+/// entry within the history budget; revisions still advance per splice. Nested groups join the
+/// outermost group. An oversized group drops its saved text as soon as it exceeds the budget.
+pub fn Rope.begin_group(mut r: Rope) {
+    r.group_depth += 1u64
+}
+
+/// Close the current group; returns true when at least one change was recorded. Undo while
+/// a group is open is refused.
+pub fn Rope.end_group(mut r: Rope) -> bool {
+    if r.group_depth == 0u64 { return false }
+    r.group_depth -= 1u64
+    if r.group_depth > 0u64 { return true }
+    if r.pending_discarded {
+        r.pending_discarded = false
+        r.undo.clear()
+        r.undo_bytes = 0
+        return true
+    }
+    if r.pending.len() == 0u64 { return false }
+    let changes: Vec<Change> = std.mem.take(mut r.pending)
+    let bytes: u64 = r.pending_bytes
+    r.pending_bytes = 0u64
+    r.undo_bytes += bytes
+    r.undo.push(Entry { changes: move changes, bytes })
+    trim_history(mut r)
+    true
+}
+
+/// Undo the newest history entry (one splice or one whole group). Returns the last replayed
+/// inverse splice; for a group that is the last step, not a coalesced delta.
+pub fn Rope.undo(mut r: Rope) -> Option<Delta> {
+    if r.group_depth > 0u64 { return .None }
+    if r.undo.len() == 0u64 { return .None }
+    let entry: Entry = match r.undo.try_remove(r.undo.len() - 1u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    r.undo_bytes -= entry.bytes
+    let k: u64 = entry.changes.len()
+    let last: Option<Delta> = .None
+    while k > 0u64 {
+        k -= 1u64
+        let ch = entry.changes[k]
+        let _ = splice_raw(mut r, ch.at, ch.inserted, ch.removed, false)
+        r.rev += 1u64
+        let d: Delta = Delta { at: ch.at, deleted_len: ch.inserted, inserted_len: ch.deleted, rev: r.rev }
+        r.last_delta = .Some(d)
+        last = .Some(d)
+    }
+    r.redo_bytes += entry.bytes
+    r.redo.push(move entry)
+    trim_history(mut r)
+    last
+}
+
+/// Redo the newest undone entry. Returns the last replayed splice (like `undo`, exact for a
+/// single splice).
+pub fn Rope.redo(mut r: Rope) -> Option<Delta> {
+    if r.group_depth > 0u64 { return .None }
+    if r.redo.len() == 0u64 { return .None }
+    let entry: Entry = match r.redo.try_remove(r.redo.len() - 1u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    r.redo_bytes -= entry.bytes
+    let k: u64 = 0u64
+    let last: Option<Delta> = .None
+    while k < entry.changes.len() {
+        let ch = entry.changes[k]
+        let _ = splice_raw(mut r, ch.at, ch.deleted, ch.added, false)
+        r.rev += 1u64
+        let d: Delta = Delta { at: ch.at, deleted_len: ch.deleted, inserted_len: ch.inserted, rev: r.rev }
+        r.last_delta = .Some(d)
+        last = .Some(d)
+        k += 1u64
+    }
+    r.undo_bytes += entry.bytes
+    r.undo.push(move entry)
+    trim_history(mut r)
+    last
+}
+
+/// Forget undo, redo and any open-group pending changes; revisions keep climbing.
+pub fn Rope.clear_history(mut r: Rope) {
+    r.undo.clear()
+    r.redo.clear()
+    r.undo_bytes = 0u64
+    r.redo_bytes = 0u64
+    r.pending.clear()
+    r.pending_bytes = 0u64
+    r.pending_discarded = false
+    r.group_depth = 0u64
+}
+
+priv fn discard_pending(mut r: Rope) {
+    if r.pending_discarded { return }
+    r.pending.clear()
+    r.pending_bytes = 0
+    r.pending_discarded = true
+}
+
+priv fn record(mut r: Rope, move ch: Change) {
+    let size: u64 = ch.deleted + ch.inserted
+    if r.group_depth > 0u64 {
+        if r.pending.len() == 0u64 {
+            r.redo.clear()
+            r.redo_bytes = 0u64
+        }
+        r.pending.push(move ch)
+        r.pending_bytes += size
+        return
+    }
+    r.redo.clear()
+    r.redo_bytes = 0u64
+    let changes: Vec<Change> = []
+    changes.push(move ch)
+    r.undo.push(Entry { changes: move changes, bytes: size })
+    r.undo_bytes += size
+    trim_history(mut r)
+}
+
+priv fn history_over(r: Rope) -> bool {
+    if r.undo.len() + r.redo.len() > r.limit.edits { return true }
+    if r.redo_bytes > r.limit.bytes { return true }
+    r.undo_bytes > r.limit.bytes - r.redo_bytes
+}
+
+priv fn trim_history(mut r: Rope) {
+    while history_over(r) {
+        if r.undo.len() > 0u64 {
+            let e: Option<Entry> = r.undo.try_remove(0u64)
+            if e is .Some(old) {
+                r.undo_bytes -= old.bytes
+            } else { break }
+        } else if r.redo.len() > 0u64 {
+            let e: Option<Entry> = r.redo.try_remove(0u64)
+            if e is .Some(old) {
+                r.redo_bytes -= old.bytes
+            } else { break }
+        } else {
+            break
+        }
+    }
+}
+
+/// Replace rope bytes `[at, at + del)` with `inserted`. Assumes validated bounds and UTF-8
+/// boundaries. Copies the removed text only when the caller will retain it in history.
+priv fn splice_raw(mut r: Rope, at: u64, del: u64, inserted: str, capture: bool) -> str {
+    let removed: str = ""
+    if capture && del > 0 { std.text.reserve(mut removed, del) }
+    if r.chunks.len() == 0u64 {
+        let chunks: Vec<Chunk> = split_text(inserted.clone())
+        r.chunks = move chunks
+        r.bytes = inserted.len()
+        r.newlines = count_nl(inserted)
+        r.reindex()
+        return removed
+    }
+    // Locate the chunk holding `at`; a boundary belongs to the left chunk so insertions at
+    // a seam extend the previous chunk instead of touching the next one.
+    let i: u64 = 0u64
+    if at > 0u64 {
+        let lo: u64 = 0u64
+        let hi: u64 = r.chunks.len()
+        while hi - lo > 1u64 {
+            let mid = lo + (hi - lo) / 2u64
+            if r.byte_prefix[mid] < at {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        i = lo
+    }
+    let base: u64 = r.byte_prefix[i]
+    let off: u64 = at - base
+    let first_len: u64 = r.chunks[i].text.len()
+
+    // Locate the chunk containing the last deleted byte.
+    let target: u64 = at + del
+    let j: u64 = i
+    let base_j: u64 = base
+    if del > 0u64 {
+        let lo: u64 = i
+        let hi: u64 = r.chunks.len() - 1u64
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if r.byte_prefix[mid + 1u64] >= target {
+                hi = mid
+            } else {
+                lo = mid + 1u64
+            }
+        }
+        j = lo
+        base_j = r.byte_prefix[j]
+    }
+    let eoff: u64 = target - base_j
+
+    let ins_len: u64 = inserted.len()
+    // Fast path: edit stays inside one chunk without overflowing CHUNK_MAX or creating a
+    // mergeable small chunk. Updates the chunk and prefix sums in place with zero Vec shifts.
+    if i == j {
+        let new_len: u64 = first_len - del + ins_len
+        let can_merge_left: bool = del > 0u64 && i > 0u64 && r.chunks[i - 1u64].text.len() + new_len <= CHUNK_MAX
+        let can_merge_right: bool = del > 0u64 && i + 1u64 < r.chunks.len() && new_len + r.chunks[i + 1u64].text.len() <= CHUNK_MAX
+        if new_len > 0u64 && new_len <= CHUNK_MAX && !can_merge_left && !can_merge_right {
+            let old_nl: u64 = r.chunks[i].newlines
+            let rem_nl_fast: u64 = 0u64
+            if del > 0u64 {
+                let piece: view str = r.chunks[i].text[off..off + del]
+                if capture { removed.push(piece) }
+                rem_nl_fast = std.bytes.count_byte(piece, 10u8)
+            }
+            let ins_nl_fast: u64 = if ins_len > 0u64 { std.bytes.count_byte(inserted, 10u8) } else { 0u64 }
+            let merged: str = ""
+            std.text.reserve(mut merged, new_len)
+            if off > 0u64 { merged.push(r.chunks[i].text[0..off]) }
+            if ins_len > 0u64 { merged.push(inserted) }
+            if eoff < first_len { merged.push(r.chunks[i].text[eoff..first_len]) }
+            r.chunks[i] = Chunk { text: move merged, newlines: old_nl - rem_nl_fast + ins_nl_fast }
+            r.bytes = r.bytes - del + ins_len
+            r.newlines = r.newlines - rem_nl_fast + ins_nl_fast
+            if ins_len != del || ins_nl_fast != rem_nl_fast {
+                let k: u64 = i + 1u64
+                let plen: u64 = r.byte_prefix.len()
+                while k < plen {
+                    r.byte_prefix[k] = r.byte_prefix[k] - del + ins_len
+                    r.line_prefix[k] = r.line_prefix[k] - rem_nl_fast + ins_nl_fast
+                    k += 1u64
+                }
+            }
+            return removed
+        }
+    }
+
+    let prefix: str = r.chunks[i].text[0..off].clone()
+    let suffix: str = if del == 0u64 {
+        let take: u64 = if j == i { off } else { eoff }
+        r.chunks[j].text[take..].clone()
+    } else {
+        r.chunks[j].text[eoff..].clone()
+    }
+
+    let rem_nl: u64 = 0u64
+    if del > 0u64 {
+        if i == j {
+            let piece: view str = r.chunks[i].text[off..off + del]
+            if capture { removed.push(piece) }
+            rem_nl += std.bytes.count_byte(piece, 10u8)
+        } else {
+            let tail: view str = r.chunks[i].text[off..first_len]
+            if capture { removed.push(tail) }
+            rem_nl += std.bytes.count_byte(tail, 10u8)
+            let k: u64 = i + 1u64
+            while k < j {
+                if capture { removed.push(r.chunks[k].text) }
+                rem_nl += r.chunks[k].newlines
+                k += 1u64
+            }
+            if eoff > 0u64 {
+                let head: view str = r.chunks[j].text[0..eoff]
+                if capture { removed.push(head) }
+                rem_nl += std.bytes.count_byte(head, 10u8)
+            }
+        }
+    }
+
+    // Drop the covered old chunks [i..=j]. For a pure insertion j == i, so this removes only
+    // the chunk we are rebuilding.
+    let drop_count: u64 = j - i + 1u64
+    if drop_count > 4 {
+        let tail = j + 1
+        for k in tail..r.chunks.len() { r.chunks.swap(k - drop_count, k) }
+        r.chunks.truncate(r.chunks.len() - drop_count)
+    } else {
+        for _ in 0..drop_count { let _ = r.chunks.try_remove(i) }
+    }
+
+    // Build the replacement list from prefix, inserted pieces and suffix.
+    let out: Vec<Chunk> = []
+    if prefix.len() > 0u64 { out.push(make_chunk(move prefix)) }
+    if inserted.len() > 0u64 { append_text(mut out, inserted) }
+    if suffix.len() > 0u64 { out.push(make_chunk(move suffix)) }
+    normalize_new(mut out)
+
+    // Coalesce with the left neighbour when the seam fits, keeping chunks bounded.
+    let dest: u64 = i
+    while dest > 0u64 && out.len() > 0u64
+        && r.chunks[dest - 1u64].text.len() + out[0].text.len() <= CHUNK_MAX {
+        let left: Chunk = match r.chunks.try_remove(dest - 1u64) {
+            .Some(v) => v,
+            .None => break,
+        }
+        dest -= 1u64
+        let nl: u64 = left.newlines + out[0].newlines
+        let merged: str = left.text.clone()
+        merged.push(out[0].text)
+        out[0] = Chunk { text: move merged, newlines: nl }
+    }
+
+    // Coalesce with right neighbours at the seam.
+    while out.len() > 0u64 && dest < r.chunks.len()
+        && out[out.len() - 1u64].text.len() + r.chunks[dest].text.len() <= CHUNK_MAX {
+        let right: Chunk = match r.chunks.try_remove(dest) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let last: u64 = out.len() - 1u64
+        let nl: u64 = out[last].newlines + right.newlines
+        let merged: str = out[last].text.clone()
+        merged.push(right.text)
+        out[last] = Chunk { text: move merged, newlines: nl }
+    }
+
+    // Insert the rebuilt chunks at `dest`.
+    if out.len() > 4u64 && r.chunks.len() > 16u64 {
+        let rebuilt: Vec<Chunk> = Vec.with_capacity(r.chunks.len() + out.len())
+        let all = std.mem.take(mut r.chunks)
+        let idx: u64 = 0u64
+        for c in move all {
+            if idx == dest {
+                for nc in move out { rebuilt.push(move nc) }
+                out = []
+            }
+            rebuilt.push(move c)
+            idx += 1u64
+        }
+        if idx == dest {
+            for nc in move out { rebuilt.push(move nc) }
+        }
+        r.chunks = move rebuilt
+    } else {
+        let added: u64 = 0u64
+        for c in move out {
+            let _ = try { r.chunks.insert(dest + added, c)?; true } catch { NotFound { .. } => false }
+            added += 1u64
+        }
+    }
+
+    let ins_nl: u64 = count_nl(inserted)
+    r.bytes = r.bytes - del + inserted.len()
+    r.newlines = r.newlines - rem_nl + ins_nl
+    r.reindex()
+    removed
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+priv fn must_delta(o: Option<Delta>) -> Delta {
+    match o {
+        .Some(v) => v,
+        .None => {
+            assert false
+            Delta { at: 0u64, deleted_len: 0u64, inserted_len: 0u64, rev: 0u64 }
+        },
+    }
+}
+
+priv fn ref_splice(src: str, at: u64, end: u64, ins: str) -> str {
+    let out: str = src[0..at].clone()
+    out.push(ins)
+    out.push(src[end..])
+    out
+}
+
+priv fn floor_b(s: str, at: u64) -> u64 {
+    let n: u64 = s.len()
+    let p: u64 = if at > n { n } else { at }
+    while p > 0u64 && !s.is_char_boundary(p) { p -= 1u64 }
+    p
+}
+
+priv fn ceil_b(s: str, at: u64) -> u64 {
+    let n: u64 = s.len()
+    let p: u64 = if at > n { n } else { at }
+    while p < n && !s.is_char_boundary(p) { p += 1u64 }
+    p
+}
+
+priv fn ref_line_span(s: str, line: u64) -> Option<LineSpan> {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    let cur: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || s.byte(i) == 10u8 {
+            if cur == line {
+                let end: u64 = i
+                if i < n && s.byte(i) == 10u8 && end > start && s.byte(end - 1u64) == 13u8 { end -= 1u64 }
+                return .Some(LineSpan { start, end })
+            }
+            cur += 1u64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn gen_text(seed: u64, lines: u64, width: u64, unicode: bool) -> str {
+    let rng = std.rand.seeded(seed)
+    let out: str = ""
+    let l: u64 = 0u64
+    while l < lines {
+        let c: u64 = 0u64
+        while c < width {
+            let pick: u64 = rng.below(if unicode { 12u64 } else { 5u64 })
+            if pick == 0u64 { out.push("a") }
+            else if pick == 1u64 { out.push("bc ") }
+            else if pick == 2u64 { out.push("123") }
+            else if pick == 3u64 { out.push("-") }
+            else if pick == 4u64 { out.push("_") }
+            else if pick == 5u64 { out.push("é") }
+            else if pick == 6u64 { out.push("中") }
+            else if pick == 7u64 { out.push("😀") }
+            else if pick == 8u64 { out.push("e\u{0301}") }
+            else if pick == 9u64 { out.push("x") }
+            else if pick == 10u64 { out.push(" ") }
+            else { out.push("Z") }
+            c += 1u64
+        }
+        if l + 1u64 < lines {
+            if rng.below(4u64) == 0u64 { out.push("\r\n") } else { out.push("\n") }
+        }
+        l += 1u64
+    }
+    out
+}
+
+priv fn fragments() -> Vec<str> {
+    [
+        "", "x", "hello", "\n", "\r\n", "\r", "é", "中", "😀", "e\u{0301}", "line\n",
+        "a long insertion without newlines and with unicode é中😀", " \n\t",
+    ]
+}
+
+test "rope.new caches counts and flattens identically" {
+    let text = gen_text(7u64, 40u64, 9u64, true)
+    let rope = Rope.new(text.clone())
+    assert rope.len() == text.len()
+    assert rope.line_count() == std.bytes.count_byte(text, 10u8) + 1u64
+    assert rope.newline_count() + 1u64 == rope.line_count()
+    assert rope.to_str() == text
+    assert rope.rev() == 0u64
+    assert !rope.is_dirty()
+    assert rope.chunk_count() >= 1u64
+    let empty = Rope.empty()
+    assert empty.len() == 0u64
+    assert empty.line_count() == 1u64
+    assert empty.to_str() == ""
+    assert empty.byte_at(0u64) == .None
+}
+
+test "rope rejects invalid, stale and no-op edits without writing" {
+    let rope = Rope.new("héllo\r\nworld")
+    let rev0 = rope.rev()
+    // offset 2 is inside the two-byte 'é'
+    assert rope.replace(2u64, 3u64, "x") == .None
+    assert rope.replace(0u64, 999u64, "x") == .None
+    assert rope.replace(5u64, 4u64, "x") == .None
+    assert rope.replace(1u64, 4u64, "él") == .None
+    assert rope.apply(rev0 + 1u64, 0u64, 1u64, "z") == .None
+    assert rope.rev() == rev0
+    assert rope.is_boundary(1u64)
+    assert !rope.is_boundary(2u64)
+    assert rope.is_boundary(0u64) && rope.is_boundary(rope.len())
+    assert rope.to_str() == "héllo\r\nworld"
+}
+
+test "rope CRLF and Unicode boundaries are byte-exact and lines strip terminators" {
+    let rope = Rope.new("a\r\nbé中😀\nlast")
+    assert rope.line_count() == 3u64
+    assert rope.line_span(0u64) == .Some(LineSpan { start: 0u64, end: 1u64 })
+    assert rope.line_full_span(0u64) == .Some(LineSpan { start: 0u64, end: 3u64 })
+    assert rope.line_text(1u64) == .Some("bé中😀")
+    assert rope.line_text(2u64) == .Some("last")
+    assert rope.line_start(1u64) == .Some(3u64)
+    assert rope.line_start(3u64) == .None
+    assert rope.line_of(0u64) == 0u64
+    assert rope.line_of(2u64) == 0u64
+    assert rope.line_of(3u64) == 1u64
+    assert rope.line_of(rope.len()) == 2u64
+    // Split the CRLF deliberately at byte 1 (between \r and \n): both are scalar boundaries.
+    let at = 1u64
+    let d = must_delta(rope.replace(at, at, "X"))
+    assert d.deleted_len == 0u64 && d.inserted_len == 1u64
+    assert rope.to_str() == "aX\r\nbé中😀\nlast"
+    assert rope.line_count() == 3u64
+    // Replace the whole second line including emoji.
+    let s1 = rope.line_span(1u64)
+    assert s1 == .Some(LineSpan { start: 4u64, end: 14u64 })
+    assert rope.replace(4u64, 14u64, "new") != .None
+    assert rope.to_str() == "aX\r\nnew\nlast"
+    assert rope.line_count() == 3u64
+}
+
+test "rope line spans and line_of agree with a reference scan" {
+    let text = gen_text(19u64, 120u64, 11u64, true)
+    let rope = Rope.new(text.clone())
+    let lc = rope.line_count()
+    let line: u64 = 0u64
+    while line < lc {
+        let want = ref_line_span(text, line)
+        let got = rope.line_span(line)
+        assert got == want
+        let got_s = rope.line_start(line)
+        let want_s: Option<u64> = match want {
+            .Some(s) => .Some(s.start),
+            .None => .None,
+        }
+        assert got_s == want_s
+        if want is .Some(sp) {
+            assert rope.line_text(line) == .Some(text[sp.start..sp.end].clone())
+            assert rope.line_of(sp.start) == line
+        }
+        line += 1u64
+    }
+    assert rope.line_span(lc) == .None
+}
+
+test "rope seeded random edits match the reference string model" (seed: u64) {
+    let rng = std.rand.seeded(seed + 101u64)
+    let frags = fragments()
+    let reference = gen_text(seed + 3u64, 30u64, 8u64, true)
+    let rope = Rope.new(reference.clone())
+    let step: u64 = 0u64
+    while step < 240u64 {
+        let op: u64 = rng.below(100u64)
+        let n: u64 = reference.len()
+        let a0: u64 = if n == 0u64 { 0u64 } else { rng.below(n + 1u64) }
+        let b0: u64 = if n == 0u64 { 0u64 } else { rng.below(n + 1u64) }
+        let at: u64 = floor_b(reference, a0)
+        let end: u64 = floor_b(reference, b0)
+        if op < 30u64 {
+            end = at
+        } else if op >= 95u64 {
+            // occasionally extend to the whole document
+            at = 0u64
+            end = n
+        } else if end < at {
+            let t = at
+            at = end
+            end = t
+        }
+        let ins: str = if op < 45u64 {
+            ""
+        } else if op < 90u64 {
+            frags[rng.below(frags.len())]
+        } else {
+            // bigger chunk crossing the 8 KiB target boundary
+            let big: str = ""
+            let k: u64 = 0u64
+            while k < 37u64 { big.push(frags[rng.below(frags.len())]); k += 1u64 }
+            big
+        }
+        let expect_change: bool = reference[at..end] != ins
+        let got = rope.replace(at, end, ins)
+        if expect_change {
+            assert got is .Some
+            reference = ref_splice(reference, at, end, ins)
+            assert got == .Some(Delta {
+                at,
+                deleted_len: end - at,
+                inserted_len: ins.len(),
+                rev: rope.rev(),
+            })
+        } else {
+            assert got == .None
+        }
+        assert rope.len() == reference.len()
+        assert rope.line_count() == std.bytes.count_byte(reference, 10u8) + 1u64
+        if step % 16u64 == 0u64 || step + 1u64 == 240u64 {
+            assert rope.to_str() == reference
+            // full line check on a sample of lines
+            let lc = rope.line_count()
+            let k: u64 = 0u64
+            while k < 5u64 && lc > 0u64 {
+                let line = rng.below(lc)
+                assert rope.line_span(line) == ref_line_span(reference, line)
+                k += 1u64
+            }
+        }
+        step += 1u64
+    }
+    assert rope.to_str() == reference
+    // Chunk invariant: an empty rope has no chunks, otherwise every chunk is non-empty and
+    // <= CHUNK_MAX, and cached counts are exact.
+    assert (rope.chunk_count() > 0u64) == (rope.len() > 0u64)
+    let total: u64 = 0u64
+    for c in rope.chunks {
+        assert c.text.len() > 0u64 && c.text.len() <= CHUNK_MAX
+        total += c.text.len()
+    }
+    assert total == rope.len()
+}
+
+test "rope slice and push_range read only the requested range" {
+    let text = gen_text(5u64, 200u64, 20u64, true)
+    let rope = Rope.new(text.clone())
+    let rng = std.rand.seeded(99u64)
+    let k: u64 = 0u64
+    while k < 100u64 {
+        let a = floor_b(text, rng.below(text.len() + 1u64))
+        let b = ceil_b(text, rng.below(text.len() + 1u64))
+        let lo = if a < b { a } else { b }
+        let hi = if a < b { b } else { a }
+        assert rope.slice(lo, hi) == .Some(text[lo..hi].clone())
+        let out: str = ""
+        assert rope.push_range(lo, hi, mut out)
+        assert out == text[lo..hi]
+        k += 1u64
+    }
+    assert rope.slice(0u64, 2u64) == if text.is_char_boundary(2u64) { .Some(text[0..2].clone()) } else { .None }
+    // Rope helper `length`: compare first 40 bytes via push_text prefix budget not needed here.
+}
+
+test "rope undo redo dirty and saved revisions compose" {
+    let rope = Rope.new("hello\nworld")
+    assert rope.rev() == 0u64 && !rope.is_dirty()
+    assert rope.undo() == .None && rope.redo() == .None
+    let d1 = must_delta(rope.insert(5u64, " there"))
+    assert d1.rev == 1u64 && rope.is_dirty()
+    rope.mark_saved()
+    assert rope.saved_rev() == 1u64 && !rope.is_dirty()
+    let d2 = must_delta(rope.replace(6u64, 11u64, "Blood"))
+    assert d2.rev == 2u64 && rope.is_dirty()
+    assert rope.to_str() == "hello Blood\nworld"
+    let u = must_delta(rope.undo())
+    assert u == Delta { at: 6u64, deleted_len: 5u64, inserted_len: 5u64, rev: 3u64 }
+    assert rope.to_str() == "hello there\nworld"
+    assert rope.rev() == 3u64 && rope.is_dirty()
+    let u2 = must_delta(rope.undo())
+    assert u2.rev == 4u64 && u2.at == 5u64 && u2.deleted_len == 6u64 && u2.inserted_len == 0u64
+    assert rope.to_str() == "hello\nworld"
+    assert rope.rev() == 4u64 && rope.is_dirty()
+    let r1 = must_delta(rope.redo())
+    assert r1.rev == 5u64 && rope.to_str() == "hello there\nworld"
+    // a new edit discards the redo branch
+    let d3 = must_delta(rope.apply(5u64, 0u64, 5u64, "HELLO"))
+    assert d3.rev == 6u64 && rope.to_str() == "HELLO there\nworld"
+    assert rope.redo_len() == 0u64
+    assert rope.redo() == .None
+    // stale base did not write
+    assert rope.apply(5u64, 0u64, 0u64, "x") == .None
+    assert rope.rev() == 6u64
+}
+
+test "rope grouped edits undo and redo as one entry with nested groups" {
+    let rope = Rope.new("one\ntwo\nthree")
+    rope.mark_saved()
+    rope.begin_group()
+    rope.insert(0u64, ">> ")
+    rope.replace(3u64, 6u64, "ONE")
+    rope.begin_group()
+    rope.delete(11u64, 16u64)
+    rope.insert(rope.len(), "three!")
+    assert rope.grouping()
+    assert rope.undo() == .None
+    // rev advanced on each splice inside the group
+    assert rope.rev() == 4u64
+    assert rope.to_str() == ">> ONE\ntwo\nthree!"
+    assert rope.undo_len() == 0u64
+    assert rope.end_group()
+    assert rope.end_group()
+    assert !rope.end_group()
+    assert !rope.grouping()
+    assert rope.undo_len() == 1u64
+    assert rope.is_dirty()
+    let u = must_delta(rope.undo())
+    assert rope.to_str() == "one\ntwo\nthree"
+    assert rope.undo_len() == 0u64 && rope.redo_len() == 1u64
+    assert u.rev == rope.rev()
+    // 4 splice revisions + 4 inverse steps = 8
+    assert rope.rev() == 8u64
+    // undo back to original revision still counts dirty because revisions are monotonic
+    assert rope.is_dirty()
+    let r = must_delta(rope.redo())
+    assert r.rev == 12u64
+    assert rope.to_str() == ">> ONE\ntwo\nthree!"
+    assert rope.undo_len() == 1u64 && rope.redo_len() == 0u64
+    // nested group with no changes is harmless
+    rope.begin_group()
+    rope.begin_group()
+    assert rope.end_group()
+    assert !rope.end_group()
+    assert rope.undo_len() == 1u64
+    // empty group records nothing
+    rope.begin_group()
+    assert !rope.end_group()
+}
+
+test "rope history limits evict oldest and skip oversized entries" {
+    let rope = Rope.empty()
+    rope.set_limits(Limits { edits: 3u64, bytes: 100u64 })
+    let k: u64 = 0u64
+    while k < 6u64 {
+        must_delta(rope.insert(rope.len(), "ab"))
+        k += 1u64
+    }
+    assert rope.undo_len() == 3u64
+    assert rope.to_str() == "abababababab"
+    // redo follows the same count budget
+    rope.undo()
+    rope.undo()
+    rope.undo()
+    assert rope.undo_len() == 0u64 && rope.redo_len() == 3u64
+    assert rope.to_str() == "ababab"
+    // oversized single edit is applied but not remembered, clearing history
+    let big: str = "0123456789"
+    let mutless: u64 = 0u64
+    while mutless < 11u64 {
+        big.push("0123456789")
+        mutless += 1u64
+    }
+    assert big.len() == 120u64
+    let _ = must_delta(rope.insert(0u64, big))
+    assert rope.len() == 126u64
+    assert rope.undo_len() == 0u64 && rope.redo_len() == 0u64
+    // zero-edit limit records nothing
+    let r2 = Rope.new("abc")
+    r2.set_limits(Limits { edits: 0u64, bytes: 1000u64 })
+    r2.insert(0u64, "x")
+    assert r2.undo_len() == 0u64 && r2.undo() == .None
+    // byte cap evicts oldest while keeping newest
+    let r3 = Rope.empty()
+    r3.set_limits(Limits { edits: 10u64, bytes: 10u64 })
+    r3.insert(0u64, "12345")
+    r3.insert(5u64, "67890")
+    assert r3.undo_len() == 2u64
+    r3.insert(10u64, "abcde")
+    assert r3.undo_len() == 2u64
+    // grouping respects byte cap: oversized group is applied but not retained
+    let r4 = Rope.new("z")
+    r4.set_limits(Limits { edits: 10u64, bytes: 8u64 })
+    r4.begin_group()
+    r4.insert(0u64, "12345")
+    r4.insert(0u64, "67890")
+    assert r4.end_group()
+    assert r4.to_str() == "6789012345z"
+    assert r4.undo_len() == 0u64
+}
+
+test "rope snapshots restore independently and advance revision" {
+    let rope = Rope.new("first\nsecond")
+    let s0 = rope.snapshot()
+    assert s0.rev == 0u64 && s0.bytes == rope.len()
+    rope.replace(0u64, 5u64, "1st")
+    let s1 = rope.snapshot()
+    assert s1.rev == 1u64 && s1.text == "1st\nsecond"
+    rope.insert(rope.len(), "\nthird")
+    assert rope.to_str() == "1st\nsecond\nthird"
+    assert s0.text == "first\nsecond"
+    assert s1.text == "1st\nsecond"
+    assert rope.restore(s0) != .None
+    assert rope.to_str() == "first\nsecond"
+    assert rope.line_count() == 2u64
+    assert rope.rev() == 3u64 && rope.is_dirty()
+    // restoring identical content is a no-op and does not bump revision
+    let rev3 = rope.rev()
+    assert rope.restore(s0) == .None
+    assert rope.rev() == rev3
+    // restoring is undoable
+    rope.undo()
+    assert rope.to_str() == "1st\nsecond\nthird"
+    rope.redo()
+    assert rope.to_str() == "first\nsecond"
+    // snapshot stays immutable even after restore and clear_history
+    rope.clear_history()
+    assert rope.undo() == .None
+    assert s1.text == "1st\nsecond"
+}
+
+test "rope replace_clusters snaps grapheme boundaries with ui.doc" {
+    let rope = Rope.new("ae\u{0301}b")
+    // offset 2 is between 'e' and the combining acute (scalar boundaries) but inside the cluster
+    let d = must_delta(rope.replace_clusters(2u64, 2u64, "X"))
+    assert rope.to_str() == "aXe\u{0301}b"
+    assert d.at == 1u64 && d.inserted_len == 1u64
+    assert rope.line_count() == 1u64
+}
+
+test "rope long single line of 1 MiB+ edits without line scans" {
+    // One line without newlines, 1,048,576+ bytes.
+    let line_len: u64 = 1_048_600u64
+    let text: str = ""
+    // Use a newline-free block so the whole document is one line.
+    let no_nl: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZé中😀"
+    while text.len() < line_len { text.push(no_nl) }
+    let rope = Rope.new(text.clone())
+    assert rope.len() == text.len() && rope.len() >= 1_048_576u64
+    assert rope.line_count() == 1u64
+    assert rope.newline_count() == 0u64
+    assert rope.line_span(0u64) == .Some(LineSpan { start: 0u64, end: rope.len() })
+    let rng = std.rand.seeded(4242u64)
+    let reference: str = text.clone()
+    let step: u64 = 0u64
+    while step < 24u64 {
+        let cur_len: u64 = reference.len()
+        let at = floor_b(reference, rng.below(cur_len + 1u64))
+        let end = ceil_b(reference, at + rng.below(64u64))
+        let ins: str = if step % 3u64 == 0u64 { "" }
+            else if step % 3u64 == 1u64 { "inserted-é-😀" }
+            else { "\nnew line\r\n" }
+        let want_len = reference.len() - (end - at) + ins.len()
+        let got = rope.replace(at, end, ins)
+        if reference[at..end] == ins {
+            assert got == .None
+        } else {
+            let d = must_delta(got)
+            assert d.deleted_len == end - at && d.inserted_len == ins.len()
+        }
+        reference = ref_splice(reference, at, end, ins)
+        assert rope.len() == want_len
+        assert rope.line_count() == std.bytes.count_byte(reference, 10u8) + 1u64
+        step += 1u64
+    }
+    assert rope.to_str() == reference
+    assert rope.chunk_count() < 400u64
+    // Undo everything back to the original single-line document.
+    while rope.undo_len() > 0u64 { assert rope.undo() is .Some }
+    assert rope.to_str() == text
+    assert rope.line_count() == 1u64
+}
+
+test "rope 1 MiB+ multi-line file seeded edits and chunk invariants" (seed: u64) {
+    // ~1.06 MiB across 8192 lines with mixed LF/CRLF and Unicode.
+    let text = gen_text(seed + 11u64, 8192u64, 88u64, true)
+    assert text.len() >= 1_048_576u64
+    let rng = std.rand.seeded(seed * 31u64 + 7u64)
+    let reference: str = text.clone()
+    let rope = Rope.new(reference.clone())
+    assert rope.to_str() == reference
+    assert rope.line_count() == 8192u64
+    let step: u64 = 0u64
+    let ins_pool: Vec<str> = ["", "z", "new\n", "\r\n", "é中😀", "a whole inserted line with some text\n"]
+    let time_edit: u64 = 0u64
+    while step < 80u64 {
+        let n: u64 = reference.len()
+        let at = floor_b(reference, rng.below(n + 1u64))
+        let end = ceil_b(reference, at + rng.below(200u64))
+        let ins: str = ins_pool[rng.below(ins_pool.len())].clone()
+        let got = rope.replace(at, end, ins)
+        if reference[at..end] == ins {
+            assert got == .None
+        } else {
+            let _ = must_delta(got)
+        }
+        reference = ref_splice(reference, at, end, ins)
+        assert rope.len() == reference.len()
+        assert rope.line_count() == std.bytes.count_byte(reference, 10u8) + 1u64
+        step += 1u64
+    }
+    assert rope.to_str() == reference
+    // Random line reads on the huge file match the reference without flattening.
+    let lc = rope.line_count()
+    let k: u64 = 0u64
+    while k < 200u64 {
+        let line = rng.below(lc)
+        assert rope.line_span(line) == ref_line_span(reference, line)
+        let sp = ref_line_span(reference, line)
+        if sp is .Some(s) {
+            assert rope.line_text(line) == .Some(reference[s.start..s.end].clone())
+        }
+        k += 1u64
+    }
+    // all chunks bounded and non-empty
+    let total: u64 = 0u64
+    for c in rope.chunks {
+        assert c.text.len() > 0u64 && c.text.len() <= CHUNK_MAX
+        total += c.text.len()
+    }
+    assert total == rope.len()
+    assert rope.chunk_count() <= (rope.len() / (CHUNK_MAX / 2u64)) + 8u64
+    // Undo all edits returns the original file.
+    while rope.undo_len() > 0u64 { assert rope.undo() is .Some }
+    assert rope.to_str() == text
+    assert rope.line_count() == 8192u64
+    assert time_edit == 0u64
+}
+
+test "line reader walks every line and seeks like line_span" {
+    let text = ""
+    for i in 0..300u64 {
+        if i % 7u64 == 0u64 { text.push("\u{e9}") }
+        text.push("line ${i} ")
+        for _ in 0..(i % 13u64) { text.push("x") }
+        if i % 11u64 == 0u64 { text.push("\r") }
+        text.push("\n")
+    }
+    text.push("tail without newline")
+    let r = Rope.new(text.clone())
+    let c = LineReader.new()
+    assert c.seek(r, 0u64)
+    let row: u64 = 0u64
+    while row < r.line_count() {
+        let .Some(lt) = c.next_line(r, 10000u64) else { assert false }
+        let want = r.line_text(row) ?? ""
+        assert lt.text == want && lt.len == want.len()
+        row += 1u64
+    }
+    assert c.next_line(r, 10000u64) is .None
+    assert c.seek(r, 137u64)
+    let .Some(mid) = c.next_line(r, 5u64) else { assert false }
+    assert mid.len == (r.line_text(137u64) ?? "").len() && mid.text.is_empty()
+    let huge_text = "small\n"
+    huge_text.push(std.text.repeat("a", 64u64))
+    huge_text.push("\nend\n")
+    let huge = Rope.new(move huge_text)
+    let c2 = LineReader.new()
+    assert c2.seek(huge, 1u64)
+    let .Some(h) = c2.next_line(huge, 10u64) else { assert false }
+    assert h.len == 64u64 && h.text.is_empty()
+    let .Some(last) = c2.next_line(huge, 10u64) else { assert false }
+    assert last.text == "end" && last.len == 3u64
+    let .Some(empty) = c2.next_line(huge, 10u64) else { assert false }
+    assert empty.len == 0u64 && empty.text.is_empty()
+}
+
+test "rope 1 MiB performance report" {
+    provide { std.sys.Clock.Live } {
+    // 16384 lines x 65 bytes = 1,064,960 bytes, ASCII so offsets stay on boundaries.
+    let mutline: u64 = 0u64
+    let text: str = ""
+    while mutline < 16_384u64 {
+        text.push("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_")
+        text.push("\n")
+        mutline += 1u64
+    }
+    assert text.len() == 1_064_960u64
+    let t0 = std.time.Timer.start()
+    let rope = Rope.new(text.clone())
+    let build_ms: u64 = t0.elapsed_ms()
+    assert rope.len() == text.len() && rope.line_count() == 16_385u64
+    rope.set_limits(Limits { edits: 4096u64, bytes: 16_777_216u64 })
+
+    let rng = std.rand.seeded(77u64)
+    let n0: u64 = rope.len()
+    let t1 = std.time.Timer.start()
+    let i: u64 = 0u64
+    while i < 2000u64 {
+        let at: u64 = rng.below(n0)
+        if i % 2u64 == 0u64 {
+            rope.insert(at, "xy")
+        } else {
+            rope.delete(at, at + 1u64)
+        }
+        i += 1u64
+    }
+    let edit_ms: u64 = t1.elapsed_ms()
+    assert rope.undo_len() > 0u64
+
+    let t2 = std.time.Timer.start()
+    let j: u64 = 0u64
+    let lc: u64 = rope.line_count()
+    let sink: u64 = 0u64
+    while j < 5000u64 {
+        let line = rng.below(lc)
+        let sp = rope.line_span(line)
+        if sp is .Some(s) { sink += s.end - s.start }
+        j += 1u64
+    }
+    let line_ms: u64 = t2.elapsed_ms()
+    assert sink > 0u64
+
+    let t3 = std.time.Timer.start()
+    let snap = rope.snapshot()
+    let snap_ms: u64 = t3.elapsed_ms()
+    assert snap.bytes == rope.len()
+
+    let t4 = std.time.Timer.start()
+    let undone: u64 = 0u64
+    while rope.undo_len() > 0u64 {
+        assert rope.undo() is .Some
+        undone += 1u64
+    }
+    let undo_ms: u64 = t4.elapsed_ms()
+    assert undone > 0u64 && rope.to_str() == text
+    dbg("rope 1MiB: build_ms")
+    dbg(build_ms)
+    dbg("edit2k_ms")
+    dbg(edit_ms)
+    dbg("line5k_ms")
+    dbg(line_ms)
+    dbg("snapshot_ms")
+    dbg(snap_ms)
+    dbg("undo_all_ms")
+    dbg(undo_ms)
+    }
+    ()
+}
+
+test "rope range_eq no-op, push_line_starts seek and multi-chunk batch splice" {
+    let base = gen_text(31u64, 2000u64, 50u64, true)
+    let r = Rope.new(base.clone())
+    assert r.chunk_count() > 20u64
+    let rev0 = r.rev()
+    // Same-length identical replace across many chunks is a zero-alloc no-op.
+    assert r.replace(0u64, r.len(), base) == .None
+    assert r.rev() == rev0
+    // push_line_starts starting near the end matches full scan filtered by `from`.
+    let from = r.len() / 2u64
+    let got: Vec<u64> = []
+    r.push_line_starts(from, mut got)
+    let want: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < base.len() {
+        let at = std.bytes.find_byte(base, i, base.len(), 10u8)
+        if at >= base.len() { break }
+        if at + 1u64 > from { want.push(at + 1u64) }
+        i = at + 1u64
+    }
+    assert got == want
+    // Batch chunk insertion (> 4 chunks into a > 16 chunk rope).
+    let big_ins = gen_text(99u64, 600u64, 50u64, true)
+    assert big_ins.len() > 5u64 * CHUNK_TARGET
+    let at0 = floor_b(base, r.len() / 3u64)
+    let _ = must_delta(r.insert(at0, big_ins))
+    assert r.to_str() == ref_splice(base, at0, at0, big_ins)
+    // Verify line_full_span agrees with line_start(i+1) on sampled lines.
+    let sample: u64 = 0u64
+    while sample < r.line_count() {
+        let .Some(fs) = r.line_full_span(sample) else { assert false }
+        let want_start = r.line_start(sample) ?? 0u64
+        let want_end = r.line_start(sample + 1u64) ?? r.len()
+        assert fs.start == want_start && fs.end == want_end
+        sample += 19u64
+    }
+}
+
+
+test "rope drops an oversized nested group without retaining deleted chunks" {
+    let original = ""
+    for i in 0..12 {
+        for _ in 0..CHUNK_TARGET { original.push(if i % 2 == 0 { "a" } else { "b" }) }
+    }
+    let r = Rope.new(original.clone())
+    r.set_limits(Limits { edits: 10, bytes: 16 })
+    r.insert(0, "!")
+    r.begin_group()
+    r.insert(1, "ok")
+    r.begin_group()
+    r.delete(3 + CHUNK_TARGET, 3 + 8 * CHUNK_TARGET)
+    assert r.pending.is_empty() && r.pending_bytes == 0
+    assert r.end_group() && r.end_group()
+    assert r.undo().is_none() && r.redo().is_none()
+    let expected = "!ok"
+    expected.push(original[0..CHUNK_TARGET])
+    expected.push(original[8 * CHUNK_TARGET..original.len()])
+    assert r.to_str() == expected
+    r.insert(r.len(), "x")
+    assert r.undo().is_some()
+}

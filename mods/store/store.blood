@@ -1,0 +1,405 @@
+/// Where Aorta keeps its own data, and the one way it writes there.
+///
+/// Every write goes to a temporary sibling file, is flushed, then renamed over the old one, so a
+/// reader sees the old file or the new one and never half of either. Files shared by several
+/// running editors change only while `store.lock` is held. A file that cannot be understood is
+/// moved to the `aside` folder, never deleted.
+namespace aorta.store
+
+const MAX_JSON: u64 = 8_388_608
+const TEMP_MARK: str = ".blood-tmp-"
+const LOCK_TRIES: u64 = 1000
+
+/// Plain data, safe to keep in the app's state.
+pub struct Store {
+    /// Empty when no data folder could be determined; every write then fails.
+    root: str
+    /// This process's folder under `recovery`, set by `claim`.
+    instance: str = ""
+    portable: bool = false
+    /// Why nothing can be saved, in words for the status bar.
+    problem: Option<str> = .None
+}
+
+/// A loaded value, with a sentence for the user when the file had to be replaced by defaults.
+pub struct Loaded<T> {
+    value: T
+    note: Option<str> = .None
+}
+
+/// Finds the data folder: `data` beside the program when a `portable` file or `data` folder is
+/// there, else `%LOCALAPPDATA%\Aorta` or `~/Library/Application Support/Aorta`. Never fails:
+/// when the folder cannot be used, `problem` says why and the editor runs without saved state.
+pub fn locate(exe_dir: str) -> Store needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !exe_dir.is_empty() && (is_file(std.path.join(exe_dir, "portable")) || is_dir(std.path.join(exe_dir, "data"))) {
+        let s = open_store(std.path.join(exe_dir, "data"))
+        s.portable = true
+        return s
+    }
+    let windows = std.os.target() is .Windows
+    let base = std.sys.Env.var(if windows { "LOCALAPPDATA" } else { "HOME" }) ?? ""
+    if !is_abs(base) {
+        return Store { root: "", problem: .Some("Aorta could not find your data folder. Settings and recovery are off.") }
+    }
+    let parent = if windows { base.clone() } else { std.path.join(base, "Library/Application Support") }
+    open_store(std.path.join(parent, "Aorta"))
+}
+
+/// Uses `root` as the data folder, creating it if needed and clearing temporary files that an
+/// interrupted write left behind.
+pub fn open_store(root: str) -> Store needs { std.sys.Clock, std.sys.Fs } {
+    if !is_abs(root) { return Store { root: "", problem: .Some("The data folder must be a full path.") } }
+    let s = Store { root: root.clone() }
+    try {
+        std.sys.Fs.make_dir_all(root)?
+        locked(s, || -> () { sweep_temps(root)? })?
+    } catch {
+        e => { s.problem = .Some("Aorta cannot save to $root: ${e.kind.message()}.") }
+    }
+    s
+}
+
+fn is_abs(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(path)
+    st is .Ok(x) && x.kind is .File
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(path)
+    st is .Ok(x) && x.kind is .Dir
+}
+
+fn child(s: Store, name: str) -> str { std.path.join(s.root, name) }
+
+/// Runs `f` while no other Aorta process changes shared files. Waits about five seconds for the
+/// other process, then fails `WouldBlock` instead of hanging.
+fn locked<R: ?Discard>(s: Store, f: || -> R from {} fails E) -> R from {}
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, E } {
+    if s.root.is_empty() { fail std.sys.io(.Denied, "Aorta data folder") }
+    let path = child(s, "store.lock")
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let tries: u64 = 0
+    while !try_lock(fd)? {
+        if tries >= LOCK_TRIES { fail std.sys.io(.WouldBlock, path) }
+        tries += 1
+        std.time.sleep(std.time.millis(5))
+    }
+    defer { let _ = try std.sys.Fs.lock(fd, .Unlock) }
+    f()?
+}
+
+/// Takes the whole-file lock if nobody holds it. The system drops it when its process ends,
+/// however it ends.
+fn try_lock(fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false
+        _ => ?
+    }
+}
+/// Replaces `path` with `bytes`: temporary file, flush, rename. A failed flush of the folder
+/// after the rename is not an error, since the new file is already in place.
+fn publish(path: str, bytes: [u8]) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let tries: u64 = 0
+    loop {
+        let staged = std.sys.AtomicFile.create(path, 384)?
+        let bad: Option<std.sys.IoError> = try { staged.write_all(bytes)?; .None } catch { e => .Some(e) }
+        if bad is .Some(e) {
+            std.sys.AtomicFile.abort(move staged)
+            fail e.clone()
+        }
+        let done: Result<(), std.sys.AtomicCommitError> = try std.sys.AtomicFile.commit_durable_staged(move staged, .Stable)
+        match move done {
+            .Ok(_) => return
+            .Err(e) => {
+                if e.is_published() { return }
+                // A virus scanner can hold a file for a moment on Windows.
+                let retry = e is .Rename { .. } && tries < 3
+                if !retry { fail std.sys.AtomicCommitError.into_io_error(move e) }
+            }
+        }
+        tries += 1
+        std.time.sleep(std.time.millis(15))
+    }
+}
+
+/// Moves a file Aorta cannot use into `aside` and answers where it went.
+fn set_aside(s: Store, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = child(s, "aside")
+    std.sys.Fs.make_dir_all(dir)?
+    let leaf = std.path.file_name_in(std.path.host_flavor(), path) ?? "file"
+    let (_, seed) = std.sys.Fs.temp_seed(leaf)
+    let dest = std.path.join(dir, "${std.text.fmt_hex_u64(seed, 16)}-$leaf")
+    if std.sys.Fs.exists(dest)? { fail std.sys.io(.Exists, dest) }
+    std.sys.Fs.rename(path, dest)?
+    dest
+}
+
+/// Same, as a sentence for the user. `what` starts it: "Your session file".
+fn aside_note(s: Store, path: str, what: str) -> str needs { std.sys.Fs } {
+    try {
+        let dest = set_aside(s, path)?
+        "$what was damaged. Aorta kept it at $dest and started fresh."
+    } catch {
+        e => "$what at $path is damaged and could not be moved: ${e.kind.message()}."
+    }
+}
+
+/// Removes leftovers of interrupted writes. Only call it while no writer can be active in `dir`.
+priv fn sweep_temps(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        if e.kind is .File && e.name.starts_with(".") && e.name.contains(TEMP_MARK) {
+            let _ = try std.sys.Fs.remove(std.path.join(dir, e.name))
+        }
+    }
+}
+
+enum Read<T> { Missing, Good { value: T }, Damaged }
+
+priv fn read_json<T: std.Json>(path: str) -> Read<T> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_JSON)?
+        .Good { value: std.json.decode_bytes<T>(bytes)? }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Missing
+        std.sys.IoError { kind: .Invalid, .. } => .Damaged
+        std.json.Bad { .. } => .Damaged
+        _ => ?
+    }
+}
+
+/// Reads one shared JSON file. Call with the lock held: a damaged file is moved aside.
+fn take_json<T: std.Json>(s: Store, name: str, what: str) -> Loaded<Option<T>>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = child(s, name)
+    match read_json<T>(path)? {
+        .Missing => Loaded { value: .None }
+        .Good { value } => Loaded { value: .Some(value) }
+        .Damaged => Loaded { value: .None, note: .Some(aside_note(s, path, what)) }
+    }
+}
+
+/// Reads one shared JSON file, taking the lock only when it has to be moved aside. Any other
+/// failure becomes a note, so startup always continues.
+fn load_json<T: std.Json>(s: Store, name: str, what: str) -> Loaded<Option<T>> needs { std.sys.Clock, std.sys.Fs } {
+    if s.root.is_empty() { return Loaded { value: .None } }
+    try {
+        match read_json<T>(child(s, name))? {
+            .Missing => Loaded { value: .None }
+            .Good { value } => Loaded { value: .Some(value) }
+            .Damaged => {
+                let path = child(s, name)
+                try {
+                    locked(s, || -> Loaded<Option<T>> { take_json<T>(s, name, what)? })?
+                } catch {
+                    e => Loaded { value: .None, note: .Some("$what at $path is damaged and could not be moved: ${e.kind.message()}.") }
+                }
+            }
+        }
+    } catch {
+        e => Loaded { value: .None, note: .Some("$what could not be read: ${e.kind.message()}.") }
+    }
+}
+
+fn save_json<T: std.Json>(s: Store, name: str, value: T) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode_pretty(value)
+    if text.len() > MAX_JSON { fail std.sys.io(.Invalid, child(s, name)) }
+    publish(child(s, name), text)?
+}
+
+/// Whether two paths name the same file as far as spelling tells: Windows ignores ASCII case and
+/// the direction of slashes.
+pub fn same_path(a: str, b: str) -> bool {
+    if a == b { return true }
+    if !(std.os.target() is .Windows) || a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if fold(a.byte(i)) != fold(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn fold(c: u8) -> u8 {
+    if c == '/' { return '\\' }
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    c
+}
+
+/// Leaves what a crash during `publish` leaves: a temporary file with the first `n` bytes.
+fn crash_after(path: str, bytes: [u8], n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(path, 384)?
+    let bad = try staged.write_all(bytes[0..n])
+    let (_, fd) = std.sys.AtomicFile.into_parts(move staged)
+    std.sys.Fs.close_quiet(move fd)
+    bad?
+}
+
+fn temps_in(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir)? { if e.name.contains(TEMP_MARK) { n += 1 } }
+    n
+}
+
+test "a crash at any write step keeps the old file and the next start cleans up" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = open_store(temp.path())
+        assert s.problem is .None
+        save_session(s, Session { folder: "old" })?
+        let next = std.json.encode(Session { folder: "new" })
+        for n in 0..next.len() + 1 {
+            crash_after(child(s, "session.json"), next, n)?
+            assert load_session(s).value.folder == "old"
+        }
+        assert temps_in(s.root)? == next.len() + 1
+        let again = open_store(temp.path())
+        assert temps_in(again.root)? == 0
+        assert load_session(again).value.folder == "old"
+        save_session(again, Session { folder: "new" })?
+        assert load_session(again).value.folder == "new"
+        assert temps_in(again.root)? == 0
+    }
+}
+
+test "damaged files are kept aside and work continues" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = open_store(temp.path())
+        let bad: Vec<str> = ["", "{\"folder\": \"C:", "\0\0\0\0", "[]", "{\"files\": 7}"]
+        for i in 0..bad.len() {
+            std.sys.write_text(child(s, "session.json"), bad[i])?
+            let got = load_session(s)
+            assert got.value == Session {}
+            assert got.note is .Some(_)
+            assert !std.sys.Fs.exists(child(s, "session.json"))?
+            assert std.sys.Fs.list(child(s, "aside"))?.len() == i + 1
+            assert load_session(s).note is .None
+        }
+        let kept: Vec<str> = []
+        for e in std.sys.Fs.list(child(s, "aside"))? {
+            kept.push(std.sys.Fs.read_text(std.path.join(child(s, "aside"), e.name))?)
+        }
+        for b in bad { assert kept.contains(b) }
+        std.sys.write_text(child(s, "recent.json"), "{\"files\": [\"a\"")?
+        assert note_recent(s, .File, "b")?.files == ["b"]
+        assert std.sys.Fs.list(child(s, "aside"))?.len() == bad.len() + 1
+    }
+}
+
+test "portable mode and the default folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let exe = temp.join("程序 ñ")?
+        let local = temp.join("Лев/Local")?
+        std.sys.Fs.make_dir_all(exe)?
+        provide { std.sys.Env.Test } {
+            let none = locate(exe)
+            assert none.root == "" && none.problem is .Some(_)
+            assert load_session(none).value == Session {}
+            let refused = try save_session(none, Session {})
+            assert refused is .Err(_)
+            std.sys.Env.Test.set(if std.os.target() is .Windows { "LOCALAPPDATA" } else { "HOME" }, local)
+            let usual = locate(exe)
+            assert usual.problem is .None && !usual.portable
+            assert usual.root.starts_with(local) && usual.root.ends_with("Aorta")
+            // A folder of that name is not the marker file.
+            std.sys.Fs.make_dir_all(std.path.join(exe, "portable"))?
+            assert !locate(exe).portable
+            std.sys.Fs.remove_tree(std.path.join(exe, "portable"))?
+            std.sys.write_text(std.path.join(exe, "portable"), "")?
+            let s = locate(exe)
+            assert s.portable && s.problem is .None && s.root == std.path.join(exe, "data")
+            save_session(s, Session { folder: "D:\\проект 東京" })?
+            assert load_session(s).value.folder == "D:\\проект 東京"
+            assert !std.sys.Fs.exists(child(usual, "session.json"))?
+        }
+    }
+}
+
+/// Makes a real folder refuse new and changed files, or undoes that.
+fn set_read_only(dir: str, on: bool) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(if std.os.target() is .Windows { "icacls" } else { "chmod" })
+    if std.os.target() is .Windows {
+        std.sys.arg(mut cmd, dir)
+        std.sys.arg(mut cmd, if on { "/deny" } else { "/remove:d" })
+        std.sys.arg(mut cmd, if on { "*S-1-1-0:(OI)(CI)(WD,AD,DC,DE)" } else { "*S-1-1-0" })
+    } else {
+        std.sys.arg(mut cmd, if on { "500" } else { "700" })
+        std.sys.arg(mut cmd, dir)
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code: 0 }) { fail std.sys.io(.Denied, dir) }
+}
+
+test "a read-only folder still loads and every save fails cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("data")?
+        let first = open_store(root)
+        save_session(first, Session { folder: "kept" })?
+        std.sys.write_text(settings_path(first), "{\"tab_size\": 8}")?
+        std.sys.write_text(child(first, "recent.json"), "{broken")?
+        set_read_only(root, true)?
+        defer { let _ = try set_read_only(root, false) }
+        let s = open_store(root)
+        assert load_session(s).value.folder == "kept"
+        assert load_settings(s).value.tab_size == 8
+        // A damaged file that cannot be moved is reported and left alone.
+        let recent = load_recent(s)
+        assert recent.value == Recent {} && recent.note is .Some(_)
+        let a = try save_session(s, Session { folder: "lost" })
+        assert a is .Err(_)
+        let b: Option<SettingsFile> = try change_setting(s, .TabSize { value: 2 })
+        assert b is .None
+        let c = claim(mut s)
+        defer release(s, move c)
+        assert s.problem is .Some(_) && s.instance == ""
+        let d: Option<()> = try write_snapshot(s, Draft { key: "b1", name: "x", revision: 1, text: "x" })
+        assert d is .None
+        assert recover(s).items.is_empty()
+        assert run_job(s, .SaveSession { session: Session {} }) is .Failed { .. }
+        set_read_only(root, false)?
+        assert load_session(s).value.folder == "kept"
+        assert std.sys.Fs.read_text(settings_path(s))? == "{\"tab_size\": 8}"
+        assert temps_in(root)? == 0
+    }
+}
+
+test "the data folder can be blocked by a file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.write_text(temp.join("data")?, "mine")?
+        let s = open_store(temp.join("data")?)
+        assert s.problem is .Some(_)
+        assert load_session(s).value == Session {}
+        assert std.sys.Fs.read_text(temp.join("data")?)? == "mine"
+    }
+}
+
+test "the shared lock is waited for, then given up" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = open_store(temp.path())
+        scope {
+            let fd = std.sys.Fs.open(child(s, "store.lock"), .ReadWriteCreateNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert try_lock(fd)?
+            let got = provide { std.sys.Clock.Fixed } { try save_session(s, Session {}) }
+            assert got is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+        }
+        save_session(s, Session {})?
+    }
+}
+
+test "path spelling" {
+    assert same_path("a/b", "a/b") && !same_path("a", "ab")
+    assert same_path("C:/Src\\A.blood", "c:\\src/a.blood") == (std.os.target() is .Windows)
+    assert !same_path("c:/ä", "c:/ö")
+}

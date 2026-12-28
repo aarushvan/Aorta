@@ -1,0 +1,2316 @@
+// Translated and modified from RSCode, (c) 2026 Artur Rok, Apache-2.0.
+// Diff editor and merge-conflict integration: state, the public open_diff request, the background
+// diff worker hookup, and the side-by-side diff / inline merge-conflict drawing.
+namespace aorta.app
+
+/// Where one side of a diff comes from.
+pub enum DiffSideSource {
+    /// Owned text with a display name (and optional path/language for icons and colours).
+    Text { text: str, name: str, path: str, lang: str }
+    /// A file on disk: read now for the original side, opened or reused as a real editor buffer
+    /// on the modified side.
+    Path { path: str }
+    /// A buffer already open in the editor (real, editable).
+    Open { buffer: u64 }
+}
+
+pub fn DiffSideSource.text(text: str, name: str) -> DiffSideSource {
+    .Text { text: text.clone(), name: name.clone(), path: "", lang: "" }
+}
+
+pub fn DiffSideSource.file(path: str) -> DiffSideSource { .Path { path: path.clone() } }
+
+pub fn DiffSideSource.buffer(id: u64) -> DiffSideSource { .Open { buffer: id } }
+
+/// One request to open a diff editor tab.
+/// - `original` is shown read-only on the left (selection and copy work).
+/// - `modified` becomes an editor tab; with `editable` it is a real buffer: typing, undo,
+///   selection, copy, find and save work there and the diff refreshes after a short pause.
+/// - `title` is the tab label; "" derives "a.json ↔ b.json" (different names/paths) or
+///   "config.json (Working Tree)" (same path on both sides).
+pub struct DiffRequest {
+    pub original: DiffSideSource
+    pub modified: DiffSideSource
+    pub title: str = ""
+    pub original_name: str = ""
+    pub modified_name: str = ""
+    pub kind: aorta.diffview.FileKind = .Modified
+    pub editable: bool = true
+    pub options: aorta.diffview.DiffOptions = aorta.diffview.DiffOptions.standard()
+}
+
+/// Pause after the last edit before a background diff is requested.
+pub const DIFF_DEBOUNCE_NS: u64 = 160_000_000u64
+/// Gutter between the two sides (`DiffEditorGutter`, width 35 in gutterFeature.ts).
+const DIFF_GUTTER_W: f32 = 35.0
+/// Diff overview ruler: two 15 px rulers at the right edge (`ENTIRE_DIFF_OVERVIEW_WIDTH`).
+const DIFF_RULER_W: f32 = 30.0
+/// CodeLens row above a merge-conflict header.
+const MERGE_ACTION_H: f32 = 22.0
+const HIDDEN_BAR: f32 = 24.0
+
+// Codicon code points (mods/icons codicon.csv) used directly for painted marks.
+const CP_ARROW_RIGHT: u32 = 0xEA9Cu32
+const CP_UNFOLD: u32 = 0xEB73u32
+const CP_GO_TO_FILE: u32 = 0xEA94u32
+const CP_ARROW_UP: u32 = 0xEAA1u32
+const CP_ARROW_DOWN: u32 = 0xEA9Au32
+const CP_ARROW_SWAP: u32 = 0xEBCBu32
+const CP_WHITESPACE: u32 = 0xEB7Du32
+const CP_MAP: u32 = 0xEC05u32
+const CP_SPLIT: u32 = 0xEB56u32
+const CP_MORE: u32 = 0xEA7Cu32
+
+/// One display line of the inline merge-conflict editor: a CodeLens action row or a buffer row.
+@derive(Copy, Eq, Show)
+pub struct MergeItem {
+    pub action: bool
+    /// Conflict id for an action row, zero-based buffer row otherwise.
+    pub index: u64
+}
+
+/// Everything the diff editor and the inline merge-conflict editor keep. Lives in `s.diff`
+/// (plain data: fits in the `S` of `ui.app.Runner.next`). The worker channels live in `run()`.
+pub struct DiffState {
+    pub open: bool = false,
+    /// The real editor buffer shown on the right (and active in `s.bufs`).
+    pub buffer: u64 = 0,
+    pub info: aorta.diffview.FileInfo = aorta.diffview.FileInfo {}
+    pub title: str = "",
+    pub editable: bool = true,
+    pub view: aorta.diffview.DiffView = aorta.diffview.DiffView {}
+    /// Read-only left model (not in the tab list): text, selection and scroll.
+    pub left: Buffer = Buffer.new(0u64, .None, "", ""),
+    /// TextMate rows of the left snapshot (same grammar/theme colours as the right side).
+    pub left_syntax: SyntaxCache = SyntaxCache {},
+    pub left_focus: bool = false,
+    pub left_drag: bool = false,
+    /// Modified line (0-based) -> aligned row index, rebuilt with the diff.
+    pub mod_row: Vec<u64> = [],
+    /// Buffer revision the current diff was computed for.
+    pub built_rev: u64 = 0,
+    pub waiting: bool = false,
+    pub gen: u64 = 0,
+    pub edit_at: u64 = 0,
+    pub pending_rev: u64 = 0,
+    pub load_ms: u64 = 0,
+    /// Path picked with Explorer "Select for Compare".
+    pub compare_pick: str = "",
+    // Inline merge-conflict editor (parse cached per buffer revision).
+    pub merge_buf: u64 = 0,
+    pub merge_rev: u64 = 0,
+    pub conflicts: aorta.diffview.ConflictView = aorta.diffview.ConflictView {},
+    pub merge_items: Vec<MergeItem> = [],
+    pub merge_lanes: Vec<u8> = [],
+    pub merge_block: Vec<u64> = [],
+    /// Unresolved conflict count seen at the last parse; resolved is the cumulative number
+    /// resolved in this buffer (so the notice can say "All conflicts resolved (2 of 2)" even
+    /// though the reparsed buffer only holds the remaining markers).
+    pub merge_unresolved: u64 = 0,
+    pub merge_resolved: u64 = 0,
+    // Word-wrap layouts for the two diff panes (cached by revision and cells).
+    pub wrap_cells: u64 = 0,
+    /// Cell width of the left pane layout; kept apart from the right so resizing rebuilds both.
+    pub wrap_cells_l: u64 = 0,
+    pub wrap_rev_l: u64 = 0,
+    pub wrap_rev_r: u64 = 0,
+    pub wrap_l: Option<aorta.wrap.Layout> = .None,
+    pub wrap_r: Option<aorta.wrap.Layout> = .None,
+    pub wrap_total_rows: u64 = 1u64,
+}
+
+/// Messages of the diff view and merge editor, routed through `Msg.Diff`.
+pub enum DiffMsg {
+    /// Any action of the aorta.diffview model (next/previous change, revert, toggle
+    /// unchanged regions, reveal/show region, focus line ...).
+    Act { act: aorta.diffview.DiffAction }
+    /// Vertical wheel: unwrapped scrolls aligned items; wrapped scrolls pixel rows.
+    ScrollY { delta: f32 }
+    /// Horizontal wheel: shifts the left snapshot or the real buffer text.
+    ScrollX { delta: f32, left: bool }
+    LeftDown { at: u64, extend: bool }
+    LeftDrag { at: u64 }
+    LeftUp
+    LeftAll
+    FocusRight
+    CopyLeft
+    /// Accept Current / Incoming / Both above a conflict in the merge editor.
+    MergeAccept { conflict: u64, choice: aorta.merge.Choice }
+    /// Compare Changes link: opens the two virtual documents in the diff editor.
+    MergeCompare { conflict: u64 }
+    MergeScroll { delta: f32 }
+    /// Toolbar "Open File": open the focused side of the diff as a normal editor.
+    OpenSide
+    /// Toolbar "Swap Left and Right Side": swap original and modified.
+    SwapSides
+    /// Toolbar "Show Leading/Trailing Whitespace Differences": toggle ignoreTrimWhitespace.
+    ToggleIgnoreTrim
+    /// Toolbar "...": open the diff editor actions menu under the button.
+    MoreActions
+}
+
+/// Diff colours from the Dark 2026 / Light 2026 theme files
+/// (extensions/theme-defaults/themes/2026-dark.json and 2026-light.json):
+/// diffEditor.insertedLineBackground/insertedTextBackground/removedLineBackground/removedTextBackground,
+/// editorGutter.added/deletedBackground, editorCodeLens.foreground, scrollbarSlider.background.
+/// Merge decorations follow VS Code's merge.current*/incoming*/common* defaults.
+@derive(Copy, Eq)
+struct DiffLook {
+    added_line: ui.Color
+    added_text: ui.Color
+    removed_line: ui.Color
+    removed_text: ui.Color
+    /// Line number sign (+ / -) colour: muted grey, like the line numbers.
+    sign: ui.Color
+    gutter_line: ui.Color
+    revert_bg: ui.Color
+    revert_fg: ui.Color
+    border: ui.Color
+    diagonal: ui.Color
+    ov_added: ui.Color
+    ov_removed: ui.Color
+    slider: ui.Color
+    unchanged_bg: ui.Color
+    unchanged_edge: ui.Color
+    lens: ui.Color
+    current_line: ui.Color
+    current_head: ui.Color
+    incoming_line: ui.Color
+    incoming_head: ui.Color
+    base_line: ui.Color
+    base_head: ui.Color
+}
+
+priv fn c4(rgb: u32, a: u32) -> ui.Color { ui.Color.from_rgb(rgb, a.to_f32() / 255.0) }
+
+priv fn diff_look(pal: aorta.themes.Palette) -> DiffLook {
+    if pal.dark {
+        // Dark 2026. The theme colours are translucent (#347d3926, #57ab5a4d, #c93c3726,
+        // #f470674d); the renderer blends alpha in linear light while VS Code blends in sRGB, so
+        // these are the sRGB composites over the editor background #121314 measured from the
+        // reference picture (line #172319/#2d1919, word #2a452d/#693330).
+        DiffLook {
+            added_line: c4(0x172319, 0xFF)
+            added_text: c4(0x2A452D, 0xFF)
+            removed_line: c4(0x2D1919, 0xFF)
+            removed_text: c4(0x693330, 0xFF)
+            sign: c4(0x636566, 0xFF)
+            gutter_line: c4(0x2A2B2C, 0xFF)
+            revert_bg: c4(0x2C2D2E, 0xFF)
+            revert_fg: c4(0xBBBEBF, 0xFF)
+            border: c4(0x242526, 0xFF)
+            diagonal: c4(0x1A1B1C, 0xFF)
+            // diffOverviewRulerInserted/Removed over the scrollbarSlider viewport, measured
+            // from the reference picture (#A17C7A left half, #748D77 right half).
+            ov_added: c4(0x748D77, 0xFF)
+            ov_removed: c4(0xA17C7A, 0xFF)
+            slider: c4(0x616163, 0xFF)
+            unchanged_bg: c4(0x1B1C1D, 0xFF)
+            unchanged_edge: c4(0x2A2B2C, 0xFF)
+            lens: c4(0x8C8C8C, 0xFF)
+            current_line: c4(0x2E7D32, 0x3D)
+            current_head: c4(0x2E7D32, 0xB3)
+            incoming_line: c4(0x1F5FA8, 0x3D)
+            incoming_head: c4(0x1F5FA8, 0xB3)
+            base_line: c4(0x5A5A5A, 0x38)
+            base_head: c4(0x6A6A6A, 0xB3)
+        }
+    } else {
+        // Light 2026: no line backgrounds in the theme, so line and word marks use
+        // diffEditor.inserted/removedTextBackground (#587c0c26 / #ad070726), composited in sRGB
+        // over white for the line and again for the word mark.
+        DiffLook {
+            added_line: c4(0xE2ECDB, 0xFF)
+            added_text: c4(0xCDDBBC, 0xFF)
+            removed_line: c4(0xF3DAF3, 0xFF)
+            removed_text: c4(0xE9BBD0, 0xFF)
+            sign: c4(0x767676, 0xFF)
+            gutter_line: c4(0xD8D8D8, 0xFF)
+            revert_bg: c4(0xEDEDED, 0xFF)
+            revert_fg: c4(0x444444, 0xFF)
+            border: c4(0xE2E2E5, 0xFF)
+            diagonal: c4(0xF3F3F3, 0xFF)
+            ov_added: c4(0x6C823E, 0xFF)
+            ov_removed: c4(0x9F3B3B, 0xFF)
+            slider: c4(0x8A8A8A, 0xFF)
+            unchanged_bg: c4(0xF6F6F6, 0xFF)
+            unchanged_edge: c4(0xE2E2E5, 0xFF)
+            lens: c4(0x606060, 0xFF)
+            current_line: c4(0x2E7D32, 0x24)
+            current_head: c4(0x2E7D32, 0x66)
+            incoming_line: c4(0x1F5FA8, 0x24)
+            incoming_head: c4(0x1F5FA8, 0x66)
+            base_line: c4(0x5A5A5A, 0x24)
+            base_head: c4(0x5A5A5A, 0x66)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// State helpers
+
+fn build_mod_row(view: aorta.diffview.DiffView) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(view.modified_lines.len(), 0u64)
+    for r in 0..view.rows.len() {
+        if view.rows[r].modified is .Some(m) {
+            if m < out.len() { out[m] = r }
+        }
+    }
+    out
+}
+
+/// True while the diff editor is the view of the active tab/editor column.
+pub fn App.diff_active(s: App) -> bool {
+    s.diff.open && s.has_file() && !s.is_welcome_active() && s.bufs[s.active].id == s.diff.buffer
+}
+
+/// True while the active buffer contains conflicts shown by the inline merge editor.
+pub fn App.diff_merge_active(s: App) -> bool {
+    s.has_file() && !s.is_welcome_active() && s.diff.merge_buf == s.bufs[s.active].id && s.diff.conflicts.ok && s.diff.conflicts.total_conflicts > 0u64
+}
+
+/// Tab label of the diff editor ("a.json ↔ b.json" or "config.json (Working Tree)").
+pub fn App.diff_tab_title(s: App) -> str { s.diff.title.clone() }
+
+/// Conflict the palette's Merge: Accept ... commands act on: the selected conflict or the first one.
+pub fn App.merge_target(s: App) -> u64 {
+    match s.diff.conflicts.active_conflict {
+        .Some(i) => i
+        .None => 0u64
+    }
+}
+
+/// Visible body rows of the diff editor at the current window size.
+fn diff_page_rows(s: App) -> u64 {
+    let n = (s.code_h() / s.row_h()).to_u64()
+    if n > 1u64 { n - 1u64 } else { 1u64 }
+}
+
+fn merge_page_rows(s: App) -> u64 {
+    let n = (s.code_h() / s.row_h()).to_u64()
+    if n > 1u64 { n - 1u64 } else { 1u64 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Opening a diff (the one public entry point Source Control and the menus call)
+
+/// Open (or reuse) a diff editor tab. Returns true when the diff is shown.
+/// Entry points: Source Control file clicks (`open_working_tree_diff`), Explorer "Select for
+/// Compare" / "Compare with Selected", "Compare with Saved", `--diff a b` and Compare Changes.
+pub fn App.open_diff(mut s: App, move req: DiffRequest) -> bool needs { std.sys.Fs } {
+    let original = req.original
+    let modified = req.modified
+    let want_title = req.title
+    let want_oname = req.original_name
+    let want_mname = req.modified_name
+    let kind = req.kind
+    let editable = req.editable
+    let options = req.options
+
+    // 1. Right side: a real editor buffer.
+    let rid: u64 = 0u64
+    let ok = false
+    match move modified {
+        .Open { buffer } => {
+            if s.index_of(buffer) is .Some(_) { rid = buffer; ok = true }
+        }
+        .Path { path } => {
+            s.open_path(path.clone())
+            if s.has_file() {
+                if s.bufs[s.active].path is .Some(p) {
+                    if aorta.files.same_path(p, path) { rid = s.bufs[s.active].id; ok = true }
+                }
+            }
+        }
+        .Text { text, name: rn, path: rp, lang } => {
+            s.tab_sync()
+            let id = s.next_id
+            s.next_id += 1u64
+            let rname = rn
+            if rname.is_empty() {
+                if !rp.is_empty() { rname = base_name(rp.clone()) } else { rname = "Untitled".clone() }
+            }
+            let b = Buffer.new(id, if rp.is_empty() { Option.None } else { Option.Some(rp.clone()) }, rname, text)
+            if !lang.is_empty() { b.lang = lang }
+            s.bufs.push(move b)
+            s.tab_add(id, .Normal)
+            s.tab_activate(id)
+            rid = id
+            ok = true
+        }
+    }
+    if !ok {
+        s.say("Could not open the right side of the diff.", true)
+        return false
+    }
+    let .Some(ri) = s.index_of(rid) else { return false }
+
+    // 2. Left side: read-only snapshot.
+    let ltext = ""
+    let lname = ""
+    let lpath = ""
+    let llang = ""
+    let lok = true
+    match move original {
+        .Text { text, name: lnm, path: lp, lang } => {
+            ltext = text
+            lname = lnm
+            lpath = lp
+            llang = lang
+        }
+        .Path { path } => {
+            if read_decoded_file(path.clone()) is .Some(d) {
+                ltext = d.decoded.text
+            } else {
+                lok = false
+            }
+            lname = base_name(path.clone())
+            lpath = path
+        }
+        .Open { buffer } => match s.index_of(buffer) {
+            .Some(ix) => {
+                let ob = s.bufs[ix]
+                ltext = ob.full_text()
+                lname = ob.name.clone()
+                lpath = match ob.path { .Some(p) => p.clone(), .None => "" }
+                llang = ob.lang.clone()
+            }
+            .None => lok = false
+        }
+    }
+    if !lok {
+        s.say("Could not read the original text to compare.", true)
+        return false
+    }
+    let rname = s.bufs[ri].name.clone()
+    let rpath = match s.bufs[ri].path { .Some(p) => p.clone(), .None => "" }
+    let rlang = s.bufs[ri].lang.clone()
+    if lname.is_empty() { lname = rname.clone() }
+    if llang.is_empty() && !lpath.is_empty() && aorta.files.same_path(lpath.clone(), rpath.clone()) { llang = rlang.clone() }
+    let oname = if !want_oname.is_empty() { want_oname.clone() } else { lname.clone() }
+    let mname = if !want_mname.is_empty() { want_mname.clone() } else { rname.clone() }
+    let info = aorta.diffview.FileInfo {
+        original_name: oname.clone(), modified_name: mname.clone()
+        original_path: lpath.clone(), modified_path: rpath.clone(), kind
+    }
+    let same_side = oname == mname && (lpath == rpath || lpath.is_empty() || rpath.is_empty())
+    let title = if !want_title.is_empty() { want_title.clone() }
+        else if same_side { "${mname} (Working Tree)" }
+        else { "${oname} \u{2194} ${mname}" }
+
+    let left = Buffer.new(0u64, if lpath.is_empty() { Option.None } else { Option.Some(lpath.clone()) }, if lname.is_empty() { "Original".clone() } else { lname.clone() }, ltext.clone())
+    if !llang.is_empty() { left.lang = llang.clone() }
+    left.top = 0.0
+    left.left = 0.0
+
+    // 3. Build the diff synchronously for the tab that opens now; edits refresh in the worker.
+    let st = std.mem.replace(mut s.diff, DiffState {})
+    st.gen = st.gen + 1u64
+    st.open = true
+    st.buffer = rid
+    st.info = info.clone()
+    st.title = title
+    st.editable = editable
+    st.left_syntax.begin_snapshot(left)
+    st.left = left
+    st.built_rev = s.bufs[ri].rev()
+    let right_text = s.bufs[ri].full_text()
+    aorta.diffview.DiffView.load(mut st.view, info, ltext, right_text, options)
+    st.mod_row = build_mod_row(st.view)
+    st.merge_buf = 0u64
+    st.merge_rev = 0u64
+    s.diff = move st
+    s.tab_activate(rid)
+    s.hide_signature()
+    s.hide_complete()
+    s.snippet.finish()
+    s.settle(false)
+    true
+}
+
+/// Convenience for Source Control: a working-tree style diff of owned original text against
+/// an open/real buffer. `title` "" derives "name (Working Tree)".
+pub fn App.open_working_tree_diff(mut s: App, original_text: str, buffer: u64, title: str, kind: aorta.diffview.FileKind) -> bool needs { std.sys.Fs } {
+    let req = DiffRequest {
+        original: .Text { text: original_text.clone(), name: "", path: "", lang: "" }
+        modified: .Open { buffer }
+        title: title.clone(), kind, editable: true
+    }
+    s.open_diff(req)
+}
+
+/// Open a buffer/revision pair as a read-only compare (Compare Changes).
+fn App.open_compare_texts(mut s: App, left: str, right: str, title: str, aname: str, bname: str) -> bool needs { std.sys.Fs } {
+    let req = DiffRequest {
+        original: .Text { text: left.clone(), name: aname.clone(), path: "", lang: "" }
+        modified: .Text { text: right.clone(), name: bname.clone(), path: "", lang: "" }
+        title: title.clone(), original_name: aname.clone(), modified_name: bname.clone(), editable: false
+        options: aorta.diffview.DiffOptions { ignore_trim_whitespace: false, compute_moves: true, ..aorta.diffview.DiffOptions.standard() }
+    }
+    s.open_diff(req)
+}
+
+/// The text the file holds now; empty for a buffer that was never saved.
+priv fn App.saved_text(s: App, i: u64) -> Option<str> needs { std.sys.Fs } {
+    let .Some(path) = s.bufs[i].path.clone() else { return .Some("".clone()) }
+    let raw: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { _ => Option.None }
+    let .Some(bytes) = raw else { return .None }
+    let decoded: Option<aorta.encoding.Decoded> = try { Option.Some(aorta.encoding.decode(bytes)?) } catch { _ => Option.None }
+    let .Some(d) = decoded else { return .None }
+    .Some(d.text)
+}
+
+/// "Compare Active File With Saved": the left side is the saved text, the right
+/// side is the real buffer (editable).
+pub fn App.compare_with_saved(mut s: App) -> bool needs { std.sys.Fs } {
+    if !s.has_file() || s.is_welcome_active() {
+        s.say("No active file to compare.", false)
+        return false
+    }
+    let i = s.active
+    let b = s.bufs[i]
+    let name = b.name.clone()
+    let path = match b.path { .Some(p) => p.clone(), .None => "" }
+    let lang = b.lang.clone()
+    let saved = s.saved_text(i)
+    let .Some(disk) = saved else {
+        s.say("The saved file could not be read.", false)
+        return false
+    }
+    let id = b.id
+    let req = DiffRequest {
+        original: .Text { text: disk, name: name.clone(), path: path.clone(), lang }
+        modified: .Open { buffer: id }
+        original_name: name.clone(), modified_name: name, kind: .Modified, editable: true
+    }
+    s.open_diff(req)
+}
+
+/// Explorer "Select for Compare": remembers a file (path, "" when it is an unsaved buffer).
+pub fn App.select_for_compare(mut s: App, path: str) {
+    s.diff.compare_pick = path.clone()
+    let name = if path.is_empty() { "untitled buffer".clone() } else { base_name(path.clone()) }
+    s.say("Selected ${name} for compare.", false)
+}
+
+/// Explorer "Compare with Selected": the remembered file (original, read-only) against the
+/// active editor or `target` (modified, editable).
+pub fn App.compare_with_selected(mut s: App, target: str) -> bool needs { std.sys.Fs } {
+    let pick = s.diff.compare_pick.clone()
+    if pick.is_empty() {
+        s.say("Select a file for compare first (Explorer: Select for Compare).", false)
+        return false
+    }
+    let left_path = pick.clone()
+    let right_path = if !target.is_empty() { target.clone() } else { "" }
+    let req = if !right_path.is_empty() {
+        DiffRequest { original: .Path { path: left_path }, modified: .Path { path: right_path }, editable: true }
+    } else if s.has_file() {
+        DiffRequest { original: .Path { path: left_path }, modified: .Open { buffer: s.bufs[s.active].id }, editable: true }
+    } else {
+        s.say("Open a file to compare with the selected one.", false)
+        return false
+    }
+    s.open_diff(req)
+}
+
+/// Toolbar "Open File" (`workbench.action.compareEditor.openSide`): open the focused side of
+/// the diff as a normal editor. The right side is already the real tab (leaving diff mode shows
+/// its normal editor); the left snapshot opens its file from disk when it has one.
+pub fn App.diff_open_side(mut s: App) -> bool needs { std.sys.Fs } {
+    if !s.diff_active() { return false }
+    if s.diff.left_focus {
+        match s.diff.left.path {
+            .Some(p) => { s.open_path(p.clone()); return true }
+            .None => { s.say("This side has no file on disk to open.", false); return false }
+        }
+    }
+    s.diff.open = false
+    s.settle(true)
+    s.tab_refresh()
+    true
+}
+
+/// Toolbar "Swap Left and Right Side" (`diffEditor.switchSide`): the old modified text becomes
+/// the read-only original; the old original becomes the real modified tab when it is a file on
+/// disk (or a read-only virtual document for text-only compares).
+pub fn App.diff_swap_sides(mut s: App) -> bool needs { std.sys.Fs } {
+    if !s.diff_active() { return false }
+    let i = s.active
+    let rb = s.bufs[i]
+    let rtext = rb.full_text()
+    let rpath = match rb.path { .Some(p) => p.clone(), .None => "" }
+    let rlang = rb.lang.clone()
+    let ltext = s.diff.left.full_text()
+    let lpath = match s.diff.left.path { .Some(p) => p.clone(), .None => "" }
+    let llang = s.diff.left.lang.clone()
+    let lname = s.diff.info.original_name.clone()
+    let rname = s.diff.info.modified_name.clone()
+    let kind = s.diff.info.kind
+    let options = s.diff.view.options
+    let editable = s.diff.editable
+    let same_file = !rpath.is_empty() && aorta.files.same_path(lpath.clone(), rpath.clone())
+    let as_file = editable && !lpath.is_empty() && !same_file
+    let orig = DiffSideSource.Text { text: rtext.clone(), name: rname.clone(), path: rpath.clone(), lang: rlang.clone() }
+    let mod: DiffSideSource = if as_file {
+        .Path { path: lpath.clone() }
+    } else {
+        .Text { text: ltext.clone(), name: lname.clone(), path: "", lang: llang.clone() }
+    }
+    let title = if lname == rname { "${rname} (Working Tree)" } else { "${rname} \u{2194} ${lname}" }
+    let req = DiffRequest {
+        original: orig, modified: mod, title: title.clone()
+        original_name: rname.clone(), modified_name: lname.clone(), kind, editable: as_file, options
+    }
+    s.open_diff(req)
+}
+
+/// Toolbar "Show Leading/Trailing Whitespace Differences" (`toggle.diff.ignoreTrimWhitespace`):
+/// flips `ignore_trim_whitespace` and recomputes the diff right away.
+pub fn App.diff_toggle_ignore_trim(mut s: App) -> bool {
+    if !s.diff_active() { return false }
+    let on = !s.diff.view.options.ignore_trim_whitespace
+    s.diff.view.options.ignore_trim_whitespace = on
+    s.diff_refresh_now()
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Source Control fallback: HEAD text vs the working tree buffer, via a chore (Process layer)
+// and the real inline editor for conflicted files.
+
+pub fn App.open_from_git(mut s: App, path: str) needs { std.sys.Fs } {
+    let conflicted = false
+    if s.git.status is .Some(st) {
+        for f in st.conflicted {
+            if aorta.files.same_path(path.clone(), s.git_path(f.path.clone())) { conflicted = true }
+        }
+    }
+    if conflicted {
+        // Conflicted files open in the normal editor with the merge-conflict accept links.
+        s.open_path(path)
+        return
+    }
+    s.open_path(path)
+    if s.has_file() {
+        if s.bufs[s.active].path is .Some(p) {
+            if aorta.files.same_path(p, path.clone()) { s.chores.push(.DiffGit { path: path.clone() }) }
+        }
+    }
+}
+
+fn App.git_path(s: App, rel: str) -> str {
+    if s.root.is_empty() { return rel.clone() }
+    std.path.join(s.root.clone(), rel.clone())
+}
+
+/// Chore: read the committed text of `path` with Git and open the working-tree diff.
+pub fn App.open_git_chore(mut s: App, path: str) needs { std.sys.Fs, std.sys.Process, aorta.files.FilesShell } {
+    let rel = ""
+    let in_repo = false
+    if s.git.repo is .Some(r) {
+        in_repo = true
+        let root = aorta.files.same_path(r.root.clone(), s.root.clone())
+        let _ = root
+        // status paths are relative to the repository root
+        if aorta.search.path_key(path.clone()).starts_with(aorta.search.path_key(r.root.clone())) {
+            let k = aorta.search.path_key(r.root.clone())
+            let pk = aorta.search.path_key(path.clone())
+            let cut = if k.len() < pk.len() && (pk.byte(k.len()) == 47u8 || pk.byte(k.len()) == 92u8) { k.len() + 1u64 } else { 0u64 }
+            if cut > 0u64 {
+                let p = path[cut..path.len()].clone()
+                rel = p.replace("\\", "/")
+            }
+        }
+    }
+    if rel.is_empty() || !in_repo {
+        s.open_path(path)
+        return
+    }
+    let .Some(r) = s.git.repo else { s.open_path(path); return }
+    let base = try { aorta.git.Repo.base(r, rel.clone(), Option.None)? } catch { _ => { s.open_path(path); return } }
+    let original = match base {
+        .Text { text } => text
+        .Absent => ""
+        .Binary => { s.open_path(path); return }
+    }
+    let idx = s.index_of(s.bufs[s.active].id)
+    let _ = idx
+    let id = s.bufs[s.active].id
+    let found = false
+    for i in 0..s.bufs.len() {
+        if s.bufs[i].path is .Some(p) {
+            if aorta.files.same_path(p, path.clone()) { id = s.bufs[i].id; found = true }
+        }
+    }
+    if !found { s.open_path(path.clone()) }
+    let kind: aorta.diffview.FileKind = if base_kind_empty(original.clone()) { .Added } else { .Modified }
+    let name = base_name(path.clone())
+    let _ = s.open_working_tree_diff(original, id, "${name} (Working Tree)", kind)
+}
+
+priv fn base_kind_empty(text: str) -> bool { text.is_empty() }
+
+// ---------------------------------------------------------------------------------------------
+// Inline merge-conflict editor parse (cached per buffer revision)
+
+/// Re-parse conflicts when the active buffer's revision changed. Called at the end of every
+/// `update` and from the loop poll, so opening, editing, undo and saving always see fresh
+/// accept links.
+pub fn App.sync_merge_parse(mut s: App) {
+    if !s.has_file() || s.is_welcome_active() { return }
+    let i = s.active
+    let id = s.bufs[i].id
+    let rev = s.bufs[i].rev()
+    if s.diff.merge_buf == id && s.diff.merge_rev == rev { return }
+    if s.diff.merge_buf != id {
+        s.diff.merge_resolved = 0u64
+        s.diff.merge_unresolved = 0u64
+    }
+    s.diff.merge_buf = id
+    s.diff.merge_rev = rev
+    s.diff.merge_items = []
+    s.diff.merge_lanes = []
+    s.diff.merge_block = []
+    s.diff.conflicts = aorta.diffview.ConflictView {}
+    let text = s.bufs[i].full_text()
+    if !(text.contains("<<<<<<<") && text.contains(">>>>>>>")) {
+        if s.diff.merge_unresolved > 0u64 {
+            s.diff.merge_resolved += s.diff.merge_unresolved
+            s.diff.merge_unresolved = 0u64
+        }
+        return
+    }
+    let name = s.bufs[i].name.clone()
+    let info = aorta.diffview.FileInfo { original_name: name.clone(), modified_name: name.clone(), original_path: "", modified_path: "", kind: .Modified }
+    aorta.diffview.ConflictView.load(mut s.diff.conflicts, info, text)
+    if !s.diff.conflicts.ok || s.diff.conflicts.total_conflicts == 0u64 {
+        s.diff.conflicts = aorta.diffview.ConflictView {}
+        if s.diff.merge_unresolved > 0u64 {
+            s.diff.merge_resolved += s.diff.merge_unresolved
+            s.diff.merge_unresolved = 0u64
+        }
+        return
+    }
+    let now_unresolved = s.diff.conflicts.total_conflicts
+    if now_unresolved < s.diff.merge_unresolved {
+        s.diff.merge_resolved += s.diff.merge_unresolved - now_unresolved
+    } else if now_unresolved > s.diff.merge_unresolved {
+        let back = now_unresolved - s.diff.merge_unresolved
+        s.diff.merge_resolved = if s.diff.merge_resolved > back { s.diff.merge_resolved - back } else { 0u64 }
+    }
+    s.diff.merge_unresolved = now_unresolved
+    let rows = s.bufs[i].rows()
+    let lanes: Vec<u8> = Vec.filled<u8>(rows, 0u8)
+    let block: Vec<u64> = Vec.filled<u64>(rows, u64.MAX)
+    let n = s.diff.conflicts.blocks.len()
+    let c: u64 = 0
+    while c < n {
+        let line = s.diff.conflicts.blocks[c].line
+        let end_line = s.diff.conflicts.blocks[c].end_line
+        let cur_n = s.diff.conflicts.blocks[c].current_lines.len()
+        let inc_n = s.diff.conflicts.blocks[c].incoming_lines.len()
+        let total = if end_line >= line { end_line - line + 1u64 } else { 0u64 }
+        let extra = if total >= 3u64 + cur_n + inc_n { total - 3u64 - cur_n - inc_n } else { 0u64 }
+        let has_base = extra >= 1u64
+        let base_n = if has_base { extra - 1u64 } else { 0u64 }
+        let header = line - 1u64
+        if header < rows { lanes[header] = 1u8; block[header] = c }
+        let r = header + 1u64
+        let k: u64 = 0
+        while k < cur_n && r < rows { lanes[r] = 2u8; block[r] = c; r += 1u64; k += 1u64 }
+        if has_base {
+            if r < rows { lanes[r] = 3u8; block[r] = c }
+            r += 1u64
+            let k2: u64 = 0
+            while k2 < base_n && r < rows { lanes[r] = 4u8; block[r] = c; r += 1u64; k2 += 1u64 }
+        }
+        if r < rows { lanes[r] = 5u8; block[r] = c }
+        r += 1u64
+        let k3: u64 = 0
+        while k3 < inc_n && r < rows { lanes[r] = 7u8; block[r] = c; r += 1u64; k3 += 1u64 }
+        if end_line >= 1u64 && end_line - 1u64 < rows { lanes[end_line - 1u64] = 8u8; block[end_line - 1u64] = c }
+        c += 1u64
+    }
+    let items: Vec<MergeItem> = []
+    let r2: u64 = 0
+    while r2 < rows {
+        if lanes[r2] == 1u8 && block[r2] != u64.MAX {
+            items.push(MergeItem { action: true, index: block[r2] })
+        }
+        items.push(MergeItem { action: false, index: r2 })
+        r2 += 1u64
+    }
+    s.diff.merge_lanes = move lanes
+    s.diff.merge_block = move block
+    s.diff.merge_items = move items
+    let max_top = if s.diff.merge_items.len() > 0u64 { s.diff.merge_items.len() - 1u64 } else { 0u64 }
+    if s.diff.view.top > max_top { s.diff.view.top = max_top }
+}
+
+/// Hook called at the end of `App.update`: keep the merge-conflict parse in step with edits,
+/// undo, tab switches and saves.
+pub fn App.diff_update_hook(mut s: App) {
+    s.sync_merge_parse()
+}
+
+/// Hook after `.Code` events: the right pane has focus and the caret must stay visible in the
+/// diff editor's own scroll positions.
+pub fn App.diff_after_code(mut s: App) {
+    if s.diff.open && s.diff.buffer == s.bufs[s.active].id {
+        s.diff.left_focus = false
+        s.diff_follow_caret()
+    }
+}
+
+fn App.diff_follow_caret(mut s: App) {
+    if !s.diff_active() { return }
+    let i = s.active
+    let b = s.bufs[i]
+    if s.word_wrap {
+        // Wrapped mode scrolls the real buffer's pixel top; both panes share it.
+        if s.diff.wrap_r is .Some(layout) {
+            let text = b.full_text()
+            let pos = aorta.wrap.Layout.visual_pos(layout, text, b.caret)
+            let row_h = s.row_h()
+            let h = s.code_h()
+            let cur = b.top
+            let top_y = pos.row.to_f32() * row_h
+            if top_y < cur { s.bufs[i].top = top_y }
+            else if top_y + row_h > cur + h { s.bufs[i].top = top_y + row_h - h }
+            if s.bufs[i].top < 0.0 { s.bufs[i].top = 0.0 }
+        }
+        return
+    }
+    let mr = b.row_of(b.caret)
+    let page = diff_page_rows(s)
+    let guard: u64 = 0
+    while guard < 16u64 {
+        let hit: i64 = -1i64
+        let nr = s.diff.view.regions.len()
+        let ri: u64 = 0
+        while ri < nr {
+            if s.diff.view.regions[ri].hidden_modified().contains(mr + 1u64) { hit = ri.to_i64(); break }
+            ri += 1u64
+        }
+        if hit < 0i64 { break }
+        let _ = aorta.diffview.diff_act(mut s.diff.view, .ShowRegion { ri: hit.to_u64() }, page)
+        guard += 1u64
+    }
+    if mr < s.diff.mod_row.len() {
+        let row = s.diff.mod_row[mr]
+        if row < s.diff.view.row_item.len() {
+            let item = s.diff.view.row_item[row]
+            if item != u64.MAX {
+                let top = s.diff.view.top
+                if item < top { s.diff.view.top = item }
+                else if item >= top + page {
+                    s.diff.view.top = if item + 1u64 > page { item + 1u64 - page } else { 0u64 }
+                }
+                let max_top = if s.diff.view.items.len() > 0u64 { s.diff.view.items.len() - 1u64 } else { 0u64 }
+                if s.diff.view.top > max_top { s.diff.view.top = max_top }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The background diff worker hookup
+
+/// Called every loop iteration from `run()`: parses conflicts when the buffer changed, drains
+/// diff worker replies and, after a short pause in editing, submits a new diff job. Returns
+/// true when the view must redraw.
+pub fn App.diff_poll(mut s: App, jobs: std.sync.Channel<aorta.diffview.DiffJob>, replies: std.sync.Channel<aorta.diffview.DiffReply>, now_ns: u64) -> bool {
+    let changed = false
+    if !s.has_file() || s.is_welcome_active() { return false }
+    if s.diff.merge_buf != s.bufs[s.active].id || s.diff.merge_rev != s.bufs[s.active].rev() {
+        s.sync_merge_parse()
+        changed = true
+    }
+    if !s.diff.open || s.diff.buffer != s.bufs[s.active].id { return changed }
+    if s.diff.waiting {
+        let batch: Vec<aorta.diffview.DiffReply> = []
+        if replies.drain(mut batch) > 0u64 {
+            for reply in move batch {
+                if reply.gen == s.diff.gen {
+                    let info = s.diff.info.clone()
+                    let orig = s.diff.view.original_text.clone()
+                    let md = s.bufs[s.active].full_text()
+                    let opts = s.diff.view.options
+                    let ms = reply.elapsed_ms
+                    aorta.diffview.DiffView.adopt_keep(mut s.diff.view, info, orig, md, opts, move reply.diff)
+                    s.diff.mod_row = build_mod_row(s.diff.view)
+                    s.diff.built_rev = s.diff.pending_rev
+                    s.diff.waiting = false
+                    s.diff.edit_at = 0u64
+                    s.diff.load_ms = ms
+                    changed = true
+                }
+            }
+        }
+    }
+    let i = s.active
+    if !s.diff.waiting && s.bufs[i].rev() != s.diff.built_rev {
+        if s.diff.edit_at == 0u64 { s.diff.edit_at = now_ns }
+        if now_ns >= s.diff.edit_at + DIFF_DEBOUNCE_NS {
+            s.diff.gen += 1u64
+            s.diff.pending_rev = s.bufs[i].rev()
+            let orig = s.diff.view.original_text.clone()
+            let md = s.bufs[i].full_text()
+            let opts = s.diff.view.options
+            if aorta.diffview.submit(jobs, s.diff.gen, orig, md, opts) { s.diff.waiting = true }
+        }
+    }
+    changed
+}
+
+/// True while an edit is waiting for its debounce or for the worker reply (wake soon).
+pub fn App.diff_busy(s: App) -> bool {
+    s.has_file() && s.diff.open && s.diff.buffer == s.bufs[s.active].id
+        && (s.diff.waiting || s.diff.edit_at != 0u64 || s.bufs[s.active].rev() != s.diff.built_rev)
+}
+
+/// Synchronous refresh of the open diff (no worker): used by tests and as a fallback. The
+/// normal edit path is the debounced worker in `diff_poll`.
+pub fn App.diff_refresh_now(mut s: App) {
+    if !s.diff_active() { return }
+    let i = s.active
+    let info = s.diff.info.clone()
+    let orig = s.diff.view.original_text.clone()
+    let md = s.bufs[i].full_text()
+    let opts = s.diff.view.options
+    let d = aorta.diffview.compute_diff(aorta.diffview.text_lines(orig.clone()), aorta.diffview.text_lines(md.clone()), opts)
+    aorta.diffview.DiffView.adopt_keep(mut s.diff.view, info, orig, md, opts, move d)
+    s.diff.mod_row = build_mod_row(s.diff.view)
+    let rev = s.bufs[i].rev()
+    s.diff.built_rev = rev
+    s.diff.pending_rev = rev
+    // A worker reply submitted for the previous text/options must not overwrite this result.
+    s.diff.gen += 1u64
+    s.diff.waiting = false
+    s.diff.edit_at = 0u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Messages
+
+pub fn App.diff_msg(mut s: App, move msg: DiffMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    match move msg {
+        .Act { act } => {
+            let page = diff_page_rows(s)
+            let e = aorta.diffview.diff_act(mut s.diff.view, move act, page)
+            if e.text is .Some(text) {
+                // Revert Change: the model already holds the reverted view; apply the text to
+                // the real buffer as one undoable edit.
+                let i = s.active
+                let at = std.num.min<u64>(s.bufs[i].caret, text.len())
+                let _ = s.bufs[i].become_text(text, at, at)
+                s.settle(true)
+                s.tab_refresh()
+                let rev = s.bufs[i].rev()
+                s.diff.built_rev = rev
+                s.diff.pending_rev = rev
+                s.diff.gen += 1u64
+                s.diff.waiting = false
+                s.diff.edit_at = 0u64
+                s.diff.mod_row = build_mod_row(s.diff.view)
+            }
+            if !e.notice.is_empty() { s.say(e.notice, false) } else if e.moved { s.say("", false) }
+            if e.moved && s.word_wrap { s.diff_wrap_follow_top() }
+            // Keep typing, undo, copy and save on the real editor buffer after a title-bar or
+            // assistive action (the painted arrow and code-lens links go through here too).
+            cmds.focus(code_id())
+        }
+        .ScrollY { delta } => {
+            if s.word_wrap {
+                let i = s.active
+                let total = s.diff.wrap_total_rows.to_f32() * s.row_h()
+                let h = s.code_h()
+                let top = s.bufs[i].top + delta
+                if top < 0.0 { top = 0.0 }
+                let max_top = if total > h { total - h } else { 0.0 }
+                if top > max_top { top = max_top }
+                s.bufs[i].top = top
+            } else if delta != 0.0 && s.diff_active() {
+                let row_h = s.row_h()
+                let lines: i64 = if delta >= 0.0 { (delta / row_h + 0.5).to_i64() } else { (delta / row_h - 0.5).to_i64() }
+                if lines != 0i64 {
+                    let page = diff_page_rows(s)
+                    let e = aorta.diffview.diff_act(mut s.diff.view, .ScrollBy { lines, page }, page)
+                    let _ = e
+                }
+            }
+        }
+        .ScrollX { delta, left } => {
+            if s.word_wrap { return }
+            if left {
+                let v = s.diff.left.left + delta
+                if v < 0.0 { v = 0.0 }
+                s.diff.left.left = v
+            } else if s.has_file() {
+                let i = s.active
+                let v = s.bufs[i].left + delta
+                if v < 0.0 { v = 0.0 }
+                s.bufs[i].left = v
+            }
+        }
+        .LeftDown { at, extend } => {
+            s.diff.left_focus = true
+            s.diff.left_drag = true
+            s.diff.left.move_to(at, extend)
+            // Keyboard focus stays on the code node so Ctrl+C / arrows / Escape reach the left
+            // (read-only) pane handler there.
+            cmds.focus(code_id())
+        }
+        .LeftDrag { at } => {
+            if s.diff.left_drag { s.diff.left.move_to(at, true) }
+        }
+        .LeftUp => s.diff.left_drag = false,
+        .LeftAll => {
+            let n = s.diff.left.len()
+            s.diff.left.anchor = 0u64
+            s.diff.left.caret = n
+        }
+        .FocusRight => s.diff.left_focus = false,
+        .CopyLeft => {
+            let txt = s.diff.left.selected()
+            if !txt.is_empty() { s.chores.push(.Copy { text: txt }) }
+        }
+        .MergeAccept { conflict, choice } => {
+            let page = merge_page_rows(s)
+            let e = aorta.diffview.conflict_act(mut s.diff.conflicts, .Accept { block: conflict, choice }, page)
+            let applied = false
+            if e.text is .Some(text) {
+                let i = s.active
+                let at = std.num.min<u64>(s.bufs[i].caret, text.len())
+                let _ = s.bufs[i].become_text(text, at, at)
+                s.settle(true)
+                s.tab_refresh()
+                s.diff.merge_rev = 0u64
+                s.sync_merge_parse()
+                s.diff_follow_caret()
+                applied = true
+            }
+            if applied {
+                let rem = s.diff.conflicts.total_conflicts
+                let done = s.diff.merge_resolved
+                let total = done + rem
+                if rem == 0u64 && total > 0u64 {
+                    s.say("All conflicts resolved (${done} of ${total}).", false)
+                } else if total > 0u64 {
+                    s.say("Resolved ${done} of ${total} conflicts; ${rem} left.", false)
+                } else if !e.notice.is_empty() { s.say(e.notice, false) }
+            } else if !e.notice.is_empty() { s.say(e.notice, false) }
+            cmds.focus(code_id())
+        }
+        .MergeCompare { conflict } => {
+            let page = merge_page_rows(s)
+            let e = aorta.diffview.conflict_act(mut s.diff.conflicts, .Compare { block: conflict }, page)
+            if e.compare is .Some(req) {
+                let _ = s.open_compare_texts(req.left, req.right, req.title, req.original_name, req.modified_name)
+            }
+            if !e.notice.is_empty() { s.say(e.notice, true) }
+        }
+        .MergeScroll { delta } => {
+            if delta == 0.0 { return }
+            let row_h = s.row_h()
+            let lines: i64 = if delta >= 0.0 { (delta / row_h + 0.5).to_i64() } else { (delta / row_h - 0.5).to_i64() }
+            if lines == 0i64 { return }
+            let next = s.diff.view.top.to_i64() + lines
+            if next < 0i64 { next = 0i64 }
+            let max_top = if s.diff.merge_items.len() > 0u64 { (s.diff.merge_items.len() - 1u64).to_i64() } else { 0i64 }
+            if next > max_top { next = max_top }
+            s.diff.view.top = next.to_u64()
+        }
+        .OpenSide => {
+            let _ = s.diff_open_side()
+            cmds.focus(code_id())
+        }
+        .SwapSides => {
+            let _ = s.diff_swap_sides()
+            cmds.focus(code_id())
+        }
+        .ToggleIgnoreTrim => {
+            let _ = s.diff_toggle_ignore_trim()
+            cmds.focus(code_id())
+        }
+        .MoreActions => {
+            // EditorTitle overflow ("..."): the diff editor actions that are not primary
+            // toolbar buttons, in the same order as VS Code's editor title menu.
+            let items: Vec<aorta.menus.Item> = [
+                aorta.menus.act("compare.prevChange", "Previous Change", "Shift+F7")
+                aorta.menus.act("compare.nextChange", "Next Change", "F7")
+                aorta.menus.sep()
+                aorta.menus.act("diffEditor.swapSides", "Swap Left and Right Side", "")
+                aorta.menus.act("toggle.diff.ignoreTrimWhitespace", "Show Leading/Trailing Whitespace Differences", "")
+                aorta.menus.sep()
+                aorta.menus.act("diffEditor.collapseAllUnchangedRegions", "Collapse All Unchanged Regions", "")
+                aorta.menus.act("diffEditor.showAllUnchangedRegions", "Show All Unchanged Regions", "")
+                aorta.menus.sep()
+                aorta.menus.act("compare.openSide", "Open Active Diff Side", "")
+            ]
+            s.frame.menu_index = FRAME_MENU_CURSOR
+            s.look.menu_x = ACT_W + s.side_w() + s.code_w() - 88.0
+            s.look.menu_y = TITLE_H + TAB_H - 2.0
+            s.install_menu(items, mut cmds)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Word wrap layouts for the two panes
+
+fn App.sync_diff_wrap(mut s: App) {
+    let w = s.code_w()
+    let content_w = std.num.max<f32>(w - DIFF_RULER_W, 120.0)
+    let half = (content_w * 0.5).to_u64().to_f32()
+    let left_w = std.num.max<f32>(half - DIFF_GUTTER_W, 40.0)
+    let right_w = std.num.max<f32>(content_w - half, 40.0)
+    let cell = s.cell
+    let gutter_l = gutter_w(if s.diff.left.rows() > 0u64 { s.diff.left.rows() } else { 1u64 }, cell)
+    let rows_r = if s.has_file() { s.bufs[s.active].rows() } else { 1u64 }
+    let gutter_r = gutter_w(rows_r, cell)
+    let cells_l = std.num.max<u64>(((left_w - 12.0 - gutter_l) / cell).to_u64(), 8u64)
+    let cells_r = std.num.max<u64>(((right_w - 4.0 - gutter_r) / cell).to_u64(), 8u64)
+    let tab_cols: u64 = 4u64
+    let hanging: u64 = 2u64
+    if s.diff.wrap_cells_l != cells_l || s.diff.wrap_rev_l != s.diff.left.rev() || s.diff.wrap_l is .None {
+        let cfg = aorta.wrap.Config { width: cells_l, tab_cols, hanging, word_wrap: true, enabled: true }
+        s.diff.wrap_l = Option.Some(aorta.wrap.Layout.new(s.diff.left.full_text(), cfg))
+        s.diff.wrap_rev_l = s.diff.left.rev()
+        s.diff.wrap_cells_l = cells_l
+    }
+    if s.has_file() {
+        let i = s.active
+        if s.diff.wrap_cells != cells_r || s.diff.wrap_rev_r != s.bufs[i].rev() || s.diff.wrap_r is .None {
+            let cfg = aorta.wrap.Config { width: cells_r, tab_cols, hanging, word_wrap: true, enabled: true }
+            s.diff.wrap_r = Option.Some(aorta.wrap.Layout.new(s.bufs[i].full_text(), cfg))
+            s.diff.wrap_rev_r = s.bufs[i].rev()
+            s.diff.wrap_cells = cells_r
+        }
+    }
+    if s.diff.wrap_r is .Some(layout) { s.diff.wrap_total_rows = aorta.wrap.Layout.len(layout) } else { s.diff.wrap_total_rows = 1u64 }
+}
+
+/// After Next/Previous moved the aligned item list, scroll the wrapped panes near the change.
+fn App.diff_wrap_follow_top(mut s: App) {
+    if !s.has_file() || s.diff.wrap_r is .None { return }
+    let top = s.diff.view.top
+    if s.diff.view.items.is_empty() { return }
+    let idx = std.num.min<u64>(top, s.diff.view.items.len() - 1u64)
+    let item = s.diff.view.items[idx]
+    let line: u64 = 0u64
+    if item.kind is .Row {
+        if item.index < s.diff.view.rows.len() {
+            let r = s.diff.view.rows[item.index]
+            if r.modified is .Some(m) { line = m } else if r.original is .Some(o) { line = o }
+        }
+    }
+    let i = s.active
+    let row_h = s.row_h()
+    s.bufs[i].top = std.num.max<f32>(line.to_f32() * row_h - row_h * 2.0, 0.0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing helpers
+
+/// Codicon text run for painted marks (revert arrow, unfold), using the registered icon face.
+priv fn codicon_pt(glyph: u32, x: f32, y: f32, w: f32, h: f32, pt: f32, color: ui.Color) -> ui.PaintText {
+    ui.PaintText { at: ui.Rect.new(x, y, w, h), color, font: ui.Font.aligned(pt, aorta.icons.FACE_CODICON, .Center) }
+}
+
+priv fn glyph_of(cp: u32) -> str { std.text.from_scalar(cp) }
+
+/// Rounded painted rectangle (the gutter revert button and similar 4 px pills).
+priv fn dprect<M>(mut v: ui.View<M>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius })
+}
+
+/// Paint one diff row with the editor surface's colours: TextMate spans win over lexer tones,
+/// matched/unexpected bracket paints override both (the same pools as the normal editor), tabs
+/// and wide characters advance by their real cells.
+priv fn diff_draw_row(mut v: ui.View<Msg>, pal: aorta.themes.Palette, line: str, spans: Vec<syntax.Span>, rich: Vec<aorta.textmate.Span>, bpaints: Vec<BracketPaint>, x0: f32, y: f32, row_h: f32, cell: f32, left_col: u64, right_col: u64, font: ui.Font) {
+    let n = line.len()
+    let col: u64 = 0
+    let i: u64 = 0
+    let k: u64 = 0
+    let rk: u64 = 0
+    let bi: u64 = 0
+    while i < n && col <= right_col {
+        while k < spans.len() && spans[k].end <= i { k += 1u64 }
+        let has_tone = k < spans.len() && spans[k].start <= i
+        let tone = if has_tone { spans[k].tone } else { syntax.Tone.Plain }
+        let ink = tone_in(pal, tone)
+        let segment = if has_tone { spans[k].end } else if k < spans.len() { spans[k].start } else { n }
+        while rk < rich.len() && rich[rk].end <= i { rk += 1u64 }
+        if rk < rich.len() {
+            ink = ui.Color.from_rgb(if pal.dark { rich[rk].dark } else { rich[rk].light }, 1.0)
+            segment = rich[rk].end
+        }
+        let b = line.byte(i)
+        if bi < bpaints.len() && bpaints[bi].at == i {
+            let paint = bpaints[bi]
+            bi += 1u64
+            let color = if paint.invalid {
+                surface_bracket_unexpected(pal)
+            } else if !paint.matched {
+                ink
+            } else {
+                surface_bracket_color(pal, paint.level)
+            }
+            if col >= left_col && col <= right_col {
+                let _ = v.paint_text(line[i..i + 1u64], ui.PaintText { at: ui.Rect.new(x0 + col.to_f32() * cell, y, cell + 1.0, row_h), color, font })
+            }
+            col += 1u64
+            i += 1u64
+            continue
+        }
+        if b == 9u8 {
+            col += TAB_COLS - col % TAB_COLS
+            i += 1u64
+            continue
+        }
+        if b < 32u8 || b >= 127u8 {
+            let j = std.text.next_grapheme(line, i)
+            let cols = cell_cols(line[i..j], col)
+            if col + cols >= left_col && col <= right_col {
+                let _ = v.paint_text(line[i..j], ui.PaintText { at: ui.Rect.new(x0 + col.to_f32() * cell, y, cols.to_f32() * cell + cell, row_h), color: ink, font })
+            }
+            col += cols
+            i = j
+            continue
+        }
+        let jj = i
+        while jj < segment && jj < n {
+            let c = line.byte(jj)
+            if c < 32u8 || c >= 127u8 { break }
+            if bi < bpaints.len() && bpaints[bi].at == jj { break }
+            jj += 1u64
+        }
+        if jj == i { jj = i + 1u64 }
+        if col + (jj - i) >= left_col && col <= right_col {
+            let _ = v.paint_text(line[i..jj], ui.PaintText { at: ui.Rect.new(x0 + col.to_f32() * cell, y, (jj - i).to_f32() * cell + cell, row_h), color: ink, font })
+        }
+        col += jj - i
+        i = jj
+    }
+}
+
+/// Word-level marks of one row on `b` (already mapped to screen cells): start == end is the
+/// 3 px insertion/deletion bar of VS Code's `.diff-range-empty`.
+priv fn row_word_cells(b: Buffer, row: u64, line: str, spans: Vec<aorta.diffview.OffsetRange>, cell: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let _ = cell
+    let (a, _z) = b.row_span(row)
+    for sp in spans {
+        let sbyte = a + aorta.diffview.col_to_byte(line, sp.start)
+        let ebyte = a + aorta.diffview.col_to_byte(line, sp.end)
+        out.push((b.col_of(sbyte).to_f32(), b.col_of(ebyte).to_f32()))
+    }
+    out
+}
+
+/// Paint one side (original or modified) of an aligned row for the diff editor.
+/// `caret_line` is the modified line to draw the thick caret on (-1 when none/left pane).
+priv fn paint_diff_row(mut v: ui.View<Msg>, s: App, b: Buffer, view: aorta.diffview.DiffView, row: aorta.diffview.Row, left: bool,
+    y: f32, pane_w: f32, gut: f32, cell: f32, mono: ui.Font, lk: DiffLook, caret_line: i64, show_caret: bool, clip_w: f32, mut bracket_stack: Vec<u8>) {
+    let row_h = s.row_h()
+    let line_opt = if left { row.original } else { row.modified }
+    if line_opt is .None {
+        fill(mut v, 0.0, y, pane_w, row_h, lk.diagonal)
+        return
+    }
+    let ln = match line_opt { .Some(l) => l, .None => 0u64 }
+    let (a, z) = b.row_span(ln)
+    let line = b.slice(a, z)
+    let (lo, hi) = b.sel()
+    let text_w = std.num.max<f32>(pane_w - gut - 12.0, 20.0)
+    // Current-line highlight on the modified side (editor lineHighlightBackground).
+    if !left && ln.to_i64() == caret_line {
+        fill(mut v, 0.0, y, pane_w, row_h, current_line(s))
+    }
+    // Line-level change tint (diffEditor.removedLineBackground / insertedLineBackground).
+    if row.change.is_some() {
+        if left && (row.kind is .Removed || row.kind is .Changed) { fill(mut v, 0.0, y, pane_w, row_h, lk.removed_line) }
+        if !left && (row.kind is .Added || row.kind is .Changed) { fill(mut v, 0.0, y, pane_w, row_h, lk.added_line) }
+    }
+    let x0 = gut - b.left
+    // Find matches (the find bar stays live in the diff editor).
+    let needle = s.findbox.state.search_string()
+    if !left && s.findbox.state.is_revealed() && !needle.is_empty() {
+        let from = a
+        while aorta.find_next(line[from - a..z - a], needle, from - a, false) is .Some(m) {
+            let c0 = b.col_of(a + m.start)
+            let c1 = b.col_of(a + m.end)
+            fill(mut v, x0 + c0.to_f32() * cell, y, (c1 - c0).to_f32() * cell, row_h, col(s.pal.r#match))
+            from = a + m.end
+            if from >= z { break }
+        }
+    }
+    // Word-level marks: inner character ranges of the change mapped through the buffer's own
+    // columns (tabs, wide characters and emoji use their real cell widths), not a fixed advance.
+    let spans = aorta.diffview.row_char_spans(view, row)
+    let raw = if left { spans.0 } else { spans.1 }
+    let word_bg = if left { lk.removed_text } else { lk.added_text }
+    for sp in raw {
+        if aorta.diffview.span_covers_line(sp, line) { continue }
+        let sbyte = a + aorta.diffview.col_to_byte(line, sp.start)
+        let ebyte = a + aorta.diffview.col_to_byte(line, sp.end)
+        let c0 = b.col_of(sbyte).to_f32()
+        let c1 = b.col_of(ebyte).to_f32()
+        let px = x0 + c0 * cell
+        if c1 <= c0 + 0.001 {
+            // `.char-delete/insert.diff-range-empty`: 3 px bar at the insertion point.
+            fill(mut v, px - 1.0, y + 1.0, 3.0, row_h - 2.0, word_bg)
+        } else {
+            fill(mut v, px, y + 1.0, (c1 - c0) * cell, row_h - 2.0, word_bg)
+        }
+    }
+    // Selection: the real buffer's selection on the right, the snapshot's on the left.
+    if lo != hi && lo <= z && hi > a {
+        let c0 = if lo > a { b.col_of(lo) } else { 0u64 }
+        let c1 = if hi <= z { b.col_of(hi) } else { b.col_of(z) + 1u64 }
+        fill(mut v, x0 + c0.to_f32() * cell, y, (c1 - c0).to_f32() * cell, row_h, col(s.pal.select))
+    }
+    // Text with the app's syntax colours: the same TextMate worker, grammar and theme spans on
+    // both sides (the read-only left snapshot keeps its own cache), built-in lexer until warm.
+    let grammar = aorta.textmate.grammar(b.lang)
+    let use_tm = grammar != 0u32
+    let rich: Vec<aorta.textmate.Span> = []
+    let cache_ok = false
+    if use_tm {
+        if left {
+            let lc = s.diff.left_syntax
+            if lc.buffer == b.id && lc.rev == b.rev() && lc.grammar == grammar && ln >= lc.base && ln < lc.next && ln - lc.base < lc.rows.len() {
+                rich = lc.rows[ln - lc.base].spans.clone()
+                cache_ok = true
+            }
+        } else {
+            let cache = s.syntax_cache
+            if b.id != 0u64 && cache.buffer == b.id && cache.rev == b.rev() && cache.grammar == grammar && ln >= cache.base && ln < cache.next && ln - cache.base < cache.rows.len() {
+                rich = cache.rows[ln - cache.base].spans.clone()
+                cache_ok = true
+            }
+        }
+    }
+    let spans_plain: Vec<syntax.Span> = []
+    let lexer = b.lexer_at(ln)
+    aorta.grammars.lex_line(mut lexer, line, mut spans_plain)
+    // Bracket pair colours, the same pools and matched/unexpected rules as the editor surface.
+    let bpaints: Vec<BracketPaint> = []
+    if s.surf.opts.brackets {
+        bracket_walk_row(line, spans_plain.clone(), mut bracket_stack, mut bpaints)
+        for k in 0..bpaints.len() {
+            if !bpaints[k].invalid && !bpaints[k].matched && b.surface_bracket_paired(a + bpaints[k].at) { bpaints[k].matched = true }
+        }
+    }
+    let left_col = (b.left / cell).to_u64()
+    let right_col = ((b.left + text_w) / cell).to_u64() + 1u64
+    diff_draw_row(mut v, s.pal, line, spans_plain, rich, bpaints, x0, y, row_h, cell, left_col, right_col, mono)
+    // Caret on the focused modified pane (only on its own line).
+    if !left && show_caret && ln.to_i64() == caret_line {
+        let cx = x0 + b.col_of(b.caret).to_f32() * cell
+        if cx >= gut - 1.0 && cx <= gut + text_w + cell {
+            fill(mut v, cx, y + 1.0, 2.0, row_h - 2.0, number_color(s, true))
+        }
+    }
+    // Gutter: line number right-aligned, then − / + directly beside it.
+    let num = ui.Font.aligned(s.code_font_size(), CODE_FACE, .Right)
+    let _ = v.paint_text("${ln + 1u64}", ui.PaintText {
+        at: ui.Rect.new(0.0, y, gut - 26.0, row_h), color: number_color(s, !left && ln.to_i64() == caret_line), font: num
+    })
+    let sign_c = if left && (row.kind is .Removed || row.kind is .Changed) { "\u{2212}" }
+        else if !left && (row.kind is .Added || row.kind is .Changed) { "+" } else { "" }
+    if !sign_c.is_empty() {
+        // `.insert-sign` / `.delete-sign`: 11px codicon in a muted 70% line-number ink, not the
+        // bright gutter added/deleted colours.
+        let _ = v.paint_text(sign_c, ui.PaintText {
+            at: ui.Rect.new(gut - 24.0, y, 14.0, row_h), color: lk.sign, font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center)
+        })
+    }
+    let _ = clip_w
+}
+
+/// Collapsed unchanged region bar: "N hidden lines", unfold icon at the left, 4 px strips above
+/// and below that reveal 20 more lines (`hideUnchangedRegionsFeature.ts`).
+priv fn paint_hidden_bar(mut v: ui.View<Msg>, s: App, view: aorta.diffview.DiffView, ri: u64, y: f32, w: f32, lk: DiffLook, cell: f32, gutter: f32) {
+    let reg = view.regions[ri]
+    fill(mut v, 0.0, y, w, HIDDEN_BAR, lk.unchanged_bg)
+    fill(mut v, 0.0, y, w, 1.0, lk.unchanged_edge)
+    fill(mut v, 0.0, y + HIDDEN_BAR - 1.0, w, 1.0, lk.unchanged_edge)
+    let label = aorta.diffview.collapse_bar_label(reg)
+    let _ = v.paint_text(label, ui.PaintText {
+        at: ui.Rect.new(0.0, y, w, HIDDEN_BAR), color: col(s.pal.muted), font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center)
+    })
+    let _ = v.paint_text(glyph_of(CP_UNFOLD), ui.PaintText {
+        at: ui.Rect.new(gutter - 44.0, y, 20.0, HIDDEN_BAR), color: col(s.pal.muted), font: ui.Font.aligned(12.0, aorta.icons.FACE_CODICON, .Center)
+    })
+    let _ = cell
+}
+
+/// Visible change blocks of the aligned row list: change index, top y and height in the pane.
+struct GutterBlock {
+    ci: u64
+    y: f32
+    h: f32
+}
+
+priv fn visible_change_blocks(view: aorta.diffview.DiffView, top: u64, row_h: f32, h: f32) -> Vec<GutterBlock> {
+    let out: Vec<GutterBlock> = []
+    let y: f32 = 0.0
+    let k = top
+    let run_c: i64 = -1i64
+    let run_y: f32 = 0.0
+    let run_h: f32 = 0.0
+    while k < view.items.len() && y < h + 0.5 {
+        let item = view.items[k]
+        if item.kind is .Gap {
+            if run_c >= 0i64 {
+                out.push(GutterBlock { ci: run_c.to_u64(), y: run_y, h: run_h })
+                run_c = -1i64
+                run_h = 0.0
+            }
+            y += HIDDEN_BAR
+        } else {
+            let row = view.rows[item.index]
+            let ch: i64 = match row.change { .Some(c) => c.to_i64(), .None => -1i64 }
+            if ch >= 0i64 {
+                if ch != run_c {
+                    if run_c >= 0i64 { out.push(GutterBlock { ci: run_c.to_u64(), y: run_y, h: run_h }) }
+                    run_c = ch
+                    run_y = y
+                    run_h = row_h
+                } else {
+                    run_h += row_h
+                }
+            } else if run_c >= 0i64 {
+                out.push(GutterBlock { ci: run_c.to_u64(), y: run_y, h: run_h })
+                run_c = -1i64
+                run_h = 0.0
+            }
+            y += row_h
+        }
+        k += 1u64
+    }
+    if run_c >= 0i64 { out.push(GutterBlock { ci: run_c.to_u64(), y: run_y, h: run_h }) }
+    out
+}
+
+/// y of the revert arrow box (18 px high) for a block, centred and clamped inside the pane.
+priv fn gutter_box_y(block: GutterBlock, h: f32) -> f32 {
+    let y = block.y + (block.h - 18.0) * 0.5
+    if y < 0.0 { return 0.0 }
+    if y + 18.0 > h { if h > 18.0 { return h - 18.0 } else { return 0.0 } }
+    y
+}
+
+/// Right-edge diff overview (`OverviewRulerFeature` + `OverviewZoneManager`): a 30 px column
+/// (15 px removed ruler left, 15 px added ruler right) over the viewport slider. Marks use the
+/// changed lines' real vertical offsets and heights: offset * totalHeight / scrollHeight, with
+/// the 4 px minimum height, so they are small and sit at the changed lines relative to the
+/// document instead of being stretched over the whole height.
+priv fn paint_diff_overview(mut v: ui.View<Msg>, s: App, view: aorta.diffview.DiffView, x: f32, w: f32, h: f32, lk: DiffLook) {
+    let row_h = s.row_h()
+    let aligned = std.num.max<u64>(view.rows.len(), 1u64).to_f32()
+    let total_h = aligned * row_h
+    let outer_h = if total_h > h { total_h } else { h }
+    let ratio = if outer_h > 0.0 { h / outer_h } else { 1.0 }
+    // Viewport slider (`diffViewport`): scrollbarSlider background, full height when content fits.
+    let items_n = view.items.len()
+    if items_n > 0u64 {
+        let gaps = view.regions.len().to_f32()
+        let items_h = (items_n.to_f32() - gaps) * row_h + gaps * HIDDEN_BAR
+        if items_h > h + 0.5 {
+            let thumb = std.num.max<f32>(h * h / items_h, 24.0)
+            let frac = view.top.to_f32() / items_n.to_f32()
+            let travel = h - thumb
+            fill(mut v, x, frac * travel, w, thumb, lk.slider)
+        } else {
+            fill(mut v, x, 0.0, w, h, lk.slider)
+        }
+    }
+    let n = view.diff.changes.len()
+    let ci: u64 = 0
+    while ci < n {
+        if ci < view.change_row.len() {
+            let r0 = view.change_row[ci]
+            if r0 < view.rows.len() {
+                // Aligned rows of this change block (contiguous rows carrying its change index).
+                let cnt: u64 = 0u64
+                let rr = r0
+                let go = true
+                while rr < view.rows.len() && go {
+                    let same = false
+                    if view.rows[rr].change is .Some(c) { if c == ci { same = true } }
+                    if same { cnt += 1u64; rr += 1u64 } else { go = false }
+                }
+                let c = view.diff.changes[ci]
+                let y1 = (r0.to_f32() * row_h * ratio).to_u64().to_f32()
+                let y2 = ((r0.to_f32() + cnt.to_f32()) * row_h * ratio).to_u64().to_f32()
+                let center = (y1 + y2) * 0.5
+                let half = std.num.max<f32>(y2 - center, 2.0)
+                let hi = std.num.max<f32>(h - half, half)
+                let yc = std.num.clamp<f32>(center, half, hi)
+                if c.original.length() > 0u64 {
+                    fill(mut v, x, yc - half, w * 0.5, half * 2.0, lk.ov_removed)
+                }
+                if c.modified.length() > 0u64 {
+                    fill(mut v, x + w * 0.5, yc - half, w * 0.5, half * 2.0, lk.ov_added)
+                }
+            }
+        }
+        ci += 1u64
+    }
+}
+
+/// Thin scrollbar thumb at the right edge of the left pane.
+priv fn paint_thin_thumb(mut v: ui.View<Msg>, s: App, view: aorta.diffview.DiffView, x: f32, h: f32, lk: DiffLook) {
+    let row_h = s.row_h()
+    let items_n = view.items.len()
+    if items_n == 0u64 { return }
+    let gaps = view.regions.len().to_f32()
+    let total_h = (items_n.to_f32() - gaps) * row_h + gaps * HIDDEN_BAR
+    if total_h > h + 0.5 {
+        let thumb = std.num.max<f32>(h * h / total_h, 24.0)
+        let frac = view.top.to_f32() / items_n.to_f32()
+        let travel = h - thumb
+        fill(mut v, x, frac * travel, 6.0, thumb, lk.slider)
+    }
+}
+
+/// Item under a body-local y in the diff editor: returns the item index and the local y inside
+/// that item.
+priv fn diff_item_at(view: aorta.diffview.DiffView, row_h: f32, y: f32) -> Option<(u64, f32)> {
+    let acc: f32 = 0.0
+    let i = view.top
+    while i < view.items.len() {
+        let hh = if view.items[i].kind is .Gap { HIDDEN_BAR } else { row_h }
+        if y < acc + hh { return Option.Some((i, y - acc)) }
+        acc += hh
+        i += 1u64
+    }
+    Option.None
+}
+
+/// Map a pointer position on one pane (unwrapped) to a byte offset in the buffer row under it.
+priv fn pane_byte_at(b: Buffer, view: aorta.diffview.DiffView, left: bool, x: f32, y: f32, gut: f32, cell: f32, row_h: f32) -> Option<u64> {
+    let hit = match diff_item_at(view, row_h, y) { .Some(h) => h, .None => return .None }
+    let item = view.items[hit.0]
+    if item.kind is .Gap { return .None }
+    let row = view.rows[item.index]
+    let line_opt = if left { row.original } else { row.modified }
+    let ln = match line_opt { .Some(l) => l, .None => return .None }
+    let tx = x - gut + b.left
+    let col = if tx > 0.0 { (tx / cell + 0.5).to_u64() } else { 0u64 }
+    .Some(b.at_col(ln, col))
+}
+
+/// Map a pointer position in wrapped mode through the wrap layout to a byte offset.
+priv fn wrap_byte_at(b: Buffer, layout: aorta.wrap.Layout, text: str, x: f32, y: f32, gut: f32, cell: f32, top: f32, row_h: f32) -> Option<u64> {
+    let vrow = if y + top > 0.0 { ((y + top) / row_h).to_u64() } else { 0u64 }
+    let cell_col = if x - gut + 0.0 > 0.0 { ((x - gut) / cell).to_u64() } else { 0u64 }
+    if cell_col > 100000u64 { return .None }
+    aorta.wrap.Layout.logical_at(layout, text, vrow, cell_col)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Diff editor drawing
+
+pub fn draw_diff_app(s: App, mut v: ui.View<Msg>) {
+    let i = s.active
+    let b = s.bufs[i]
+    let row_h = s.row_h()
+    let pt = s.code_font_size()
+    let mono = ui.Font.sized(pt, CODE_FACE)
+    let cell = v.measure_text("MMMMMMMMMMMMMMMMMMMM", mono) / 20.0
+    let cell = if cell > 0.5 { cell } else { s.cell }
+    let w = s.code_w()
+    let h = s.code_h()
+    let lk = diff_look(s.pal)
+    let area = v.style(ui.Style { bg: .Some(col(s.pal.bg)), clip_children: true })
+    v.col("editor-groups", ui.Box { h: .Fill, style: area }) { mut v =>
+        v.row("active", ui.Box { h: .Fill, style: area }) { mut v =>
+            if s.word_wrap {
+                draw_diff_wrapped(s, b, mut v, mono, cell, w, h, lk)
+            } else {
+                draw_diff_unwrapped(s, b, mut v, mono, cell, w, h, lk, row_h)
+            }
+        }
+    }
+}
+
+priv fn draw_diff_unwrapped(s: App, b: Buffer, mut v: ui.View<Msg>, mono: ui.Font, cell: f32, w: f32, h: f32, lk: DiffLook, row_h: f32) {
+    let view = s.diff.view
+    let pane = v.style(ui.Style { bg: .Some(col(s.pal.bg)), clip_children: true })
+    let lb = s.diff.left
+    let gut_l = gutter_w(if lb.rows() > 0u64 { lb.rows() } else { 1u64 }, cell)
+    let gut_r = gutter_w(if b.rows() > 0u64 { b.rows() } else { 1u64 }, cell)
+    let caret_row = b.row_of(b.caret)
+    let caret_i: i64 = if s.diff.editable { caret_row.to_i64() } else { -1i64 }
+    // DiffEditorWidget layout: the full width minus the 30 px overview strip is split at
+    // floor(half); the 35 px gutter sits before the split, so original = half - 35 and the
+    // modified editor starts at half.
+    let content_w = std.num.max<f32>(w - DIFF_RULER_W, 120.0)
+    let half = (content_w * 0.5).to_u64().to_f32()
+    let left_w = std.num.max<f32>(half - DIFF_GUTTER_W, 40.0)
+    let right_w = std.num.max<f32>(content_w - half, 40.0)
+    let blocks = visible_change_blocks(view, view.top, row_h, h)
+
+    // ---- left (original, read-only snapshot) ----
+    v.col("diff-left", ui.Box { w: .Fixed(left_w), h: .Fill, style: pane }) { mut v =>
+        let y: f32 = 0.0
+        let k = view.top
+        let bstack: Vec<u8> = []
+        let prev_ln: i64 = -1i64
+        while k < view.items.len() && y < h + 0.5 {
+            let item = view.items[k]
+            if item.kind is .Gap {
+                paint_hidden_bar(mut v, s, view, item.index, y, left_w, lk, cell, gut_l)
+                y += HIDDEN_BAR
+            } else {
+                let row = view.rows[item.index]
+                if row.original is .Some(ln) {
+                    if prev_ln < 0i64 || ln.to_i64() != prev_ln + 1i64 { bstack = lb.surface_bracket_stack(ln) }
+                    prev_ln = ln.to_i64()
+                }
+                paint_diff_row(mut v, s, lb, view, row, true, y, left_w, gut_l, cell, mono, lk, -1i64, false, left_w, mut bstack)
+                y += row_h
+            }
+            k += 1u64
+        }
+        // Thin left scrollbar and "No changes" message.
+        paint_thin_thumb(mut v, s, view, left_w - 9.0, h, lk)
+        if view.items.is_empty() {
+            let _ = v.paint_text("No changes", ui.PaintText { at: ui.Rect.new(0.0, 0.0, left_w, h), color: col(s.pal.muted), font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center) })
+        }
+    }
+    v.on_input { move e =>
+        let emods = e.mods
+        match e.kind {
+            .Wheel { dx, dy, precise, .. } => {
+                if dx != 0.0 {
+                    let kx: f32 = if precise { 1.0 } else { 46.0 }
+                    .Send(.Diff(.ScrollX { delta: dx * kx, left: true }))
+                } else {
+                    let ky: f32 = if precise { 1.0 } else { row_h * 3.0 }
+                    .Send(.Diff(.ScrollY { delta: dy * ky }))
+                }
+            }
+            .Down { button, clicks } => if button == .Left {
+                match diff_item_at(view, row_h, e.y) {
+                    .Some(hit) => {
+                        let item = view.items[hit.0]
+                        if item.kind is .Gap {
+                            if hit.1 < 4.0 { .Send(.Diff(.Act { act: .RevealMoreAbove { ri: item.index } })) }
+                            else if hit.1 > HIDDEN_BAR - 4.0 { .Send(.Diff(.Act { act: .RevealMoreBelow { ri: item.index } })) }
+                            else { .Send(.Diff(.Act { act: .ShowRegion { ri: item.index } })) }
+                        } else {
+                            match pane_byte_at(lb, view, true, e.x, e.y, gut_l, cell, row_h) {
+                                .Some(at) => .Send(.Diff(.LeftDown { at, extend: emods.shift })),
+                                .None => .Pass
+                            }
+                        }
+                    }
+                    .None => .Pass
+                }
+            } else { .Pass },
+            .Move => if s.diff.left_drag {
+                match pane_byte_at(lb, view, true, e.x, e.y, gut_l, cell, row_h) {
+                    .Some(at) => .Send(.Diff(.LeftDrag { at })),
+                    .None => .Pass
+                }
+            } else { .Pass },
+            .Up { .. } | .Cancel => .Send(.Diff(.LeftUp)),
+            _ => .Pass
+        }
+    }
+
+    // ---- central gutter (35 px): vertical line and revert arrow for every change block ----
+    v.col("diff-gutter", ui.Box { w: .Fixed(DIFF_GUTTER_W), h: .Fill, style: pane }) { mut v =>
+        for bi in 0..blocks.len() {
+            let blk = blocks[bi]
+            // gutterItem .background: 2 px menu-separator line at the centre over the block.
+            fill(mut v, 17.0, blk.y, 2.0, blk.h, lk.gutter_line)
+            if s.diff.editable {
+                let by = gutter_box_y(blk, h)
+                dprect(mut v, 6.0, by, 23.0, 18.0, lk.revert_bg, 4.0)
+                let _ = v.paint_text(glyph_of(CP_ARROW_RIGHT), ui.PaintText {
+                    at: ui.Rect.new(6.0, by, 23.0, 18.0), color: lk.revert_fg, font: ui.Font.aligned(14.0, aorta.icons.FACE_CODICON, .Center)
+                })
+            }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dx, dy, precise, .. } => {
+                if dx != 0.0 {
+                    let kx: f32 = if precise { 1.0 } else { 46.0 }
+                    .Send(.Diff(.ScrollX { delta: dx * kx, left: false }))
+                } else {
+                    let ky: f32 = if precise { 1.0 } else { row_h * 3.0 }
+                    .Send(.Diff(.ScrollY { delta: dy * ky }))
+                }
+            }
+            .Down { button, clicks } => {
+                let hit_ci: i64 = -1i64
+                if button == .Left && s.diff.editable {
+                    let bi: u64 = 0
+                    while bi < blocks.len() {
+                        let blk = blocks[bi]
+                        let by = gutter_box_y(blk, h)
+                        if e.x >= 6.0 && e.x <= 29.0 && e.y >= by && e.y <= by + 18.0 { hit_ci = blk.ci.to_i64(); break }
+                        bi += 1u64
+                    }
+                }
+                if hit_ci >= 0i64 { .Send(.Diff(.Act { act: .RevertChange { index: hit_ci.to_u64() } })) } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+
+    // ---- right (modified, the real editor buffer) ----
+    v.col("code", ui.Box { w: .Fixed(right_w), h: .Fill, style: pane }) { mut v =>
+        // .editor.modified border-left: 1px diffEditor-border.
+        fill(mut v, 0.0, 0.0, 1.0, h, lk.border)
+        let y: f32 = 0.0
+        let k = view.top
+        let bstack: Vec<u8> = []
+        let prev_ln: i64 = -1i64
+        while k < view.items.len() && y < h + 0.5 {
+            let item = view.items[k]
+            if item.kind is .Gap {
+                paint_hidden_bar(mut v, s, view, item.index, y, right_w, lk, cell, gut_r)
+                y += HIDDEN_BAR
+            } else {
+                let row = view.rows[item.index]
+                if row.modified is .Some(ln) {
+                    if prev_ln < 0i64 || ln.to_i64() != prev_ln + 1i64 { bstack = b.surface_bracket_stack(ln) }
+                    prev_ln = ln.to_i64()
+                }
+                paint_diff_row(mut v, s, b, view, row, false, y, right_w, gut_r, cell, mono, lk, caret_i, !s.diff.left_focus && s.diff.editable, right_w, mut bstack)
+                y += row_h
+            }
+            k += 1u64
+        }
+        if view.items.is_empty() {
+            let msg = if s.diff.built_rev == b.rev() { "No changes" } else { "Comparing..." }
+            let _ = v.paint_text(msg, ui.PaintText { at: ui.Rect.new(0.0, 0.0, right_w, h), color: col(s.pal.muted), font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center) })
+        }
+        // Accessible Revert Change control for the selected change: the painted arrow in the
+        // gutter serves the pointer and this real button serves assistive tools, UIA and tests.
+        match view.active_change {
+            .Some(ci) => {
+                if ci < view.diff.changes.len() && s.diff.editable {
+                    let rb = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 0.0 })
+                    v.button_box("revert-active", "Revert Change", .Fixed(8.0), .Fixed(8.0), rb, .Diff(.Act { act: .RevertChange { index: ci } }))
+                }
+            }
+            .None => {}
+        }
+    }
+    v.on_input { move e =>
+        let emods = e.mods
+        match e.kind {
+            .Wheel { dx, dy, precise, .. } => {
+                if dx != 0.0 {
+                    let kx: f32 = if precise { 1.0 } else { 46.0 }
+                    .Send(.Diff(.ScrollX { delta: dx * kx, left: false }))
+                } else {
+                    let ky: f32 = if precise { 1.0 } else { row_h * 3.0 }
+                    .Send(.Diff(.ScrollY { delta: dy * ky }))
+                }
+            }
+            .Down { button, clicks } => if button == .Left {
+                match diff_item_at(view, row_h, e.y) {
+                    .Some(hit) => {
+                        let item = view.items[hit.0]
+                        if item.kind is .Gap {
+                            if hit.1 < 4.0 { .Send(.Diff(.Act { act: .RevealMoreAbove { ri: item.index } })) }
+                            else if hit.1 > HIDDEN_BAR - 4.0 { .Send(.Diff(.Act { act: .RevealMoreBelow { ri: item.index } })) }
+                            else { .Send(.Diff(.Act { act: .ShowRegion { ri: item.index } })) }
+                        } else {
+                            match pane_byte_at(b, view, false, e.x, e.y, gut_r, cell, row_h) {
+                                .Some(at) => {
+                                    if !s.diff.editable { .Pass }
+                                    else {
+                                        let row = b.row_of(at)
+                                        let col = b.col_of(at)
+                                        .Send(.Code { ev: .Press { row, col, clicks, extend: emods.shift }, cell })
+                                    }
+                                }
+                                .None => .Pass
+                            }
+                        }
+                    }
+                    .None => .Pass
+                }
+            } else { .Pass },
+            .Move => if s.selecting && s.diff.editable {
+                match pane_byte_at(b, view, false, e.x, e.y, gut_r, cell, row_h) {
+                    .Some(at) => .Send(.Code { ev: .Drag { row: b.row_of(at), col: b.col_of(at) }, cell }),
+                    .None => .Pass
+                }
+            } else { .Pass },
+            .Up { .. } | .Cancel => .Send(.Code { ev: .Release, cell }),
+            .Key { key, .. } => {
+                if s.diff.left_focus {
+                    let copy = emods.cmd && key is .Char { ch: 99u32 }
+                    let all = emods.cmd && key is .Char { ch: 97u32 }
+                    if copy { .Send(.Diff(.CopyLeft)) }
+                    else if all { .Send(.Diff(.LeftAll)) }
+                    else if key is .Escape { .Send(.Diff(.FocusRight)) }
+                    else if key is .Down | .PageDown { .Send(.Diff(.ScrollY { delta: row_h * (if key is .PageDown { 12.0 } else { 1.0 }) })) }
+                    else if key is .Up | .PageUp { .Send(.Diff(.ScrollY { delta: 0.0 - row_h * (if key is .PageUp { 12.0 } else { 1.0 }) })) }
+                    else if key is .Home { .Send(.Diff(.Act { act: .ScrollTo { item: 0u64, page: diff_page_rows(s) } })) }
+                    else if key is .End { .Send(.Diff(.Act { act: .ScrollTo { item: view.items.len(), page: diff_page_rows(s) } })) }
+                    else { .Pass }
+                } else if s.diff.editable && code_key(key, emods) {
+                    .Send(.Code { ev: .Key { key, mods: emods }, cell })
+                } else { .Pass }
+            }
+            .Text { text } => {
+                if s.diff.left_focus || !s.diff.editable { .Pass }
+                else { .Send(.Code { ev: .Type { text: text.clone() }, cell }) }
+            }
+            .Composing { text, .. } => {
+                if s.diff.left_focus || !s.diff.editable { .Pass }
+                else { .Send(.Code { ev: .Compose { text: text.clone() }, cell }) }
+            }
+            _ => .Pass
+        }
+    }
+
+    // ---- overview ruler + scrollbar column (30 px, right edge of the diff editor) ----
+    v.col("diff-overview", ui.Box { w: .Fixed(DIFF_RULER_W), h: .Fill, style: pane }) { mut v =>
+        paint_diff_overview(mut v, s, view, 0.0, DIFF_RULER_W, h, lk)
+    }
+}
+
+/// Wrapped diff editor (Alt+Z / word wrap on): both panes draw wrapped visual rows from
+/// `aorta.wrap` layouts with their own gutter and syntax colours; the real buffer's `top`
+/// scrolls both panes together.
+priv fn draw_diff_wrapped(s: App, b: Buffer, mut v: ui.View<Msg>, mono: ui.Font, cell: f32, w: f32, h: f32, lk: DiffLook) {
+    let row_h = s.row_h()
+    let pane = v.style(ui.Style { bg: .Some(col(s.pal.bg)), clip_children: true })
+    let lb = s.diff.left
+    let top = b.top
+    let first = if top > 0.0 { (top / row_h).to_u64() } else { 0u64 }
+    let count = (h / row_h).to_u64() + 2u64
+    let text_r = b.full_text()
+    let text_l = lb.full_text()
+    let caret_vr = if s.diff.wrap_r is .Some(layout) { aorta.wrap.Layout.visual_pos(layout, text_r.clone(), b.caret).row } else { 0u64 }
+    let show_caret = !s.diff.left_focus && s.diff.editable
+    let content_w = std.num.max<f32>(w - DIFF_RULER_W, 120.0)
+    let half = (content_w * 0.5).to_u64().to_f32()
+    let left_w = std.num.max<f32>(half - DIFF_GUTTER_W, 40.0)
+    let right_w = std.num.max<f32>(content_w - half, 40.0)
+    // Change blocks in wrapped visual rows (modified side layout).
+    let blocks: Vec<GutterBlock> = []
+    if s.diff.wrap_r is .Some(layout) {
+        let n = s.diff.view.diff.changes.len()
+        let ci: u64 = 0
+        while ci < n {
+            let c = s.diff.view.diff.changes[ci]
+            let mstart = c.modified.start
+            let mend = c.modified.end
+            if mstart >= 1u64 && mstart <= b.rows() {
+                let v0 = aorta.wrap.Layout.visual_pos(layout, text_r.clone(), b.row_span(mstart - 1u64).0).row
+                let last_line = if mend >= 1u64 && mend <= b.rows() { mend - 1u64 } else { b.rows() - 1u64 }
+                let ls = b.row_span(last_line)
+                let last_off = if ls.1 > ls.0 { ls.1 - 1u64 } else { ls.0 }
+                let v1 = if last_line < b.rows() { aorta.wrap.Layout.visual_pos(layout, text_r.clone(), last_off).row + 1u64 } else { v0 + 1u64 }
+                let y = v0.to_f32() * row_h - top
+                let bh = (if v1 > v0 { v1 - v0 } else { 1u64 }).to_f32() * row_h
+                if y + bh > 0.0 && y < h { blocks.push(GutterBlock { ci, y, h: bh }) }
+            }
+            ci += 1u64
+        }
+    }
+    v.col("diff-left", ui.Box { w: .Fixed(left_w), h: .Fill, style: pane }) { mut v =>
+        if s.diff.wrap_l is .Some(layout) {
+            let vn = aorta.wrap.Layout.len(layout)
+            let stop = std.num.min<u64>(first + count, vn)
+            let (lo, hi) = lb.sel()
+            let gut = gutter_w(if lb.rows() > 0u64 { lb.rows() } else { 1u64 }, cell)
+            let r = first
+            while r < stop {
+                if aorta.wrap.Layout.get(layout, r) is .Some(row) {
+                    let y = r.to_f32() * row_h - top
+                    let (a, z) = lb.row_span(row.line)
+                    let line = lb.slice(a, z)
+                    let x0 = gut - lb.left + row.x.to_f32() * cell
+                    if lo != hi && lo <= z && hi > a {
+                        if aorta.wrap.Layout.visual_pos_on_row(layout, text_l.clone(), if lo > a { lo } else { a }, r) is .Some(p0) {
+                            if aorta.wrap.Layout.visual_pos_on_row(layout, text_l.clone(), if hi < z { hi } else { z }, r) is .Some(p1) {
+                                if p1.col > p0.col { fill(mut v, gut - lb.left + p0.col.to_f32() * cell, y, (p1.col - p0.col).to_f32() * cell, row_h, col(s.pal.select)) }
+                            }
+                        }
+                    }
+                    if row.end > row.start {
+                        let seg = text_l[row.start..row.end].clone()
+                        let _ = v.paint_text(seg, ui.PaintText { at: ui.Rect.new(gut - lb.left + row.x.to_f32() * cell, y, (row.cols + 1u64).to_f32() * cell, row_h), color: col(s.pal.text), font: mono })
+                    } else {
+                        let _ = line
+                        let _ = x0
+                    }
+                    if row.first {
+                        let _ = v.paint_text("${row.line + 1u64}", ui.PaintText { at: ui.Rect.new(0.0, y, gut - 26.0, row_h), color: col(s.pal.faint), font: ui.Font.aligned(s.code_font_size(), CODE_FACE, .Right) })
+                    }
+                }
+                r += 1u64
+            }
+        }
+    }
+    v.on_input { move e =>
+        let emods = e.mods
+        match e.kind {
+            .Wheel { dy, precise, .. } => {
+                let ky: f32 = if precise { 1.0 } else { row_h * 3.0 }
+                .Send(.Diff(.ScrollY { delta: dy * ky }))
+            }
+            .Down { button, clicks } => if button == .Left {
+                if s.diff.wrap_l is .Some(layout) {
+                    match wrap_byte_at(lb, layout, text_l.clone(), e.x, e.y, gutter_w(lb.rows(), cell), cell, top, row_h) {
+                        .Some(at) => .Send(.Diff(.LeftDown { at, extend: emods.shift })),
+                        .None => .Pass
+                    }
+                } else { .Pass }
+            } else { .Pass },
+            .Move => if s.diff.left_drag {
+                if s.diff.wrap_l is .Some(layout) {
+                    match wrap_byte_at(lb, layout, text_l.clone(), e.x, e.y, gutter_w(lb.rows(), cell), cell, top, row_h) {
+                        .Some(at) => .Send(.Diff(.LeftDrag { at })),
+                        .None => .Pass
+                    }
+                } else { .Pass }
+            } else { .Pass },
+            .Up { .. } | .Cancel => .Send(.Diff(.LeftUp)),
+            _ => .Pass
+        }
+    }
+    v.col("diff-gutter", ui.Box { w: .Fixed(DIFF_GUTTER_W), h: .Fill, style: pane }) { mut v =>
+        for bi in 0..blocks.len() {
+            let blk = blocks[bi]
+            fill(mut v, 17.0, blk.y, 2.0, blk.h, lk.gutter_line)
+            if s.diff.editable {
+                let by = gutter_box_y(blk, h)
+                dprect(mut v, 6.0, by, 23.0, 18.0, lk.revert_bg, 4.0)
+                let _ = v.paint_text(glyph_of(CP_ARROW_RIGHT), ui.PaintText {
+                    at: ui.Rect.new(6.0, by, 23.0, 18.0), color: lk.revert_fg, font: ui.Font.aligned(14.0, aorta.icons.FACE_CODICON, .Center)
+                })
+            }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, precise, .. } => {
+                let ky: f32 = if precise { 1.0 } else { row_h * 3.0 }
+                .Send(.Diff(.ScrollY { delta: dy * ky }))
+            }
+            .Down { button, clicks } => {
+                let hit_ci: i64 = -1i64
+                if button == .Left && s.diff.editable {
+                    let bi: u64 = 0
+                    while bi < blocks.len() {
+                        let blk = blocks[bi]
+                        let by = gutter_box_y(blk, h)
+                        if e.x >= 6.0 && e.x <= 29.0 && e.y >= by && e.y <= by + 18.0 { hit_ci = blk.ci.to_i64(); break }
+                        bi += 1u64
+                    }
+                }
+                if hit_ci >= 0i64 { .Send(.Diff(.Act { act: .RevertChange { index: hit_ci.to_u64() } })) } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+    v.col("code", ui.Box { w: .Fixed(right_w), h: .Fill, style: pane }) { mut v =>
+        fill(mut v, 0.0, 0.0, 1.0, h, lk.border)
+        if s.diff.wrap_r is .Some(layout) {
+            let vn = aorta.wrap.Layout.len(layout)
+            let stop = std.num.min<u64>(first + count, vn)
+            let (lo, hi) = b.sel()
+            let gut = gutter_w(if b.rows() > 0u64 { b.rows() } else { 1u64 }, cell)
+            let caret_row = b.row_of(b.caret)
+            let r = first
+            while r < stop {
+                if aorta.wrap.Layout.get(layout, r) is .Some(row) {
+                    let y = r.to_f32() * row_h - top
+                    let (a, z) = b.row_span(row.line)
+                    if row.line == caret_row && lo == hi { fill(mut v, gut, y, right_w - gut, row_h, current_line(s)) }
+                    if lo != hi && lo <= z && hi > a {
+                        if aorta.wrap.Layout.visual_pos_on_row(layout, text_r.clone(), if lo > a { lo } else { a }, r) is .Some(p0) {
+                            if aorta.wrap.Layout.visual_pos_on_row(layout, text_r.clone(), if hi < z { hi } else { z }, r) is .Some(p1) {
+                                if p1.col > p0.col { fill(mut v, gut - b.left + p0.col.to_f32() * cell, y, (p1.col - p0.col).to_f32() * cell, row_h, col(s.pal.select)) }
+                            }
+                        }
+                    }
+                    if row.end > row.start {
+                        let seg = text_r[row.start..row.end].clone()
+                        let _ = v.paint_text(seg, ui.PaintText { at: ui.Rect.new(gut - b.left + row.x.to_f32() * cell, y, (row.cols + 1u64).to_f32() * cell, row_h), color: col(s.pal.text), font: mono })
+                    }
+                    if row.first {
+                        let _ = v.paint_text("${row.line + 1u64}", ui.PaintText { at: ui.Rect.new(0.0, y, gut - 26.0, row_h), color: number_color(s, row.line == caret_row), font: ui.Font.aligned(s.code_font_size(), CODE_FACE, .Right) })
+                    }
+                    if show_caret && r == caret_vr {
+                        if aorta.wrap.Layout.visual_pos_on_row(layout, text_r.clone(), b.caret, r) is .Some(cp) {
+                            fill(mut v, gut - b.left + cp.col.to_f32() * cell, y + 1.0, 2.0, row_h - 2.0, number_color(s, true))
+                        }
+                    }
+                }
+                r += 1u64
+            }
+        }
+        match s.diff.view.active_change {
+            .Some(ci) => {
+                if ci < s.diff.view.diff.changes.len() && s.diff.editable {
+                    let rb = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 0.0 })
+                    v.button_box("revert-active", "Revert Change", .Fixed(8.0), .Fixed(8.0), rb, .Diff(.Act { act: .RevertChange { index: ci } }))
+                }
+            }
+            .None => {}
+        }
+    }
+    v.on_input { move e =>
+        let emods = e.mods
+        match e.kind {
+            .Wheel { dy, precise, .. } => {
+                let ky: f32 = if precise { 1.0 } else { row_h * 3.0 }
+                .Send(.Diff(.ScrollY { delta: dy * ky }))
+            }
+            .Down { button, clicks } => if button == .Left {
+                if s.diff.wrap_r is .Some(layout) {
+                    match wrap_byte_at(b, layout, text_r.clone(), e.x, e.y, gutter_w(b.rows(), cell), cell, top, row_h) {
+                        .Some(at) => {
+                            if !s.diff.editable { .Pass }
+                            else { .Send(.Code { ev: .Press { row: b.row_of(at), col: b.col_of(at), clicks, extend: emods.shift }, cell }) }
+                        }
+                        .None => .Pass
+                    }
+                } else { .Pass }
+            } else { .Pass },
+            .Move => if s.selecting && s.diff.editable {
+                if s.diff.wrap_r is .Some(layout) {
+                    match wrap_byte_at(b, layout, text_r.clone(), e.x, e.y, gutter_w(b.rows(), cell), cell, top, row_h) {
+                        .Some(at) => .Send(.Code { ev: .Drag { row: b.row_of(at), col: b.col_of(at) }, cell }),
+                        .None => .Pass
+                    }
+                } else { .Pass }
+            } else { .Pass },
+            .Up { .. } | .Cancel => .Send(.Code { ev: .Release, cell }),
+            .Key { key, .. } => {
+                if s.diff.left_focus {
+                    let copy = emods.cmd && key is .Char { ch: 99u32 }
+                    let all = emods.cmd && key is .Char { ch: 97u32 }
+                    if copy { .Send(.Diff(.CopyLeft)) }
+                    else if all { .Send(.Diff(.LeftAll)) }
+                    else if key is .Escape { .Send(.Diff(.FocusRight)) }
+                    else if key is .Down | .PageDown { .Send(.Diff(.ScrollY { delta: row_h * (if key is .PageDown { 12.0 } else { 1.0 }) })) }
+                    else if key is .Up | .PageUp { .Send(.Diff(.ScrollY { delta: 0.0 - row_h * (if key is .PageUp { 12.0 } else { 1.0 }) })) }
+                    else { .Pass }
+                } else if s.diff.editable && code_key(key, emods) {
+                    .Send(.Code { ev: .Key { key, mods: emods }, cell })
+                } else { .Pass }
+            }
+            .Text { text } => {
+                if s.diff.left_focus || !s.diff.editable { .Pass }
+                else { .Send(.Code { ev: .Type { text: text.clone() }, cell }) }
+            }
+            .Composing { text, .. } => {
+                if s.diff.left_focus || !s.diff.editable { .Pass }
+                else { .Send(.Code { ev: .Compose { text: text.clone() }, cell }) }
+            }
+            _ => .Pass
+        }
+    }
+    v.col("diff-overview", ui.Box { w: .Fixed(DIFF_RULER_W), h: .Fill, style: pane }) { mut v =>
+        paint_diff_overview(mut v, s, s.diff.view, 0.0, DIFF_RULER_W, h, lk)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inline merge-conflict editor: the normal editor rows (markers included) decorated like VS
+// Code's merge-conflict extension, with the Accept Current / Incoming / Both / Compare links
+// above every conflict header.
+
+struct MergeHit {
+    x0: f32
+    x1: f32
+    y0: f32
+    y1: f32
+    conflict: u64
+    /// 0 current, 1 incoming, 2 both, 3 compare.
+    kind: u8
+}
+
+priv fn merge_after(mut v: ui.View<Msg>, s: App, text: str, x: f32, y: f32, row_h: f32, name: str, color: ui.Color) {
+    let msg = " ${name}"
+    let _ = v.paint_text(msg, ui.PaintText { at: ui.Rect.new(x + 8.0, y, 200.0, row_h), color, font: ui.Font.sized(s.code_font_size() - 0.5, ui.FACE_REGULAR) })
+}
+
+pub fn draw_merge_editor(s: App, mut v: ui.View<Msg>) {
+    let i = s.active
+    let b = s.bufs[i]
+    let row_h = s.row_h()
+    let pt = s.code_font_size()
+    let mono = ui.Font.sized(pt, CODE_FACE)
+    let cell = v.measure_text("MMMMMMMMMMMMMMMMMMMM", mono) / 20.0
+    let cell = if cell > 0.5 { cell } else { s.cell }
+    let w = s.code_w()
+    let h = s.code_h()
+    let lk = diff_look(s.pal)
+    let view = s.diff.view
+    let gut = gutter_w(if b.rows() > 0u64 { b.rows() } else { 1u64 }, cell)
+    let area = v.style(ui.Style { bg: .Some(col(s.pal.bg)), clip_children: true })
+    v.col("editor-groups", ui.Box { h: .Fill, style: area }) { mut v =>
+        v.row("active", ui.Box { h: .Fill, style: area }) { mut v =>
+            let hits: Vec<MergeHit> = []
+            v.col("code", ui.Box { w: .Fill, h: .Fill, style: area }) { mut v =>
+                let y: f32 = 0.0
+                let k = view.top
+                let (lo, hi) = b.sel()
+                let caret_row = b.row_of(b.caret)
+                let lens_font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+                let sep_w = v.measure_text(" | ", lens_font)
+                while k < s.diff.merge_items.len() && y < h + 0.5 {
+                    let item = s.diff.merge_items[k]
+                    if item.action {
+                        // CodeLens row: the four merge-conflict commands, worded as VS Code's.
+                        let lx = gut
+                        let labels: [str; 3] = ["Accept Current Change", "Accept Incoming Change", "Accept Both Changes"]
+                        let n: u64 = 0
+                        while n < 3u64 {
+                            let tw = v.measure_text(labels[n], lens_font)
+                            let _ = v.paint_text(labels[n], ui.PaintText { at: ui.Rect.new(lx, y, tw + 4.0, MERGE_ACTION_H), color: lk.lens, font: lens_font })
+                            hits.push(MergeHit { x0: lx, x1: lx + tw + 4.0, y0: y, y1: y + MERGE_ACTION_H, conflict: item.index, kind: n.to_u8() })
+                            lx += tw
+                            let _ = v.paint_text(" | ", ui.PaintText { at: ui.Rect.new(lx, y, sep_w + 4.0, MERGE_ACTION_H), color: lk.lens, font: lens_font })
+                            lx += sep_w
+                            n += 1u64
+                        }
+                        let cw = v.measure_text("Compare Changes", lens_font)
+                        let _ = v.paint_text("Compare Changes", ui.PaintText { at: ui.Rect.new(lx, y, cw + 4.0, MERGE_ACTION_H), color: lk.lens, font: lens_font })
+                        hits.push(MergeHit { x0: lx, x1: lx + cw + 4.0, y0: y, y1: y + MERGE_ACTION_H, conflict: item.index, kind: 3u8 })
+                        y += MERGE_ACTION_H
+                    } else {
+                        let row = item.index
+                        let lane: u8 = if row < s.diff.merge_lanes.len() { s.diff.merge_lanes[row] } else { 0u8 }
+                        let (a, z) = b.row_span(row)
+                        let line = b.slice(a, z)
+                        // CodeLens gutter separator above the first conflict, then background tint.
+                        if lane == 1u8 { fill(mut v, 0.0, y, w, 1.0, col(s.pal.edge)) }
+                        if lane == 1u8 { fill(mut v, 0.0, y, w, row_h, lk.current_head) }
+                        else if lane == 2u8 { fill(mut v, 0.0, y, w, row_h, lk.current_line) }
+                        else if lane == 3u8 { fill(mut v, 0.0, y, w, row_h, lk.base_head) }
+                        else if lane == 4u8 { fill(mut v, 0.0, y, w, row_h, lk.base_line) }
+                        else if lane == 5u8 {
+                            fill(mut v, 0.0, y, w, 1.0, col(s.pal.edge))
+                            fill(mut v, 0.0, y + row_h - 1.0, w, 1.0, col(s.pal.edge))
+                        }
+                        else if lane == 8u8 { fill(mut v, 0.0, y, w, row_h, lk.incoming_head) }
+                        else if lane == 7u8 { fill(mut v, 0.0, y, w, row_h, lk.incoming_line) }
+                        if row == caret_row { fill(mut v, 0.0, y, w, row_h, current_line(s)) }
+                        let x0 = gut - b.left
+                        // Find matches and selection as in the normal editor.
+                        let needle = s.findbox.state.search_string()
+                        if s.findbox.state.is_revealed() && !needle.is_empty() {
+                            let from = a
+                            while aorta.find_next(line[from - a..z - a], needle, from - a, false) is .Some(m) {
+                                let c0 = b.col_of(a + m.start)
+                                let c1 = b.col_of(a + m.end)
+                                fill(mut v, x0 + c0.to_f32() * cell, y, (c1 - c0).to_f32() * cell, row_h, col(s.pal.r#match))
+                                from = a + m.end
+                                if from >= z { break }
+                            }
+                        }
+                        if lo != hi && lo <= z && hi > a {
+                            let c0 = if lo > a { b.col_of(lo) } else { 0u64 }
+                            let c1 = if hi <= z { b.col_of(hi) } else { b.col_of(z) + 1u64 }
+                            fill(mut v, x0 + c0.to_f32() * cell, y, (c1 - c0).to_f32() * cell, row_h, col(s.pal.select))
+                        }
+                        let use_tm = aorta.textmate.grammar(b.lang) != 0u32
+                        let cache = s.syntax_cache
+                        let cache_ok = use_tm && cache.buffer == b.id && cache.rev == b.rev() && row >= cache.base && row < cache.next && row - cache.base < cache.rows.len()
+                        let rich: Vec<aorta.textmate.Span> = if cache_ok { cache.rows[row - cache.base].spans.clone() } else { [] }
+                        let spans_plain: Vec<syntax.Span> = []
+                        let lexer = b.lexer_at(row)
+                        aorta.grammars.lex_line(mut lexer, line, mut spans_plain)
+                        let bpaints: Vec<BracketPaint> = []
+                        if s.surf.opts.brackets {
+                            let bstack: Vec<u8> = b.surface_bracket_stack(row)
+                            bracket_walk_row(line, spans_plain.clone(), mut bstack, mut bpaints)
+                            for k in 0..bpaints.len() {
+                                if !bpaints[k].invalid && !bpaints[k].matched && b.surface_bracket_paired(a + bpaints[k].at) { bpaints[k].matched = true }
+                            }
+                        }
+                        let left_col = (b.left / cell).to_u64()
+                        let right_col = ((b.left + w - gut - DIFF_RULER_W) / cell).to_u64() + 1u64
+                        diff_draw_row(mut v, s.pal, line, spans_plain, rich, bpaints, x0, y, row_h, cell, left_col, right_col, mono)
+                        if lane == 1u8 {
+                            let end_cols = b.col_of(z)
+                            merge_after(mut v, s, line, x0 + end_cols.to_f32() * cell, y, row_h, "(Current Change)", col(s.pal.muted))
+                        } else if lane == 8u8 {
+                            let end_cols = b.col_of(z)
+                            merge_after(mut v, s, line, x0 + end_cols.to_f32() * cell, y, row_h, "(Incoming Change)", col(s.pal.muted))
+                        }
+                        if row == caret_row {
+                            let cx = x0 + b.col_of(b.caret).to_f32() * cell
+                            if cx >= gut - 1.0 { fill(mut v, cx, y + 1.0, 2.0, row_h - 2.0, number_color(s, true)) }
+                        }
+                        let num = ui.Font.aligned(s.code_font_size(), CODE_FACE, .Right)
+                        let _ = v.paint_text("${row + 1u64}", ui.PaintText { at: ui.Rect.new(0.0, y, gut - 26.0, row_h), color: number_color(s, row == caret_row), font: num })
+                        // Thin scrollbar / overview of conflicts at the right edge.
+                        y += row_h
+                    }
+                    k += 1u64
+                }
+                if s.diff.merge_items.is_empty() {
+                    let _ = v.paint_text("No conflicts", ui.PaintText { at: ui.Rect.new(0.0, 0.0, w, h), color: col(s.pal.muted), font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center) })
+                }
+            }
+            v.on_input { move e =>
+                let emods = e.mods
+                match e.kind {
+                    .Wheel { dy, precise, .. } => {
+                        let ky: f32 = if precise { 1.0 } else { row_h * 3.0 }
+                        .Send(.Diff(.MergeScroll { delta: dy * ky }))
+                    }
+                    .Down { button, clicks } => if button == .Left {
+                        let hit_link = false
+                        let hk: MergeHit = MergeHit { x0: 0.0, x1: 0.0, y0: 0.0, y1: 0.0, conflict: 0u64, kind: 0u8 }
+                        let hfound = false
+                        let hi: u64 = 0
+                        while hi < hits.len() {
+                            let hh = hits[hi]
+                            if e.x >= hh.x0 && e.x <= hh.x1 && e.y >= hh.y0 && e.y <= hh.y1 { hfound = true; hk = hh; break }
+                            hi += 1u64
+                        }
+                        let _ = hit_link
+                        if hfound {
+                            if hk.kind == 3u8 { .Send(.Diff(.MergeCompare { conflict: hk.conflict })) }
+                            else if hk.kind == 0u8 { .Send(.Diff(.MergeAccept { conflict: hk.conflict, choice: .Current })) }
+                            else if hk.kind == 1u8 { .Send(.Diff(.MergeAccept { conflict: hk.conflict, choice: .Incoming })) }
+                            else { .Send(.Diff(.MergeAccept { conflict: hk.conflict, choice: .Both })) }
+                        } else {
+                            // Map the click through the variable-height item list to a buffer row.
+                            let yy: f32 = 0.0
+                            let ii = view.top
+                            let target: i64 = -1i64
+                            while ii < s.diff.merge_items.len() {
+                                let it = s.diff.merge_items[ii]
+                                let hh = if it.action { MERGE_ACTION_H } else { row_h }
+                                if e.y < yy + hh {
+                                    target = if it.action { -1i64 } else { it.index.to_i64() }
+                                    break
+                                }
+                                yy += hh
+                                ii += 1u64
+                            }
+                            if target < 0i64 || !s.diff.editable { .Pass }
+                            else {
+                                let tx = e.x - gut + b.left
+                                let col = if tx > 0.0 { (tx / cell + 0.5).to_u64() } else { 0u64 }
+                                .Send(.Code { ev: .Press { row: target.to_u64(), col, clicks, extend: emods.shift }, cell })
+                            }
+                        }
+                    } else { .Pass },
+                    .Move => if s.selecting && s.diff.editable {
+                        let yy: f32 = 0.0
+                        let ii = view.top
+                        let target: i64 = -1i64
+                        while ii < s.diff.merge_items.len() {
+                            let it = s.diff.merge_items[ii]
+                            let hh = if it.action { MERGE_ACTION_H } else { row_h }
+                            if e.y < yy + hh { target = if it.action { -1i64 } else { it.index.to_i64() }; break }
+                            yy += hh
+                            ii += 1u64
+                        }
+                        if target < 0i64 { .Pass }
+                        else {
+                            let tx = e.x - gut + b.left
+                            let col = if tx > 0.0 { (tx / cell + 0.5).to_u64() } else { 0u64 }
+                            .Send(.Code { ev: .Drag { row: target.to_u64(), col }, cell })
+                        }
+                    } else { .Pass },
+                    .Up { .. } | .Cancel => .Send(.Code { ev: .Release, cell }),
+                    .Key { key, .. } => if code_key(key, emods) { .Send(.Code { ev: .Key { key, mods: emods }, cell }) } else { .Pass },
+                    .Text { text } => .Send(.Code { ev: .Type { text: text.clone() }, cell }),
+                    .Composing { text, .. } => .Send(.Code { ev: .Compose { text: text.clone() }, cell }),
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tab-row buttons (codicons at the right of the tab strip; only the ones that work)
+
+fn diff_icon_button(s: App, mut v: ui.View<Msg>, key: str, cp: u32, label: str, active: bool, move msg: Msg) {
+    let tint = if active { col(s.pal.text) } else { col(s.pal.muted) }
+    let bgc = if active { ui.Color.from_rgb(0xFFFFFF, 0.10) } else { ui.Color.clear() }
+    let cell = v.style(ui.Style { bg: .Some(bgc), hover_bg: .Some(ui.Color.from_rgb(0xFFFFFF, 0.06)) })
+    let stack = v.open_stack(key, ui.Box { w: .Fixed(28.0), h: .Fixed(TAB_H), style: cell })
+    v.col("icbox", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
+        let _ = v.paint_text(glyph_of(cp), ui.PaintText {
+            at: ui.Rect.new(0.0, 0.0, 28.0, TAB_H), color: tint, font: ui.Font.aligned(16.0, aorta.icons.FACE_CODICON, .Center)
+        })
+        v.decorative()
+    }
+    let hit = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.from_rgb(0xFFFFFF, 0.10))
+        font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), radius: 4.0
+    })
+    v.button_box("hit", label, .Fill, .Fill, hit, move msg)
+    v.end(move stack)
+    let _ = s
+}
+
+/// Diff editor title actions, in the order and with the icons of VS Code's EditorTitle menu
+/// contributions (editor.contribution.ts / diffEditor.contribution.ts): Open File, Previous
+/// Change (arrow-up), Next Change (arrow-down), Swap Sides, Show Leading/Trailing Whitespace,
+/// collapse unchanged regions (map), Split Editor, and the "..." overflow menu.
+pub fn App.diff_tab_actions(s: App, mut v: ui.View<Msg>) {
+    diff_icon_button(s, mut v, "diff-open", CP_GO_TO_FILE, "Open File", false, .Diff(.OpenSide))
+    diff_icon_button(s, mut v, "diff-prev", CP_ARROW_UP, "Previous Change", false, .Diff(.Act { act: .PreviousChange }))
+    diff_icon_button(s, mut v, "diff-next", CP_ARROW_DOWN, "Next Change", false, .Diff(.Act { act: .NextChange }))
+    diff_icon_button(s, mut v, "diff-swap", CP_ARROW_SWAP, "Swap Left and Right Side", false, .Diff(.SwapSides))
+    diff_icon_button(s, mut v, "diff-whitespace", CP_WHITESPACE, "Show Leading/Trailing Whitespace Differences", !s.diff.view.options.ignore_trim_whitespace, .Diff(.ToggleIgnoreTrim))
+    diff_icon_button(s, mut v, "diff-collapse", CP_MAP, "Toggle Collapse Unchanged Regions", s.diff.view.hide_unchanged, .Diff(.Act { act: .ToggleHideUnchanged }))
+    diff_icon_button(s, mut v, "diff-split", CP_SPLIT, "Split Editor Right", false, .SplitRight)
+    diff_icon_button(s, mut v, "diff-more", CP_MORE, "More Actions...", false, .Diff(.MoreActions))
+}
+
+
+test "diff refresh and revert invalidate older worker generations and diff3 lanes map base rows" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        let req = DiffRequest {
+            original: .Text { text: "one\ntwo\n", name: "a.txt", path: "", lang: "" }
+            modified: .Text { text: "one\nTWO\n", name: "b.txt", path: "", lang: "" }
+            editable: true
+        }
+        assert s.open_diff(req)
+        let gen0 = s.diff.gen
+        s.diff.waiting = true
+        s.diff_refresh_now()
+        assert !s.diff.waiting && s.diff.gen > gen0
+        assert s.diff.pending_rev == s.bufs[s.active].rev()
+        // Reverting a change also bumps the generation so a reply from before the revert is stale.
+        let gen1 = s.diff.gen
+        s.update(.Diff(.Act { act: .RevertChange { index: 0u64 } }), mut cmds)
+        assert s.diff.gen > gen1 && s.bufs[s.active].full_text() == "one\ntwo\n"
+
+        // The inline merge editor maps diff3 markers: header, current, base marker/base, splitter,
+        // incoming and footer.
+        let m = App {}
+        m.new_file()
+        let mtext = "<<<<<<< HEAD\nours\n||||||| base\nbase\n=======\ntheirs\n>>>>>>> branch\n"
+        m.update(.Code { ev: .Type { text: mtext.clone() }, cell: 8.0 }, mut cmds)
+        m.diff_update_hook()
+        assert m.diff_merge_active() && m.diff.conflicts.total_conflicts == 1u64
+        assert m.diff.merge_lanes[0] == 1u8 && m.diff.merge_lanes[1] == 2u8
+        assert m.diff.merge_lanes[2] == 3u8 && m.diff.merge_lanes[3] == 4u8
+        assert m.diff.merge_lanes[4] == 5u8 && m.diff.merge_lanes[5] == 7u8 && m.diff.merge_lanes[6] == 8u8
+    }
+}

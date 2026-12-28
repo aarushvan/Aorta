@@ -1,0 +1,380 @@
+/// Installation integrity checks ported from VS Code 1.151.0
+/// (`../upstream/vscode/src/vs/workbench/services/integrity/common/integrity.ts` and
+/// `../upstream/vscode/src/vs/workbench/services/integrity/electron-browser/integrityService.ts`).
+///
+/// The upstream service computes SHA-256 checksums (unpadded base64, via `IChecksumService`)
+/// for every entry in `productService.checksums` and compares each actual digest with the
+/// expected one. A file that cannot be read contributes an empty actual checksum, exactly like
+/// upstream's `catch` branch. The overall result carries `isPure` plus every `ChecksumPair`
+/// proof so callers can show which files differed.
+///
+/// When the installation is impure the service logs a warning and shows an urgent, sticky
+/// warning notification ("Your <name> installation appears to be corrupt. Please reinstall.").
+/// If `checksumFailMoreInfoUrl` is present the notification is a prompt with "More Information"
+/// and "Don't Show Again" actions; otherwise it is a plain notification. Choosing "Don't Show
+/// Again" persists `{ dontShowPrompt, commit }` under the application-scoped `integrityService`
+/// storage key with a machine target. Future checks with the same product commit suppress the
+/// prompt; a different commit (or unreadable/corrupt stored JSON) prompts again.
+///
+/// Aorta notes:
+/// - This port is synchronous and headless. `is_pure` lazily computes and caches the result
+///   once, matching upstream's `isPurePromise`; `run` mirrors the constructor's `_compute()`.
+/// - `ChecksumPair.uri` is the resolved filesystem path for the product-relative file
+///   (the direct equivalent of `FileAccess.asFileUri(filename)` in a headless host).
+/// - `StorageService` is the same module's `IStorageService` port, so persistence works both
+///   in memory and on disk through `open_storage_service`.
+namespace aorta.store
+
+/// Storage key used by upstream `IntegrityStorage.KEY`.
+pub const INTEGRITY_STORAGE_KEY: str = "integrityService"
+
+/// One checksum comparison. Mirrors upstream `ChecksumPair`.
+@derive(Eq, Show)
+pub struct ChecksumPair {
+    pub uri: str = ""
+    pub actual: str = ""
+    pub expected: str = ""
+    pub is_pure: bool = false
+}
+
+/// Overall result. Mirrors upstream `IntegrityTestResult`.
+@derive(Eq)
+pub struct IntegrityTestResult {
+    pub is_pure: bool = true
+    pub proof: Vec<ChecksumPair> = []
+}
+
+/// Data persisted for the "Don't Show Again" action. Mirrors upstream `IStorageData`
+/// serialized as `{ "dontShowPrompt": boolean, "commit": string | null }`.
+@derive(std.Json, Eq)
+pub struct IntegrityStorageData {
+    pub dontShowPrompt: bool = false
+    pub commit: Option<str> = .None
+}
+
+/// Product metadata consumed by the integrity service. Mirrors the relevant pieces of
+/// `IProductService`: `checksums`, `commit`, `nameShort` and `checksumFailMoreInfoUrl`.
+@derive(Eq)
+pub struct IntegrityProduct {
+    pub checksums: Map<str, str> = Map.new<str, str>()
+    pub commit: Option<str> = .None
+    pub name_short: str = "Aorta"
+    pub checksum_fail_more_info_url: Option<str> = .None
+}
+
+/// Kind of warning surface selected by `_showNotification`.
+@derive(Copy, Eq, Show)
+pub enum IntegrityNotificationKind {
+    Prompt,
+    Notify,
+}
+
+/// A notification action. Mirrors the two actions in upstream `_showNotification`.
+@derive(Copy, Eq, Show)
+pub enum IntegrityActionKind {
+    OpenMoreInfo,
+    DontShowAgain,
+}
+
+/// One action attached to an `IntegrityNotification`.
+@derive(Eq, Show)
+pub struct IntegrityNotificationAction {
+    pub label: str = ""
+    pub is_secondary: bool = false
+    pub kind: IntegrityActionKind = .OpenMoreInfo
+}
+
+/// A pure-data record of the notification the service would show. The host UI is expected to
+/// render this; no GUI or platform notification is opened by this module.
+@derive(Eq, Show)
+pub struct IntegrityNotification {
+    pub kind: IntegrityNotificationKind = .Notify
+    pub severity: str = "Warning"
+    pub message: str = ""
+    pub sticky: bool = true
+    pub priority: str = "URGENT"
+    pub more_info_url: Option<str> = .None
+    pub actions: Vec<IntegrityNotificationAction> = []
+}
+
+/// Result of running the service's check-and-prompt pass (`_compute`).
+@derive(Eq)
+pub struct IntegrityOutcome {
+    pub is_pure: bool = true
+    pub prompted: bool = false
+    /// `true` when the installation is impure but a matching stored `dontShowPrompt` entry
+    /// suppressed the prompt.
+    pub suppressed: bool = false
+    pub notification: Option<IntegrityNotification> = .None
+}
+
+/// Result of invoking a notification action.
+@derive(Eq, Show)
+pub enum IntegrityActionOutcome {
+    Noop,
+    OpenedUrl { url: str },
+    Suppressed,
+}
+
+/// Port of upstream `IntegrityStorage`: caches the parsed application-scoped value and writes
+/// JSON back with `StorageScope.Application` / `StorageTarget.Machine`.
+pub struct IntegrityStorage {
+    priv value: Option<IntegrityStorageData> = .None
+}
+
+/// Port of upstream `IntegrityService`.
+pub struct IntegrityService {
+    priv base_dir: str = ""
+    priv product: IntegrityProduct = IntegrityProduct {}
+    priv storage_service: StorageService = StorageService {}
+    priv storage: IntegrityStorage = IntegrityStorage {}
+    priv checksum_service: ChecksumService = ChecksumService {}
+    priv cached_result: Option<IntegrityTestResult> = .None
+    priv last_notification: Option<IntegrityNotification> = .None
+    priv logged_warnings: u64 = 0
+    priv shown_notifications: u64 = 0
+}
+
+priv fn join_integrity_path(base: str, filename: str) -> str {
+    if base.is_empty() { return filename.clone() }
+    if filename.is_empty() { return base.clone() }
+    let last = base.byte(base.len() - 1u64)
+    let sep = if last == 47u8 || last == 92u8 {
+        ""
+    } else if base.contains("\\") {
+        "\\"
+    } else {
+        "/"
+    }
+    "${base}${sep}${filename}"
+}
+
+priv fn bool_json(value: bool) -> str {
+    if value { "true".clone() } else { "false".clone() }
+}
+
+/// Serializes `IntegrityStorageData` in the same shape as upstream's `JSON.stringify(value)`.
+pub fn integrity_storage_encode(data: IntegrityStorageData) -> str {
+    let commit = match data.commit {
+        .Some(c) => std.json.encode(c)
+        .None => "null".clone()
+    }
+    "{\"dontShowPrompt\":${bool_json(data.dontShowPrompt)},\"commit\":${commit}}"
+}
+
+/// Parses persisted storage JSON. Returns `.None` for malformed input, matching upstream's
+/// `try { JSON.parse } catch { return null }` behaviour.
+pub fn integrity_storage_decode(raw: str) -> Option<IntegrityStorageData> {
+    let decoded: Option<IntegrityStorageData> = try std.json.decode<IntegrityStorageData>(raw)
+    decoded
+}
+
+priv fn integrity_storage_read(storage: StorageService) -> IntegrityStorage {
+    let value: Option<IntegrityStorageData> = match storage.get(INTEGRITY_STORAGE_KEY, .Application) {
+        .None => .None,
+        .Some(raw) => integrity_storage_decode(raw),
+    }
+    IntegrityStorage { value }
+}
+
+/// Creates a service with the given resource root, expected checksums (filename relative to
+/// `base_dir` -> expected unpadded base64 SHA-256), and storage service.
+pub fn IntegrityService.new(base_dir: str, checksums: Map<str, str>, storage_service: StorageService) -> IntegrityService {
+    let product = IntegrityProduct { checksums: checksums.clone(), commit: .None, name_short: "Aorta", checksum_fail_more_info_url: .None }
+    IntegrityService.with_product(base_dir, product, storage_service)
+}
+
+/// Creates a service from a full `IntegrityProduct` record.
+pub fn IntegrityService.with_product(base_dir: str, product: IntegrityProduct, storage_service: StorageService) -> IntegrityService {
+    IntegrityService {
+        base_dir: base_dir.clone(),
+        product: product.clone(),
+        storage_service: storage_service.clone(),
+        storage: integrity_storage_read(storage_service),
+        checksum_service: ChecksumService.new(),
+        cached_result: .None,
+        last_notification: .None,
+        logged_warnings: 0u64,
+        shown_notifications: 0u64,
+    }
+}
+
+/// Builds a `ChecksumPair` the same way upstream `_createChecksumPair` does:
+/// `isPure` is exact string equality between `actual` and `expected`.
+pub fn IntegrityService.checksum_pair(uri: str, actual: str, expected: str) -> ChecksumPair {
+    ChecksumPair {
+        uri: uri.clone(),
+        actual: actual.clone(),
+        expected: expected.clone(),
+        is_pure: actual == expected,
+    }
+}
+
+/// The product name used in the warning message.
+pub fn IntegrityService.product_name(s: IntegrityService) -> str { s.product.name_short.clone() }
+
+/// `productService.checksums || {}` entry count.
+pub fn IntegrityService.expected_count(s: IntegrityService) -> u64 { s.product.checksums.len() }
+
+/// The cached result of the last `is_pure()` call, if it has been evaluated.
+pub fn IntegrityService.cached_result(s: IntegrityService) -> Option<IntegrityTestResult> {
+    s.cached_result.clone()
+}
+
+/// `isPurePromise` resolution: computes every expected checksum once and caches the result.
+/// Files that cannot be read contribute an empty actual digest rather than failing the whole
+/// check, mirroring upstream `_resolve`.
+pub fn IntegrityService.is_pure(mut s: IntegrityService) -> IntegrityTestResult needs { std.sys.Fs } {
+    if s.cached_result is .Some(result) {
+        return result.clone()
+    }
+    let all_results: Vec<ChecksumPair> = []
+    for (filename, expected) in s.product.checksums.entries() {
+        let path = join_integrity_path(s.base_dir.clone(), filename.clone())
+        let computed: Option<str> = try checksum_file_sha256(path.clone())
+        let actual: str = match computed {
+            .Some(sum) => sum,
+            .None => "".clone(),
+        }
+        all_results.push(IntegrityService.checksum_pair(path, actual, expected.clone()))
+    }
+    let is_pure = true
+    for pair in all_results.clone() {
+        if !pair.is_pure {
+            is_pure = false
+            break
+        }
+    }
+    let result = IntegrityTestResult { is_pure, proof: all_results }
+    s.cached_result = .Some(result.clone())
+    result
+}
+
+/// camelCase alias matching upstream `IIntegrityService.isPure`.
+pub fn IntegrityService.isPure(mut s: IntegrityService) -> IntegrityTestResult needs { std.sys.Fs } {
+    s.is_pure()
+}
+
+/// Reads the service's cached `IntegrityStorage` value.
+pub fn IntegrityService.stored_data(s: IntegrityService) -> Option<IntegrityStorageData> {
+    s.storage.value.clone()
+}
+
+/// Reads the raw JSON currently persisted under `integrityService` (if any).
+pub fn IntegrityService.stored_json(s: IntegrityService) -> Option<str> {
+    s.storage_service.get(INTEGRITY_STORAGE_KEY, .Application)
+}
+
+/// Application-scoped keys the service's storage has recorded with a machine target.
+pub fn IntegrityService.machine_keys(s: IntegrityService) -> Vec<str> {
+    let svc = s.storage_service.clone()
+    svc.keys(.Application, .Some(.Machine))
+}
+
+/// The notification produced by the most recent `run`, if any.
+pub fn IntegrityService.last_notification(s: IntegrityService) -> Option<IntegrityNotification> {
+    s.last_notification.clone()
+}
+
+/// Number of times an impure installation warning was logged.
+pub fn IntegrityService.logged_warnings(s: IntegrityService) -> u64 { s.logged_warnings }
+
+/// Number of notifications/prompts shown (including suppressed checks never reach here).
+pub fn IntegrityService.shown_notifications(s: IntegrityService) -> u64 { s.shown_notifications }
+
+/// Whether a stored "Don't Show Again" entry applies to the current product commit.
+pub fn IntegrityService.is_prompt_suppressed(s: IntegrityService) -> bool {
+    match s.storage.value {
+        .Some(data) => data.dontShowPrompt && data.commit == s.product.commit
+        .None => false
+    }
+}
+
+priv fn show_integrity_notification(s: IntegrityService) -> IntegrityNotification {
+    let message = "Your ${s.product.name_short} installation appears to be corrupt. Please reinstall."
+    let url = match s.product.checksum_fail_more_info_url {
+        .Some(u) => u
+        .None => ""
+    }
+    if !url.is_empty() {
+        let actions: Vec<IntegrityNotificationAction> = [
+            IntegrityNotificationAction { label: "More Information".clone(), is_secondary: false, kind: .OpenMoreInfo },
+            IntegrityNotificationAction { label: "Don't Show Again".clone(), is_secondary: true, kind: .DontShowAgain },
+        ]
+        IntegrityNotification {
+            kind: .Prompt,
+            severity: "Warning",
+            message: message.clone(),
+            sticky: true,
+            priority: "URGENT",
+            more_info_url: .Some(url.clone()),
+            actions,
+        }
+    } else {
+        IntegrityNotification {
+            kind: .Notify,
+            severity: "Warning",
+            message,
+            sticky: true,
+            priority: "URGENT",
+            more_info_url: .None,
+            actions: [],
+        }
+    }
+}
+
+/// Port of upstream `_compute()`: evaluate purity, log a warning when impure, and show the
+/// prompt unless suppressed by a stored entry for the same commit.
+pub fn IntegrityService.run(mut s: IntegrityService) -> IntegrityOutcome needs { std.sys.Fs } {
+    let result = s.is_pure()
+    if result.is_pure {
+        return IntegrityOutcome { is_pure: true, prompted: false, suppressed: false, notification: .None }
+    }
+    s.logged_warnings += 1u64
+    let suppressed = match s.storage.value {
+        .Some(data) => data.dontShowPrompt && data.commit == s.product.commit
+        .None => false
+    }
+    if suppressed {
+        return IntegrityOutcome { is_pure: false, prompted: false, suppressed: true, notification: .None }
+    }
+    let notification = show_integrity_notification(s)
+    s.last_notification = .Some(notification.clone())
+    s.shown_notifications += 1u64
+    IntegrityOutcome { is_pure: false, prompted: true, suppressed: false, notification: .Some(notification) }
+}
+
+/// camelCase alias for callers mirroring upstream service naming.
+pub fn IntegrityService.compute(mut s: IntegrityService) -> IntegrityOutcome needs { std.sys.Fs } { s.run() }
+
+/// The "Don't Show Again" action: persists `{ dontShowPrompt: true, commit }` to application
+/// storage with a machine target and updates the cached storage value.
+pub fn IntegrityService.dont_show_again(mut s: IntegrityService) {
+    let data = IntegrityStorageData { dontShowPrompt: true, commit: s.product.commit.clone() }
+    s.storage.value = .Some(data.clone())
+    let json = integrity_storage_encode(data)
+    s.storage_service.store(INTEGRITY_STORAGE_KEY, .Str { value: json }, .Application, .Machine)
+}
+
+/// Invokes the handler behind a notification action. "More Information" opens (returns) the
+/// configured URL without suppressing future prompts; "Don't Show Again" persists suppression.
+pub fn IntegrityService.perform_action(mut s: IntegrityService, kind: IntegrityActionKind) -> IntegrityActionOutcome {
+    match kind {
+        .OpenMoreInfo => match s.product.checksum_fail_more_info_url {
+            .Some(url) => {
+                if url.is_empty() { IntegrityActionOutcome.Noop } else { IntegrityActionOutcome.OpenedUrl { url: url.clone() } }
+            }
+            .None => IntegrityActionOutcome.Noop,
+        }
+        .DontShowAgain => {
+            s.dont_show_again()
+            IntegrityActionOutcome.Suppressed
+        }
+    }
+}
+
+/// Flushes the injected storage service to disk when it is disk-backed.
+pub fn IntegrityService.flush_storage(mut s: IntegrityService)
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    s.storage_service.flush(.Shutdown)?
+}

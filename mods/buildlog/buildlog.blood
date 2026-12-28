@@ -1,0 +1,595 @@
+/// Build-log diagnostics: recognises the common compiler line shapes (MSVC `file(line,col):
+/// error C####: ...`, GCC/Clang/MinGW `file:line:col: error: ...`, and rustc's `error[E####]: ...`
+/// header followed by `--> file:line:col`), normalizes Windows and POSIX paths, and produces a plain
+/// structured diagnostic with a clickable `path:line:column` target. Pure owned data and
+/// functions; no files, processes, threads or UI here.
+///
+/// Informational lines are ignored: compiler banners, `In file included from ...`,
+/// `Note: including file:`, `= note:`/`= help:`/source-snippet lines, `compilation terminated`,
+/// linker summaries, MSBuild success lines and rustc's `error: aborting due to ...` header when no
+/// `-->` location follows it.
+namespace aorta.buildlog
+
+/// How serious a parsed compiler diagnostic is.
+@derive(Copy, Eq)
+pub enum Severity {
+    Error
+    Warning
+    Note
+}
+
+/// Display label for a severity ("Error", "Warning", "Note").
+pub fn Severity.label(s: Severity) -> str {
+    match s {
+        .Error => "Error"
+        .Warning => "Warning"
+        .Note => "Note"
+    }
+}
+
+/// One diagnostic recovered from a build log.
+///
+/// `path` is the normalized path (see `normalize_path`): POSIX roots retain their slashes, the
+/// drive letter is upper-case, `.`/`..` and duplicate separators are folded, and a relative path
+/// is resolved against the parser's base folder when one was given. `raw_path` is the path
+/// exactly as it appeared in the log (trimmed). `line` is 1-based; `column` is 1-based, or 0 when
+/// the compiler printed no column. `target` is the clickable location, `path:line:column` or
+/// `path:line` when there is no column. `tool` is "msvc", "gcc" (GCC, Clang and MinGW share the
+/// shape) or "rustc". `source` is the original log line without its line ending.
+pub struct Diagnostic {
+    pub path: str = ""
+    pub raw_path: str = ""
+    pub line: u64 = 0
+    pub column: u64 = 0
+    pub severity: Severity = .Error
+    pub message: str = ""
+    /// Compiler code when the format carries one: "C2065", "LNK2019" (MSVC), "E0308" (rustc),
+    /// or a trailing warning option such as "-Wunused-variable" (GCC/Clang). Empty otherwise.
+    pub code: str = ""
+    pub tool: str = ""
+    pub target: str = ""
+    pub source: str = ""
+}
+
+/// True when the diagnostic is an error (including MSVC "fatal error" and GCC "fatal error").
+pub fn Diagnostic.is_error(d: Diagnostic) -> bool {
+    d.severity == .Error
+}
+
+/// Clickable location for a normalized path, 1-based line and optional 1-based column (0 = none).
+pub fn clickable_target(path: str, line: u64, column: u64) -> str {
+    if column > 0 {
+        "${path}:${line}:${column}"
+    } else {
+        "${path}:${line}"
+    }
+}
+
+/// True for a rooted Windows drive path, a UNC path or a path starting with a separator.
+pub fn is_absolute_path(path: str) -> bool {
+    let s = trimmed(path)
+    if s.is_empty() { return false }
+    path_separator(s.byte(0), false) || (has_drive(s) && s.len() >= 3u64 && path_separator(s.byte(2), false))
+}
+
+priv fn has_drive(s: str) -> bool {
+    s.len() >= 2u64 && is_alpha(s.byte(0)) && s.byte(1) == 58u8
+}
+
+priv fn path_separator(b: u8, posix: bool) -> bool {
+    b == 47u8 || (!posix && b == 92u8)
+}
+
+/// Normalize a path without touching the filesystem.
+///
+/// Windows and relative paths use backslashes. POSIX absolute paths retain forward slashes
+/// and literal backslashes within names. Drive letters are upper-cased. Dot segments are
+/// folded without crossing a rooted drive or UNC share.
+pub fn normalize_path(path: str) -> str {
+    let s = trimmed(path)
+    if s.is_empty() { return "" }
+    let posix = s.starts_with("/") && (!s.starts_with("//") || s.starts_with("///"))
+    let drive = has_drive(s)
+    let unc = !posix && s.len() >= 2u64 && path_separator(s.byte(0), false) && path_separator(s.byte(1), false)
+    let start: u64 = if drive || unc { 2u64 } else { 0u64 }
+    let absolute = is_absolute_path(s)
+    let root_parts: u64 = if unc { 2u64 } else { 0u64 }
+    let parts: Vec<str> = []
+    let seg_start = start
+    let i = start
+    while i <= s.len() {
+        if i == s.len() || path_separator(s.byte(i), posix) {
+            if i > seg_start {
+                let seg = s[seg_start..i]
+                if seg == ".." {
+                    if parts.len() > root_parts && parts[parts.len() - 1u64] != ".." {
+                        let _ = parts.pop() ?? ""
+                    } else if !absolute {
+                        parts.push(seg.clone())
+                    }
+                } else if seg != "." {
+                    parts.push(seg.clone())
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if posix { return std.text.concat("/", std.text.join(parts, "/")) }
+    let body = std.text.join(parts, "\\")
+    if drive {
+        let letter = std.text.upper(s[0..1])
+        if absolute { "${letter}:\\${body}" } else { "${letter}:${body}" }
+    } else if unc {
+        "\\\\${body}"
+    } else if absolute {
+        "\\${body}"
+    } else {
+        body
+    }
+}
+
+/// Parse a whole build log into diagnostics, in log order. Relative paths stay relative.
+pub fn parse(text: str) -> Vec<Diagnostic> {
+    parse_in(text, "")
+}
+
+/// Parse a whole build log, resolving relative paths against `base` (normally the workspace or
+/// the build's working folder). Absolute paths are left as they are. Lines may end in LF, CRLF
+/// or a lone CR; the final line need not end in a newline.
+pub fn parse_in(text: str, base: str) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let p = Parser.in_dir(base)
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 {
+            if p.line(text[start..i]) is .Some(d) { out.push(move d) }
+            if b == 13u8 && i + 1 < text.len() && text.byte(i + 1) == 10u8 { i += 1 }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < text.len() {
+        if p.line(text[start..text.len()]) is .Some(d) { out.push(move d) }
+    }
+    p.finish()
+    out
+}
+
+/// Parse one line on its own. Same-line formats (MSVC, GCC/Clang/MinGW) work; rustc needs the
+/// two-line `header` + `-->` pair, so use `Parser` or `parse` for rustc logs.
+pub fn parse_line(line: str) -> Option<Diagnostic> {
+    let p = Parser.new()
+    p.line(line)
+}
+
+/// Streaming parser. Feed it one line at a time with `line`; it keeps only the pending rustc
+/// header between calls. Plain owned data, so it fits in `std.Storable` app state.
+pub struct Parser {
+    pub base: str = ""
+    priv pending: Option<Header> = .None
+}
+
+priv struct Header {
+    severity: Severity = .Error
+    code: str = ""
+    message: str = ""
+}
+
+/// Parser with no base folder: relative paths stay relative.
+pub fn Parser.new() -> Parser {
+    Parser {}
+}
+
+/// Parser that resolves relative paths against `base`.
+pub fn Parser.in_dir(base: str) -> Parser {
+    Parser { base: base.clone(), pending: .None }
+}
+
+/// Discard a pending rustc header that never got its `-->` location. Call once after the last
+/// line; safe to call at any time.
+pub fn Parser.finish(mut p: Parser) {
+    p.pending = .None
+}
+
+/// Parse one log line (without its line ending; a trailing CR is tolerated). Returns at most one
+/// diagnostic. MSVC/GCC lines are self-contained. A rustc `error[...]: message`/`warning:`/`note:`
+/// header is remembered until the next line is a `--> path:line:col` location; any other
+/// non-empty line clears it, and a blank line clears it too.
+pub fn Parser.line(mut p: Parser, line: str) -> Option<Diagnostic> {
+    let raw = strip_cr(line)
+    let s = strip_left(raw)
+    if s.is_empty() {
+        p.pending = .None
+        return .None
+    }
+    if is_rust_arrow(s) {
+        let waiting = p.pending.clone()
+        p.pending = .None
+        if waiting is .Some(h) {
+            let rest = trimmed(s[3..s.len()])
+            if parse_path_line_col(rest) is .Some(loc) {
+                return .Some(build_diag(loc.0, loc.1, loc.2, h.severity, h.code, h.message, "rustc", raw, p.base))
+            }
+        }
+        return .None
+    }
+    let text = strip_msbuild(s)
+    if try_msvc(text, raw, p.base) is .Some(d) {
+        p.pending = .None
+        return .Some(d)
+    }
+    if try_gcc(text, raw, p.base) is .Some(d) {
+        p.pending = .None
+        return .Some(d)
+    }
+    if rust_header(s) is .Some(h) {
+        p.pending = .Some(h)
+        return .None
+    }
+    p.pending = .None
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn is_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+priv fn is_alnum(b: u8) -> bool { is_digit(b) || is_alpha(b) }
+priv fn is_space(b: u8) -> bool { b == 32u8 || b == 9u8 }
+
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn strip_cr(line: str) -> str {
+    let end = line.len()
+    while end > 0 && line.byte(end - 1) == 13u8 { end -= 1 }
+    if end == 0 { "" } else { line[0..end].clone() }
+}
+
+priv fn strip_left(s: str) -> str {
+    let a: u64 = 0
+    while a < s.len() && is_space(s.byte(a)) { a += 1 }
+    if a >= s.len() { "" } else { s[a..s.len()].clone() }
+}
+
+priv fn trimmed(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && is_space(s.byte(a)) { a += 1 }
+    while b > a && is_space(s.byte(b - 1)) { b -= 1 }
+    if a >= b { "" } else { s[a..b].clone() }
+}
+
+/// `(value, index after the last digit)`; None when there is no digit at `start` or the number
+/// is implausibly long for a line/column.
+priv fn parse_int(s: str, start: u64) -> Option<(u64, u64)> {
+    let i = start
+    let n: u64 = 0
+    while i < s.len() && is_digit(s.byte(i)) {
+        n = n * 10u64 + (s.byte(i) - 48u8).to_u64()
+        if n > 1000000000000000u64 { return .None }
+        i += 1
+    }
+    if i == start { return .None }
+    .Some((n, i))
+}
+
+priv fn word_at(s: str, pos: u64, word: str) -> bool {
+    if pos + word.len() > s.len() { return false }
+    s[pos..pos + word.len()] == word
+}
+
+priv fn looks_like_path(p: str) -> bool {
+    if p.is_empty() { return false }
+    p.contains("\\") || p.contains("/") || p.contains(":") || p.contains(".")
+}
+
+/// Matches a severity keyword at `pos`. Sets the keyword end; rejects a keyword followed by
+/// another word character (so "errorfree" is not "error").
+priv fn severity_at(s: str, pos: u64) -> Option<(Severity, u64)> {
+    if word_at(s, pos, "fatal error") {
+        let end = pos + 11
+        if end >= s.len() || !is_alnum(s.byte(end)) {
+            return .Some((.Error, end))
+        }
+        return .None
+    }
+    if word_at(s, pos, "error") {
+        let end = pos + 5
+        if end >= s.len() || !is_alnum(s.byte(end)) {
+            return .Some((.Error, end))
+        }
+        return .None
+    }
+    if word_at(s, pos, "warning") {
+        let end = pos + 7
+        if end >= s.len() || !is_alnum(s.byte(end)) {
+            return .Some((.Warning, end))
+        }
+        return .None
+    }
+    if word_at(s, pos, "note") {
+        let end = pos + 4
+        if end >= s.len() || !is_alnum(s.byte(end)) {
+            return .Some((.Note, end))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Strip an MSBuild line prefix such as `1>` or `12>`.
+priv fn strip_msbuild(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+    if i > 0 && i < s.len() && s.byte(i) == 62u8 {
+        let k = skip_spaces(s, i + 1)
+        if k < s.len() { return s[k..s.len()].clone() }
+    }
+    s.clone()
+}
+
+priv fn is_rust_arrow(s: str) -> bool {
+    s.len() > 3 && s.starts_with("-->") && is_space(s.byte(3))
+}
+
+/// Resolve `raw` against `base` when it is relative, then normalize.
+priv fn resolve_path(raw: str, base: str) -> str {
+    let p = trimmed(raw)
+    if p.is_empty() { return "" }
+    if is_absolute_path(p) || has_drive(p) { return normalize_path(p) }
+    let b = trimmed(base)
+    if b.is_empty() { return normalize_path(p) }
+    let posix = b.starts_with("/") && (!b.starts_with("//") || b.starts_with("///"))
+    if b.ends_with("/") || (!posix && b.ends_with("\\")) { return normalize_path("${b}${p}") }
+    if posix { normalize_path("${b}/${p}") } else { normalize_path("${b}\\${p}") }
+}
+
+priv fn build_diag(raw_path: str, line: u64, column: u64, severity: Severity, code: str,
+                   message: str, tool: str, raw_line: str, base: str) -> Diagnostic {
+    let shown = trimmed(raw_path)
+    let path = resolve_path(shown, base)
+    let target = clickable_target(path, line, column)
+    Diagnostic {
+        path,
+        raw_path: shown,
+        line,
+        column,
+        severity,
+        message: message.clone(),
+        code: code.clone(),
+        tool: tool.clone(),
+        target,
+        source: raw_line.clone(),
+    }
+}
+
+/// The trailing `[-Woption]` of a GCC/Clang message, or "".
+priv fn trailing_option(message: str) -> str {
+    if message.len() < 3 || message.byte(message.len() - 1) != 93u8 { return "" }
+    let open = message.len() - 1
+    let found = false
+    while open > 0 {
+        open -= 1
+        if message.byte(open) == 91u8 {
+            found = true
+            break
+        }
+    }
+    if !found || open == 0 { return "" }
+    let inner = message[open + 1..message.len() - 1]
+    if inner.starts_with("-") { return inner.clone() }
+    ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// MSVC:  path(line[,col]): error C2065: message   (also fatal error / warning / note)
+
+priv fn try_msvc(s: str, raw: str, base: str) -> Option<Diagnostic> {
+    let i: u64 = 1
+    while i < s.len() {
+        if s.byte(i) == 40u8 {
+            if msvc_at(s, i, raw, base) is .Some(d) { return .Some(d) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn msvc_at(s: str, lp: u64, raw: str, base: str) -> Option<Diagnostic> {
+    let line: u64 = 0
+    let after: u64 = 0
+    match parse_int(s, lp + 1) {
+        .Some(v) => { line = v.0; after = v.1 }
+        .None => return .None
+    }
+    let col: u64 = 0
+    if after < s.len() && s.byte(after) == 44u8 {
+        let c = parse_int(s, skip_spaces(s, after + 1))
+        if c is .Some(cv) {
+            col = cv.0
+            after = cv.1
+        } else {
+            return .None
+        }
+    }
+    after = skip_spaces(s, after)
+    if after >= s.len() || s.byte(after) != 41u8 { return .None }
+    after = skip_spaces(s, after + 1)
+    if after >= s.len() || s.byte(after) != 58u8 { return .None }
+    let pos = skip_spaces(s, after + 1)
+    let .Some(sev) = severity_at(s, pos) else { return .None }
+    let sev_value = sev.0
+    let sev_end = sev.1
+    // Boundary: severity keyword must be followed by ':' or spaces then code/colon.
+    if sev_end < s.len() {
+        let b = s.byte(sev_end)
+        if b != 58u8 && !is_space(b) { return .None }
+    }
+    let code_start = skip_spaces(s, sev_end)
+    let colon = code_start
+    let found = false
+    while colon < s.len() {
+        if s.byte(colon) == 58u8 { found = true; break }
+        colon += 1
+    }
+    if !found { return .None }
+    let code = trimmed(s[code_start..colon])
+    // A code is a single token such as C2065, LNK2019 or D9002; anything else means this was
+    // not an MSVC diagnostic after all.
+    let k: u64 = 0
+    while k < code.len() {
+        let b = code.byte(k)
+        if !(is_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8) { return .None }
+        k += 1
+    }
+    let message = trimmed(s[colon + 1..s.len()])
+    let path = trimmed(s[0..lp])
+    if !looks_like_path(path) { return .None }
+    .Some(build_diag(path, line, col, sev_value, code, message, "msvc", raw, base))
+}
+
+// ---------------------------------------------------------------------------------------------
+// GCC / Clang / MinGW:  path:line[:col]: error|warning|note|fatal error: message
+
+priv fn try_gcc(s: str, raw: str, base: str) -> Option<Diagnostic> {
+    let i: u64 = 1
+    while i < s.len() {
+        if s.byte(i) == 58u8 {
+            if gcc_at(s, i, raw, base) is .Some(d) { return .Some(d) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn gcc_at(s: str, c: u64, raw: str, base: str) -> Option<Diagnostic> {
+    let .Some(first) = parse_int(s, c + 1) else { return .None }
+    let line = first.0
+    let after_line = first.1
+    if after_line >= s.len() || s.byte(after_line) != 58u8 { return .None }
+    let p = after_line + 1
+    let col: u64 = 0
+    let after = p
+    let maybe_col = parse_int(s, p)
+    if maybe_col is .Some(cv) {
+        if cv.1 < s.len() && s.byte(cv.1) == 58u8 {
+            col = cv.0
+            after = cv.1 + 1
+        }
+    }
+    let pos = skip_spaces(s, after)
+    let .Some(sev) = severity_at(s, pos) else { return .None }
+    let sev_value = sev.0
+    let sev_end = sev.1
+    if sev_end < s.len() {
+        let b = s.byte(sev_end)
+        if b != 58u8 && !is_space(b) { return .None }
+    }
+    let q = skip_spaces(s, sev_end)
+    if q >= s.len() || s.byte(q) != 58u8 { return .None }
+    let message = trimmed(s[q + 1..s.len()])
+    let path = trimmed(s[0..c])
+    if !looks_like_path(path) { return .None }
+    let code = trailing_option(message)
+    .Some(build_diag(path, line, col, sev_value, code, message, "gcc", raw, base))
+}
+
+// ---------------------------------------------------------------------------------------------
+// rustc:  error[E0308]: message   then   --> path:line:col
+
+priv fn rust_header(s: str) -> Option<Header> {
+    let sev: Severity = .Error
+    let after: u64 = 0
+    if word_at(s, 0, "error") {
+        sev = .Error
+        after = 5
+    } else if word_at(s, 0, "warning") {
+        sev = .Warning
+        after = 7
+    } else if word_at(s, 0, "note") {
+        sev = .Note
+        after = 4
+    } else {
+        return .None
+    }
+    if after >= s.len() { return .None }
+    let marker = s.byte(after)
+    if marker == 91u8 {
+        let close = after + 1
+        let found = false
+        while close < s.len() {
+            if s.byte(close) == 93u8 { found = true; break }
+            close += 1
+        }
+        if !found { return .None }
+        let code = trimmed(s[after + 1..close])
+        if code.is_empty() { return .None }
+        let p = skip_spaces(s, close + 1)
+        if p >= s.len() || s.byte(p) != 58u8 { return .None }
+        return .Some(Header { severity: sev, code, message: trimmed(s[p + 1..s.len()]) })
+    }
+    if marker == 58u8 {
+        return .Some(Header { severity: sev, code: "", message: trimmed(s[after + 1..s.len()]) })
+    }
+    .None
+}
+
+/// Split `path:line[:col]` from the right so the drive colon (and colons in folders) stay in the
+/// path. The path may contain spaces and parentheses.
+priv fn parse_path_line_col(rest: str) -> Option<(str, u64, u64)> {
+    let s = trimmed(rest)
+    if s.is_empty() { return .None }
+    let c2 = match rfind_colon(s, s.len()) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let .Some(second) = parse_int(s, c2 + 1) else { return .None }
+    if second.1 != s.len() { return .None }
+    let line = second.0
+    let col: u64 = 0
+    let path_end = c2
+    if c2 >= 2 {
+        let prev = rfind_colon(s, c2)
+        if prev is .Some(c1) {
+            let mid = parse_int(s, c1 + 1)
+            if mid is .Some(mv) {
+                if mv.1 == c2 && c1 > 0 {
+                    line = mv.0
+                    col = second.0
+                    path_end = c1
+                }
+            }
+        }
+    }
+    let path = trimmed(s[0..path_end])
+    if !looks_like_path(path) { return .None }
+    .Some((path, line, col))
+}
+
+priv fn rfind_colon(s: str, before: u64) -> Option<u64> {
+    let i = before
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == 58u8 { return .Some(i) }
+    }
+    .None
+}
+
+test "build diagnostics keep UNC roots, drive-relative paths and POSIX filename bytes" {
+    assert normalize_path("\\\\server\\share\\..\\..\\dir\\é.cpp") == "\\\\server\\share\\dir\\é.cpp"
+    assert normalize_path("///tmp/dir/../a:b.c") == "/tmp/a:b.c"
+    assert !is_absolute_path("c:folder\\test.c")
+    assert normalize_path("c:folder\\..\\é.c") == "C:é.c"
+    let ds = parse_in("src/é: part\\name.c:3:4: error: bad\nC:later.c:8: warning: check", "/tmp/My Project")
+    assert ds.len() == 2u64
+    assert ds[0].target == "/tmp/My Project/src/é: part\\name.c:3:4"
+    assert ds[1].target == "C:later.c:8"
+}

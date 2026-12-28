@@ -1,0 +1,832 @@
+/// Closing policy for shared document views.
+///
+/// A document can be shown in several views but owns one `SaveState`. Closing a view while
+/// another remains never prompts and never disturbs a save. Closing the last view of a clean
+/// document closes immediately. Closing the last view of a dirty document prompts the user to
+/// save, discard or cancel. An in-flight save that already covers the latest revision is
+/// awaited instead of prompting; a save that covers an older revision while newer edits exist
+/// still prompts about the newer edits. A save started or awaited for a close closes the last
+/// view only when it completes and the document is clean. Edits made during that save remain
+/// dirty and produce another prompt. A failed or cancelled save leaves the document open with
+/// its dirty buffer intact.
+namespace aorta;
+
+/// User's answer to an unsaved-changes prompt.
+@derive(Eq, Copy)
+pub enum CloseChoice {
+    Cancel,
+    Discard,
+    Save,
+}
+
+/// Stage of one close attempt.
+@derive(Eq, Copy)
+pub enum ClosePhase {
+    /// Normal viewing and editing; no close is pending.
+    Open,
+    /// The last view was asked to close with unsaved work and awaits a `CloseChoice`.
+    Prompting,
+    /// Closing is deferred until the active save, and any queued follow-up, completes.
+    Saving,
+    /// The last view has closed and the document is gone.
+    Closed,
+}
+
+/// Outcome of a close request, prompt answer, save event or cancellation.
+@derive(Eq, Copy)
+pub enum CloseResult {
+    /// Nothing changed in the close state (stale event, ignored request or cancelled prompt).
+    NoChange,
+    /// One of several views closed; the document remains open in the other views.
+    ViewClosed,
+    /// The last view closed and the document is gone.
+    Closed,
+    /// Unsaved changes need a `CloseChoice` before the last view can close.
+    Prompt,
+    /// The last view is waiting for an active or newly queued save to finish.
+    Saving,
+}
+
+/// Details shown while the last view is prompting about unsaved work.
+@derive(Eq, Copy)
+pub struct ClosePrompt {
+    pub dirty_count: u64,
+    pub active_save: Option<u64>,
+    pub queued_save: Option<u64>,
+    pub last_failure: Option<SaveFailure>,
+}
+
+/// Close policy state for one document shown in one or more views.
+pub struct CloseState {
+    priv saves: SaveState,
+    priv views: u64,
+    priv phase: ClosePhase,
+    priv closed_views: u64,
+    priv cancelled_saves: u64,
+    priv last_cancelled_revision: Option<u64>,
+}
+
+/// Opens a clean document at `revision` in `view_count` views.
+///
+/// A view count of zero starts in the `Closed` phase.
+pub fn close_start(view_count: u64, revision: u64) -> CloseState {
+    let phase: ClosePhase = if view_count == 0 { .Closed } else { .Open }
+    CloseState {
+        saves: save_open(revision),
+        views: view_count,
+        phase: phase,
+        closed_views: 0,
+        cancelled_saves: 0,
+        last_cancelled_revision: .None,
+    }
+}
+
+/// Number of views currently showing the document.
+pub fn close_view_count(state: CloseState) -> u64 {
+    state.views
+}
+
+/// Current stage of the close attempt.
+pub fn close_phase(state: CloseState) -> ClosePhase {
+    state.phase
+}
+
+/// Whether the last view has closed.
+pub fn close_is_closed(state: CloseState) -> bool {
+    state.phase == .Closed
+}
+
+/// Number of views closed so far, including views closed while others remained.
+pub fn close_closed_views(state: CloseState) -> u64 {
+    state.closed_views
+}
+
+/// Number of active saves cancelled by close policy (discard or explicit cancellation).
+pub fn close_cancelled_saves(state: CloseState) -> u64 {
+    state.cancelled_saves
+}
+
+/// Revision of the most recent save cancelled by close policy, if any.
+pub fn close_last_cancelled_revision(state: CloseState) -> Option<u64> {
+    state.last_cancelled_revision
+}
+
+/// Snapshot of the underlying save serialization state.
+pub fn close_save_state(state: CloseState) -> SaveState {
+    state.saves
+}
+
+/// Prompt details while the last view awaits a choice, otherwise `None`.
+pub fn close_prompt_info(state: CloseState) -> Option<ClosePrompt> {
+    if state.phase != .Prompting {
+        return .None
+    }
+    .Some(ClosePrompt {
+        dirty_count: save_dirty_count(state.saves),
+        active_save: save_active_revision(state.saves),
+        queued_save: save_queued_revision(state.saves),
+        last_failure: save_last_failure(state.saves),
+    })
+}
+
+/// Applies one edit while the document is still open, returning the latest revision.
+///
+/// An edit while saving keeps its new revision dirty; completion of the in-flight snapshot
+/// cannot mark it saved. An edit after the document has closed is ignored.
+pub fn close_edit(mut state: CloseState) -> u64 {
+    if state.phase == .Closed {
+        return save_revision(state.saves)
+    }
+    save_edit(mut state.saves)
+}
+
+/// Advances dirty revisions to `revision`, never backward, while the document is open.
+pub fn close_mark_dirty(mut state: CloseState, revision: u64) -> u64 {
+    if state.phase == .Closed {
+        return save_revision(state.saves)
+    }
+    save_mark_dirty(mut state.saves, revision)
+}
+
+/// Adds another view of the same document, cancelling any pending close.
+///
+/// Returns false after the document has closed. A pending prompt is withdrawn; a save awaited
+/// for closing continues in flight but no longer closes the document when it completes.
+pub fn close_add_view(mut state: CloseState) -> bool {
+    if state.phase == .Closed {
+        return false
+    }
+    state.views += 1
+    if state.phase == .Prompting || state.phase == .Saving {
+        state.phase = .Open
+    }
+    true
+}
+
+/// Requests a normal save (for example Ctrl+S) while no close is pending.
+///
+/// Returns true when a save starts immediately. While a close prompt or pending close-save is
+/// active this does nothing and returns false; answer the prompt instead.
+pub fn close_save_start(mut state: CloseState) -> bool {
+    if state.phase != .Open {
+        return false
+    }
+    save_request(mut state.saves)
+}
+
+/// Requests closing one view.
+///
+/// Closing a view that is not the last simply removes it. Closing the last view closes
+/// immediately when clean, waits when an active save already covers the latest revision, and
+/// otherwise prompts about unsaved work. Repeated requests during a prompt or pending save
+/// report that same pending outcome without changing state.
+pub fn close_request(mut state: CloseState) -> CloseResult {
+    if state.phase == .Closed || state.views == 0 {
+        return .NoChange
+    }
+    if state.phase == .Prompting {
+        return .Prompt
+    }
+    if state.phase == .Saving {
+        return .Saving
+    }
+    if state.views > 1 {
+        state.views -= 1
+        state.closed_views += 1
+        return .ViewClosed
+    }
+    if !save_is_dirty(state.saves) {
+        close_last_view(mut state)
+        return .Closed
+    }
+    let active = save_active_revision(state.saves)
+    if active is .Some(revision) {
+        if revision == save_revision(state.saves) {
+            state.phase = .Saving
+            return .Saving
+        }
+    }
+    state.phase = .Prompting
+    .Prompt
+}
+
+/// Answers the unsaved-changes prompt.
+///
+/// `Cancel` keeps the document open and leaves its dirty state untouched. `Discard` cancels
+/// any active save with `SaveFailureKind.Cancelled` and closes the last view immediately.
+/// `Save` starts or queues a save and waits for it to finish before closing. Answers outside
+/// the `Prompting` phase are ignored.
+pub fn close_answer(mut state: CloseState, choice: CloseChoice) -> CloseResult {
+    if state.phase != .Prompting {
+        return .NoChange
+    }
+    match choice {
+        .Cancel => {
+            state.phase = .Open
+            .NoChange
+        }
+        .Discard => {
+            cancel_active(mut state)
+            close_last_view(mut state)
+            .Closed
+        }
+        .Save => {
+            save_request(mut state.saves)
+            if save_in_flight(state.saves) || save_queued_revision(state.saves).is_some() {
+                state.phase = .Saving
+                .Saving
+            } else if !save_is_dirty(state.saves) {
+                close_last_view(mut state)
+                .Closed
+            } else {
+                state.phase = .Prompting
+                .Prompt
+            }
+        }
+    }
+}
+
+/// Reports completion of the save of `revision`.
+///
+/// A stale or mismatched completion changes nothing. A completion that applies while a close
+/// is pending either closes the last view (when clean), starts the queued follow-up and keeps
+/// waiting, or prompts again about edits made after the saved snapshot. A completion while no
+/// close is pending only updates the save state.
+pub fn close_save_complete(mut state: CloseState, revision: u64) -> CloseResult {
+    if state.phase == .Closed {
+        return .NoChange
+    }
+    if !save_complete(mut state.saves, revision) {
+        return .NoChange
+    }
+    if state.phase != .Saving {
+        return .NoChange
+    }
+    if !save_is_dirty(state.saves) {
+        close_last_view(mut state)
+        return .Closed
+    }
+    let next = save_next(mut state.saves)
+    if next.is_some() {
+        return .Saving
+    }
+    state.phase = .Prompting
+    .Prompt
+}
+
+/// Reports failure of the save of `revision`.
+///
+/// A stale or mismatched failure changes nothing. A failure that applies while closing leaves
+/// the saved revision and dirty buffer untouched and prompts again, with the failure recorded
+/// in the prompt details.
+pub fn close_save_fail(mut state: CloseState, revision: u64, kind: SaveFailureKind) -> CloseResult {
+    if state.phase == .Closed {
+        return .NoChange
+    }
+    if !save_fail(mut state.saves, revision, kind) {
+        return .NoChange
+    }
+    if state.phase == .Saving {
+        state.phase = .Prompting
+        return .Prompt
+    }
+    .NoChange
+}
+
+/// Cancels the active save, if any, with `SaveFailureKind.Cancelled`.
+///
+/// The document stays open and dirty. A close pending on that save returns to `Prompting` so
+/// the user can choose again. Returns true only when an active save was cancelled.
+pub fn close_cancel_save(mut state: CloseState) -> bool {
+    if state.phase == .Closed {
+        return false
+    }
+    let cancelled = cancel_active(mut state)
+    if cancelled && state.phase == .Saving {
+        state.phase = .Prompting
+    }
+    cancelled
+}
+
+/// Cancels a pending close and any active save, leaving the document open and dirty.
+///
+/// Returns false when no close is pending. Cancelling a prompt with a save still in flight
+/// also cancels that save with `SaveFailureKind.Cancelled`.
+pub fn close_cancel(mut state: CloseState) -> bool {
+    if state.phase == .Open || state.phase == .Closed {
+        return false
+    }
+    cancel_active(mut state)
+    state.phase = .Open
+    true
+}
+
+priv fn cancel_active(mut state: CloseState) -> bool {
+    let active = save_active_revision(state.saves)
+    if active is .Some(revision) {
+        if save_fail(mut state.saves, revision, .Cancelled) {
+            state.cancelled_saves += 1
+            state.last_cancelled_revision = .Some(revision)
+            return true
+        }
+    }
+    false
+}
+
+priv fn close_last_view(mut state: CloseState) {
+    if state.views > 0 {
+        state.views -= 1
+    }
+    state.closed_views += 1
+    state.phase = .Closed
+}
+
+// ---- Tests ----
+
+test "close.clean last view closes immediately and ignores later requests" {
+    let st = close_start(1, 4)
+    assert close_view_count(st) == 1
+    assert close_phase(st) == .Open
+    assert !close_is_closed(st)
+    assert close_prompt_info(st).is_none()
+    assert close_request(mut st) == .Closed
+    assert close_is_closed(st)
+    assert close_phase(st) == .Closed
+    assert close_view_count(st) == 0
+    assert close_closed_views(st) == 1
+    assert close_request(mut st) == .NoChange
+    assert !close_add_view(mut st)
+    assert close_edit(mut st) == 4
+    assert close_view_count(st) == 0
+    assert close_closed_views(st) == 1
+}
+
+test "close.zero views starts closed" {
+    let st = close_start(0, 2)
+    assert close_is_closed(st)
+    assert close_request(mut st) == .NoChange
+    assert save_revision(close_save_state(st)) == 2
+}
+
+test "close.shared views close without prompting and keep dirty save state" {
+    let st = close_start(3, 0)
+    assert close_edit(mut st) == 1
+    assert close_edit(mut st) == 2
+    assert close_request(mut st) == .ViewClosed
+    assert close_view_count(st) == 2
+    assert close_closed_views(st) == 1
+    assert close_phase(st) == .Open
+    assert save_dirty_count(close_save_state(st)) == 2
+    assert close_request(mut st) == .ViewClosed
+    assert close_view_count(st) == 1
+    assert close_closed_views(st) == 2
+    assert close_phase(st) == .Open
+    assert close_request(mut st) == .Prompt
+    assert close_phase(st) == .Prompting
+    assert close_prompt_info(st).is_some()
+    assert close_closed_views(st) == 2
+    assert close_answer(mut st, .Save) == .Saving
+    assert close_save_complete(mut st, 2) == .Closed
+    assert close_view_count(st) == 0
+    assert close_closed_views(st) == 3
+}
+
+test "close.dirty last view prompts and cancel keeps document open and dirty" {
+    let st = close_start(1, 3)
+    assert close_edit(mut st) == 4
+    assert close_request(mut st) == .Prompt
+    assert close_phase(st) == .Prompting
+    let info = close_prompt_info(st)
+    assert info.is_some()
+    if info is .Some(p) {
+        assert p.dirty_count == 1
+        assert p.active_save.is_none()
+        assert p.queued_save.is_none()
+        assert p.last_failure.is_none()
+    }
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Cancel) == .NoChange
+    assert close_phase(st) == .Open
+    assert close_view_count(st) == 1
+    assert close_prompt_info(st).is_none()
+    assert save_is_dirty(close_save_state(st))
+    assert save_revision(close_save_state(st)) == 4
+    assert save_saved_revision(close_save_state(st)) == 3
+    assert close_edit(mut st) == 5
+    assert close_request(mut st) == .Prompt
+    assert close_prompt_info(st).is_some()
+}
+
+test "close.save answer waits then closes on matching completion" {
+    let st = close_start(1, 0)
+    assert close_edit(mut st) == 1
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Save) == .Saving
+    assert close_phase(st) == .Saving
+    assert close_prompt_info(st).is_none()
+    assert save_active_revision(close_save_state(st)) == .Some(1)
+    assert close_request(mut st) == .Saving
+    assert close_answer(mut st, .Cancel) == .NoChange
+    assert close_phase(st) == .Saving
+    assert close_save_complete(mut st, 1) == .Closed
+    assert close_is_closed(st)
+    assert close_view_count(st) == 0
+    assert close_closed_views(st) == 1
+    assert !save_is_dirty(close_save_state(st))
+    assert save_saved_revision(close_save_state(st)) == 1
+    assert save_completed_count(close_save_state(st)) == 1
+    assert close_save_complete(mut st, 1) == .NoChange
+    assert save_stale_count(close_save_state(st)) == 0
+}
+
+test "close.edit during closing save keeps newer revision dirty and prompts again" {
+    let st = close_start(1, 9)
+    assert close_edit(mut st) == 10
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Save) == .Saving
+    assert close_edit(mut st) == 11
+    assert close_save_complete(mut st, 10) == .Prompt
+    assert close_phase(st) == .Prompting
+    assert !close_is_closed(st)
+    assert close_view_count(st) == 1
+    assert save_saved_revision(close_save_state(st)) == 10
+    assert save_revision(close_save_state(st)) == 11
+    assert save_is_dirty(close_save_state(st))
+    let info = close_prompt_info(st)
+    if info is .Some(p) {
+        assert p.dirty_count == 1
+    }
+    assert close_answer(mut st, .Save) == .Saving
+    assert save_active_revision(close_save_state(st)) == .Some(11)
+    assert close_save_complete(mut st, 11) == .Closed
+    assert close_is_closed(st)
+    assert save_completed_count(close_save_state(st)) == 2
+}
+
+test "close.active save covering latest revision is awaited without a prompt" {
+    let st = close_start(1, 2)
+    assert close_edit(mut st) == 3
+    assert close_save_start(mut st)
+    assert close_phase(st) == .Open
+    assert save_active_revision(close_save_state(st)) == .Some(3)
+    assert !close_save_start(mut st)
+    assert close_request(mut st) == .Saving
+    assert close_phase(st) == .Saving
+    assert close_prompt_info(st).is_none()
+    assert close_view_count(st) == 1
+    assert close_edit(mut st) == 4
+    assert close_save_complete(mut st, 3) == .Prompt
+    assert close_phase(st) == .Prompting
+    assert close_view_count(st) == 1
+    assert save_saved_revision(close_save_state(st)) == 3
+    assert save_revision(close_save_state(st)) == 4
+    assert close_answer(mut st, .Save) == .Saving
+    assert close_save_complete(mut st, 4) == .Closed
+}
+
+test "close.active save older than latest edit prompts and save queues follow-up" {
+    let st = close_start(1, 0)
+    assert close_edit(mut st) == 1
+    assert close_save_start(mut st)
+    assert save_active_revision(close_save_state(st)) == .Some(1)
+    assert close_edit(mut st) == 2
+    assert close_edit(mut st) == 3
+    assert close_request(mut st) == .Prompt
+    assert close_phase(st) == .Prompting
+    let info = close_prompt_info(st)
+    if info is .Some(p) {
+        assert p.dirty_count == 3
+        assert p.active_save == .Some(1)
+        assert p.queued_save.is_none()
+    }
+    assert close_answer(mut st, .Save) == .Saving
+    assert save_active_revision(close_save_state(st)) == .Some(1)
+    assert save_queued_revision(close_save_state(st)) == .Some(3)
+    assert close_save_complete(mut st, 1) == .Saving
+    assert close_phase(st) == .Saving
+    assert save_active_revision(close_save_state(st)) == .Some(3)
+    assert save_queued_revision(close_save_state(st)).is_none()
+    assert save_saved_revision(close_save_state(st)) == 1
+    assert close_edit(mut st) == 4
+    assert close_save_complete(mut st, 3) == .Prompt
+    assert save_saved_revision(close_save_state(st)) == 3
+    assert save_revision(close_save_state(st)) == 4
+    assert close_answer(mut st, .Save) == .Saving
+    assert close_save_complete(mut st, 4) == .Closed
+    assert close_closed_views(st) == 1
+}
+
+test "close.failure while closing prompts with failure details and retry succeeds" {
+    let st = close_start(1, 4)
+    assert close_edit(mut st) == 5
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Save) == .Saving
+    assert close_save_fail(mut st, 5, .ReadOnly) == .Prompt
+    assert close_phase(st) == .Prompting
+    assert !close_is_closed(st)
+    assert save_saved_revision(close_save_state(st)) == 4
+    assert save_is_dirty(close_save_state(st))
+    assert save_failed_count(close_save_state(st)) == 1
+    let info = close_prompt_info(st)
+    if info is .Some(p) {
+        assert p.dirty_count == 1
+        assert p.active_save.is_none()
+        let failure = p.last_failure
+        assert failure.is_some()
+        if failure is .Some(f) {
+            assert f.revision == 5
+            assert f.kind == .ReadOnly
+        }
+    }
+    assert close_answer(mut st, .Save) == .Saving
+    assert save_last_failure(close_save_state(st)).is_none()
+    assert close_save_complete(mut st, 5) == .Closed
+    assert save_completed_count(close_save_state(st)) == 1
+    assert close_save_fail(mut st, 5, .Io) == .NoChange
+}
+
+test "close.stale save events do not disturb pending close" {
+    let st = close_start(1, 1)
+    assert close_edit(mut st) == 2
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Save) == .Saving
+    assert close_save_complete(mut st, 1) == .NoChange
+    assert close_phase(st) == .Saving
+    assert save_active_revision(close_save_state(st)) == .Some(2)
+    assert close_save_fail(mut st, 1, .Io) == .NoChange
+    assert close_phase(st) == .Saving
+    assert save_active_revision(close_save_state(st)) == .Some(2)
+    assert save_last_failure(close_save_state(st)).is_none()
+    assert save_stale_count(close_save_state(st)) == 2
+    assert close_save_complete(mut st, 2) == .Closed
+    assert close_save_fail(mut st, 2, .Io) == .NoChange
+    assert save_stale_count(close_save_state(st)) == 2
+}
+
+test "close.discard cancels active save and closes without marking saved" {
+    let st = close_start(1, 0)
+    assert close_edit(mut st) == 1
+    assert close_save_start(mut st)
+    assert close_edit(mut st) == 2
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Discard) == .Closed
+    assert close_is_closed(st)
+    assert close_view_count(st) == 0
+    assert save_in_flight(close_save_state(st)) == false
+    assert save_saved_revision(close_save_state(st)) == 0
+    assert save_is_dirty(close_save_state(st))
+    assert close_cancelled_saves(st) == 1
+    assert close_last_cancelled_revision(st) == .Some(1)
+    let failure = save_last_failure(close_save_state(st))
+    assert failure.is_some()
+    if failure is .Some(f) {
+        assert f.revision == 1
+        assert f.kind == .Cancelled
+    }
+    assert close_save_complete(mut st, 1) == .NoChange
+    assert close_edit(mut st) == 2
+}
+
+test "close.cancel_save cancels in-flight save and returns pending close to prompt" {
+    let st = close_start(1, 0)
+    assert close_edit(mut st) == 1
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Save) == .Saving
+    assert close_cancel_save(mut st)
+    assert close_phase(st) == .Prompting
+    assert !close_is_closed(st)
+    assert close_view_count(st) == 1
+    assert save_active_revision(close_save_state(st)).is_none()
+    assert save_saved_revision(close_save_state(st)) == 0
+    assert save_is_dirty(close_save_state(st))
+    assert close_cancelled_saves(st) == 1
+    assert close_last_cancelled_revision(st) == .Some(1)
+    assert !close_cancel_save(mut st)
+    assert close_cancelled_saves(st) == 1
+    assert close_answer(mut st, .Save) == .Saving
+    assert close_cancel(mut st)
+    assert close_phase(st) == .Open
+    assert close_cancelled_saves(st) == 2
+    assert close_last_cancelled_revision(st) == .Some(1)
+    assert save_last_failure(close_save_state(st)) is .Some(SaveFailure { revision: 1, kind: .Cancelled })
+    assert !close_cancel(mut st)
+    assert close_edit(mut st) == 2
+}
+
+test "close.cancel also withdraws a prompt with a pre-existing active save" {
+    let st = close_start(1, 0)
+    assert close_edit(mut st) == 1
+    assert close_save_start(mut st)
+    assert close_edit(mut st) == 2
+    assert close_request(mut st) == .Prompt
+    assert close_cancel(mut st)
+    assert close_phase(st) == .Open
+    assert close_cancelled_saves(st) == 1
+    assert save_last_failure(close_save_state(st)) is .Some(SaveFailure { revision: 1, kind: .Cancelled })
+    assert save_is_dirty(close_save_state(st))
+    assert close_edit(mut st) == 3
+    assert !close_cancel(mut st)
+    assert close_cancelled_saves(st) == 1
+}
+
+test "close.adding a view withdraws prompt and stops pending close on save" {
+    let st = close_start(1, 0)
+    assert close_edit(mut st) == 1
+    assert close_request(mut st) == .Prompt
+    assert close_add_view(mut st)
+    assert close_phase(st) == .Open
+    assert close_view_count(st) == 2
+    assert close_prompt_info(st).is_none()
+    assert close_request(mut st) == .ViewClosed
+    assert close_view_count(st) == 1
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Save) == .Saving
+    assert close_add_view(mut st)
+    assert close_view_count(st) == 2
+    assert close_phase(st) == .Open
+    assert save_active_revision(close_save_state(st)) == .Some(1)
+    assert close_save_complete(mut st, 1) == .NoChange
+    assert close_phase(st) == .Open
+    assert close_view_count(st) == 2
+    assert !save_is_dirty(close_save_state(st))
+    assert close_request(mut st) == .ViewClosed
+    assert close_request(mut st) == .Closed
+}
+
+test "close.mark_dirty advances revisions only while open and clean shared view closes" {
+    let st = close_start(2, 0)
+    assert close_mark_dirty(mut st, 5) == 5
+    assert close_mark_dirty(mut st, 3) == 5
+    assert save_dirty_count(close_save_state(st)) == 5
+    assert close_request(mut st) == .ViewClosed
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Discard) == .Closed
+    assert close_mark_dirty(mut st, 9) == 5
+    assert save_revision(close_save_state(st)) == 5
+    assert save_dirty_count(close_save_state(st)) == 5
+    assert close_cancelled_saves(st) == 0
+    assert close_last_cancelled_revision(st).is_none()
+}
+
+test "close.discard without active save leaves failure unset and closes" {
+    let st = close_start(1, 7)
+    assert close_edit(mut st) == 8
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Discard) == .Closed
+    assert save_last_failure(close_save_state(st)).is_none()
+    assert save_failed_count(close_save_state(st)) == 0
+    assert close_cancelled_saves(st) == 0
+    assert close_last_cancelled_revision(st).is_none()
+    assert close_phase(st) == .Closed
+    assert close_closed_views(st) == 1
+}
+
+test "close.answers are ignored without a prompt and cancel-save works while open" {
+    let st = close_start(1, 0)
+    assert close_edit(mut st) == 1
+    assert close_save_start(mut st)
+    assert close_answer(mut st, .Discard) == .NoChange
+    assert close_answer(mut st, .Save) == .NoChange
+    assert close_answer(mut st, .Cancel) == .NoChange
+    assert close_phase(st) == .Open
+    assert save_in_flight(close_save_state(st))
+    assert close_cancel_save(mut st)
+    assert close_phase(st) == .Open
+    assert close_cancelled_saves(st) == 1
+    assert save_last_failure(close_save_state(st)) is .Some(SaveFailure { revision: 1, kind: .Cancelled })
+    assert !close_cancel_save(mut st)
+    assert close_save_complete(mut st, 1) == .NoChange
+    assert save_is_dirty(close_save_state(st))
+    assert save_saved_revision(close_save_state(st)) == 0
+    assert !close_is_closed(st)
+    assert close_view_count(st) == 1
+}
+
+test "close.active older save completing while prompting updates state without closing" {
+    let st = close_start(1, 0)
+    assert close_edit(mut st) == 1
+    assert close_save_start(mut st)
+    assert close_edit(mut st) == 2
+    assert close_request(mut st) == .Prompt
+    assert close_save_complete(mut st, 1) == .NoChange
+    assert close_phase(st) == .Prompting
+    assert close_view_count(st) == 1
+    assert !close_is_closed(st)
+    assert save_saved_revision(close_save_state(st)) == 1
+    assert save_is_dirty(close_save_state(st))
+    let info = close_prompt_info(st)
+    assert info is .Some(ClosePrompt {
+        dirty_count: 1,
+        active_save: .None,
+        queued_save: .None,
+        last_failure: .None,
+    })
+    assert close_answer(mut st, .Save) == .Saving
+    assert save_active_revision(close_save_state(st)) == .Some(2)
+    assert close_save_complete(mut st, 2) == .Closed
+}
+
+test "close.active older save failing while prompting records failure and stays open" {
+    let st = close_start(1, 0)
+    assert close_edit(mut st) == 1
+    assert close_save_start(mut st)
+    assert close_edit(mut st) == 2
+    assert close_request(mut st) == .Prompt
+    assert close_save_fail(mut st, 1, .Io) == .NoChange
+    assert close_phase(st) == .Prompting
+    assert close_view_count(st) == 1
+    assert save_saved_revision(close_save_state(st)) == 0
+    assert save_dirty_count(close_save_state(st)) == 2
+    assert save_last_failure(close_save_state(st)) is .Some(SaveFailure { revision: 1, kind: .Io })
+    let info = close_prompt_info(st)
+    if info is .Some(p) {
+        assert p.dirty_count == 2
+        assert p.active_save.is_none()
+        assert p.queued_save.is_none()
+        assert p.last_failure is .Some(SaveFailure { revision: 1, kind: .Io })
+    }
+    assert close_answer(mut st, .Save) == .Saving
+    assert save_active_revision(close_save_state(st)) == .Some(2)
+    assert close_save_complete(mut st, 2) == .Closed
+}
+
+test "close.queued follow-up failure returns to prompt and retries the latest revision" {
+    let st = close_start(1, 0)
+    assert close_edit(mut st) == 1
+    assert close_save_start(mut st)
+    assert close_edit(mut st) == 2
+    assert close_edit(mut st) == 3
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Save) == .Saving
+    assert save_queued_revision(close_save_state(st)) == .Some(3)
+    assert close_save_fail(mut st, 1, .Permission) == .Prompt
+    assert close_phase(st) == .Prompting
+    assert save_dirty_count(close_save_state(st)) == 3
+    assert save_queued_revision(close_save_state(st)) == .Some(3)
+    let info = close_prompt_info(st)
+    if info is .Some(p) {
+        assert p.dirty_count == 3
+        assert p.active_save.is_none()
+        assert p.queued_save == .Some(3)
+        assert p.last_failure is .Some(SaveFailure { revision: 1, kind: .Permission })
+    }
+    assert close_answer(mut st, .Save) == .Saving
+    assert save_active_revision(close_save_state(st)) == .Some(3)
+    assert close_save_complete(mut st, 3) == .Closed
+    assert close_is_closed(st)
+    assert save_queued_revision(close_save_state(st)).is_none()
+    assert save_saved_revision(close_save_state(st)) == 3
+    assert close_cancelled_saves(st) == 0
+}
+
+test "close.cancel during pending save cancels active save and leaves document open" {
+    let st = close_start(1, 0)
+    assert close_edit(mut st) == 1
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Save) == .Saving
+    assert close_cancel(mut st)
+    assert close_phase(st) == .Open
+    assert close_view_count(st) == 1
+    assert close_closed_views(st) == 0
+    assert save_saved_revision(close_save_state(st)) == 0
+    assert save_is_dirty(close_save_state(st))
+    assert save_active_revision(close_save_state(st)).is_none()
+    assert close_cancelled_saves(st) == 1
+    assert close_last_cancelled_revision(st) == .Some(1)
+    assert save_last_failure(close_save_state(st)) is .Some(SaveFailure { revision: 1, kind: .Cancelled })
+    assert close_edit(mut st) == 2
+    assert close_save_start(mut st)
+    assert save_active_revision(close_save_state(st)) == .Some(2)
+    assert close_save_complete(mut st, 2) == .NoChange
+    assert close_phase(st) == .Open
+    assert save_saved_revision(close_save_state(st)) == 2
+    assert close_request(mut st) == .Closed
+}
+
+test "close.edits during prompt update prompt details and save final revision" {
+    let st = close_start(1, 5)
+    assert close_edit(mut st) == 6
+    assert close_request(mut st) == .Prompt
+    assert close_edit(mut st) == 7
+    assert close_edit(mut st) == 8
+    let info = close_prompt_info(st)
+    if info is .Some(p) {
+        assert p.dirty_count == 3
+        assert p.active_save.is_none()
+        assert p.queued_save.is_none()
+    }
+    assert !close_save_start(mut st)
+    assert close_answer(mut st, .Cancel) == .NoChange
+    assert save_revision(close_save_state(st)) == 8
+    assert close_request(mut st) == .Prompt
+    assert close_answer(mut st, .Save) == .Saving
+    assert save_active_revision(close_save_state(st)) == .Some(8)
+    assert close_save_complete(mut st, 8) == .Closed
+    assert close_closed_views(st) == 1
+    assert !close_save_start(mut st)
+    assert !close_cancel(mut st)
+    assert !close_cancel_save(mut st)
+    assert close_answer(mut st, .Cancel) == .NoChange
+    assert close_answer(mut st, .Discard) == .NoChange
+    assert close_save_fail(mut st, 8, .Io) == .NoChange
+}

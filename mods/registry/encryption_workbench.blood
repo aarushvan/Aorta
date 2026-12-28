@@ -1,0 +1,575 @@
+/// Workbench encryption service facade and adapters.
+///
+/// Ported from VS Code 1.151.0:
+/// - `src/vs/workbench/services/encryption/browser/encryptionService.ts`
+///   (`EncryptionService`: identity encrypt/decrypt, unavailable, `basic_text` provider,
+///   no-op plaintext switch)
+/// - `src/vs/workbench/services/encryption/electron-browser/encryptionService.ts`
+///   (registers the workbench `IEncryptionService` as a delegation to the main process)
+/// - `src/vs/platform/encryption/common/encryptionService.ts`
+///   (`IEncryptionService`, `ICommonEncryptionService`, `KnownStorageProvider`,
+///   `PasswordStoreCLIOption`, `isKwallet`, `isGnome`)
+/// - `src/vs/platform/encryption/electron-main/encryptionMainService.ts`
+///   (`EncryptionMainService`: trace/error logging, `{"data":...}` JSON envelope,
+///   platform key-storage provider queries, `password-store=basic` opt-in, and
+///   plaintext switching with the exact platform errors)
+///
+/// Blood has no Promise/async or decorators, so every operation is synchronous and
+/// failures are the `EncryptionError` variant of a `fails` effect. `AbstractEncryptionService`
+/// holds the shared log and encrypted-envelope decoding logic; `NativeEncryptionService`
+/// models the main-process `safeStorage` adapter, `BrowserEncryptionService` models the
+/// browser fallback, and `EncryptionService` is the workbench `IEncryptionService` facade
+/// that delegates to either backend (with an optional plaintext fallback when the native
+/// backend reports encryption unavailable).
+///
+/// Copyright (c) Microsoft Corporation. MIT License.
+namespace aorta.registry
+
+/// Service identifier used by `createDecorator<IEncryptionService>('encryptionService')`.
+pub const I_ENCRYPTION_SERVICE_ID: str = "encryptionService"
+pub const I_ENCRYPTION_MAIN_SERVICE_ID: str = "encryptionMainService"
+
+// ---------------------------------------------------------------------------
+// Common encryption model (platform/encryption/common/encryptionService.ts)
+// ---------------------------------------------------------------------------
+
+pub const KNOWN_PROVIDER_UNKNOWN: str = "unknown"
+pub const KNOWN_PROVIDER_BASIC_TEXT: str = "basic_text"
+pub const KNOWN_PROVIDER_GNOME_ANY: str = "gnome_any"
+pub const KNOWN_PROVIDER_GNOME_LIBSECRET: str = "gnome_libsecret"
+pub const KNOWN_PROVIDER_GNOME_KEYRING: str = "gnome_keyring"
+pub const KNOWN_PROVIDER_KWALLET: str = "kwallet"
+pub const KNOWN_PROVIDER_KWALLET5: str = "kwallet5"
+pub const KNOWN_PROVIDER_KWALLET6: str = "kwallet6"
+pub const KNOWN_PROVIDER_DPAPI: str = "dpapi"
+pub const KNOWN_PROVIDER_KEYCHAIN_ACCESS: str = "keychain_access"
+
+pub const PASSWORD_STORE_KWALLET: str = "kwallet"
+pub const PASSWORD_STORE_KWALLET5: str = "kwallet5"
+pub const PASSWORD_STORE_GNOME_LIBSECRET: str = "gnome-libsecret"
+pub const PASSWORD_STORE_BASIC: str = "basic"
+
+/// The values returned by Electron's `safeStorage.getSelectedStorageBackend()`.
+pub fn is_kwallet(backend: str) -> bool {
+    backend == KNOWN_PROVIDER_KWALLET
+        || backend == KNOWN_PROVIDER_KWALLET5
+        || backend == KNOWN_PROVIDER_KWALLET6
+}
+
+pub fn is_gnome(backend: str) -> bool {
+    backend == KNOWN_PROVIDER_GNOME_ANY
+        || backend == KNOWN_PROVIDER_GNOME_LIBSECRET
+        || backend == KNOWN_PROVIDER_GNOME_KEYRING
+}
+
+@derive(Eq)
+pub struct EncryptionError {
+    pub message: str
+}
+
+priv fn encryption_error(message: str) -> EncryptionError {
+    EncryptionError { message: message.clone() }
+}
+
+@derive(Eq)
+pub enum NativePlatform {
+    Windows
+    Macintosh
+    Linux
+    Other
+}
+
+pub fn NativePlatform.from_name(name: str) -> NativePlatform {
+    if name == "windows" || name == "win32" { return .Windows }
+    if name == "macintosh" || name == "darwin" || name == "macos" { return .Macintosh }
+    if name == "linux" { return .Linux }
+    .Other
+}
+
+// ---------------------------------------------------------------------------
+// AbstractEncryptionService: shared logging and envelope validation
+// ---------------------------------------------------------------------------
+
+/// Shared base for the native and browser encryption adapters. Holds the log service
+/// observations (`trace`/`error`) and the common decryption-envelope parser.
+pub struct AbstractEncryptionService {
+    priv trace_log: Vec<str> = []
+    priv error_log: Vec<str> = []
+}
+
+pub fn AbstractEncryptionService.new() -> AbstractEncryptionService {
+    AbstractEncryptionService {}
+}
+
+pub fn AbstractEncryptionService.trace(mut s: AbstractEncryptionService, message: str) {
+    s.trace_log.push(message.clone())
+}
+
+pub fn AbstractEncryptionService.error(mut s: AbstractEncryptionService, message: str) {
+    s.error_log.push(message.clone())
+}
+
+pub fn AbstractEncryptionService.traces(s: AbstractEncryptionService) -> Vec<str> {
+    s.trace_log.clone()
+}
+
+pub fn AbstractEncryptionService.errors(s: AbstractEncryptionService) -> Vec<str> {
+    s.error_log.clone()
+}
+
+pub fn AbstractEncryptionService.trace_count(s: AbstractEncryptionService) -> u64 {
+    s.trace_log.len()
+}
+
+pub fn AbstractEncryptionService.error_count(s: AbstractEncryptionService) -> u64 {
+    s.error_log.len()
+}
+
+pub fn AbstractEncryptionService.last_trace(s: AbstractEncryptionService) -> Option<str> {
+    if s.trace_log.len() == 0 { return .None }
+    .Some(s.trace_log[s.trace_log.len() - 1].clone())
+}
+
+pub fn AbstractEncryptionService.last_error(s: AbstractEncryptionService) -> Option<str> {
+    if s.error_log.len() == 0 { return .None }
+    .Some(s.error_log[s.error_log.len() - 1].clone())
+}
+
+pub fn AbstractEncryptionService.clear_logs(mut s: AbstractEncryptionService) {
+    s.trace_log = []
+    s.error_log = []
+}
+
+priv fn invalid_encrypted_error(mut s: AbstractEncryptionService, value: str) -> EncryptionError {
+    let message = "[EncryptionMainService] Invalid encrypted value: ${value}"
+    s.error(message.clone())
+    encryption_error(message)
+}
+
+/// Decodes the JSON envelope produced by `NativeEncryptionService.encrypt`.
+/// Paths mirror the upstream `decrypt` validation: invalid JSON, missing/falsy `data`,
+/// and an undecodable payload all fail and are logged.
+pub fn AbstractEncryptionService.decode_payload(mut s: AbstractEncryptionService, value: str) -> str fails { EncryptionError } {
+    if !is_valid_cfg_json(value.clone()) {
+        let message = "[EncryptionMainService] Invalid encrypted value JSON: ${value}"
+        s.error(message.clone())
+        fail encryption_error(message)
+    }
+    let parsed = parse_cfg_json(value.clone())
+    match parsed.field("data") {
+        .Some(.Str(data)) => {
+            if data.is_empty() {
+                let e = invalid_encrypted_error(mut s, value.clone())
+                fail e
+            }
+            // The mock safeStorage payload is always "v1:" followed by the plaintext.
+            if data.len() < 3
+                || data.byte(0) != 118u8
+                || data.byte(1) != 49u8
+                || data.byte(2) != 58u8 {
+                let e = invalid_encrypted_error(mut s, value.clone())
+                fail e
+            }
+            data[3..].clone()
+        }
+        _ => {
+            let e = invalid_encrypted_error(mut s, value.clone())
+            fail e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NativeEncryptionService (electron-main EncryptionMainService adapter)
+// ---------------------------------------------------------------------------
+
+/// Main-process encryption adapter backed by a deterministic in-memory model of Electron's
+/// `safeStorage` API (including the custom `setUsePlainTextEncryption` and
+/// `getSelectedStorageBackend` hooks). No OS keychain or GUI is touched.
+pub struct NativeEncryptionService {
+    priv base: AbstractEncryptionService = AbstractEncryptionService.new()
+    pub platform: NativePlatform = .Linux
+    /// `safeStorage.isEncryptionAvailable()`.
+    pub encryption_available: bool = true
+    /// `safeStorage.getSelectedStorageBackend()` value, when the API is present.
+    pub selected_backend: Option<str> = .None
+    /// Whether the custom `getSelectedStorageBackend` API exists.
+    pub has_selected_backend_api: bool = true
+    /// Simulates `getSelectedStorageBackend()` throwing.
+    pub selected_backend_fails: bool = false
+    /// Whether the custom `setUsePlainTextEncryption` API exists.
+    pub plaintext_supported: bool = true
+    /// Whether plaintext encryption has been selected.
+    pub use_plain_text: bool = false
+    /// Simulates `safeStorage.encryptString` throwing.
+    pub encrypt_fails: bool = false
+    /// Simulates `safeStorage.decryptString` throwing.
+    pub decrypt_fails: bool = false
+    pub encrypt_calls: u64 = 0
+    pub decrypt_calls: u64 = 0
+    pub availability_calls: u64 = 0
+    pub provider_calls: u64 = 0
+    pub plaintext_calls: u64 = 0
+    /// The `password-store` command-line switch value read by the constructor.
+    pub password_store: str = ""
+}
+
+pub fn NativeEncryptionService.new(platform: NativePlatform, password_store: str) -> NativeEncryptionService {
+    NativeEncryptionService.new_with_plaintext_support(platform, password_store, true)
+}
+
+/// Constructor variant that configures whether the custom `setUsePlainTextEncryption` API
+/// exists before the `password-store` command-line switch is applied.
+pub fn NativeEncryptionService.new_with_plaintext_support(platform: NativePlatform, password_store: str, supported: bool) -> NativeEncryptionService {
+    let base = AbstractEncryptionService.new()
+    let s = NativeEncryptionService {
+        base,
+        platform: platform.clone(),
+        password_store: password_store.clone(),
+        plaintext_supported: supported,
+    }
+    // Upstream constructor: opt in to basic text encryption when the command line switch
+    // is `password-store=basic`. The optional API call is skipped when unavailable, but
+    // both trace lines are still emitted.
+    if password_store == PASSWORD_STORE_BASIC {
+        s.base.trace("[EncryptionMainService] setting usePlainTextEncryption to true...")
+        if s.plaintext_supported {
+            s.use_plain_text = true
+        }
+        s.base.trace("[EncryptionMainService] set usePlainTextEncryption to true")
+    }
+    s
+}
+
+/// Sets the value returned by `getSelectedStorageBackend()`.
+pub fn NativeEncryptionService.with_selected_backend(move s: NativeEncryptionService, backend: str) -> NativeEncryptionService {
+    s.selected_backend = .Some(backend.clone())
+    s
+}
+
+/// Marks the custom `getSelectedStorageBackend` API as present/absent.
+pub fn NativeEncryptionService.with_selected_backend_api(move s: NativeEncryptionService, present: bool) -> NativeEncryptionService {
+    s.has_selected_backend_api = present
+    s
+}
+
+/// Marks the custom `setUsePlainTextEncryption` API as present/absent.
+pub fn NativeEncryptionService.with_plaintext_support(move s: NativeEncryptionService, supported: bool) -> NativeEncryptionService {
+    s.plaintext_supported = supported
+    s
+}
+
+pub fn NativeEncryptionService.traces(s: NativeEncryptionService) -> Vec<str> {
+    s.base.traces()
+}
+
+pub fn NativeEncryptionService.errors(s: NativeEncryptionService) -> Vec<str> {
+    s.base.errors()
+}
+
+pub fn NativeEncryptionService.trace_count(s: NativeEncryptionService) -> u64 {
+    s.base.trace_count()
+}
+
+pub fn NativeEncryptionService.error_count(s: NativeEncryptionService) -> u64 {
+    s.base.error_count()
+}
+
+pub fn NativeEncryptionService.last_trace(s: NativeEncryptionService) -> Option<str> {
+    s.base.last_trace()
+}
+
+pub fn NativeEncryptionService.last_error(s: NativeEncryptionService) -> Option<str> {
+    s.base.last_error()
+}
+
+pub fn NativeEncryptionService.clear_logs(mut s: NativeEncryptionService) {
+    s.base.clear_logs()
+}
+
+/// `encrypt`: in plaintext mode the value is returned unchanged; otherwise the value is
+/// wrapped in the `{"data":"v1:<value>"}` JSON envelope (the deterministic stand-in for
+/// `JSON.stringify(safeStorage.encryptString(value))`). Errors are logged and rethrown.
+pub fn NativeEncryptionService.encrypt(mut s: NativeEncryptionService, value: str) -> str fails { EncryptionError } {
+    s.encrypt_calls += 1
+    s.base.trace("[EncryptionMainService] Encrypting value...")
+    if s.use_plain_text {
+        s.base.trace("[EncryptionMainService] Encrypted value.")
+        return value.clone()
+    }
+    if s.encrypt_fails {
+        let message = "[EncryptionMainService] Failed to encrypt value."
+        s.base.error(message.clone())
+        fail encryption_error(message)
+    }
+    let encoded = "v1:${value}"
+    let payload = CfgVal.Obj([
+        CfgEntry { key: "data".clone(), val: .Str(encoded) },
+    ])
+    let result = payload.to_json()
+    s.base.trace("[EncryptionMainService] Encrypted value.")
+    result
+}
+
+/// `decrypt`: in plaintext mode the value is returned unchanged; otherwise the JSON
+/// envelope is validated/decoded. Every failure path logs and rethrows.
+pub fn NativeEncryptionService.decrypt(mut s: NativeEncryptionService, value: str) -> str fails { EncryptionError } {
+    s.decrypt_calls += 1
+    if s.use_plain_text {
+        s.base.trace("[EncryptionMainService] Decrypting value...")
+        s.base.trace("[EncryptionMainService] Decrypted value.")
+        return value.clone()
+    }
+    if s.decrypt_fails {
+        let message = "[EncryptionMainService] Failed to decrypt value."
+        s.base.error(message.clone())
+        fail encryption_error(message)
+    }
+    let result = s.base.decode_payload(value.clone())?
+    s.base.trace("[EncryptionMainService] Decrypting value...")
+    s.base.trace("[EncryptionMainService] Decrypted value.")
+    result
+}
+
+pub fn NativeEncryptionService.is_encryption_available(mut s: NativeEncryptionService) -> bool {
+    s.availability_calls += 1
+    s.base.trace("[EncryptionMainService] Checking if encryption is available...")
+    let result = s.encryption_available
+    let label = if result { "true".clone() } else { "false".clone() }
+    s.base.trace("[EncryptionMainService] Encryption is available: ${label}")
+    result
+}
+
+pub fn NativeEncryptionService.get_key_storage_provider(mut s: NativeEncryptionService) -> str {
+    s.provider_calls += 1
+    if s.platform == .Windows {
+        return KNOWN_PROVIDER_DPAPI.clone()
+    }
+    if s.platform == .Macintosh {
+        return KNOWN_PROVIDER_KEYCHAIN_ACCESS.clone()
+    }
+    if s.has_selected_backend_api {
+        if s.selected_backend_fails {
+            s.base.error("[EncryptionMainService] Failed to get selected storage backend.")
+            return KNOWN_PROVIDER_UNKNOWN.clone()
+        }
+        s.base.trace("[EncryptionMainService] Getting selected storage backend...")
+        let result = match s.selected_backend.clone() {
+            .Some(backend) => backend,
+            .None => {
+                if s.use_plain_text { KNOWN_PROVIDER_BASIC_TEXT.clone() }
+                else { KNOWN_PROVIDER_UNKNOWN.clone() }
+            }
+        }
+        s.base.trace("[EncryptionMainService] Selected storage backend: ${result}")
+        return result
+    }
+    KNOWN_PROVIDER_UNKNOWN.clone()
+}
+
+pub fn NativeEncryptionService.set_use_plain_text_encryption(mut s: NativeEncryptionService) -> () fails { EncryptionError } {
+    s.plaintext_calls += 1
+    if s.platform == .Windows {
+        let message = "Setting plain text encryption is not supported on Windows."
+        s.base.error(message.clone())
+        fail encryption_error(message)
+    }
+    if s.platform == .Macintosh {
+        let message = "Setting plain text encryption is not supported on macOS."
+        s.base.error(message.clone())
+        fail encryption_error(message)
+    }
+    if !s.plaintext_supported {
+        let message = "Setting plain text encryption is not supported."
+        s.base.error(message.clone())
+        fail encryption_error(message)
+    }
+    s.base.trace("[EncryptionMainService] Setting usePlainTextEncryption to true...")
+    s.use_plain_text = true
+    s.base.trace("[EncryptionMainService] Set usePlainTextEncryption to true")
+}
+
+// ---------------------------------------------------------------------------
+// BrowserEncryptionService (workbench/browser/encryptionService.ts)
+// ---------------------------------------------------------------------------
+
+/// Browser fallback encryption service: values pass through unchanged, encryption is
+/// never reported as available, the provider is always `basic_text`, and switching to
+/// plaintext is a no-op.
+pub struct BrowserEncryptionService {
+    priv base: AbstractEncryptionService = AbstractEncryptionService.new()
+    pub encrypt_calls: u64 = 0
+    pub decrypt_calls: u64 = 0
+    pub availability_calls: u64 = 0
+    pub provider_calls: u64 = 0
+    pub plaintext_calls: u64 = 0
+}
+
+pub fn BrowserEncryptionService.new() -> BrowserEncryptionService {
+    BrowserEncryptionService {}
+}
+
+pub fn BrowserEncryptionService.traces(s: BrowserEncryptionService) -> Vec<str> {
+    s.base.traces()
+}
+
+pub fn BrowserEncryptionService.errors(s: BrowserEncryptionService) -> Vec<str> {
+    s.base.errors()
+}
+
+pub fn BrowserEncryptionService.encrypt(mut s: BrowserEncryptionService, value: str) -> str {
+    s.encrypt_calls += 1
+    value.clone()
+}
+
+pub fn BrowserEncryptionService.decrypt(mut s: BrowserEncryptionService, value: str) -> str {
+    s.decrypt_calls += 1
+    value.clone()
+}
+
+pub fn BrowserEncryptionService.is_encryption_available(mut s: BrowserEncryptionService) -> bool {
+    s.availability_calls += 1
+    false
+}
+
+pub fn BrowserEncryptionService.get_key_storage_provider(mut s: BrowserEncryptionService) -> str {
+    s.provider_calls += 1
+    KNOWN_PROVIDER_BASIC_TEXT.clone()
+}
+
+pub fn BrowserEncryptionService.set_use_plain_text_encryption(mut s: BrowserEncryptionService) {
+    s.plaintext_calls += 1
+}
+
+// ---------------------------------------------------------------------------
+// Workbench facade: EncryptionService implements IEncryptionService
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum EncryptionBackendKind {
+    Native
+    Browser
+}
+
+/// Workbench `IEncryptionService` facade. In the desktop workbench it delegates to the main
+/// process (`Native`), while in the browser it uses `BrowserEncryptionService`. When
+/// `fallback_to_plaintext` is enabled and the native backend reports unavailable, encrypt
+/// and decrypt pass values through and the provider reports `basic_text`.
+pub struct EncryptionService {
+    pub kind: EncryptionBackendKind = .Browser
+    pub fallback_to_plaintext: bool = false
+    priv native: NativeEncryptionService = NativeEncryptionService.new(.Linux, "")
+    priv browser: BrowserEncryptionService = BrowserEncryptionService.new()
+}
+
+/// Workbench service delegating to the native main-process backend.
+pub fn EncryptionService.new_native(native: NativeEncryptionService) -> EncryptionService {
+    EncryptionService {
+        kind: .Native,
+        fallback_to_plaintext: false,
+        native: native.clone(),
+        browser: BrowserEncryptionService.new(),
+    }
+}
+
+/// Workbench service delegating to the native main-process backend, falling back to
+/// plaintext when the backend reports that encryption is unavailable.
+pub fn EncryptionService.new_native_with_fallback(native: NativeEncryptionService) -> EncryptionService {
+    EncryptionService {
+        kind: .Native,
+        fallback_to_plaintext: true,
+        native: native.clone(),
+        browser: BrowserEncryptionService.new(),
+    }
+}
+
+/// Workbench browser service delegating to `BrowserEncryptionService`.
+pub fn EncryptionService.new_browser(browser: BrowserEncryptionService) -> EncryptionService {
+    EncryptionService {
+        kind: .Browser,
+        fallback_to_plaintext: false,
+        native: NativeEncryptionService.new(.Linux, ""),
+        browser: browser.clone(),
+    }
+}
+
+pub fn EncryptionService.new_browser_default() -> EncryptionService {
+    EncryptionService.new_browser(BrowserEncryptionService.new())
+}
+
+priv fn EncryptionService.fallback_active(s: EncryptionService) -> bool {
+    s.kind == .Native && s.fallback_to_plaintext && !s.native.encryption_available
+}
+
+pub fn EncryptionService.encrypt(mut s: EncryptionService, value: str) -> str fails { EncryptionError } {
+    if s.fallback_active() {
+        return value.clone()
+    }
+    if s.kind == .Native {
+        return s.native.encrypt(value)?
+    }
+    s.browser.encrypt(value.clone())
+}
+
+pub fn EncryptionService.decrypt(mut s: EncryptionService, value: str) -> str fails { EncryptionError } {
+    if s.fallback_active() {
+        return value.clone()
+    }
+    if s.kind == .Native {
+        return s.native.decrypt(value)?
+    }
+    s.browser.decrypt(value.clone())
+}
+
+pub fn EncryptionService.is_encryption_available(mut s: EncryptionService) -> bool {
+    if s.kind == .Native {
+        return s.native.is_encryption_available()
+    }
+    s.browser.is_encryption_available()
+}
+
+pub fn EncryptionService.get_key_storage_provider(mut s: EncryptionService) -> str {
+    if s.fallback_active() {
+        return KNOWN_PROVIDER_BASIC_TEXT.clone()
+    }
+    if s.kind == .Native {
+        return s.native.get_key_storage_provider()
+    }
+    s.browser.get_key_storage_provider()
+}
+
+pub fn EncryptionService.set_use_plain_text_encryption(mut s: EncryptionService) -> () fails { EncryptionError } {
+    if s.kind == .Native {
+        s.native.set_use_plain_text_encryption()?
+        return
+    }
+    s.browser.set_use_plain_text_encryption()
+}
+
+pub fn EncryptionService.traces(s: EncryptionService) -> Vec<str> {
+    if s.kind == .Native {
+        return s.native.traces()
+    }
+    s.browser.traces()
+}
+
+pub fn EncryptionService.errors(s: EncryptionService) -> Vec<str> {
+    if s.kind == .Native {
+        return s.native.errors()
+    }
+    s.browser.errors()
+}
+
+pub fn EncryptionService.trace_count(s: EncryptionService) -> u64 {
+    if s.kind == .Native {
+        return s.native.trace_count()
+    }
+    s.browser.traces().len()
+}
+
+pub fn EncryptionService.error_count(s: EncryptionService) -> u64 {
+    if s.kind == .Native {
+        return s.native.error_count()
+    }
+    s.browser.errors().len()
+}

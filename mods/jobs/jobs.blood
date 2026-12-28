@@ -1,0 +1,885 @@
+/// Trusted tasks: a small runner for user-approved workspace commands.
+///
+/// Every run is gated on explicit workspace trust, launches one program from an argument array
+/// (never a shell), runs in an explicit existing working folder, captures a bounded prefix of
+/// stdout and stderr, and is driven by polling from the UI loop. The linear process handles live
+/// in [[Jobs]], which the app keeps outside its `std.Storable` state; the plain records and
+/// updates it publishes can be stored there.
+namespace aorta.jobs
+
+pub const DEFAULT_OUTPUT_LIMIT: u64 = 65_536
+pub const DEFAULT_TIMEOUT_NS: u64 = 300_000_000_000
+priv const READ_CHUNK: u64 = 16_384
+priv const DRAIN_BUDGET: u64 = 65_536
+priv const EXIT_GRACE_NS: u64 = 200_000_000
+
+/// One task the user can run. Arguments are separate array elements; no shell parses them.
+@derive(Eq, Show)
+pub struct TaskDef {
+    /// Stable name shown in menus and stored on the result record.
+    name: str
+    /// Program name or path, resolved by the operating system's normal rules.
+    program: str
+    args: Vec<str> = []
+    /// Folder relative to the workspace root. Empty means the workspace root itself.
+    cwd: str = ""
+    /// `KEY=VALUE` entries added to the inherited environment.
+    env: Vec<str> = []
+    /// Per-task time limit in nanoseconds; 0 uses [[Limits.timeout_ns]].
+    timeout_ns: u64 = 0
+}
+
+/// A named set of task definitions for one workspace.
+pub struct Catalog {
+    tasks: Vec<TaskDef> = []
+}
+
+pub fn Catalog.new() -> Catalog { Catalog {} }
+
+/// Add a task. Refuses an empty name or program and duplicate names.
+pub fn Catalog.add(mut c: Catalog, def: TaskDef) -> bool {
+    if def.name.trim().is_empty() || def.program.trim().is_empty() { return false }
+    if c.find_index(def.name) is .Some(_) { return false }
+    c.tasks.push(def.clone())
+    true
+}
+
+priv fn Catalog.find_index(c: Catalog, name: str) -> Option<u64> {
+    for i in 0..c.tasks.len() {
+        if c.tasks[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Catalog.find(c: Catalog, name: str) -> Option<TaskDef> {
+    let .Some(i) = c.find_index(name) else { return .None }
+    .Some(c.tasks[i].clone())
+}
+
+pub fn Catalog.remove(mut c: Catalog, name: str) -> bool {
+    let .Some(i) = c.find_index(name) else { return false }
+    let _ = c.tasks.swap_remove(i) ?? return false
+    true
+}
+
+pub fn Catalog.names(c: Catalog) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in c.tasks { out.push(t.name.clone()) }
+    out
+}
+
+pub fn Catalog.len(c: Catalog) -> u64 { c.tasks.len() }
+
+/// The normalized identity of a workspace folder used for trust decisions.
+/// Separators become `/`, a trailing separator is dropped, and on Windows ASCII case is folded.
+pub fn workspace_key(folder: str) -> str {
+    if folder.trim().is_empty() { return "".clone() }
+    let norm = std.path.normalize(folder)
+    let win = std.os.target() is .Windows
+    let out = ""
+    for i in 0..norm.len {
+        let b = norm.byte(i)
+        if b == 92u8 {
+            out.push_byte(47u8)
+        } else if win && b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let end = out.len()
+    while end > 1 && out.byte(end - 1) == 47u8 { end -= 1 }
+    if end == out.len() { out } else { out[0..end].clone() }
+}
+
+/// Workspaces the user has explicitly trusted. Nothing project-controlled runs until its
+/// workspace key is added here by a direct user action ([[TrustBook.trust]]).
+/// Plain owned data, so it fits in the app's `S` type.
+@derive(Eq, Show)
+pub struct TrustBook {
+    roots: Vec<str> = []
+}
+
+pub fn TrustBook.new() -> TrustBook { TrustBook {} }
+
+/// Trust `folder`; returns its key (empty when the folder is empty). Call only from a user action.
+pub fn TrustBook.trust(mut b: TrustBook, folder: str) -> str {
+    let key = workspace_key(folder)
+    if key.is_empty() { return key }
+    let known = false
+    for r in b.roots { if r == key { known = true } }
+    if !known { b.roots.push(key.clone()) }
+    key
+}
+
+pub fn TrustBook.revoke(mut b: TrustBook, folder: str) -> bool {
+    let key = workspace_key(folder)
+    for i in 0..b.roots.len() {
+        if b.roots[i] == key {
+            let _ = b.roots.swap_remove(i) ?? return false
+            return true
+        }
+    }
+    false
+}
+
+pub fn TrustBook.is_trusted(b: TrustBook, folder: str) -> bool {
+    let key = workspace_key(folder)
+    if key.is_empty() { return false }
+    for r in b.roots { if r == key { return true } }
+    false
+}
+
+/// The workspace keys currently trusted, for showing in settings.
+pub fn TrustBook.roots(b: TrustBook) -> Vec<str> { b.roots.clone() }
+
+/// Resource bounds for one run.
+@derive(Eq, Show)
+pub struct Limits {
+    max_stdout: u64 = DEFAULT_OUTPUT_LIMIT
+    max_stderr: u64 = DEFAULT_OUTPUT_LIMIT
+    /// Wall-clock limit from start; 0 means no deadline.
+    timeout_ns: u64 = DEFAULT_TIMEOUT_NS
+}
+
+pub fn Limits.standard() -> Limits { Limits {} }
+
+/// Which workspace, document, revision and request a run belongs to. A result is only applied
+/// while all four still describe what the user is looking at.
+@derive(Eq, Show)
+pub struct Identity {
+    workspace: str
+    document: str
+    revision: u64
+    request: u64
+}
+
+/// All four parts equal.
+pub fn Identity.same(a: Identity, b: Identity) -> bool {
+    a.workspace == b.workspace && a.document == b.document && a.revision == b.revision && a.request == b.request
+}
+
+/// Workspace, document and revision equal; the request id is ignored.
+pub fn Identity.same_context(a: Identity, b: Identity) -> bool {
+    a.workspace == b.workspace && a.document == b.document && a.revision == b.revision
+}
+
+/// Why a task was not started. Nothing was launched when these are returned.
+@derive(Eq, Show)
+pub enum Refusal {
+    Untrusted { workspace: str }
+    EmptyWorkspace
+    EmptyProgram
+    BadCwd { cwd: str, reason: str }
+    MissingCwd { path: str }
+    NotDir { path: str }
+    BadEnv { entry: str }
+    SpawnFailed { program: str, message: str }
+}
+
+pub fn Refusal.text(r: Refusal) -> str {
+    match r {
+        .Untrusted { .. } => "This workspace is not trusted. Trust it before running its tasks."
+        .EmptyWorkspace => "No workspace folder is open."
+        .EmptyProgram => "This task has no program to run."
+        .BadCwd { reason, .. } => reason.clone()
+        .MissingCwd { path } => "The task's working folder does not exist: $path"
+        .NotDir { path } => "The task's working folder is not a folder: $path"
+        .BadEnv { entry } => "The task has an invalid environment entry: $entry"
+        .SpawnFailed { program, .. } => "Could not start $program."
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Running,
+    Exited,
+    Cancelled,
+    TimedOut,
+    Failed
+}
+
+/// The finished (or cancelled or timed out) result of one job.
+/// Plain owned data; it fits in the app's `S` type.
+@derive(Eq, Show)
+pub struct Record {
+    job: u64
+    identity: Identity
+    /// Task name from [[TaskDef.name]], or the program when the name was empty.
+    task: str
+    state: State
+    exit_code: Option<u8> = .None
+    exit_signal: Option<u8> = .None
+    /// Retained prefix of stdout, decoded lossily as UTF-8.
+    stdout: str = ""
+    /// Retained prefix of stderr, decoded lossily as UTF-8.
+    stderr: str = ""
+    /// Total bytes the child wrote to stdout, including bytes past the bound.
+    stdout_total: u64 = 0
+    stderr_total: u64 = 0
+    stdout_truncated: bool = false
+    stderr_truncated: bool = false
+    elapsed_ns: u64 = 0
+    /// A plain explanation when the run did not end normally.
+    message: str = ""
+}
+
+/// True when this record still belongs to `current` (all four identity parts match).
+pub fn Record.is_current(r: Record, current: Identity) -> bool {
+    Identity.same(r.identity, current)
+}
+
+/// True when the record belongs to the same workspace, document and revision, ignoring request id.
+pub fn Record.is_for(r: Record, workspace: str, document: str, revision: u64) -> bool {
+    r.identity.workspace == workspace && r.identity.document == document && r.identity.revision == revision
+}
+
+/// Something the runner learned this poll. Append [[Output.text|Output]] text in order; a
+/// [[Finished]] record is authoritative and replaces it.
+/// Plain owned data; it fits in the app's `S` type.
+@derive(Eq, Show)
+pub enum Update {
+    Started { job: u64, identity: Identity, pid: u32 }
+    Output {
+        job: u64
+        identity: Identity
+        stdout: str
+        stderr: str
+        stdout_truncated: bool
+        stderr_truncated: bool
+    }
+    Finished { job: u64, record: Record }
+}
+
+/// A live job as read from [[Jobs.running]].
+@derive(Eq, Show)
+pub struct Running {
+    job: u64
+    identity: Identity
+    task: str
+    pid: u32
+    stdout_total: u64
+    stderr_total: u64
+}
+
+priv struct Taken {
+    text: str
+    changed: bool
+}
+
+struct Live {
+    job: u64
+    identity: Identity
+    task: str
+    child: std.sys.IoChild
+    started_ns: u64
+    max_stdout: u64
+    max_stderr: u64
+    timeout_ns: u64
+    stdout: Vec<u8> = []
+    stderr: Vec<u8> = []
+    out_pending: Vec<u8> = []
+    err_pending: Vec<u8> = []
+    stdout_total: u64 = 0
+    stderr_total: u64 = 0
+    stdout_truncated: bool = false
+    stderr_truncated: bool = false
+    out_eof: bool = false
+    err_eof: bool = false
+    exit: Option<std.sys.Exit> = .None
+    exited_ns: u64 = 0
+    read_error: str = ""
+}
+
+priv enum Step {
+    Keep { live: Live, updates: Vec<Update> }
+    Done { updates: Vec<Update>, record: Record }
+}
+
+/// The live runner. It owns linear `std.sys.IoChild` handles, so it must live outside the app's
+/// `std.Storable` `S` state (for example in the runtime struct beside the window).
+pub struct Jobs {
+    next_job: u64 = 1
+    live: Vec<Live> = []
+    queued: Vec<Update> = []
+    done: Vec<Record> = []
+}
+
+pub fn Jobs.new() -> Jobs { Jobs {} }
+
+/// Start one task without waiting for it. Refuses an untrusted workspace before touching the
+/// filesystem or any process. On success the job runs asynchronously; call [[Jobs.poll]].
+pub fn Jobs.start(
+    mut j: Jobs,
+    trust: TrustBook,
+    def: TaskDef,
+    workspace: str,
+    document: str,
+    revision: u64,
+    request: u64,
+    limits: Limits,
+) -> Result<u64, Refusal> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if workspace.trim().is_empty() { return .Err(.EmptyWorkspace) }
+    if !trust.is_trusted(workspace) { return .Err(.Untrusted { workspace: workspace.clone() }) }
+    if def.program.trim().is_empty() { return .Err(.EmptyProgram) }
+    let cwd = resolve_cwd(workspace, def.cwd)?
+    let env = build_env(def.env)?
+    let task = if def.name.is_empty() { def.program.clone() } else { def.name.clone() }
+    let cmd = std.sys.command(def.program)
+    for a in def.args { std.sys.arg(mut cmd, a.clone()) }
+    std.sys.in_dir(mut cmd, cwd)
+    if env.len() > 0 { cmd.env = .Some(move env) }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch { e => std.Result.Err(e) }
+    match spawned {
+        .Err(e) => .Err(.SpawnFailed { program: def.program.clone(), message: e.kind.message() }),
+        .Ok(child) => {
+            let job = j.next_job
+            j.next_job += 1
+            let identity = Identity { workspace: workspace.clone(), document: document.clone(), revision, request }
+            let pid = child.pid()
+            let timeout_ns = if def.timeout_ns > 0 { def.timeout_ns } else { limits.timeout_ns }
+            j.live.push(Live {
+                job
+                identity: identity.clone()
+                task
+                child
+                started_ns: std.perf.now_ns()
+                max_stdout: limits.max_stdout
+                max_stderr: limits.max_stderr
+                timeout_ns
+            })
+            j.queued.push(Update.Started { job, identity, pid })
+            .Ok(job)
+        }
+    }
+}
+
+/// Check that `rel` stays inside the workspace and names an existing folder.
+priv fn resolve_cwd(workspace: str, rel: str) -> Result<str, Refusal> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if !rel.is_empty() && std.path.is_abs_in(flavor, rel) {
+        return .Err(.BadCwd { cwd: rel.clone(), reason: "The task's working folder must be relative to the workspace.".clone() })
+    }
+    if has_parent_component(rel) {
+        return .Err(.BadCwd { cwd: rel.clone(), reason: "The task's working folder cannot climb out of the workspace.".clone() })
+    }
+    let full = if rel.is_empty() { workspace.clone() } else { std.path.join_in(flavor, workspace, rel) }
+    let resolved: Result<str, std.sys.IoError> = try { std.Result.Ok(std.sys.Fs.resolve(full)?) } catch { e => std.Result.Err(e) }
+    let canonical = match resolved {
+        .Ok(p) => p,
+        .Err(e) => {
+            if e.kind is .NotFound { return .Err(.MissingCwd { path: full }) }
+            return .Err(.BadCwd { cwd: rel.clone(), reason: "The task's working folder could not be opened.".clone() })
+        }
+    }
+    let st: Result<std.sys.Stat, std.sys.IoError> = try { std.Result.Ok(std.sys.Fs.stat(canonical)?) } catch { e => std.Result.Err(e) }
+    match st {
+        .Err(e) => {
+            if e.kind is .NotFound { .Err(.MissingCwd { path: full }) }
+            else { .Err(.BadCwd { cwd: rel.clone(), reason: "The task's working folder could not be opened.".clone() }) }
+        }
+        .Ok(s) => if s.kind is .Dir {
+            // A symlink inside the workspace must not escape its canonical root.
+            let ws_canon: Option<str> = try { .Some(std.sys.Fs.resolve(workspace.clone())?) } catch { _ => .None }
+            let .Some(root) = ws_canon else {
+                return .Err(.BadCwd { cwd: rel.clone(), reason: "The workspace folder could not be opened.".clone() })
+            }
+            let same = if flavor is std.path.PathFlavor.Windows {
+                std.text.eq_ignore_ascii_case(canonical.clone(), root.clone())
+            } else {
+                canonical == root
+            }
+            if !same && !std.path.is_under_in(flavor, canonical.clone(), root) {
+                return .Err(.BadCwd { cwd: rel.clone(), reason: "The task's working folder must stay inside the workspace.".clone() })
+            }
+            .Ok(canonical)
+        } else { .Err(.NotDir { path: full }) }
+    }
+}
+
+priv fn has_parent_component(rel: str) -> bool {
+    let n = rel.len
+    let i: u64 = 0
+    while i < n {
+        while i < n && (rel.byte(i) == 47u8 || rel.byte(i) == 92u8) { i += 1 }
+        if i >= n { return false }
+        let start = i
+        while i < n && rel.byte(i) != 47u8 && rel.byte(i) != 92u8 { i += 1 }
+        if i - start == 2 && rel.byte(start) == 46u8 && rel.byte(start + 1) == 46u8 { return true }
+    }
+    false
+}
+
+/// Build the child environment: inherit the host's variables, override matching keys from
+/// `overrides`, and append the overrides. Empty overrides means inherit unchanged.
+priv fn build_env(overrides: Vec<str>) -> Result<Vec<str>, Refusal> needs { std.sys.Env } {
+    if overrides.len() == 0 { return .Ok([]) }
+    let win = std.os.target() is .Windows
+    for entry in overrides {
+        let eq = find_eq(entry)
+        if eq == 0 || eq >= entry.len() || contains_nul(entry) {
+            return .Err(.BadEnv { entry: entry.clone() })
+        }
+    }
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (k, v) = pair
+        let overridden = false
+        for entry in overrides {
+            let eq = find_eq(entry)
+            let key = entry[0..eq]
+            if keys_equal(k, key, win) { overridden = true }
+        }
+        if !overridden { out.push("$k=$v") }
+    }
+    for entry in overrides { out.push(entry.clone()) }
+    .Ok(move out)
+}
+
+priv fn find_eq(s: str) -> u64 {
+    for i in 0..s.len { if s.byte(i) == 61u8 { return i } }
+    s.len()
+}
+
+priv fn contains_nul(s: str) -> bool {
+    for i in 0..s.len { if s.byte(i) == 0u8 { return true } }
+    false
+}
+
+priv fn keys_equal(a: str, b: str, fold: bool) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let same = if fold {
+            let xl = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+            let yl = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+            xl == yl
+        } else { x == y }
+        if !same { return false }
+    }
+    true
+}
+
+/// Observe all live jobs without blocking. Returns queued control updates and this poll's output
+/// and completion updates. Call once per UI frame with [[Jobs.poll]] or, for deterministic
+/// tests, [[Jobs.poll_at]].
+pub fn Jobs.poll(mut j: Jobs) -> Vec<Update> needs { std.sys.Process } {
+    j.poll_at(std.perf.now_ns())
+}
+
+pub fn Jobs.poll_at(mut j: Jobs, now_ns: u64) -> Vec<Update> needs { std.sys.Process } {
+    let updates: Vec<Update> = []
+    j.queued.reverse()
+    while j.queued.len() > 0u64 {
+        let update = j.queued.pop() ?? break
+        updates.push(move update)
+    }
+    // Visit each original slot once. Survivors moved to the back have already been polled.
+    let remaining = j.live.len()
+    while remaining > 0u64 {
+        remaining -= 1u64
+        let live = j.live.swap_remove(remaining) ?? break
+        match step_live(move live, now_ns) {
+            .Keep { live, updates: more } => {
+                j.live.push(move live)
+                for u in move more { updates.push(move u) }
+            }
+            .Done { updates: more, record } => {
+                for u in move more { updates.push(move u) }
+                let job = record.job
+                j.done.push(record.clone())
+                updates.push(Update.Finished { job, record })
+            }
+        }
+    }
+    updates
+}
+
+/// Ask a running job to stop now. Its process group is killed and reaped before returning; the
+/// finished record is queued for the next poll and also returned here. Returns `.None` when the
+/// job is not running (already finished or unknown).
+pub fn Jobs.cancel(mut j: Jobs, job: u64) -> Option<Record> needs { std.sys.Process } {
+    for i in 0..j.live.len() {
+        if j.live[i].job == job {
+            let live = j.live.swap_remove(i) ?? return .None
+            let rec = abort_live(move live, .Cancelled, "The task was cancelled.".clone(), std.perf.now_ns())
+            let id = rec.job
+            j.done.push(rec.clone())
+            j.queued.push(Update.Finished { job: id, record: rec.clone() })
+            return .Some(rec)
+        }
+    }
+    .None
+}
+
+/// Jobs still running, in unspecified order.
+pub fn Jobs.running(j: Jobs) -> Vec<Running> {
+    let out: Vec<Running> = []
+    for i in 0..j.live.len() {
+        let l = j.live[i]
+        out.push(Running {
+            job: l.job
+            identity: l.identity.clone()
+            task: l.task.clone()
+            pid: l.child.pid()
+            stdout_total: l.stdout_total
+            stderr_total: l.stderr_total
+        })
+    }
+    out
+}
+
+pub fn Jobs.is_running(j: Jobs, job: u64) -> bool {
+    for i in 0..j.live.len() { if j.live[i].job == job { return true } }
+    false
+}
+
+pub fn Jobs.active_count(j: Jobs) -> u64 { j.live.len() }
+
+/// The finished record for `job`, if it has finished.
+pub fn Jobs.record(j: Jobs, job: u64) -> Option<Record> {
+    for i in 0..j.done.len() {
+        if j.done[i].job == job { return .Some(j.done[i].clone()) }
+    }
+    .None
+}
+
+/// Every finished record in completion order.
+pub fn Jobs.records(j: Jobs) -> Vec<Record> { j.done.clone() }
+
+pub fn Jobs.last(j: Jobs) -> Option<Record> {
+    if j.done.len() == 0 { .None } else { .Some(j.done[j.done.len() - 1].clone()) }
+}
+
+/// Stop every running job and release their process handles. Consumes the runner; call once on
+/// exit.
+pub fn Jobs.close(move j: Jobs) needs { std.sys.Process } {
+    let Jobs { live, queued, done, next_job: _ } = move j
+    std.Vec.drain_with(move live) { move item =>
+        let Live { child, .. } = move item
+        child.abort()
+    }
+    queued.clear()
+    done.clear()
+}
+
+priv fn elapsed_since(start: u64, now: u64) -> u64 {
+    if now > start { now - start } else { 0 }
+}
+
+/// Number of bytes at the start of `b` that end on a UTF-8 character boundary (holding back at
+/// most three trailing bytes of a split character for the next chunk).
+priv fn utf8_ready_len(b: Vec<u8>) -> u64 {
+    let n = b.len()
+    if n == 0 { return 0 }
+    let lo = if n > 4 { n - 4 } else { 0 }
+    let i = n
+    while i > lo {
+        i -= 1
+        let c = b[i]
+        if c < 0x80u8 { return n }
+        if c >= 0xC0u8 {
+            let need: u64 = if c >= 0xF0u8 { 4 } else if c >= 0xE0u8 { 3 } else if c >= 0xC2u8 { 2 } else { return n }
+            if n - i < need { return i }
+            return n
+        }
+    }
+    n
+}
+
+/// Take up to `cap` bytes of `data` into `stored` and `pending`, update the total and truncation
+/// flag, and return the next complete UTF-8 delta text.
+priv fn take_bytes(
+    mut stored: Vec<u8>,
+    mut pending: Vec<u8>,
+    mut total: u64,
+    mut truncated: bool,
+    cap: u64,
+    data: [u8],
+) -> Taken {
+    let n = data.len()
+    total += n
+    let have = stored.len()
+    let room = if have < cap { cap - have } else { 0 }
+    let take = if n < room { n } else { room }
+    if take > 0 {
+        stored.push_bytes(data[0..take])
+        pending.push_bytes(data[0..take])
+    }
+    let was = truncated
+    if take < n { truncated = true }
+    let ready = utf8_ready_len(pending)
+    let text = if ready == 0 { "" } else { std.text.from_utf8_lossy(pending[0..ready]) }
+    if ready < pending.len() {
+        let tail: Vec<u8> = pending[ready..pending.len()].to_vec()
+        pending.clear()
+        pending.push_bytes(tail)
+    } else {
+        pending.clear()
+    }
+    Taken { text, changed: truncated != was }
+}
+
+priv fn flush_pending(mut pending: Vec<u8>) -> str {
+    if pending.len() == 0 { return "" }
+    let text = std.text.from_utf8_lossy(pending)
+    pending.clear()
+    text
+}
+
+priv fn output_update(l: Live, stdout: str, stderr: str) -> Update {
+    Update.Output {
+        job: l.job
+        identity: l.identity.clone()
+        stdout: stdout.clone()
+        stderr: stderr.clone()
+        stdout_truncated: l.stdout_truncated
+        stderr_truncated: l.stderr_truncated
+    }
+}
+
+/// Advance one live job. Never waits: reads only bytes already available, asks the OS once
+/// whether the child exited, and enforces the deadline.
+priv fn step_live(move live: Live, now_ns: u64) -> Step needs { std.sys.Process } {
+    let l: Live = move live
+    let deltas: Vec<Update> = []
+    let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    let delta_out = ""
+    let delta_err = ""
+    let trunc_changed = false
+
+    if !l.out_eof {
+        let budget: u64 = DRAIN_BUDGET
+        while budget > 0 {
+            chunk.clear()
+            let failed = false
+            let got: Option<u64> = try { .Some(l.child.read_stdout_within(mut chunk, 0)?) } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => .None
+                std.sys.IoError { kind: .WouldBlock, .. } => .None
+                std.sys.IoError { .. } => { failed = true; .None }
+            }
+            match got {
+                .None => {
+                    if failed {
+                        l.read_error = "Could not read the task's output.".clone()
+                        l.out_eof = true
+                    }
+                    break
+                }
+                .Some(0) => { l.out_eof = true; break }
+                .Some(n) => {
+                    let t = take_bytes(mut l.stdout, mut l.out_pending, mut l.stdout_total, mut l.stdout_truncated, l.max_stdout, chunk.view_of())
+                    if t.text.len() > 0 { delta_out.push(t.text) }
+                    if t.changed { trunc_changed = true }
+                    budget = if budget > n { budget - n } else { 0 }
+                }
+            }
+        }
+    }
+
+    if !l.err_eof {
+        let budget: u64 = DRAIN_BUDGET
+        while budget > 0 {
+            chunk.clear()
+            let failed = false
+            let got: Option<u64> = try { .Some(l.child.read_stderr_within(mut chunk, 0)?) } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => .None
+                std.sys.IoError { kind: .WouldBlock, .. } => .None
+                std.sys.IoError { .. } => { failed = true; .None }
+            }
+            match got {
+                .None => {
+                    if failed {
+                        l.read_error = "Could not read the task's output.".clone()
+                        l.err_eof = true
+                    }
+                    break
+                }
+                .Some(0) => { l.err_eof = true; break }
+                .Some(n) => {
+                    let t = take_bytes(mut l.stderr, mut l.err_pending, mut l.stderr_total, mut l.stderr_truncated, l.max_stderr, chunk.view_of())
+                    if t.text.len() > 0 { delta_err.push(t.text) }
+                    if t.changed { trunc_changed = true }
+                    budget = if budget > n { budget - n } else { 0 }
+                }
+            }
+        }
+    }
+
+    if delta_out.len() > 0 || delta_err.len() > 0 || trunc_changed {
+        deltas.push(output_update(l, delta_out.clone(), delta_err.clone()))
+    }
+
+    if l.exit is .None {
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            std.Result.Ok(l.child.try_wait()?)
+        } catch { e => std.Result.Err(e) }
+        match waited {
+            .Ok(.Some(e)) => {
+                l.exit = .Some(e)
+                l.exited_ns = now_ns
+            }
+            .Ok(.None) => {}
+            .Err(_) => { l.read_error = "Could not check the task's process.".clone() }
+        }
+    }
+
+    // 0 keep running, 1 child exited and all output is drained, 2 deadline passed, 3 exited but a
+    // descendant still holds a pipe open past the grace window.
+    let ending: u8 = 0
+    if l.exit is .None {
+        if l.timeout_ns > 0 && now_ns >= l.started_ns && now_ns - l.started_ns >= l.timeout_ns { ending = 2u8 }
+    } else if l.out_eof && l.err_eof {
+        ending = 1u8
+    } else if now_ns >= l.exited_ns && now_ns - l.exited_ns >= EXIT_GRACE_NS {
+        ending = 3u8
+    }
+
+    if ending == 0u8 { return .Keep { live: l, updates: deltas } }
+
+    let tail_out = flush_pending(mut l.out_pending)
+    let tail_err = flush_pending(mut l.err_pending)
+    if tail_out.len() > 0 || tail_err.len() > 0 {
+        deltas.push(output_update(l, tail_out, tail_err))
+    }
+
+    if ending == 2u8 {
+        let rec = abort_live(move l, .TimedOut, "The task took too long and was stopped.".clone(), now_ns)
+        return .Done { updates: deltas, record: rec }
+    }
+    if ending == 3u8 {
+        let exit = l.exit
+        let rec = abort_live(move l, .Exited, "".clone(), now_ns)
+        let fixed = rec
+        let (code, sig) = exit_parts(exit)
+        fixed.exit_code = code
+        fixed.exit_signal = sig
+        return .Done { updates: deltas, record: fixed }
+    }
+    let rec = close_live(move l, now_ns, mut deltas)
+    .Done { updates: deltas, record: rec }
+}
+
+priv fn exit_parts(exit: Option<std.sys.Exit>) -> (Option<u8>, Option<u8>) {
+    let .Some(e) = exit else { return (.None, .None) }
+    match e {
+        .Code { code } => (.Some(code), .None)
+        .Signal { number } => (.None, .Some(number))
+        .Unknown => (.None, .None)
+    }
+}
+
+/// Kill and reap a still-running job and build its record from what was captured so far.
+priv fn abort_live(move live: Live, state: State, message: str, now_ns: u64) -> Record needs { std.sys.Process } {
+    let Live {
+        job, identity, task, child, started_ns, stdout, stderr,
+        stdout_total, stderr_total, stdout_truncated, stderr_truncated, read_error, ..
+    } = move live
+    child.abort()
+    let elapsed = elapsed_since(started_ns, now_ns)
+    let msg = if message.len() > 0 { message } else if read_error.len() > 0 { read_error } else { "".clone() }
+    Record {
+        job
+        identity
+        task
+        state
+        exit_code: .None
+        exit_signal: .None
+        stdout: std.text.from_utf8_lossy(stdout)
+        stderr: std.text.from_utf8_lossy(stderr)
+        stdout_total
+        stderr_total
+        stdout_truncated
+        stderr_truncated
+        elapsed_ns: elapsed
+        message: msg
+    }
+}
+
+/// Consume a child whose pipes reached EOF, close it, and build its final record. Any bytes
+/// still held by the child's own close are bounded and reported as one last output update.
+priv fn close_live(move live: Live, now_ns: u64, mut updates: Vec<Update>) -> Record needs { std.sys.Process } {
+    let Live {
+        job, identity, task, child, started_ns, max_stdout, max_stderr,
+        stdout, stderr, stdout_total, stderr_total, stdout_truncated, stderr_truncated,
+        exit: cached, read_error, ..
+    } = move live
+    let elapsed = elapsed_since(started_ns, now_ns)
+    let closed: Result<std.sys.Output, std.sys.IoError> = try {
+        std.Result.Ok(child.close()?)
+    } catch { e => std.Result.Err(e) }
+    let kept_out = stdout
+    let kept_err = stderr
+    let total_out = stdout_total
+    let total_err = stderr_total
+    let trunc_out = stdout_truncated
+    let trunc_err = stderr_truncated
+    let delta_out = ""
+    let delta_err = ""
+    let trunc_changed = false
+    match closed {
+        .Err(e) => {
+            let (code, sig) = exit_parts(cached)
+            Record {
+                job
+                identity
+                task
+                state: .Failed
+                exit_code: code
+                exit_signal: sig
+                stdout: std.text.from_utf8_lossy(kept_out)
+                stderr: std.text.from_utf8_lossy(kept_err)
+                stdout_total: total_out
+                stderr_total: total_err
+                stdout_truncated: trunc_out
+                stderr_truncated: trunc_err
+                elapsed_ns: elapsed
+                message: "Could not collect the task result: ${e.kind.message()}"
+            }
+        }
+        .Ok(out) => {
+            let leftover_out = std.bytes.of_str(out.stdout.clone())
+            let leftover_err = std.bytes.of_str(out.stderr.clone())
+            let p_out: Vec<u8> = []
+            let p_err: Vec<u8> = []
+            let t_out = take_bytes(mut kept_out, mut p_out, mut total_out, mut trunc_out, max_stdout, leftover_out.view_of())
+            let t_err = take_bytes(mut kept_err, mut p_err, mut total_err, mut trunc_err, max_stderr, leftover_err.view_of())
+            delta_out.push(t_out.text)
+            delta_err.push(t_err.text)
+            delta_out.push(flush_pending(mut p_out))
+            delta_err.push(flush_pending(mut p_err))
+            if t_out.changed || t_err.changed { trunc_changed = true }
+            if delta_out.len() > 0 || delta_err.len() > 0 || trunc_changed {
+                updates.push(Update.Output {
+                    job
+                    identity: identity.clone()
+                    stdout: delta_out
+                    stderr: delta_err
+                    stdout_truncated: trunc_out
+                    stderr_truncated: trunc_err
+                })
+            }
+            let (code, sig) = exit_parts(.Some(out.status))
+            let msg = if read_error.len() > 0 { read_error } else { "".clone() }
+            Record {
+                job
+                identity
+                task
+                state: .Exited
+                exit_code: code
+                exit_signal: sig
+                stdout: std.text.from_utf8_lossy(kept_out)
+                stderr: std.text.from_utf8_lossy(kept_err)
+                stdout_total: total_out
+                stderr_total: total_err
+                stdout_truncated: trunc_out
+                stderr_truncated: trunc_err
+                elapsed_ns: elapsed
+                message: msg
+            }
+        }
+    }
+}

@@ -1,0 +1,851 @@
+/// Paste normalization for the Aorta editor.
+///
+/// Three things happen to clipboard text before it replaces the selections:
+/// - Every pasted line break becomes the destination's line ending (detected from the
+///   document or forced in `Config.eol`). Existing bytes of the document are never rewritten,
+///   so mixed endings already in the file stay byte for byte.
+/// - A clipboard with a line break is dedented to its least-indented non-blank line and
+///   re-indented to the destination: the first line goes in at the caret, and every following
+///   non-blank line gets the destination line's leading whitespace plus the pasted line's
+///   relative indentation, measured in display columns and rendered with the destination's
+///   tab/space style. A clipboard with no line break is inserted verbatim.
+/// - With several selections (in `.Spread`, the default) a multi-line clipboard is split
+///   across the selections: one line each when the counts match, cyclic when there are fewer
+///   lines than selections, and contiguous near-equal chunks when there are more lines than
+///   selections. `.Repeat` pastes the whole clipboard into every selection instead.
+///
+/// All offsets are UTF-8 byte offsets. Inputs are clamped and snapped left to extended
+/// grapheme cluster boundaries, overlapping selections are merged before editing, and the
+/// result is returned as a whole new owned text plus one collapsed caret per replacement.
+namespace aorta.paste
+
+/// A line ending style. `Lf` is `"\n"`, `CrLf` is `"\r\n"`, `Cr` is `"\r"`.
+@derive(Copy, Eq, Show)
+pub enum LineEnding { Lf, CrLf, Cr }
+
+/// Which line ending new pasted line breaks use.
+@derive(Copy, Eq, Show)
+pub enum EolMode { Auto, Lf, CrLf, Cr }
+
+/// Destination indentation style. `.Auto` infers it from the document with
+/// `aorta.indent_unit`; `.Spaces(n)` and `.Tabs(n)` force a style and a unit width.
+@derive(Copy, Eq, Show)
+pub enum IndentMode { Auto, Spaces(u64), Tabs(u64) }
+
+/// How a multi-line clipboard meets several selections.
+@derive(Copy, Eq, Show)
+pub enum Distribute {
+    /// Split clipboard lines across the selections (see the module notes).
+    Spread
+    /// Put the whole clipboard, re-indented, into every selection.
+    Repeat
+}
+
+/// VS Code's `editor.multiCursorPaste` setting for [[paste_with_metadata]].
+@derive(Copy, Eq, Show)
+pub enum MultiCursorPaste {
+    /// Split a clipboard whose line count matches the selection count, one line each.
+    Spread
+    /// Put the whole clipboard into every selection unless `multicursor_text` matches.
+    Full
+}
+
+/// Clipboard metadata stored next to copied text (VS Code `vscode-editor-data`, version 1).
+/// `multicursor_text` is `.Some(list)` when the copy had several source ranges (see [[copy]]);
+/// `mode` is the syntax-highlighting mode recorded by the app when rich copy ran, if any.
+@derive(Eq)
+pub struct ClipMetadata {
+    pub is_from_empty_selection: bool = false
+    pub is_block: bool = false
+    pub multicursor_text: Option<Vec<str>> = .None
+    pub mode: Option<str> = .None
+}
+
+/// Result of copying: the clipboard plain text, the metadata stored with it and the source
+/// ranges (whole logical lines for empty-selection copies, sorted by start).
+@derive(Eq)
+pub struct Copied {
+    pub text: str
+    pub metadata: ClipMetadata
+    pub source_ranges: Vec<Range>
+}
+
+/// Paste settings. Plain data, so it can live in the app's `S` (`std.Storable`).
+@derive(Copy, Eq)
+pub struct Config {
+    pub eol: EolMode = .Auto
+    pub indent: IndentMode = .Auto
+    /// Dedent and re-indent multi-line clipboard text. `false` keeps the clipboard's own
+    /// leading whitespace and only converts its line endings.
+    pub normalize_indent: bool = true
+    pub distribute: Distribute = .Spread
+    /// Display width of a tab when measuring pasted indentation and when rendering tabs.
+    pub tab_cols: u64 = 4
+    /// VS Code's `editor.emptySelectionClipboard` (default true): copy with an empty selection
+    /// takes the whole line and pasting empty-selection metadata inserts before the line.
+    pub empty_selection_clipboard: bool = true
+    /// VS Code's `editor.multiCursorPaste` (default spread) used by [[paste_with_metadata]].
+    pub multi_cursor_paste: MultiCursorPaste = .Spread
+}
+
+/// Half-open byte range `[start, end)`. Either field order is accepted on input; `Range.new`
+/// orders them and every function here normalises reversed ranges.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Range.new(a: u64, b: u64) -> Range {
+    if a <= b { Range { start: a, end: b } } else { Range { start: b, end: a } }
+}
+
+/// Result of a paste: the whole new text, whether it differs from the old one, the collapsed
+/// carets (one per merged selection; the primary input selection's caret is last) and the
+/// resolved line ending used for new line breaks.
+@derive(Eq)
+pub struct Outcome {
+    pub text: str
+    pub changed: bool
+    pub carets: Vec<u64>
+    pub eol: LineEnding
+}
+
+/// Clipboard split into line contents plus whether it ended with a line terminator.
+priv struct Cut {
+    lines: Vec<str>
+    trailing: bool
+}
+
+/// Destination indentation unit in columns. When `tabs` is true, whole units become tabs and
+/// the remainder becomes spaces; when false, relative columns are emitted as spaces.
+@derive(Copy, Eq)
+priv struct Unit {
+    tabs: bool
+    cols: u64
+}
+
+priv fn tab_size(cfg: Config) -> u64 {
+    if cfg.tab_cols == 0 { 1 } else { cfg.tab_cols }
+}
+
+/// Largest extended grapheme boundary at or before `at`, clamped to the text length.
+@budget(max_heap_allocs: 0)
+priv fn snap(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if at >= n { return n }
+    let i: u64 = 0
+    while i < at {
+        let next = std.text.next_grapheme(text, i)
+        if next > at { return i }
+        i = next
+    }
+    i
+}
+
+/// First line ending in `text`, or `.None` when it has no line break.
+pub fn detect_eol(text: str) -> Option<LineEnding> {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 10u8 { return .Some(.Lf) }
+        if b == 13u8 {
+            if i + 1 < n && text.byte(i + 1) == 10u8 { return .Some(.CrLf) }
+            return .Some(.Cr)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Bytes for one line ending.
+pub fn eol_text(eol: LineEnding) -> str {
+    match eol {
+        .Lf => "\n"
+        .CrLf => "\r\n"
+        .Cr => "\r"
+    }
+}
+
+/// Rewrites every CRLF, LF and lone CR in `text` as `eol`. Returns an owned copy.
+pub fn convert_eol(text: str, eol: LineEnding) -> str {
+    let cut = split_lines(text)
+    if cut.lines.is_empty() { return "" }
+    let brk = eol_text(eol)
+    let out = std.text.join(cut.lines, brk)
+    if cut.trailing { std.text.concat(out, brk) } else { out }
+}
+
+/// Splits on CRLF, LF and lone CR. A trailing terminator is reported in `trailing` rather
+/// than as an extra empty line (`"a\n"` is one line `"a"`, trailing true; `"a\n\n"` is `"a"`
+/// and one empty line, trailing true).
+priv fn split_lines(text: str) -> Cut {
+    let out: Vec<str> = []
+    let len = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        let b = text.byte(i)
+        if b == 10u8 {
+            out.push(text[start..i].clone())
+            i += 1
+            start = i
+        } else if b == 13u8 {
+            out.push(text[start..i].clone())
+            if i + 1 < len && text.byte(i + 1) == 10u8 { i += 2 } else { i += 1 }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    let trailing = len > 0 && (text.byte(len - 1) == 10u8 || text.byte(len - 1) == 13u8)
+    if start < len { out.push(text[start..len].clone()) }
+    Cut { lines: out, trailing: trailing }
+}
+
+/// End of the leading spaces and tabs in one clipboard line.
+priv fn lead_end(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b != 32u8 && b != 9u8 { break }
+        i += 1
+    }
+    i
+}
+
+/// Display columns taken by the leading whitespace `line[0..end)` starting at column 0.
+priv fn indent_cols(line: str, end: u64, tab: u64) -> u64 {
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < end {
+        if line.byte(i) == 9u8 {
+            col += tab - col % tab
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    col
+}
+
+/// Least visual indentation among the non-blank lines of `lines[lo..hi)`; 0 when all blank.
+priv fn base_indent(lines: Vec<str>, lo: u64, hi: u64, tab: u64) -> u64 {
+    let found = false
+    let base: u64 = 0
+    let i = lo
+    while i < hi {
+        let line = lines[i]
+        let le = lead_end(line)
+        if le < line.len() {
+            let w = indent_cols(line, le, tab)
+            if !found || w < base {
+                base = w
+                found = true
+            }
+        }
+        i += 1
+    }
+    base
+}
+
+/// Renders `cols` columns of relative indentation in the destination's style.
+priv fn render_indent(cols: u64, unit: Unit) -> str {
+    if cols == 0 { return "" }
+    if !unit.tabs { return std.text.repeat(" ", cols) }
+    let tabs = cols / unit.cols
+    let rest = cols % unit.cols
+    std.text.concat(std.text.repeat("\t", tabs), std.text.repeat(" ", rest))
+}
+
+/// Destination line ending: explicit config wins, otherwise the first ending in the document,
+/// otherwise LF.
+priv fn resolve_eol(text: str, cfg: Config) -> LineEnding {
+    match cfg.eol {
+        .Lf => .Lf
+        .CrLf => .CrLf
+        .Cr => .Cr
+        .Auto => {
+            let found = detect_eol(text)
+            match found {
+                .Some(e) => e
+                .None => .Lf
+            }
+        }
+    }
+}
+
+/// Destination indentation unit: explicit config wins, otherwise infer from the document.
+priv fn resolve_unit(text: str, cfg: Config) -> Unit {
+    match cfg.indent {
+        .Spaces(n) => Unit { tabs: false, cols: if n == 0 { 1 } else { n } }
+        .Tabs(n) => Unit { tabs: true, cols: if n == 0 { 1 } else { n } }
+        .Auto => {
+            let inferred = aorta.indent_unit(text)
+            if inferred == "\t" {
+                Unit { tabs: true, cols: tab_size(cfg) }
+            } else {
+                Unit { tabs: false, cols: if inferred.is_empty() { 4 } else { inferred.len() } }
+            }
+        }
+    }
+}
+
+/// Leading whitespace that continuation lines should copy for a caret at `at`: the line's
+/// leading whitespace, or only the whitespace before `at` when the caret sits inside it.
+priv fn target_indent(index: aorta.LineIndex, text: str, at: u64) -> str {
+    let row = index.row_of(at) ?? 0
+    let start = index.line_start(row) ?? 0
+    let end = index.line_end(text, row) ?? text.len()
+    let le = start
+    while le < end && (text.byte(le) == 32u8 || text.byte(le) == 9u8) { le += 1 }
+    let stop = if at < le { at } else { le }
+    if stop <= start { return "" }
+    text[start..stop].clone()
+}
+
+/// Builds the replacement for one selection from clipboard lines `lines[lo..hi)`.
+///
+/// When `normalize` is true, blank lines become empty, the first non-blank line is emitted
+/// without the destination prefix (it goes in at the caret), and later lines copy
+/// `target` plus their relative indentation. When false, line contents are kept verbatim.
+/// Line breaks are always `eol`; `trailing` appends one last break with no dangling indent.
+priv fn block_text(
+    lines: Vec<str>,
+    lo: u64,
+    hi: u64,
+    target: str,
+    trailing: bool,
+    unit: Unit,
+    tab: u64,
+    eol: LineEnding,
+    normalize: bool,
+) -> str {
+    let brk = eol_text(eol)
+    if lo >= hi {
+        return if trailing { brk.clone() } else { "" }
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(32)
+    if !normalize {
+        let i = lo
+        while i < hi {
+            if i > lo { out.push_str(brk) }
+            out.push_str(lines[i])
+            i += 1
+        }
+        if trailing { out.push_str(brk) }
+        return out.finish()
+    }
+    let base = base_indent(lines, lo, hi, tab)
+    let i = lo
+    while i < hi {
+        if i > lo { out.push_str(brk) }
+        let line = lines[i]
+        let le = lead_end(line)
+        if le < line.len() {
+            if i > lo { out.push_str(target) }
+            let w = indent_cols(line, le, tab)
+            let rel = if w > base { w - base } else { 0 }
+            if rel > 0 { out.push_str(render_indent(rel, unit)) }
+            out.push_str(line[le..line.len()])
+        }
+        i += 1
+    }
+    if trailing { out.push_str(brk) }
+    out.finish()
+}
+
+/// Whether two sorted ranges overlap or an empty caret touches or sits inside the other.
+priv fn ranges_join(a: Range, b: Range) -> bool {
+    if b.start < a.end { return true }
+    if b.start == a.end && (a.start == a.end || b.start == b.end) { return true }
+    a.start == a.end && a.start == b.start
+}
+
+/// Sorted, merged effective selections after clamping and snapping. Overlapping ranges and
+/// duplicate or touching empty carets join; adjacent non-empty selections stay separate.
+pub fn merge_ranges(text: str, ranges: Vec<Range>) -> Vec<Range> {
+    let raw: Vec<Range> = Vec.with_capacity(ranges.len())
+    let k: u64 = 0
+    while k < ranges.len() {
+        let r = Range.new(ranges[k].start, ranges[k].end)
+        raw.push(Range { start: snap(text, r.start), end: snap(text, r.end) })
+        k += 1
+    }
+    let n = raw.len()
+    let i: u64 = 1
+    while i < n {
+        let item = raw[i]
+        let j = i
+        while j > 0 && (raw[j - 1].start > item.start || (raw[j - 1].start == item.start && raw[j - 1].end > item.end)) {
+            raw[j] = raw[j - 1]
+            j -= 1
+        }
+        raw[j] = item
+        i += 1
+    }
+    let out: Vec<Range> = []
+    let p: u64 = 0
+    while p < n {
+        let hit = raw[p]
+        if out.is_empty() {
+            out.push(hit)
+        } else {
+            let last = out.len() - 1
+            let cur = out[last]
+            if ranges_join(cur, hit) {
+                if hit.end > cur.end { out[last] = Range { start: cur.start, end: hit.end } }
+            } else {
+                out.push(hit)
+            }
+        }
+        p += 1
+    }
+    out
+}
+
+/// Sorts and merges ranges whose offsets are already clamped and on grapheme boundaries, using
+/// the same overlapping/touching rules as [[merge_ranges]] without needing the document text.
+pub fn merge_ranges_ready(ranges: Vec<Range>) -> Vec<Range> {
+    let raw: Vec<Range> = Vec.with_capacity(ranges.len())
+    let k: u64 = 0
+    while k < ranges.len() {
+        raw.push(Range.new(ranges[k].start, ranges[k].end))
+        k += 1
+    }
+    let n = raw.len()
+    let i: u64 = 1
+    while i < n {
+        let item = raw[i]
+        let j = i
+        while j > 0 && (raw[j - 1].start > item.start || (raw[j - 1].start == item.start && raw[j - 1].end > item.end)) {
+            raw[j] = raw[j - 1]
+            j -= 1
+        }
+        raw[j] = item
+        i += 1
+    }
+    let out: Vec<Range> = []
+    let p: u64 = 0
+    while p < n {
+        let hit = raw[p]
+        if out.is_empty() {
+            out.push(hit)
+        } else {
+            let last = out.len() - 1
+            let cur = out[last]
+            if ranges_join(cur, hit) {
+                if hit.end > cur.end { out[last] = Range { start: cur.start, end: hit.end } }
+            } else {
+                out.push(hit)
+            }
+        }
+        p += 1
+    }
+    out
+}
+
+/// Index of the merged range that owns the primary (last input) selection.
+priv fn primary_group(text: str, ranges: Vec<Range>, merged: Vec<Range>) -> u64 {
+    if ranges.is_empty() { return 0 }
+    let p = Range.new(ranges[ranges.len() - 1].start, ranges[ranges.len() - 1].end)
+    let lo = snap(text, p.start)
+    let hi = snap(text, p.end)
+    let i: u64 = 0
+    while i < merged.len() {
+        let m = merged[i]
+        if lo >= m.start && hi <= m.end { return i }
+        i += 1
+    }
+    0
+}
+
+/// Clipboard line block for selection `s` when `n` lines are spread over `k` selections:
+/// cyclic single lines when `n < k`, otherwise contiguous near-equal chunks.
+priv fn spread_block(s: u64, k: u64, n: u64) -> (u64, u64) {
+    if n < k { return (s % n, 1) }
+    let base = n / k
+    let extra = n % k
+    if s < extra { return (s * (base + 1), base + 1) }
+    (extra * (base + 1) + (s - extra) * base, base)
+}
+
+/// Moves the caret belonging to the primary selection to the end of the list.
+priv fn rotate_primary(list: Vec<u64>, primary: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(list.len())
+    let i: u64 = 0
+    while i < list.len() {
+        if i != primary { out.push(list[i]) }
+        i += 1
+    }
+    if primary < list.len() { out.push(list[primary]) }
+    out
+}
+
+/// Pastes `clip` over every selection in `selections` (an empty list means one caret at 0).
+///
+/// Overlapping selections are replaced once as their union. Empty clipboard text is a no-op:
+/// `changed` is false and the text is returned untouched. `Outcome.carets` has one collapsed
+/// caret after each replacement, in document order with the primary selection's caret last.
+pub fn paste(text: str, selections: Vec<Range>, clip: str, cfg: Config) -> Outcome {
+    let eol = resolve_eol(text, cfg)
+    let unit = resolve_unit(text, cfg)
+    let tab = tab_size(cfg)
+    let cut = split_lines(clip)
+    let work: Vec<Range> = if selections.is_empty() {
+        [Range { start: 0, end: 0 }]
+    } else {
+        let copy: Vec<Range> = Vec.with_capacity(selections.len())
+        let q: u64 = 0
+        while q < selections.len() {
+            copy.push(selections[q])
+            q += 1
+        }
+        copy
+    }
+    let merged = merge_ranges(text, work)
+    let primary = primary_group(text, work, merged)
+    let k = merged.len()
+    if clip.is_empty() {
+        let raw: Vec<u64> = Vec.with_capacity(k)
+        let q: u64 = 0
+        while q < k {
+            raw.push(merged[q].end)
+            q += 1
+        }
+        let carets = rotate_primary(raw, primary)
+        return Outcome { text: text.clone(), changed: false, carets: carets, eol: eol }
+    }
+    let index = aorta.LineIndex.new(text)
+    let lines_n = cut.lines.len()
+    let spread = k > 1 && cfg.distribute is .Spread && lines_n >= 2
+    let single = lines_n == 1 && !cut.trailing
+    let repls: Vec<str> = Vec.with_capacity(k)
+    let s: u64 = 0
+    while s < k {
+        let span = merged[s]
+        let target = target_indent(index, text, span.start)
+        let r: str = if spread {
+            let (from, count) = spread_block(s, k, lines_n)
+            block_text(cut.lines, from, from + count, target, false, unit, tab, eol, cfg.normalize_indent)
+        } else if single {
+            clip.clone()
+        } else {
+            block_text(cut.lines, 0, lines_n, target, cut.trailing, unit, tab, eol, cfg.normalize_indent)
+        }
+        repls.push(r)
+        s += 1
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(text.len() + 32)
+    let raw: Vec<u64> = Vec.with_capacity(k)
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < k {
+        let span = merged[i]
+        if span.start > pos { out.push_str(text[pos..span.start]) }
+        out.push_str(repls[i])
+        raw.push(out.len())
+        pos = span.end
+        i += 1
+    }
+    if pos < text.len() { out.push_str(text[pos..text.len()]) }
+    let next = out.finish()
+    let changed = next != text
+    let carets = rotate_primary(raw, primary)
+    Outcome { text: next, changed: changed, carets: carets, eol: eol }
+}
+
+/// Convenience for the common single-selection paste: `paste(text, [Range.new(start, end)],
+/// clip, cfg)`.
+pub fn paste_one(text: str, start: u64, end: u64, clip: str, cfg: Config) -> Outcome {
+    paste(text, [Range.new(start, end)], clip, cfg)
+}
+
+/// Copies `selections` as VS Code's copy/cut path does (read-only: never touches a clipboard).
+///
+/// - With [empty_selection_clipboard] true (VS Code `editor.emptySelectionClipboard`), an empty
+///   selection copies its whole logical line plus `eol`; a non-empty selection copies its bytes
+///   with every line break normalized to `eol`.
+/// - Consecutive empty selections on the same line are copied once; selections are sorted by
+///   start first. Empty selections mixed with non-empty ones contribute only when the option is
+///   enabled.
+/// - When the option is off and every selection is empty, the copied text is `""`, the source
+///   ranges are empty and `is_from_empty_selection` is false.
+/// - `metadata.is_from_empty_selection` is true only for a single empty selection with the
+///   option enabled. Several source strings become `metadata.multicursor_text = .Some(list)`;
+///   `text` is then the list joined with `eol`, and a single source string leaves it `.None`.
+/// - `metadata.is_block` is passed through (`true` for a rectangular selection) and `mode` is
+///   `.None` unless supplied.
+pub fn copy(text: str, selections: Vec<Range>, eol: LineEnding, empty_selection_clipboard: bool, is_block: bool, mode: Option<str>) -> Copied {
+    let brk = eol_text(eol)
+    let raw: Vec<Range> = Vec.with_capacity(selections.len())
+    let count = selections.len()
+    let q: u64 = 0
+    while q < count {
+        let r = Range.new(selections[q].start, selections[q].end)
+        raw.push(Range { start: snap(text, r.start), end: snap(text, r.end) })
+        q += 1
+    }
+    let n = raw.len()
+    let i: u64 = 1
+    while i < n {
+        let item = raw[i]
+        let j = i
+        while j > 0 && (raw[j - 1].start > item.start || (raw[j - 1].start == item.start && raw[j - 1].end > item.end)) {
+            raw[j] = raw[j - 1]
+            j -= 1
+        }
+        raw[j] = item
+        i += 1
+    }
+    let has_empty = false
+    let has_non_empty = false
+    let z: u64 = 0
+    while z < n {
+        if raw[z].start == raw[z].end { has_empty = true } else { has_non_empty = true }
+        z += 1
+    }
+    let from_empty = empty_selection_clipboard && n == 1u64 && raw[0].start == raw[0].end
+    if !has_non_empty && !empty_selection_clipboard {
+        return Copied {
+            text: ""
+            metadata: ClipMetadata { is_from_empty_selection: false, is_block: is_block, multicursor_text: .None, mode: mode.clone() }
+            source_ranges: []
+        }
+    }
+    let index = aorta.LineIndex.new(text)
+    let ranges: Vec<Range> = []
+    let parts: Vec<str> = []
+    let prev_line: i64 = -1i64
+    let k: u64 = 0
+    while k < n {
+        let r = raw[k]
+        let row = index.row_of(r.start) ?? 0
+        if r.start == r.end {
+            if empty_selection_clipboard && row.to_i64() != prev_line {
+                let lo = index.line_start(row) ?? 0
+                let hi = index.line_end(text, row) ?? text.len()
+                ranges.push(Range { start: lo, end: hi })
+                let b: std.text.Builder = std.text.Builder.with_capacity((hi - lo) + brk.len())
+                if hi > lo { b.push_str(text[lo..hi]) }
+                b.push_str(brk)
+                parts.push(b.finish())
+            }
+        } else {
+            ranges.push(r)
+            parts.push(convert_eol(text[r.start..r.end], eol))
+        }
+        prev_line = row.to_i64()
+        k += 1
+    }
+    let multi: Option<Vec<str>> = if parts.len() == 1u64 { .None } else { .Some(parts.clone()) }
+    let out_text = if parts.len() == 1u64 {
+        parts[0].clone()
+    } else {
+        std.text.join(parts, brk)
+    }
+    Copied {
+        text: out_text
+        metadata: ClipMetadata {
+            is_from_empty_selection: from_empty
+            is_block: is_block
+            multicursor_text: multi
+            mode: mode.clone()
+        }
+        source_ranges: ranges
+    }
+}
+
+/// True when `clip` has exactly one LF and it is the final byte (VS Code's
+/// `text.indexOf('\n') === text.length - 1` check). A lone CR does not count.
+priv fn ends_with_single_lf(clip: str) -> bool {
+    let n = clip.len()
+    if n == 0 || clip.byte(n - 1) != 10u8 { return false }
+    let i: u64 = 0
+    while i + 1 < n {
+        if clip.byte(i) == 10u8 { return false }
+        i += 1
+    }
+    true
+}
+
+/// Removes one trailing LF and then one trailing CR, as VS Code's spread paste does.
+priv fn strip_one_trailing_eol(clip: str) -> str {
+    let n = clip.len()
+    if n == 0 { return "" }
+    let end = n
+    if clip.byte(end - 1) == 10u8 { end -= 1 }
+    if end > 0 && clip.byte(end - 1) == 13u8 { end -= 1 }
+    clip[0..end].clone()
+}
+
+/// Applies sorted, non-overlapping replacements and returns a paste outcome.
+priv fn apply_replacements(text: str, targets: Vec<Range>, repls: Vec<str>, eol: LineEnding, primary: u64) -> Outcome {
+    let k = targets.len()
+    let out: std.text.Builder = std.text.Builder.with_capacity(text.len() + 32)
+    let raw: Vec<u64> = Vec.with_capacity(k)
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < k {
+        let span = targets[i]
+        if span.start > pos { out.push_str(text[pos..span.start]) }
+        out.push_str(repls[i])
+        raw.push(out.len())
+        pos = span.end
+        i += 1
+    }
+    if pos < text.len() { out.push_str(text[pos..text.len()]) }
+    let next = out.finish()
+    let changed = next != text
+    let carets = rotate_primary(raw, primary)
+    Outcome { text: next, changed: changed, carets: carets, eol: eol }
+}
+
+/// Pastes `clip` with VS Code clipboard-metadata semantics (the metadata-aware counterpart of
+/// [[paste]]; pure in-memory, no clipboard access).
+///
+/// - `pasteOnNewLine` is `metadata.is_from_empty_selection && cfg.empty_selection_clipboard`.
+///   When every selection is empty and `clip` has exactly one trailing LF, the whole clipboard
+///   is inserted before the line (at the line start) instead of at the caret, and any
+///   non-empty selection cancels new-line mode for the whole paste.
+/// - Several selections dispatch as VS Code's `PasteOperation`:
+///   1. `metadata.multicursor_text = .Some(list)` with `list.len() == selections.len()` pastes
+///      `list[i]` into selection `i` (even in new-line mode);
+///   2. otherwise, in new-line mode the whole clip is used;
+///   3. otherwise with `cfg.multi_cursor_paste == .Spread`, one trailing CRLF/LF is removed and
+///      if the remaining line count equals the selection count each selection receives one line;
+///   4. otherwise (line counts differ, or `.Full`) the whole clipboard is broadcast to every
+///      selection.
+/// - Distributed and broadcast pastes insert raw clipboard text (with line endings normalized to
+///   the destination `eol`); indentation re-normalization remains the job of [[paste]] and
+///   [[paste_bounded_blocks]].
+pub fn paste_with_metadata(text: str, selections: Vec<Range>, clip: str, metadata: Option<ClipMetadata>, cfg: Config) -> Outcome {
+    let eol = resolve_eol(text, cfg)
+    let work: Vec<Range> = if selections.is_empty() {
+        [Range { start: 0, end: 0 }]
+    } else {
+        let copy_in: Vec<Range> = Vec.with_capacity(selections.len())
+        let q: u64 = 0
+        while q < selections.len() {
+            copy_in.push(selections[q])
+            q += 1
+        }
+        copy_in
+    }
+    let merged = merge_ranges(text, work)
+    let primary = primary_group(text, work, merged)
+    let k = merged.len()
+    if clip.is_empty() {
+        let raw: Vec<u64> = Vec.with_capacity(k)
+        let q: u64 = 0
+        while q < k {
+            raw.push(merged[q].end)
+            q += 1
+        }
+        return Outcome { text: text.clone(), changed: false, carets: rotate_primary(raw, primary), eol: eol }
+    }
+    let meta = match metadata {
+        .Some(m) => m
+        .None => ClipMetadata {}
+    }
+    let paste_on_new_line = meta.is_from_empty_selection && cfg.empty_selection_clipboard
+    let has_multi = match meta.multicursor_text {
+        .Some(list) => list.len() == k && k > 1u64
+        .None => false
+    }
+    let spread_lines: Vec<str> = {
+        if k > 1u64 && !has_multi && !paste_on_new_line && cfg.multi_cursor_paste is .Spread {
+            let cut = split_lines(strip_one_trailing_eol(clip))
+            if cut.lines.len() == k { cut.lines } else { [] }
+        } else {
+            []
+        }
+    }
+    if has_multi {
+        let list = match meta.multicursor_text {
+            .Some(l) => l
+            .None => []
+        }
+        let repls: Vec<str> = Vec.with_capacity(k)
+        let i: u64 = 0
+        while i < k {
+            repls.push(convert_eol(list[i], eol))
+            i += 1
+        }
+        return apply_replacements(text, merged, repls, eol, primary)
+    }
+    if spread_lines.len() == k {
+        let repls: Vec<str> = Vec.with_capacity(k)
+        let i: u64 = 0
+        while i < k {
+            repls.push(convert_eol(spread_lines[i], eol))
+            i += 1
+        }
+        return apply_replacements(text, merged, repls, eol, primary)
+    }
+    let all_empty = true
+    let i: u64 = 0
+    while i < k {
+        if merged[i].start != merged[i].end { all_empty = false }
+        i += 1
+    }
+    let before_line = paste_on_new_line && all_empty && ends_with_single_lf(clip)
+    if before_line {
+        let index = aorta.LineIndex.new(text)
+        let targets_in: Vec<Range> = Vec.with_capacity(k)
+        let j: u64 = 0
+        while j < k {
+            let row = index.row_of(merged[j].start) ?? 0
+            let lo = index.line_start(row) ?? 0
+            targets_in.push(Range { start: lo, end: lo })
+            j += 1
+        }
+        let targets = merge_ranges(text, targets_in)
+        let whole = convert_eol(clip, eol)
+        let repls: Vec<str> = Vec.with_capacity(targets.len())
+        let t: u64 = 0
+        while t < targets.len() { repls.push(whole.clone()); t += 1 }
+        return apply_replacements(text, targets, repls, eol, if primary < targets.len() { primary } else { 0 })
+    }
+    // Broadcast the whole clipboard to every selection.
+    let whole = convert_eol(clip, eol)
+    let repls: Vec<str> = Vec.with_capacity(k)
+    let t: u64 = 0
+    while t < k { repls.push(whole.clone()); t += 1 }
+    apply_replacements(text, merged, repls, eol, primary)
+}
+
+/// `paste_bounded_block` for several destinations, in document order: two or more clipboard
+/// lines are spread over them as `paste` does (`.Spread`).
+pub fn paste_bounded_blocks(clip: str, targets: Vec<str>, eol: LineEnding, indent_tabs: bool, indent_cols: u64, tab_cols: u64, normalize: bool) -> Vec<str> {
+    let cut = split_lines(clip)
+    let k = targets.len()
+    let n = cut.lines.len()
+    let spread = k > 1 && n >= 2
+    let single = n == 1 && !cut.trailing
+    let unit = Unit { tabs: indent_tabs, cols: if indent_cols == 0 { 1 } else { indent_cols } }
+    let tab = if tab_cols == 0 { 1 } else { tab_cols }
+    let out: Vec<str> = []
+    for s in 0..k {
+        if spread {
+            let (from, count) = spread_block(s, k, n)
+            out.push(block_text(cut.lines, from, from + count, targets[s], false, unit, tab, eol, normalize))
+        } else if single {
+            out.push(clip.clone())
+        } else {
+            out.push(block_text(cut.lines, 0, n, targets[s], cut.trailing, unit, tab, eol, normalize))
+        }
+    }
+    out
+}
+
+/// Re-indent `clip` for a destination whose target indentation line prefix, line ending and
+/// indentation unit are already known. The same normalization rules as `paste`, without
+/// copying or scanning the destination document.
+pub fn paste_bounded_block(clip: str, target: str, eol: LineEnding, indent_tabs: bool, indent_cols: u64, tab_cols: u64, normalize: bool) -> str {
+    let cut = split_lines(clip)
+    if cut.lines.len() == 1 && !cut.trailing { return clip.clone() }
+    let unit = Unit { tabs: indent_tabs, cols: if indent_cols == 0 { 1 } else { indent_cols } }
+    block_text(cut.lines, 0, cut.lines.len(), target, cut.trailing, unit, if tab_cols == 0 { 1 } else { tab_cols }, eol, normalize)
+}

@@ -1,0 +1,790 @@
+/// In-place value replacement, ported from VS Code 1.151.0
+/// `editor/contrib/inPlaceReplace` (`InPlaceReplaceController`, `InPlaceReplaceUp`,
+/// `InPlaceReplaceDown`, `InPlaceReplaceCommand`) and
+/// `editor/common/languages/supports/inplaceReplaceSupport.ts` (`BasicInplaceReplace`).
+///
+/// The module owns plain data only (no editor, worker, timers or closures). The app supplies a
+/// snapshot of the editor revision, text and selection and the controller returns the edit that
+/// would be executed; highlight expiry is driven by an explicit `now_ms` clock.
+///
+/// Rules mirrored from VS Code:
+/// - The lower-level `up` flag means "next value" (`true` increments) and `false` means
+///   "previous value". The `editor.action.inPlaceReplace.down` action passes `true`, and
+///   `.up` passes `false`; see [[Controller.run_down]] and [[Controller.run_up]].
+/// - Value sets cycle with wrap-around in both directions.
+/// - Numbers are incremented/decremented at their written decimal precision, formatted like
+///   JavaScript `String(number)`; zero is never replaced when going backwards.
+/// - Exact case matches win; otherwise values match case-insensitively and the replacement is
+///   adapted to the source's UPPER, Title or lower casing (mixed casing is left as provided).
+/// - Requests are tried in provider order; the first provider/set with a match wins, and the
+///   controller falls back from the selected text range to the word range.
+/// - A pending request is cancelled by every new action, and a result is ignored when the
+///   editor revision, text or selection changed while it was in flight.
+/// - The replacement is highlighted for 350 ms; a new replacement restarts that timer, and the
+///   decoration is removed once the deadline passes.
+namespace aorta.quickfix
+
+/// A 1-based, half-open editor range, matching VS Code's `IRange`.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub start_line: u64
+    pub start_col: u64
+    pub end_line: u64
+    pub end_col: u64
+}
+
+pub fn Range.new(start_line: u64, start_col: u64, end_line: u64, end_col: u64) -> Range {
+    Range { start_line: start_line, start_col: start_col, end_line: end_line, end_col: end_col }
+}
+
+/// A collapsed range: the caret position between `col - 1` and `col`.
+pub fn Range.point(line: u64, col: u64) -> Range {
+    Range { start_line: line, start_col: col, end_line: line, end_col: col }
+}
+
+pub fn Range.is_empty(r: Range) -> bool {
+    r.start_line == r.end_line && r.start_col == r.end_col
+}
+
+pub fn Range.is_single_line(r: Range) -> bool {
+    r.start_line == r.end_line
+}
+
+/// Number of columns covered by a single-line range (0 for an empty or multiline range).
+pub fn Range.column_length(r: Range) -> u64 {
+    if r.start_line != r.end_line { return 0 }
+    if r.end_col > r.start_col { r.end_col - r.start_col } else { 0 }
+}
+
+/// One replacement result: the range to overwrite and the new value.
+@derive(Eq, Show)
+pub struct ReplaceResult {
+    pub range: Range
+    pub value: str
+}
+
+pub fn ReplaceResult.new(range: Range, value: str) -> ReplaceResult {
+    ReplaceResult { range: range, value: value.clone() }
+}
+
+/// A named ordered list of values that cycle together.
+@derive(Eq, Show)
+pub struct ValueSet {
+    pub name: str
+    pub values: Vec<str>
+}
+
+pub fn ValueSet.new(name: str, values: [str]) -> ValueSet {
+    let owned: Vec<str> = []
+    for v in values {
+        owned.push(v.clone())
+    }
+    ValueSet { name: name.clone(), values: owned }
+}
+
+/// An ordered collection of value sets. ValueProviders are consulted in order and sets within a
+/// provider are tried in order; the first match produces the result.
+@derive(Eq, Show)
+pub struct ValueProvider {
+    pub name: str
+    pub sets: Vec<ValueSet>
+}
+
+pub fn ValueProvider.new(name: str, sets: Vec<ValueSet>) -> ValueProvider {
+    ValueProvider { name: name.clone(), sets: sets.clone() }
+}
+
+pub fn ValueProvider.empty(name: str) -> ValueProvider {
+    ValueProvider { name: name.clone(), sets: [] }
+}
+
+pub fn ValueProvider.with_set(p: ValueProvider, set: ValueSet) -> ValueProvider {
+    let sets: Vec<ValueSet> = []
+    for s in p.sets { sets.push(ValueSet { name: s.name.clone(), values: s.values.clone() }) }
+    sets.push(set.clone())
+    ValueProvider { name: p.name.clone(), sets: sets }
+}
+
+/// The built-in value sets. The first four are VS Code's `_defaultValueSet` in the same order;
+/// the direction and keyword sets extend them for common languages.
+pub fn default_sets() -> Vec<ValueSet> {
+    let sets: Vec<ValueSet> = []
+    sets.push(ValueSet.new("boolean", ["true", "false"]))
+    sets.push(ValueSet.new("boolean.title", ["True", "False"]))
+    sets.push(ValueSet.new("modifier", [
+        "Private", "Public", "Friend", "ReadOnly", "Partial", "Protected", "WriteOnly"
+    ]))
+    sets.push(ValueSet.new("access", ["public", "protected", "private"]))
+    sets.push(ValueSet.new("direction.vertical", ["up", "down"]))
+    sets.push(ValueSet.new("direction.horizontal", ["left", "right"]))
+    sets.push(ValueSet.new("direction.compass", ["north", "east", "south", "west"]))
+    sets.push(ValueSet.new("keyword.binding", ["const", "let", "var"]))
+    sets
+}
+
+/// The default provider holding [[default_sets]].
+pub fn default_provider() -> ValueProvider {
+    ValueProvider { name: "default".clone(), sets: default_sets() }
+}
+
+priv fn is_lower_letter(b: u8) -> bool { b >= 97 && b <= 122 }
+priv fn is_upper_letter(b: u8) -> bool { b >= 65 && b <= 90 }
+priv fn is_letter(b: u8) -> bool { is_lower_letter(b) || is_upper_letter(b) }
+
+@derive(Copy, Eq, Show)
+pub enum CaseStyle {
+    Upper
+    Title
+    Lower
+    Mixed
+}
+
+/// Classify the casing of `text`: all cased letters upper, leading upper with the rest lower,
+/// all lower, or anything else (including text with no letters).
+pub fn case_style(text: str) -> CaseStyle {
+    let cased = 0u64
+    let upper = 0u64
+    let lower = 0u64
+    let first_upper = false
+    let first_seen = false
+    let rest_lower = true
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if is_letter(b) {
+            let is_u = is_upper_letter(b)
+            cased += 1u64
+            if is_u { upper += 1u64 } else { lower += 1u64 }
+            if !first_seen {
+                first_seen = true
+                first_upper = is_u
+            } else if is_u {
+                rest_lower = false
+            }
+        }
+        i += 1u64
+    }
+    if cased == 0 { return .Mixed }
+    if upper == cased { return .Upper }
+    if lower == cased { return .Lower }
+    if first_upper && rest_lower { return .Title }
+    .Mixed
+}
+
+/// Rewrite the ASCII letters of `replacement` to match `style`. Non-letters stay unchanged.
+pub fn apply_case(style: CaseStyle, replacement: str) -> str {
+    if style == .Mixed { return replacement.clone() }
+    let out = std.bytes.Bytes.with_capacity(replacement.len())
+    let seen = false
+    let i = 0u64
+    while i < replacement.len() {
+        let b = replacement.byte(i)
+        if is_letter(b) {
+            let want_upper = match style {
+                .Upper => true
+                .Lower => false
+                .Title => !seen
+                .Mixed => is_upper_letter(b)
+            }
+            if want_upper {
+                if is_lower_letter(b) { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+            } else {
+                if is_upper_letter(b) { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+            }
+            if style == .Title { seen = true }
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let xl = if is_upper_letter(x) { x + 32u8 } else { x }
+        let yl = if is_upper_letter(y) { y + 32u8 } else { y }
+        if xl != yl { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn step_index(idx: i64, len: u64, up: bool) -> u64 {
+    let next = if up { idx + 1 } else { idx - 1 }
+    let n = len.to_i64()
+    if next < 0 { (n - 1).to_u64() }
+    else { (next % n).to_u64() }
+}
+/// Exact-case navigation within one set. `up == true` moves forward and wraps.
+pub fn value_set_replace_exact(set: ValueSet, value: str, up: bool) -> Option<str> {
+    if set.values.len() == 0 { return .None }
+    let i = 0u64
+    while i < set.values.len() {
+        if set.values[i] == value {
+            let idx = step_index(i.to_i64(), set.values.len(), up)
+            return .Some(set.values[idx].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Case-insensitive navigation within one set, rewriting the replacement into `value`'s casing.
+pub fn value_set_replace_ci(set: ValueSet, value: str, up: bool) -> Option<str> {
+    if set.values.len() == 0 { return .None }
+    let i = 0u64
+    while i < set.values.len() {
+        if eq_ignore_ascii_case(set.values[i], value) {
+            let idx = step_index(i.to_i64(), set.values.len(), up)
+            let style = case_style(value)
+            return .Some(apply_case(style, set.values[idx]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Find the next/previous value in one set: exact match first, then case-insensitive fallback.
+pub fn value_set_replace(set: ValueSet, value: str, up: bool) -> Option<str> {
+    match value_set_replace_exact(set.clone(), value, up) {
+        .Some(v) => .Some(v)
+        .None => value_set_replace_ci(set, value, up)
+    }
+}
+
+priv fn set_is_lower_cased(set: ValueSet) -> bool {
+    if set.values.len() == 0 { return false }
+    case_style(set.values[0]) == .Lower
+}
+
+/// Try every set of one provider in order. Exact matches across all sets win before the
+/// case-preserving fallback, so "PUBLIC" resolves through the lower-case access set rather
+/// than matching the Title-cased "Public" modifier; lower-case sets are preferred in the
+/// fallback for the same reason.
+pub fn navigate_provider(provider: ValueProvider, value: str, up: bool) -> Option<str> {
+    let i = 0u64
+    while i < provider.sets.len() {
+        match value_set_replace_exact(provider.sets[i].clone(), value, up) {
+            .Some(v) => return .Some(v)
+            .None => {}
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < provider.sets.len() {
+        if set_is_lower_cased(provider.sets[j].clone()) {
+            match value_set_replace_ci(provider.sets[j].clone(), value, up) {
+                .Some(v) => return .Some(v)
+                .None => {}
+            }
+        }
+        j += 1u64
+    }
+    let k = 0u64
+    while k < provider.sets.len() {
+        if !set_is_lower_cased(provider.sets[k].clone()) {
+            match value_set_replace_ci(provider.sets[k].clone(), value, up) {
+                .Some(v) => return .Some(v)
+                .None => {}
+            }
+        }
+        k += 1u64
+    }
+    .None
+}
+/// Try providers in order, returning the first match. This is the multi-provider fallback.
+pub fn navigate_providers(providers: [ValueProvider], value: str, up: bool) -> Option<str> {
+    let i = 0u64
+    while i < providers.len() {
+        match navigate_provider(providers[i], value, up) {
+            .Some(v) => return .Some(v)
+            .None => {}
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Navigate one text value: numbers first, then the provider's value sets.
+pub fn navigate_text(provider: ValueProvider, value: str, up: bool) -> Option<str> {
+    match number_replace(value, up) {
+        .Some(v) => .Some(v)
+        .None => navigate_provider(provider, value, up)
+    }
+}
+
+/// Parse a decimal literal with optional sign, fraction and exponent. Returns `.None` for empty,
+/// incomplete or non-decimal text (mirroring the cases where VS Code's `Number`/`parseFloat`
+/// check rejects the value).
+pub fn parse_decimal(value: str) -> Option<f64> {
+    if value.is_empty() { return .None }
+    let n = value.len()
+    let i = 0u64
+    let b0 = value.byte(0)
+    if b0 == 43 || b0 == 45 { i = 1u64 }
+    let digits = 0u64
+    while i < n {
+        let b = value.byte(i)
+        if b >= 48 && b <= 57 { digits += 1u64; i += 1u64 } else { break }
+    }
+    let frac_digits = 0u64
+    if i < n && value.byte(i) == 46 {
+        i += 1u64
+        while i < n {
+            let b = value.byte(i)
+            if b >= 48 && b <= 57 { frac_digits += 1u64; i += 1u64 } else { break }
+        }
+    }
+    if digits + frac_digits == 0 { return .None }
+    if i < n {
+        let e = value.byte(i)
+        if e != 101 && e != 69 { return .None }
+        i += 1u64
+        if i < n && (value.byte(i) == 43 || value.byte(i) == 45) { i += 1u64 }
+        let exp_digits = 0u64
+        while i < n {
+            let b = value.byte(i)
+            if b >= 48 && b <= 57 { exp_digits += 1u64; i += 1u64 } else { return .None }
+        }
+        if exp_digits == 0 { return .None }
+    }
+    if i != n { return .None }
+    let v = try { std.num.parse_f64(value.clone())? } catch { _ => return .None }
+    .Some(v)
+}
+
+/// Increment (`up == true`) or decrement a number at the precision of its fractional digits.
+/// Zero is not decremented, matching `don't do negative` in VS Code.
+pub fn number_replace(value: str, up: bool) -> Option<str> {
+    let n = match parse_decimal(value) {
+        .Some(v) => v
+        .None => return .None
+    }
+    // precision = 10^(value.length - (value.lastIndexOf('.') + 1)), exactly as upstream.
+    let last_dot: i64 = -1
+    let i = 0u64
+    while i < value.len() {
+        if value.byte(i) == 46 { last_dot = i.to_i64() }
+        i += 1u64
+    }
+    let decimals = if last_dot >= 0 {
+        value.len() - (last_dot + 1).to_u64()
+    } else {
+        value.len()
+    }
+    let scale = 1i64
+    let k = 0u64
+    while k < decimals { scale = scale * 10i64; k += 1u64 }
+    let precision = scale.to_f64()
+    if n == 0.0 && !up { return .None }
+    // Truncate toward negative infinity as Math.floor does.
+    let scaled_f = (n * precision).floor()
+    let scaled = scaled_f.to_i64()
+    if up { scaled = scaled + scale } else { scaled = scaled - scale }
+    .Some(format_scaled(scaled, decimals))
+}
+
+priv fn format_scaled(scaled: i64, decimals: u64) -> str {
+    let neg = scaled < 0
+    let mag = if neg { -scaled } else { scaled }
+    let scale = 1i64
+    let k = 0u64
+    while k < decimals { scale = scale * 10i64; k += 1u64 }
+    let whole = mag / scale
+    let frac = mag % scale
+    let out = std.text.with_capacity(24u64)
+    if neg { out.push_byte(45u8) }
+    out.push(std.text.show(whole))
+    if decimals == 0 || frac == 0 {
+        return out
+    }
+    out.push_byte(46u8)
+    // Pad the fraction to `decimals` digits and trim trailing zeroes (JS String(number)).
+    let frac_text = std.text.show(frac)
+    let digits = frac_text.len()
+    let pad = if decimals > digits { decimals - digits } else { 0 }
+    let zeros = 0u64
+    while zeros < pad { out.push_byte(48u8); zeros += 1u64 }
+    out.push(frac_text)
+    let end = out.len()
+    while end > 0 && out.byte(end - 1u64) == 48u8 { end -= 1u64 }
+    if end > 0 && out.byte(end - 1u64) == 46u8 { end -= 1u64 }
+    out[0..end].clone()
+}
+
+/// The VS Code `BasicInplaceReplace.navigateValueSet` contract: try the selected text/range
+/// first, then fall back to the word text/range, returning the first result.
+pub fn navigate_value_set(
+    range1: Option<Range>,
+    text1: str,
+    range2: Option<Range>,
+    text2: str,
+    up: bool,
+    provider: ValueProvider
+) -> Option<ReplaceResult> {
+    match range1 {
+        .Some(r) => {
+            if !text1.is_empty() {
+                match navigate_text(provider.clone(), text1, up) {
+                    .Some(v) => return .Some(ReplaceResult.new(r, v))
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    match range2 {
+        .Some(r) => {
+            if !text2.is_empty() {
+                match navigate_text(provider, text2, up) {
+                    .Some(v) => return .Some(ReplaceResult.new(r, v))
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+/// Convenience form for the common case where both ranges are present.
+pub fn navigate_value_set_both(
+    range1: Range, text1: str, range2: Range, text2: str, up: bool, provider: ValueProvider
+) -> Option<ReplaceResult> {
+    navigate_value_set(.Some(range1), text1, .Some(range2), text2, up, provider)
+}
+
+/// `InPlaceReplaceCommand`: replaces `edit_range` with `text` and computes the resulting cursor
+/// or selection from the original selection and the inverse edit range.
+@derive(Eq, Show)
+pub struct ReplaceCommand {
+    pub edit_range: Range
+    pub original_selection: Range
+    pub text: str
+}
+
+pub fn ReplaceCommand.new(edit_range: Range, original_selection: Range, text: str) -> ReplaceCommand {
+    ReplaceCommand { edit_range: edit_range, original_selection: original_selection, text: text.clone() }
+}
+
+/// Compute the cursor state after the edit. An originally non-empty selection is preserved and
+/// extends to the typed text; an empty selection collapses to `min(position, edit end)`.
+pub fn ReplaceCommand.compute_cursor(c: ReplaceCommand) -> Range {
+    let end_line = c.edit_range.end_line
+    let end_col = c.edit_range.start_col + c.text.len()
+    if !c.original_selection.is_empty() {
+        let start_col = if end_col >= c.text.len() { end_col - c.text.len() } else { 0u64 }
+        return Range.new(end_line, start_col, end_line, end_col)
+    }
+    let pos = c.original_selection.end_col
+    let col = if pos < end_col { pos } else { end_col }
+    Range.point(end_line, col)
+}
+
+/// An editor snapshot used to reject stale requests. Any revision, text or selection change
+/// invalidates a pending request, mirroring `EditorState` with Value | Position flags.
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub revision: u64
+    pub text: str
+    pub selection: Range
+}
+
+pub fn Snapshot.new(revision: u64, text: str, selection: Range) -> Snapshot {
+    Snapshot { revision: revision, text: text.clone(), selection: selection }
+}
+
+pub fn Snapshot.same(a: Snapshot, b: Snapshot) -> bool {
+    a.revision == b.revision && a.text == b.text && a.selection == b.selection
+}
+
+/// The active replacement highlight and its expiry deadline.
+@derive(Copy, Eq, Show)
+pub struct Highlight {
+    pub range: Range
+    pub started_ms: u64
+    pub expires_ms: u64
+    pub active: bool
+}
+
+/// A highlight lives for 350 ms, like VS Code's `timeout(350)` decoration remover.
+pub const HIGHLIGHT_TIMEOUT_MS: u64 = 350;
+
+pub fn Highlight.new(range: Range, now_ms: u64) -> Highlight {
+    Highlight {
+        range: range
+        started_ms: now_ms
+        expires_ms: now_ms + HIGHLIGHT_TIMEOUT_MS
+        active: true
+    }
+}
+
+/// The result of applying one completed request.
+@derive(Eq, Show)
+pub struct Applied {
+    pub request_id: u64
+    pub source: str
+    pub up: bool
+    pub edit_range: Range
+    pub value: str
+    pub selection: Range
+    pub text: str
+    pub highlight: Highlight
+}
+
+/// `InPlaceReplaceController` state: pending request, snapshot validation and highlight timer.
+@derive(Eq, Show)
+pub struct Controller {
+    pub next_request: u64
+    pub active_request: u64
+    pub stored: Option<Snapshot>
+    pub highlight: Option<Highlight>
+}
+
+pub fn Controller.new() -> Controller {
+    Controller { next_request: 0u64, active_request: 0u64, stored: .None, highlight: .None }
+}
+
+/// Start an in-place replace request. Cancels any pending request first. Returns `.None` for a
+/// multiline selection or when value-set navigation is unavailable.
+pub fn Controller.begin(
+    mut c: Controller, snapshot: Snapshot, can_navigate: bool
+) -> Option<u64> {
+    c.active_request = 0u64
+    c.stored = .None
+    if !can_navigate { return .None }
+    if snapshot.selection.start_line != snapshot.selection.end_line { return .None }
+    c.next_request += 1u64
+    c.active_request = c.next_request
+    c.stored = .Some(snapshot.clone())
+    .Some(c.next_request)
+}
+
+/// Cancel a pending request, if any. Returns true when one was pending.
+pub fn Controller.cancel(mut c: Controller) -> bool {
+    let had = c.active_request != 0u64
+    c.active_request = 0u64
+    c.stored = .None
+    had
+}
+
+/// Remove the highlight when its deadline has passed. Returns true when it was removed.
+pub fn Controller.expire_highlight(mut c: Controller, now_ms: u64) -> bool {
+    match c.highlight {
+        .Some(h) => {
+            if h.active && now_ms >= h.expires_ms {
+                c.highlight = .None
+                return true
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+/// The currently visible highlight (clears it if expired at `now_ms`).
+pub fn Controller.visible_highlight(mut c: Controller, now_ms: u64) -> Option<Highlight> {
+    c.expire_highlight(now_ms)
+    match c.highlight {
+        .Some(h) => {
+            if h.active { .Some(h) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// Complete a pending request. Returns `.None` when the id is stale/cancelled, the snapshot
+/// changed, or the result is missing/empty. On success the edit, cursor state, new text and a
+/// fresh 350 ms highlight are returned.
+pub fn Controller.complete(
+    mut c: Controller,
+    request_id: u64,
+    current: Snapshot,
+    result: Option<ReplaceResult>,
+    source: str,
+    up: bool,
+    now_ms: u64
+) -> Option<Applied> {
+    if request_id == 0u64 || c.active_request != request_id {
+        return .None
+    }
+    c.active_request = 0u64
+    let stored = match c.stored.clone() {
+        .Some(s) => s
+        .None => return .None
+    }
+    c.stored = .None
+    if !Snapshot.same(stored, current.clone()) { return .None }
+    let r = match result {
+        .Some(r) => r
+        .None => return .None
+    }
+    if r.value.is_empty() { return .None }
+    if !r.range.is_single_line() { return .None }
+
+    let selection = current.selection
+    let edit_range = r.range
+    let value_len = r.value.len()
+    let sel_len = selection.column_length()
+    let diff: i64 = value_len.to_i64() - sel_len.to_i64()
+
+    // Highlight range: from the result start to the start plus the replacement length.
+    let highlight_range = Range.new(
+        edit_range.start_line, edit_range.start_col,
+        edit_range.end_line, edit_range.start_col + value_len
+    )
+
+    // Selection extension when the new value is more than one column longer than the old one.
+    let effective_selection = selection
+    if diff > 1 {
+        effective_selection = Range.new(
+            selection.start_line, selection.start_col,
+            selection.end_line, selection.end_col + (diff - 1i64).to_u64()
+        )
+    }
+
+    let command = ReplaceCommand.new(edit_range, effective_selection, r.value.clone())
+    let cursor = command.compute_cursor()
+    let new_text = replace_range_single_line(current.text.clone(), edit_range, r.value)
+    let highlight = Highlight.new(highlight_range, now_ms)
+    // A new replacement restarts the decoration remover; the previous highlight is replaced.
+    c.highlight = .Some(highlight)
+    .Some(Applied {
+        request_id: request_id
+        source: source.clone()
+        up: up
+        edit_range: edit_range
+        value: r.value
+        selection: cursor
+        text: new_text
+        highlight: highlight
+    })
+}
+
+/// Prepare the selection/word ranges and navigate using the provider for one controller action.
+/// This is the synchronous headless equivalent of `run(source, up)`: action `.down` passes
+/// `up == true`, action `.up` passes `up == false`, and the action ids match VS Code.
+pub fn Controller.run_action(
+    mut c: Controller,
+    snapshot: Snapshot,
+    can_navigate: bool,
+    provider: ValueProvider,
+    source: str,
+    up: bool,
+    now_ms: u64
+) -> Option<Applied> {
+    let request = match c.begin(snapshot.clone(), can_navigate) {
+        .Some(id) => id
+        .None => return .None
+    }
+    let selection = snapshot.selection
+    let text = snapshot.text.clone()
+    let selection_range = if selection.is_empty() {
+        Range.new(selection.start_line, selection.start_col, selection.end_line, selection.end_col + 1u64)
+    } else {
+        selection
+    }
+    let selection_text = slice_range_single_line(text.clone(), selection_range)
+    let word_range = word_at(text.clone(), selection.start_line, selection.start_col)
+    let result: Option<ReplaceResult> = match word_range {
+        .Some(wr) => {
+            let word_text = slice_range_single_line(text.clone(), wr)
+            navigate_value_set(.Some(selection_range), selection_text, .Some(wr), word_text, up, provider)
+        }
+        .None => .None
+    }
+    c.complete(request, snapshot, result, source, up, now_ms)
+}
+
+/// Run `editor.action.inPlaceReplace.down` (next value, increments index).
+pub fn Controller.run_down(
+    mut c: Controller, snapshot: Snapshot, can_navigate: bool, provider: ValueProvider, now_ms: u64
+) -> Option<Applied> {
+    c.run_action(snapshot, can_navigate, provider, "editor.action.inPlaceReplace.down", true, now_ms)
+}
+
+/// Run `editor.action.inPlaceReplace.up` (previous value, decrements index).
+pub fn Controller.run_up(
+    mut c: Controller, snapshot: Snapshot, can_navigate: bool, provider: ValueProvider, now_ms: u64
+) -> Option<Applied> {
+    c.run_action(snapshot, can_navigate, provider, "editor.action.inPlaceReplace.up", false, now_ms)
+}
+
+// ---- text helpers (1-based columns, ASCII/UTF-8 byte columns) ---------------------------------
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36
+}
+
+priv fn line_bounds(text: str, line: u64) -> (u64, u64) {
+    let cur = 1u64
+    let start = 0u64
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        if cur == line { start = i; break }
+        if text.byte(i) == 10u8 { cur += 1u64; start = i + 1u64 }
+        i += 1u64
+    }
+    if line > cur && cur < line { return (n, n) }
+    // Find the end of the requested line.
+    let end = start
+    while end < n && text.byte(end) != 10u8 { end += 1u64 }
+    (start, end)
+}
+
+/// Extract the selected text of a single-line range. Out-of-range columns clamp.
+pub fn slice_range_single_line(text: str, range: Range) -> str {
+    if !range.is_single_line() { return "".clone() }
+    let (ls, le) = line_bounds(text.clone(), range.start_line)
+    let a0 = if range.start_col > 0u64 { range.start_col - 1u64 } else { 0u64 }
+    let b0 = if range.end_col > 0u64 { range.end_col - 1u64 } else { 0u64 }
+    let a = ls + a0
+    let b = ls + b0
+    if a > le { a = le }
+    if b > le { b = le }
+    if b < a { b = a }
+    text[a..b].clone()
+}
+
+/// Word (letters, digits, `_`, `$`) around a 1-based position. Returns `.None` when the position
+/// is not adjacent to a word character inside the line.
+pub fn word_at(text: str, line: u64, col: u64) -> Option<Range> {
+    let (ls, le) = line_bounds(text.clone(), line)
+    if ls == le { return .None }
+    let off = ls + (if col > 0u64 { col - 1u64 } else { 0u64 })
+    if off > le { off = le }
+    let start = off
+    if start < le && is_word_byte(text.byte(start)) {
+        // inside the word
+    } else if start > ls && is_word_byte(text.byte(start - 1u64)) {
+        start -= 1u64
+    } else {
+        return .None
+    }
+    while start > ls && is_word_byte(text.byte(start - 1u64)) { start -= 1u64 }
+    let end = start
+    while end < le && is_word_byte(text.byte(end)) { end += 1u64 }
+    .Some(Range.new(line, start - ls + 1u64, line, end - ls + 1u64))
+}
+
+/// Replace a single-line range of `text` with `value` and return the new text.
+pub fn replace_range_single_line(text: str, range: Range, value: str) -> str {
+    if !range.is_single_line() { return text.clone() }
+    let (ls, le) = line_bounds(text.clone(), range.start_line)
+    let a0 = if range.start_col > 0u64 { range.start_col - 1u64 } else { 0u64 }
+    let b0 = if range.end_col > 0u64 { range.end_col - 1u64 } else { 0u64 }
+    let a = ls + a0
+    let b = ls + b0
+    if a > le { a = le }
+    if b > le { b = le }
+    if b < a { b = a }
+    let out = text[0..a].clone()
+    out.push(value)
+    out.push(text[b..text.len()].clone())
+    out
+}

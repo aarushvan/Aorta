@@ -1,0 +1,210 @@
+/// Focused headless regression tests for paste-pending guards in autosave ticks and recovery snapshots.
+namespace aorta.app
+
+priv fn cut_all_in_app(mut s: App, id: u64) -> bool {
+    let .Some(i) = s.index_of(id) else { return false }
+    let previous = s.active
+    s.active = i
+    s.bufs[i].move_to(0, false)
+    let len = s.bufs[i].len()
+    if len > 0 { s.bufs[i].move_to(len, true) }
+    let queued = s.clipboard_cut()
+    s.active = previous
+    if !queued { return false }
+    let cut_text = ""
+    let cut_id = 0u64
+    for c in s.chores {
+        if c is .Cut { id: cid, text } { cut_id = cid; cut_text = text.clone() }
+    }
+    s.chores.clear()
+    cut_id == id && s.finish_cut(cut_id, cut_text, true)
+}
+
+test "paste pending skips autosave tick, prevents transient disk write and next tick saves pasted text" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-paste-autosave")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "note.txt")
+        let original = "alpha beta\ngamma\n"
+        let pasted = "pasted back\n"
+        std.sys.write_text(path.clone(), original.clone())?
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.open_path(path.clone())
+        s.update(.ToggleAutoSave, mut cmds)
+        let id = s.bufs[0].id
+        // Earlier edit sets a timer for 2000.
+        s.bufs[0].insert("held ")
+        assert s.ux_tick(1_000) == false
+        assert s.ux.autosave.due_at(id) == .Some(2_000)
+        // Select all and cut: buffer is now transiently empty and dirty.
+        assert cut_all_in_app(mut s, id)
+        assert s.bufs[0].full_text() == "" && s.bufs[0].dirty
+        s.chores.push(.Paste { id })
+        // Tick at the due time before the paste drains: no empty write, timer survives verbatim.
+        assert s.ux_tick(2_000) == false
+        assert std.sys.Fs.read_text(path.clone())? == original
+        assert s.bufs[0].full_text() == "" && s.bufs[0].dirty
+        assert s.ux.autosave.due_at(id) == .Some(2_000)
+        assert s.ux.autosave.failures(id) == 0
+        // Drain the queued paste; the next tick must schedule and then write the pasted text.
+        s.chores.clear()
+        assert s.clipboard_paste(id, .Some(pasted.clone()))
+        assert s.bufs[0].full_text() == pasted && s.bufs[0].dirty
+        assert s.ux_tick(2_500) == false
+        assert std.sys.Fs.read_text(path.clone())? == original
+        assert s.ux.autosave.due_at(id) == .Some(3_500)
+        assert s.ux_tick(3_500) == true
+        assert !s.bufs[0].dirty
+        assert std.sys.Fs.read_text(path)? == pasted
+    }
+}
+
+test "paste pending preserves an existing retry backoff and failures" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-paste-retry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("note.txt")?
+        let backup = temp.join("backup.txt")?
+        std.sys.write_text(path.clone(), "one\n")?
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.open_path(path.clone())
+        s.update(.ToggleAutoSave, mut cmds)
+        let id = s.bufs[0].id
+        // Make the next write fail without changing the buffer's save target.
+        std.sys.Fs.rename(path.clone(), backup.clone())?
+        s.bufs[0].insert("changed ")
+        let _ = s.ux_tick(1_000)
+        let _ = s.ux_tick(2_000)
+        assert s.ux.autosave.failures(id) == 1
+        assert s.ux.autosave.retry_at(id) == .Some(3_000)
+        // Pending paste at the retry deadline must not consume or alter the retry state.
+        assert cut_all_in_app(mut s, id)
+        s.chores.push(.Paste { id })
+        let _ = s.ux_tick(3_000)
+        assert s.ux.autosave.failures(id) == 1
+        assert s.ux.autosave.retry_at(id) == .Some(3_000)
+        assert s.ux.autosave.due_at(id) == .Some(2_000)
+        // Restore the file and finish the paste. The new edit still needs its usual quiet period.
+        std.sys.Fs.rename(backup, path.clone())?
+        s.chores.clear()
+        assert s.clipboard_paste(id, .Some("restored\n"))
+        let _ = s.ux_tick(3_999)
+        assert s.ux.autosave.failures(id) == 1 && s.ux.autosave.retry_at(id) == .Some(3_000)
+        assert s.ux.autosave.due_at(id) == .Some(4_999)
+        assert std.sys.Fs.read_text(path.clone())? == "one\n"
+        assert s.ux_tick(4_999)
+        assert !s.bufs[0].dirty
+        assert std.sys.Fs.read_text(path)? == "restored\n"
+    }
+}
+
+test "paste pending keeps previous snapshot and mark while another tab still snapshots and next sync updates" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, aorta.files.FilesShell } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-paste-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data = temp.join("data")?
+        let path_a = temp.join("a.txt")?
+        let path_b = temp.join("b.txt")?
+        std.sys.write_text(path_a.clone(), "disk a\n")?
+        std.sys.write_text(path_b.clone(), "disk b\n")?
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.session_dir = data.clone()
+        s.open_path(path_a.clone())
+        s.open_path(path_b.clone())
+        let id_a = s.bufs[0].id
+        let id_b = s.bufs[1].id
+        let key_a = aorta.store.buffer_key(id_a)
+        let key_b = aorta.store.buffer_key(id_b)
+        let store = s.store_for_session()
+        assert store.problem is .None
+        let claim = aorta.store.claim(mut store)
+        defer aorta.store.release(store, move claim)
+
+        // A has an established recovery snapshot before the cut.
+        s.update(.Tab(id_a), mut cmds)
+        s.bufs[0].insert("first unsaved ")
+        s.session_sync(store)
+        assert aorta.store.read_snapshot(store, key_a.clone())? == .Some("first unsaved disk a\n")
+        assert s.snap_marks.len() == 1 && s.snap_marks[0].revision == 1u64
+        let seen_before = s.snap_marks[0].seen
+        // Cut all of A, queue paste, and dirty B in another tab.
+        assert cut_all_in_app(mut s, id_a)
+        s.chores.push(.Paste { id: id_a })
+        s.update(.Tab(id_b), mut cmds)
+        s.bufs[1].insert("unsaved b ")
+        s.session_sync(store)
+
+        // A's snapshot and mark stay at the prior recovery text; B snapshots normally.
+        assert aorta.store.read_snapshot(store, key_a.clone())? == .Some("first unsaved disk a\n")
+        let mark_a: Option<u64> = .None
+        for k in 0..s.snap_marks.len() {
+            if s.snap_marks[k].id == id_a { mark_a = .Some(k) }
+        }
+        let ka = mark_a ?? 999u64
+        assert ka != 999u64
+        assert s.snap_marks[ka].revision == 1u64 && s.snap_marks[ka].seen == seen_before
+        assert aorta.store.read_snapshot(store, key_b.clone())? == .Some("unsaved b disk b\n")
+
+        // Drain the paste into A (B stays active); next sync updates A's snapshot to the pasted text.
+        s.chores.clear()
+        assert s.clipboard_paste(id_a, .Some("pasted a\n"))
+        assert s.bufs[s.active].id == id_b
+        s.session_sync(store)
+        assert aorta.store.read_snapshot(store, key_a.clone())? == .Some("pasted a\n")
+        assert aorta.store.read_snapshot(store, key_b.clone())? == .Some("unsaved b disk b\n")
+        let mark_a2: Option<u64> = .None
+        for k in 0..s.snap_marks.len() {
+            if s.snap_marks[k].id == id_a { mark_a2 = .Some(k) }
+        }
+        let kb = mark_a2 ?? 999u64
+        assert kb != 999u64 && s.snap_marks[kb].revision == 2u64
+    }
+}
+
+test "two due tabs: pending paste skips only its tab while unrelated tab saves same tick" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-paste-autosave-tabs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_a = std.path.join(dir.path(), "a.txt")
+        let path_b = std.path.join(dir.path(), "b.txt")
+        let original_a = "disk a\n"
+        let edited_b = "edited b\ndisk b\n"
+        std.sys.write_text(path_a.clone(), original_a.clone())?
+        std.sys.write_text(path_b.clone(), "disk b\n")?
+        let s = App {}
+        let cmds = ui.Cmds.new<Msg>()
+        s.open_path(path_a.clone())
+        s.open_path(path_b.clone())
+        s.update(.ToggleAutoSave, mut cmds)
+        let id_a = s.bufs[0].id
+        let id_b = s.bufs[1].id
+        s.bufs[0].insert("held ")
+        s.bufs[1].insert("edited b\n")
+        assert s.ux_tick(1_000) == false
+        assert s.ux.autosave.due_at(id_a) == .Some(2_000)
+        assert s.ux.autosave.due_at(id_b) == .Some(2_000)
+        // A is cut and has a queued paste; B is independently due at the same tick.
+        assert cut_all_in_app(mut s, id_a)
+        s.chores.push(.Paste { id: id_a })
+        // The same tick must save B and leave A's timer and disk content untouched.
+        assert s.ux_tick(2_000) == true
+        assert std.sys.Fs.read_text(path_b.clone())? == edited_b
+        assert !s.bufs[1].dirty
+        assert std.sys.Fs.read_text(path_a.clone())? == original_a
+        assert s.bufs[0].full_text() == "" && s.bufs[0].dirty
+        assert s.ux.autosave.due_at(id_a) == .Some(2_000)
+        assert !s.ux.autosave.is_in_flight(id_a)
+        assert s.ux.autosave.failures(id_a) == 0
+        // Once the paste drains, A saves the pasted text on its next tick.
+        s.chores.clear()
+        assert s.clipboard_paste(id_a, .Some("pasted a\n"))
+        assert s.ux_tick(2_500) == false
+        assert s.ux.autosave.due_at(id_a) == .Some(3_500)
+        assert s.ux_tick(3_500) == true
+        assert std.sys.Fs.read_text(path_a)? == "pasted a\n"
+        assert !s.bufs[0].dirty
+    }
+}

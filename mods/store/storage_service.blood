@@ -1,0 +1,908 @@
+/// Scoped key-value storage service mirroring VS Code's `IStorageService`,
+/// `AbstractStorageService`, `InMemoryStorageService`, and `BrowserStorageService`.
+///
+/// Compare against:
+/// - `../upstream/vscode/src/vs/base/parts/storage/common/storage.ts`
+/// - `../upstream/vscode/src/vs/platform/storage/common/storage.ts`
+/// - `../upstream/vscode/src/vs/workbench/services/storage/browser/storageService.ts`
+namespace aorta.store
+
+pub const IS_NEW_KEY: str = "__$$__isNewStorageMarker"
+pub const TARGET_KEY: str = "__$$__targetStorageMarker"
+
+/// Scope matching VS Code's `StorageScope`:
+/// `ApplicationShared` (-2), `Application` (-1), `Profile` (0), `Workspace` (1).
+@derive(Copy, Eq, std.Json)
+pub enum StorageScope {
+    ApplicationShared,
+    Application,
+    Profile,
+    Workspace,
+}
+
+/// Target matching VS Code's `StorageTarget`: `User` (0), `Machine` (1).
+@derive(Copy, Eq, std.Json)
+pub enum StorageTarget {
+    User,
+    Machine,
+}
+
+/// Reason passed to `flush` / `on_will_save_state`.
+@derive(Copy, Eq)
+pub enum WillSaveStateReason {
+    None,
+    Shutdown,
+}
+
+/// Value accepted by `store` / `store_all`. `Null` removes the key.
+pub enum StorageValue {
+    Str { value: str }
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Json { value: str }
+    Null
+}
+
+/// Entry for bulk `store_all`.
+pub struct StorageEntry {
+    key: str
+    value: StorageValue
+    scope: StorageScope
+    target: StorageTarget
+}
+
+/// Event emitted when a key value is inserted, updated, or removed.
+@derive(Eq)
+pub struct StorageValueChangeEvent {
+    scope: StorageScope
+    key: str
+    target: Option<StorageTarget> = .None
+    external: bool = false
+}
+
+/// Event emitted when target metadata for a scope changes.
+@derive(Copy, Eq)
+pub struct StorageTargetChangeEvent {
+    scope: StorageScope
+}
+
+/// Event emitted when `flush` collects pending state.
+@derive(Copy, Eq)
+pub struct WillSaveStateEvent {
+    reason: WillSaveStateReason
+}
+
+/// Result of an atomic compare-and-swap operation.
+@derive(Eq)
+pub struct CasResult {
+    swapped: bool
+    current_value: Option<str> = .None
+}
+
+/// Serialized key/value record for disk persistence.
+@derive(std.Json, Eq)
+pub struct StorageItem {
+    key: str
+    value: str
+}
+
+/// Serialized key/target record for `TARGET_KEY`.
+@derive(std.Json, Eq)
+priv struct TargetRecord {
+    key: str
+    target: u8
+}
+
+/// Error returned when a closed storage database rejects a write or CAS.
+@derive(Eq)
+pub struct StorageClosedError { message: str }
+
+priv struct RawStorageChange {
+    key: str
+    external: bool
+}
+
+/// Low-level key-value storage backing one scope (mirrors `Storage` + `IStorageDatabase`).
+/// Can be purely in-memory or persisted to a JSON file via `Store`'s atomic `publish` + `locked`.
+pub struct StorageDb {
+    priv items: Map<str, str> = Map.new<str, str>()
+    priv dirty: bool = false
+    priv closed: bool = false
+    priv backing_store: Option<Store> = .None
+    priv backing_name: str = ""
+    priv external_events: Vec<RawStorageChange> = []
+}
+
+/// Creates a pure in-memory `StorageDb`.
+pub fn new_storage_db() -> StorageDb {
+    StorageDb {}
+}
+
+/// Opens a disk-backed `StorageDb` at `<store.root>/storage/<name>.json`.
+/// Missing files start empty; unreadable/corrupt JSON is moved aside via `store.lock`.
+pub fn open_storage_db(s: Store, name: str) -> StorageDb needs { std.sys.Clock, std.sys.Fs } {
+    let db = StorageDb {
+        backing_store: .Some(s.clone()),
+        backing_name: "storage/$name.json",
+    }
+    if !s.root.is_empty() {
+        let dir = child(s, "storage")
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let loaded = load_json<Vec<StorageItem>>(s, db.backing_name.clone(), "Storage database $name")
+        if loaded.value is .Some(list) {
+            for item in list {
+                db.items.insert(item.key.clone(), item.value.clone())
+            }
+        }
+    }
+    db
+}
+
+pub fn StorageDb.len(db: StorageDb) -> u64 { db.items.len() }
+pub fn StorageDb.is_empty(db: StorageDb) -> bool { db.items.is_empty() }
+pub fn StorageDb.is_closed(db: StorageDb) -> bool { db.closed }
+pub fn StorageDb.has_pending_update(db: StorageDb) -> bool { db.dirty }
+
+pub fn StorageDb.keys(db: StorageDb) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in db.items.keys_view() { out.push(k.clone()) }
+    out
+}
+
+pub fn StorageDb.get(db: StorageDb, key: str) -> Option<str> {
+    db.items.lookup_str(key)
+}
+
+pub fn StorageDb.get_or(db: StorageDb, key: str, fallback: str) -> str {
+    db.items.lookup_str(key) ?? fallback
+}
+
+pub fn StorageDb.get_boolean(db: StorageDb, key: str) -> Option<bool> {
+    let .Some(v) = db.get(key) else { return .None }
+    .Some(v == "true")
+}
+
+pub fn StorageDb.get_number(db: StorageDb, key: str) -> Option<i64> {
+    let .Some(v) = db.get(key) else { return .None }
+    parse_int_base10(v)
+}
+
+priv fn storage_db_set_raw(mut db: StorageDb, key: str, value: str, external: bool) -> bool {
+    if db.closed { return false }
+    if db.items.lookup_str(key) == .Some(value.clone()) { return false }
+    db.items.insert(key.clone(), value.clone())
+    db.dirty = true
+    db.external_events.push(RawStorageChange { key: key.clone(), external })
+    true
+}
+
+priv fn storage_db_delete_raw(mut db: StorageDb, key: str, external: bool) -> bool {
+    if db.closed { return false }
+    if db.items.remove(key) is .None { return false }
+    db.dirty = true
+    db.external_events.push(RawStorageChange { key: key.clone(), external })
+    true
+}
+
+pub fn StorageDb.set(mut db: StorageDb, key: str, value: str, external: bool) -> bool {
+    storage_db_set_raw(mut db, key, value, external)
+}
+
+pub fn StorageDb.delete(mut db: StorageDb, key: str, external: bool) -> bool {
+    storage_db_delete_raw(mut db, key, external)
+}
+
+pub fn StorageDb.take_changes(mut db: StorageDb) -> Vec<RawStorageChange> {
+    let out = db.external_events.clone()
+    db.external_events = []
+    out
+}
+
+/// Reads authoritative value (reloading from disk when backed by a `Store`).
+pub fn StorageDb.read_value(db: StorageDb, key: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    if db.backing_store is .Some(s) && !s.root.is_empty() && !db.dirty {
+        let loaded = load_json<Vec<StorageItem>>(s, db.backing_name.clone(), "Storage database")
+        if loaded.value is .Some(list) {
+            for item in list {
+                if item.key == key { return .Some(item.value.clone()) }
+            }
+            return .None
+        }
+    }
+    db.items.lookup_str(key)
+}
+
+/// Persists dirty entries atomically under `store.lock` when disk-backed.
+pub fn StorageDb.flush(mut db: StorageDb) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if db.closed || !db.dirty { return }
+    if db.backing_store is .Some(s) && !s.root.is_empty() {
+        let list: Vec<StorageItem> = []
+        for (k, v) in db.items.entries() {
+            list.push(StorageItem { key: k.clone(), value: v.clone() })
+        }
+        locked(s, || -> () {
+            std.sys.Fs.make_dir_all(child(s, "storage"))?
+            save_json(s, db.backing_name.clone(), list)?
+        })?
+    }
+    db.dirty = false
+}
+
+/// Atomically compares `key` against `expected` and replaces it with `new_value` when equal.
+/// Fails with `StorageClosedError` if `db` is closed without modifying persisted state.
+pub fn StorageDb.compare_and_swap(mut db: StorageDb, key: str, expected: Option<str>, new_value: str) -> CasResult
+    needs { std.sys.Clock, std.sys.Fs } fails { StorageClosedError, std.sys.IoError } {
+    if db.closed { fail StorageClosedError { message: "Storage database is closed." } }
+    if db.backing_store is .Some(s) && !s.root.is_empty() {
+        // Hold store.lock across read-compare-write so concurrent connections are atomic.
+        let result = locked(s, || -> CasResult {
+            let disk_map: Map<str, str> = Map.new<str, str>()
+            let loaded = take_json<Vec<StorageItem>>(s, db.backing_name.clone(), "Storage database")?
+            if loaded.value is .Some(list) {
+                for item in list { disk_map.insert(item.key.clone(), item.value.clone()) }
+            }
+            // Merge any unflushed local writes for keys not on disk? Keep authoritative disk if dirty flushed first.
+            if db.dirty {
+                for (k, v) in db.items.entries() { disk_map.insert(k.clone(), v.clone()) }
+            }
+            let current = disk_map.lookup_str(key)
+            if current != expected {
+                return CasResult { swapped: false, current_value: current }
+            }
+            disk_map.insert(key.clone(), new_value.clone())
+            let list: Vec<StorageItem> = []
+            for (k, v) in disk_map.entries() {
+                list.push(StorageItem { key: k.clone(), value: v.clone() })
+            }
+            std.sys.Fs.make_dir_all(child(s, "storage"))?
+            save_json(s, db.backing_name.clone(), list)?
+            CasResult { swapped: true, current_value: .Some(new_value.clone()) }
+        })?
+        if result.swapped {
+            db.items.insert(key.clone(), new_value.clone())
+            db.dirty = false
+            db.external_events.push(RawStorageChange { key: key.clone(), external: false })
+        } else if result.current_value is .Some(v) {
+            db.items.insert(key.clone(), v.clone())
+        }
+        return result
+    }
+    let current = db.items.lookup_str(key)
+    if current != expected {
+        return CasResult { swapped: false, current_value: current }
+    }
+    db.items.insert(key.clone(), new_value.clone())
+    db.dirty = true
+    db.external_events.push(RawStorageChange { key: key.clone(), external: false })
+    CasResult { swapped: true, current_value: .Some(new_value.clone()) }
+}
+
+/// Clears all entries in memory and on disk.
+pub fn StorageDb.clear(mut db: StorageDb) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    db.items.clear()
+    db.dirty = false
+    db.external_events = []
+    if db.backing_store is .Some(s) && !s.root.is_empty() {
+        let p = child(s, db.backing_name.clone())
+        locked(s, || -> () {
+            try { std.sys.Fs.remove(p)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => {}
+                _ => ?
+            }
+        })?
+    }
+}
+
+/// Flushes pending writes and marks the database closed.
+pub fn StorageDb.close(mut db: StorageDb) needs { std.sys.Clock, std.sys.Fs } {
+    if db.closed { return }
+    let _ = try db.flush()
+    db.closed = true
+}
+
+priv struct ValueListener {
+    id: u64
+    scope: StorageScope
+    key_filter: Option<str>
+    active: bool = true
+    events: Vec<StorageValueChangeEvent> = []
+}
+
+priv struct TargetListener {
+    id: u64
+    active: bool = true
+    events: Vec<StorageTargetChangeEvent> = []
+}
+
+priv struct WillSaveListener {
+    id: u64
+    active: bool = true
+    events: Vec<WillSaveStateEvent> = []
+}
+
+/// Multi-scope storage service mirroring VS Code's `IStorageService`.
+pub struct StorageService {
+    priv application_shared: StorageDb = StorageDb {}
+    priv application: StorageDb = StorageDb {}
+    priv profile: StorageDb = StorageDb {}
+    priv workspace: StorageDb = StorageDb {}
+
+    priv share_profile_with_application: bool = false
+
+    priv application_shared_targets: Option<Map<str, StorageTarget>> = .None
+    priv application_targets: Option<Map<str, StorageTarget>> = .None
+    priv profile_targets: Option<Map<str, StorageTarget>> = .None
+    priv workspace_targets: Option<Map<str, StorageTarget>> = .None
+
+    priv pause_depth: u64 = 0
+    priv paused_value_events: Vec<StorageValueChangeEvent> = []
+    priv paused_target_events: Vec<StorageTargetChangeEvent> = []
+
+    priv next_listener_id: u64 = 1
+    priv value_listeners: Vec<ValueListener> = []
+    priv target_listeners: Vec<TargetListener> = []
+    priv will_save_listeners: Vec<WillSaveListener> = []
+
+    priv store_root: Option<Store> = .None
+    priv profile_id: str = ""
+    priv workspace_id: str = ""
+}
+
+/// Creates a pure in-memory `StorageService` (mirrors `InMemoryStorageService`).
+pub fn new_in_memory_storage_service() -> StorageService {
+    StorageService {}
+}
+
+/// Opens a disk-backed `StorageService` rooted at `s`.
+/// When `profile_id` is empty or `"__default__"`, profile storage shares application storage
+/// (mirroring `isProfileUsingDefaultStorage`).
+pub fn open_storage_service(s: Store, workspace_id: str, profile_id: str) -> StorageService
+    needs { std.sys.Clock, std.sys.Fs } {
+    let is_default_profile = profile_id.is_empty() || profile_id == "__default__"
+    let app_shared = open_storage_db(s.clone(), "global-shared")
+    let app = open_storage_db(s.clone(), "global")
+    let prof = if is_default_profile { StorageDb {} } else { open_storage_db(s.clone(), "global-$profile_id") }
+    let ws = open_storage_db(s.clone(), "workspace-$workspace_id")
+    update_is_new(mut app_shared)
+    update_is_new(mut app)
+    if !is_default_profile { update_is_new(mut prof) }
+    update_is_new(mut ws)
+    StorageService {
+        application_shared: app_shared,
+        application: app,
+        profile: prof,
+        workspace: ws,
+        share_profile_with_application: is_default_profile,
+        store_root: .Some(s.clone()),
+        profile_id: profile_id.clone(),
+        workspace_id: workspace_id.clone(),
+    }
+}
+
+priv fn update_is_new(mut db: StorageDb) {
+    match db.get_boolean(IS_NEW_KEY) {
+        .None => { let _ = db.set(IS_NEW_KEY, "true", false) }
+        .Some(true) => { let _ = db.set(IS_NEW_KEY, "false", false) }
+        .Some(false) => {}
+    }
+    let _ = db.take_changes()
+}
+
+/// Converts a `StorageValue` to its stored string form, or `.None` for `Null` (deletion).
+priv fn value_to_str(value: StorageValue) -> Option<str> {
+    match value {
+        .Str { value } => .Some(value.clone())
+        .Bool { value } => .Some(if value { "true" } else { "false" })
+        .Int { value } => .Some("$value")
+        .Float { value } => .Some("$value")
+        .Json { value } => .Some(value.clone())
+        .Null => .None
+    }
+}
+
+/// Parses an integer in base 10 matching JavaScript `parseInt(value, 10)` for finite integers.
+priv fn parse_int_base10(s: str) -> Option<i64> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == ' ' || c == 9u8 || c == 10u8 || c == 13u8 { i += 1 } else { break }
+    }
+    if i >= n { return .None }
+    let neg = false
+    if s.byte(i) == '-' { neg = true; i += 1 } else if s.byte(i) == '+' { i += 1 }
+    if i >= n { return .None }
+    let first = s.byte(i)
+    if first < '0' || first > '9' { return .None }
+    let acc: i64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { break }
+        let digit = (c - '0').to_i64()
+        acc = acc * 10 + digit
+        i += 1
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+priv fn effective_scope(svc: StorageService, scope: StorageScope) -> StorageScope {
+    if scope is .Profile && svc.share_profile_with_application { .Application } else { scope }
+}
+
+priv fn db_get(svc: StorageService, scope: StorageScope, key: str) -> Option<str> {
+    match effective_scope(svc, scope) {
+        .ApplicationShared => svc.application_shared.get(key)
+        .Application => svc.application.get(key)
+        .Profile => svc.profile.get(key)
+        .Workspace => svc.workspace.get(key)
+    }
+}
+
+priv fn db_keys(svc: StorageService, scope: StorageScope) -> Vec<str> {
+    match effective_scope(svc, scope) {
+        .ApplicationShared => svc.application_shared.keys()
+        .Application => svc.application.keys()
+        .Profile => svc.profile.keys()
+        .Workspace => svc.workspace.keys()
+    }
+}
+
+priv fn db_set(mut svc: StorageService, scope: StorageScope, key: str, value: str, external: bool) -> bool {
+    match effective_scope(svc, scope) {
+        .ApplicationShared => svc.application_shared.set(key, value, external)
+        .Application => svc.application.set(key, value, external)
+        .Profile => svc.profile.set(key, value, external)
+        .Workspace => svc.workspace.set(key, value, external)
+    }
+}
+
+priv fn db_delete(mut svc: StorageService, scope: StorageScope, key: str, external: bool) -> bool {
+    match effective_scope(svc, scope) {
+        .ApplicationShared => svc.application_shared.delete(key, external)
+        .Application => svc.application.delete(key, external)
+        .Profile => svc.profile.delete(key, external)
+        .Workspace => svc.workspace.delete(key, external)
+    }
+}
+
+priv fn target_to_u8(t: StorageTarget) -> u8 {
+    match t { .User => 0u8, .Machine => 1u8 }
+}
+
+priv fn u8_to_target(b: u8) -> Option<StorageTarget> {
+    if b == 0u8 { .Some(.User) } else if b == 1u8 { .Some(.Machine) } else { .None }
+}
+
+priv fn parse_key_targets(raw: Option<str>) -> Map<str, StorageTarget> {
+    let out: Map<str, StorageTarget> = Map.new<str, StorageTarget>()
+    let .Some(text) = raw else { return out }
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed == "{}" { return out }
+    let decoded: Option<Vec<TargetRecord>> = try std.json.decode<Vec<TargetRecord>>(trimmed)
+    if decoded is .Some(list) {
+        for r in list {
+            if u8_to_target(r.target) is .Some(t) {
+                out.insert(r.key.clone(), t)
+            }
+        }
+    }
+    out
+}
+
+priv fn encode_key_targets(m: Map<str, StorageTarget>) -> str {
+    let list: Vec<TargetRecord> = []
+    for (k, t) in m.entries() {
+        list.push(TargetRecord { key: k.clone(), target: target_to_u8(t) })
+    }
+    if list.is_empty() { return "{}" }
+    std.json.encode(list)
+}
+
+priv fn cached_targets_opt(svc: StorageService, scope: StorageScope) -> Option<Map<str, StorageTarget>> {
+    match scope {
+        .ApplicationShared => svc.application_shared_targets.clone()
+        .Application => svc.application_targets.clone()
+        .Profile => svc.profile_targets.clone()
+        .Workspace => svc.workspace_targets.clone()
+    }
+}
+
+priv fn set_cached_targets(mut svc: StorageService, scope: StorageScope, m: Option<Map<str, StorageTarget>>) {
+    match scope {
+        .ApplicationShared => { svc.application_shared_targets = m.clone() }
+        .Application => { svc.application_targets = m.clone() }
+        .Profile => { svc.profile_targets = m.clone() }
+        .Workspace => { svc.workspace_targets = m.clone() }
+    }
+}
+
+priv fn load_or_get_targets(mut svc: StorageService, scope: StorageScope) -> Map<str, StorageTarget> {
+    if cached_targets_opt(svc, scope) is .Some(m) { return m }
+    let parsed = parse_key_targets(db_get(svc, scope, TARGET_KEY))
+    set_cached_targets(mut svc, scope, .Some(parsed.clone()))
+    parsed
+}
+
+priv fn deliver_value_event(mut svc: StorageService, ev: StorageValueChangeEvent) {
+    for i in 0..svc.value_listeners.len() {
+        if !svc.value_listeners[i].active { continue }
+        if svc.value_listeners[i].scope != ev.scope { continue }
+        if svc.value_listeners[i].key_filter is .Some(filter_key) {
+            if filter_key != ev.key { continue }
+        }
+        svc.value_listeners[i].events.push(ev.clone())
+    }
+}
+
+priv fn deliver_target_event(mut svc: StorageService, ev: StorageTargetChangeEvent) {
+    for i in 0..svc.target_listeners.len() {
+        if !svc.target_listeners[i].active { continue }
+        svc.target_listeners[i].events.push(ev)
+    }
+}
+
+priv fn deliver_will_save_event(mut svc: StorageService, ev: WillSaveStateEvent) {
+    for i in 0..svc.will_save_listeners.len() {
+        if !svc.will_save_listeners[i].active { continue }
+        svc.will_save_listeners[i].events.push(ev)
+    }
+}
+
+priv fn emit_did_change_value(mut svc: StorageService, scope: StorageScope, key: str, external: bool) {
+    if key == TARGET_KEY {
+        set_cached_targets(mut svc, scope, .None)
+        let ev = StorageTargetChangeEvent { scope }
+        if svc.pause_depth > 0 {
+            svc.paused_target_events.push(ev)
+        } else {
+            deliver_target_event(mut svc, ev)
+        }
+        return
+    }
+    let targets = load_or_get_targets(mut svc, scope)
+    let ev = StorageValueChangeEvent { scope, key: key.clone(), target: targets.lookup_str(key), external }
+    if svc.pause_depth > 0 {
+        svc.paused_value_events.push(ev)
+    } else {
+        deliver_value_event(mut svc, ev)
+    }
+}
+
+priv fn pause_emitters(mut svc: StorageService) {
+    svc.pause_depth += 1
+}
+
+priv fn resume_emitters(mut svc: StorageService) {
+    if svc.pause_depth == 0 { return }
+    svc.pause_depth -= 1
+    if svc.pause_depth == 0 {
+        let target_evs = svc.paused_target_events.clone()
+        svc.paused_target_events = []
+        let value_evs = svc.paused_value_events.clone()
+        svc.paused_value_events = []
+        for te in target_evs { deliver_target_event(mut svc, te) }
+        for ve in value_evs { deliver_value_event(mut svc, ve) }
+    }
+}
+
+priv fn update_key_target(mut svc: StorageService, key: str, scope: StorageScope, target: Option<StorageTarget>, external: bool) {
+    let targets = load_or_get_targets(mut svc, scope)
+    let changed = match target {
+        .Some(t) => {
+            if targets.lookup_str(key) == .Some(t) { false } else {
+                targets.insert(key.clone(), t)
+                true
+            }
+        }
+        .None => {
+            targets.remove(key) is .Some(_)
+        }
+    }
+    if changed {
+        set_cached_targets(mut svc, scope, .Some(targets.clone()))
+        let encoded = encode_key_targets(targets)
+        let _ = db_set(mut svc, scope, TARGET_KEY, encoded, external)
+        emit_did_change_value(mut svc, scope, TARGET_KEY, external)
+    }
+}
+
+// ---- Public listener API (mirrors `onDidChangeValue`, `onDidChangeTarget`, `onWillSaveState`) ----
+
+/// Subscribes to value changes in `scope` (optionally filtered to `key`). Returns a listener handle.
+pub fn StorageService.on_did_change_value(mut svc: StorageService, scope: StorageScope, key: Option<str>) -> u64 {
+    let id = svc.next_listener_id
+    svc.next_listener_id += 1
+    svc.value_listeners.push(ValueListener { id, scope, key_filter: key.clone() })
+    id
+}
+
+/// Drains events received by value listener `id`.
+pub fn StorageService.take_value_events(mut svc: StorageService, id: u64) -> Vec<StorageValueChangeEvent> {
+    for i in 0..svc.value_listeners.len() {
+        if svc.value_listeners[i].id == id {
+            let out = svc.value_listeners[i].events.clone()
+            svc.value_listeners[i].events = []
+            return out
+        }
+    }
+    []
+}
+
+/// Subscribes to target metadata change events. Returns a listener handle.
+pub fn StorageService.on_did_change_target(mut svc: StorageService) -> u64 {
+    let id = svc.next_listener_id
+    svc.next_listener_id += 1
+    svc.target_listeners.push(TargetListener { id })
+    id
+}
+
+/// Drains events received by target listener `id`.
+pub fn StorageService.take_target_events(mut svc: StorageService, id: u64) -> Vec<StorageTargetChangeEvent> {
+    for i in 0..svc.target_listeners.len() {
+        if svc.target_listeners[i].id == id {
+            let out = svc.target_listeners[i].events.clone()
+            svc.target_listeners[i].events = []
+            return out
+        }
+    }
+    []
+}
+
+/// Subscribes to `will_save_state` events fired during `flush`. Returns a listener handle.
+pub fn StorageService.on_will_save_state(mut svc: StorageService) -> u64 {
+    let id = svc.next_listener_id
+    svc.next_listener_id += 1
+    svc.will_save_listeners.push(WillSaveListener { id })
+    id
+}
+
+/// Drains events received by will-save listener `id`.
+pub fn StorageService.take_will_save_events(mut svc: StorageService, id: u64) -> Vec<WillSaveStateEvent> {
+    for i in 0..svc.will_save_listeners.len() {
+        if svc.will_save_listeners[i].id == id {
+            let out = svc.will_save_listeners[i].events.clone()
+            svc.will_save_listeners[i].events = []
+            return out
+        }
+    }
+    []
+}
+
+/// Unsubscribes any listener (value, target, or will-save) with handle `id`.
+pub fn StorageService.dispose_listener(mut svc: StorageService, id: u64) {
+    for i in 0..svc.value_listeners.len() {
+        if svc.value_listeners[i].id == id {
+            svc.value_listeners[i].active = false
+            svc.value_listeners[i].events = []
+        }
+    }
+    for i in 0..svc.target_listeners.len() {
+        if svc.target_listeners[i].id == id {
+            svc.target_listeners[i].active = false
+            svc.target_listeners[i].events = []
+        }
+    }
+    for i in 0..svc.will_save_listeners.len() {
+        if svc.will_save_listeners[i].id == id {
+            svc.will_save_listeners[i].active = false
+            svc.will_save_listeners[i].events = []
+        }
+    }
+}
+
+// ---- Public IStorageService operations ----
+
+pub fn StorageService.get(svc: StorageService, key: str, scope: StorageScope) -> Option<str> {
+    db_get(svc, scope, key)
+}
+
+pub fn StorageService.get_or(svc: StorageService, key: str, scope: StorageScope, fallback: str) -> str {
+    db_get(svc, scope, key) ?? fallback
+}
+
+pub fn StorageService.get_boolean(svc: StorageService, key: str, scope: StorageScope) -> Option<bool> {
+    let .Some(v) = db_get(svc, scope, key) else { return .None }
+    .Some(v == "true")
+}
+
+pub fn StorageService.get_boolean_or(svc: StorageService, key: str, scope: StorageScope, fallback: bool) -> bool {
+    svc.get_boolean(key, scope) ?? fallback
+}
+
+pub fn StorageService.get_number(svc: StorageService, key: str, scope: StorageScope) -> Option<i64> {
+    let .Some(v) = db_get(svc, scope, key) else { return .None }
+    parse_int_base10(v)
+}
+
+pub fn StorageService.get_number_or(svc: StorageService, key: str, scope: StorageScope, fallback: i64) -> i64 {
+    svc.get_number(key, scope) ?? fallback
+}
+
+pub fn StorageService.get_object_json(svc: StorageService, key: str, scope: StorageScope) -> Option<str> {
+    db_get(svc, scope, key)
+}
+
+pub fn StorageService.get_object_json_or(svc: StorageService, key: str, scope: StorageScope, fallback: str) -> str {
+    db_get(svc, scope, key) ?? fallback
+}
+
+pub fn StorageService.get_object<T: std.Json>(svc: StorageService, key: str, scope: StorageScope) -> Option<T> {
+    let .Some(raw) = db_get(svc, scope, key) else { return .None }
+    let decoded: Option<T> = try std.json.decode<T>(raw)
+    decoded
+}
+
+pub fn StorageService.get_object_or<T: std.Json>(svc: StorageService, key: str, scope: StorageScope, move fallback: T) -> T {
+    svc.get_object<T>(key, scope) ?? fallback
+}
+
+pub fn StorageService.store(mut svc: StorageService, key: str, value: StorageValue, scope: StorageScope, target: StorageTarget) {
+    svc.store_ext(key, value, scope, target, false)
+}
+
+pub fn StorageService.store_ext(mut svc: StorageService, key: str, value: StorageValue, scope: StorageScope, target: StorageTarget, external: bool) {
+    let .Some(text) = value_to_str(value) else {
+        svc.remove_ext(key, scope, external)
+        return
+    }
+    pause_emitters(mut svc)
+    update_key_target(mut svc, key.clone(), scope, .Some(target), external)
+    let changed = db_set(mut svc, scope, key.clone(), text, external)
+    if changed {
+        emit_did_change_value(mut svc, scope, key, external)
+    }
+    resume_emitters(mut svc)
+}
+
+pub fn StorageService.store_str(mut svc: StorageService, key: str, value: str, scope: StorageScope, target: StorageTarget) {
+    svc.store(key, .Str { value: value.clone() }, scope, target)
+}
+
+pub fn StorageService.store_bool(mut svc: StorageService, key: str, value: bool, scope: StorageScope, target: StorageTarget) {
+    svc.store(key, .Bool { value }, scope, target)
+}
+
+pub fn StorageService.store_number(mut svc: StorageService, key: str, value: i64, scope: StorageScope, target: StorageTarget) {
+    svc.store(key, .Int { value }, scope, target)
+}
+
+pub fn StorageService.store_object<T: std.Json>(mut svc: StorageService, key: str, value: T, scope: StorageScope, target: StorageTarget) {
+    svc.store(key, .Json { value: std.json.encode(value) }, scope, target)
+}
+
+pub fn StorageService.store_all(mut svc: StorageService, entries: Vec<StorageEntry>, external: bool) {
+    pause_emitters(mut svc)
+    for entry in entries {
+        svc.store_ext(entry.key, entry.value, entry.scope, entry.target, external)
+    }
+    resume_emitters(mut svc)
+}
+
+pub fn StorageService.remove(mut svc: StorageService, key: str, scope: StorageScope) {
+    svc.remove_ext(key, scope, false)
+}
+
+pub fn StorageService.remove_ext(mut svc: StorageService, key: str, scope: StorageScope, external: bool) {
+    pause_emitters(mut svc)
+    update_key_target(mut svc, key.clone(), scope, .None, external)
+    let changed = db_delete(mut svc, scope, key.clone(), external)
+    if changed {
+        emit_did_change_value(mut svc, scope, key, external)
+    }
+    resume_emitters(mut svc)
+}
+
+pub fn StorageService.keys(mut svc: StorageService, scope: StorageScope, target: Option<StorageTarget>) -> Vec<str> {
+    let .Some(want) = target else {
+        return db_keys(svc, scope)
+    }
+    let out: Vec<str> = []
+    let targets = load_or_get_targets(mut svc, scope)
+    for (k, t) in targets.entries() {
+        if t == want { out.push(k.clone()) }
+    }
+    out
+}
+
+pub fn StorageService.is_new(svc: StorageService, scope: StorageScope) -> bool {
+    svc.get_boolean_or(IS_NEW_KEY, scope, false)
+}
+
+pub fn StorageService.has_pending_update(svc: StorageService) -> bool {
+    svc.application_shared.has_pending_update()
+        || svc.application.has_pending_update()
+        || svc.profile.has_pending_update()
+        || svc.workspace.has_pending_update()
+}
+
+pub fn StorageService.read_application_shared_value(svc: StorageService, key: str) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs } {
+    svc.application_shared.read_value(key)
+}
+
+pub fn StorageService.compare_and_swap_application_shared_value(
+    mut svc: StorageService,
+    key: str,
+    expected: Option<str>,
+    new_value: str
+) -> CasResult needs { std.sys.Clock, std.sys.Fs } fails { StorageClosedError, std.sys.IoError } {
+    let res = svc.application_shared.compare_and_swap(key.clone(), expected, new_value.clone())?
+    if res.swapped {
+        pause_emitters(mut svc)
+        update_key_target(mut svc, key.clone(), .ApplicationShared, .Some(.Machine), false)
+        emit_did_change_value(mut svc, .ApplicationShared, key, false)
+        resume_emitters(mut svc)
+    }
+    res
+}
+
+pub fn StorageService.get_application_storage_value(svc: StorageService, key: str) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs } {
+    svc.application.read_value(key)
+}
+
+pub fn StorageService.compare_and_swap_application_storage(
+    mut svc: StorageService,
+    key: str,
+    expected: Option<str>,
+    new_value: str
+) -> CasResult needs { std.sys.Clock, std.sys.Fs } fails { StorageClosedError, std.sys.IoError } {
+    let res = svc.application.compare_and_swap(key.clone(), expected, new_value.clone())?
+    if res.swapped {
+        pause_emitters(mut svc)
+        emit_did_change_value(mut svc, .Application, key, false)
+        resume_emitters(mut svc)
+    }
+    res
+}
+
+pub fn StorageService.flush(mut svc: StorageService, reason: WillSaveStateReason)
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    deliver_will_save_event(mut svc, WillSaveStateEvent { reason })
+    svc.application_shared.flush()?
+    svc.application.flush()?
+    if !svc.share_profile_with_application {
+        svc.profile.flush()?
+    }
+    svc.workspace.flush()?
+}
+
+pub fn StorageService.clear(mut svc: StorageService)
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let scopes: Vec<StorageScope> = [.Application, .ApplicationShared, .Profile, .Workspace]
+    let targets: Vec<StorageTarget> = [.User, .Machine]
+    for scope in scopes {
+        for target in targets {
+            let ks = svc.keys(scope, .Some(target))
+            for k in ks { svc.remove(k, scope) }
+        }
+    }
+    svc.application.clear()?
+    svc.application_shared.clear()?
+    if !svc.share_profile_with_application {
+        svc.profile.clear()?
+    }
+    svc.workspace.clear()?
+    svc.application_shared_targets = .None
+    svc.application_targets = .None
+    svc.profile_targets = .None
+    svc.workspace_targets = .None
+}
+
+pub fn StorageService.close(mut svc: StorageService) needs { std.sys.Clock, std.sys.Fs } {
+    svc.application_shared.close()
+    svc.application.close()
+    if !svc.share_profile_with_application {
+        svc.profile.close()
+    }
+    svc.workspace.close()
+}
+
+pub fn StorageService.has_profile_scope(svc: StorageService, profile_id: str) -> bool {
+    svc.profile_id == profile_id
+}
+
+pub fn StorageService.has_workspace_scope(svc: StorageService, workspace_id: str) -> bool {
+    svc.workspace_id == workspace_id
+}

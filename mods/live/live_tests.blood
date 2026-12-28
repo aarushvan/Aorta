@@ -1,0 +1,840 @@
+namespace aorta.live
+
+/// Polls a live session for about `ms` milliseconds, collecting everything emitted.
+priv fn pump_for(mut l: Live, ms: u64) -> Vec<LiveEvent> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<LiveEvent> = []
+    let start: u64 = std.sys.Clock.now()
+    let dur: u64 = ms.saturating_mul(1_000_000u64)
+    loop {
+        let evs: Vec<LiveEvent> = Live.poll(mut l)
+        for e in move evs { out.push(e) }
+        if std.sys.Clock.now().saturating_sub(start) >= dur { break }
+        std.time.sleep(std.time.millis(5i64))
+    }
+    out
+}
+
+test "live hash and normalization are stable" {
+    assert text_hash("hello") == text_hash("hello")
+    assert text_hash("hello") != text_hash("hellp")
+    assert text_hash("") == 0xef46db3751d8e999u64
+}
+
+test "live rescan keeps literal POSIX backslashes in file and directory names" {
+    if is_win() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live-literal")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let l = Live.open(20u64)?
+        defer Live.close(move l)
+        let rid = Live.watch_root(mut l, root).unwrap_or(0u32)
+        assert rid > 0u32
+
+        let normal_dir = std.path.join(root, "sub")
+        let slash_dir = std.path.join(root, "edge\\")
+        std.sys.Fs.make_dir_all(normal_dir)?
+        std.sys.Fs.make_dir_all(slash_dir)?
+        let normal = std.path.join(normal_dir, "leaf")
+        let literal = std.path.join(root, "sub\\leaf")
+        let nested = std.path.join(slash_dir, "leaf")
+        std.sys.write_text(normal, "one")?
+        std.sys.write_text(literal, "two")?
+        std.sys.write_text(nested, "three")?
+
+        let events = Live.rescan(mut l, rid)
+        assert tree_hits(events, normal, .Added) == 1u64
+        assert tree_hits(events, literal, .Added) == 1u64
+        assert tree_hits(events, nested, .Added) == 1u64
+    }
+}
+
+test "live tree reports external added changed and removed in a real folder" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        let rid: u32 = Live.watch_root(mut l, root).unwrap_or(0u32)
+        assert rid > 0u32
+        let f: str = t.join("a.txt")?
+
+        std.sys.write_text(f, "one")?
+        let add: Vec<LiveEvent> = pump_for(mut l, 180u64)
+        assert tree_hits(add, f, TreeChange.Added) == 1u64
+        assert tree_hits(add, f, TreeChange.Removed) == 0u64
+
+        std.sys.write_text(f, "a longer body")?
+        let chg: Vec<LiveEvent> = pump_for(mut l, 180u64)
+        assert tree_hits(chg, f, TreeChange.Changed) == 1u64
+
+        let sub: str = t.join("sub")?
+        std.sys.Fs.make_dir_all(sub)?
+        let inside: str = join_path(sub, "inside.txt")
+        std.sys.write_text(inside, "in")?
+        let dirs: Vec<LiveEvent> = pump_for(mut l, 220u64)
+        assert tree_hits(dirs, sub, TreeChange.Added) == 1u64
+        assert tree_hits(dirs, inside, TreeChange.Added) == 1u64
+
+        std.sys.Fs.remove(f)?
+        let rem: Vec<LiveEvent> = pump_for(mut l, 180u64)
+        assert tree_hits(rem, f, TreeChange.Removed) == 1u64
+    }
+}
+
+test "live debounces rapid writes into one tree change" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let f: str = t.join("burst.txt")?
+        std.sys.write_text(f, "start")?
+        let l: Live = Live.open(50u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        let _ = Live.watch_root(mut l, root).unwrap_or(0u32)
+        let evs: Vec<LiveEvent> = []
+        std.sys.write_text(f, "one")?
+        std.sys.write_text(f, "one two")?
+        std.sys.write_text(f, "one two three")?
+        let got: Vec<LiveEvent> = pump_for(mut l, 350u64)
+        for e in move got { evs.push(e) }
+        assert tree_hits(evs, f, TreeChange.Changed) == 1u64
+        assert tree_hits(evs, f, TreeChange.Added) == 0u64
+    }
+}
+
+test "live classifies open file changes as clean reload or dirty conflict" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f: str = t.join("open.txt")?
+        std.sys.write_text(f, "base")?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        Live.set_rename_grace_ms(mut l, 40u64)
+        assert Live.add_file(mut l, 7u64, f, "base", false)
+
+        // Outside any watched folder, the periodic metadata scan still notices.
+        std.sys.write_text(f, "from disk")?
+        let clean: Vec<LiveEvent> = pump_for(mut l, 120u64)
+        let clean_seen: bool = false
+        for i in 0..clean.len() {
+            match clean[i] {
+                LiveEvent.FileChanged { file, base, disk, dirty, decision, .. } => {
+                    if file == 7u64 {
+                        clean_seen = true
+                        assert base == "base"
+                        assert disk == "from disk"
+                        assert !dirty
+                        assert decision.action == .Reload
+                        assert decision.reads_disk && !decision.needs_prompt
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert clean_seen
+        Live.accept_disk(mut l, 7u64)
+        assert Live.file_base(l, 7u64) == .Some("from disk")
+        assert !Live.is_dirty(l, 7u64)
+
+        Live.set_dirty(mut l, 7u64, true)
+        std.sys.write_text(f, "external edit while dirty")?
+        let dirty_evs: Vec<LiveEvent> = pump_for(mut l, 120u64)
+        let dirty_seen: bool = false
+        for i in 0..dirty_evs.len() {
+            match dirty_evs[i] {
+                LiveEvent.FileChanged { file, base, disk, dirty, decision, .. } => {
+                    if file == 7u64 {
+                        dirty_seen = true
+                        assert base == "from disk"
+                        assert disk == "external edit while dirty"
+                        assert dirty
+                        assert decision.action == .Compare
+                        assert decision.keeps_buffer && decision.needs_prompt
+                        assert !decision.reads_disk && !decision.writes_disk
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert dirty_seen
+    }
+}
+
+test "live ignores the editor's own save echo for the tree and the open file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let f: str = t.join("saved.txt")?
+        std.sys.write_text(f, "v1")?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        Live.set_rename_grace_ms(mut l, 40u64)
+        let _ = Live.watch_root(mut l, root).unwrap_or(0u32)
+        assert Live.add_file(mut l, 3u64, f, "v1", true)
+
+        // The app writes its own buffer and records the save fingerprint immediately after.
+        std.sys.write_text(f, "v2 from editor")?
+        Live.mark_saved(mut l, 3u64, f, "v2 from editor")
+        assert !Live.is_dirty(l, 3u64)
+        let evs: Vec<LiveEvent> = pump_for(mut l, 220u64)
+        assert tree_hits(evs, f, TreeChange.Changed) == 0u64
+        assert tree_hits(evs, f, TreeChange.Added) == 0u64
+        for i in 0..evs.len() {
+            assert !(evs[i] is LiveEvent.FileChanged { .. })
+        }
+
+        // A later real external edit is still reported, with the saved text as base.
+        std.sys.write_text(f, "external now")?
+        let later: Vec<LiveEvent> = pump_for(mut l, 180u64)
+        let seen: bool = false
+        for i in 0..later.len() {
+            match later[i] {
+                LiveEvent.FileChanged { file, base, disk, .. } => {
+                    if file == 3u64 {
+                        seen = true
+                        assert base == "v2 from editor"
+                        assert disk == "external now"
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert seen
+    }
+}
+
+test "live reports a deleted open file and an inaccessible one" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f: str = t.join("gone.txt")?
+        std.sys.write_text(f, "keep?")?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        Live.set_rename_grace_ms(mut l, 30u64)
+        assert Live.add_file(mut l, 11u64, f, "keep?", true)
+
+        std.sys.Fs.remove(f)?
+        let evs: Vec<LiveEvent> = pump_for(mut l, 160u64)
+        let deleted: bool = false
+        for i in 0..evs.len() {
+            match evs[i] {
+                LiveEvent.FileDeleted { file, dirty, decision, .. } => {
+                    if file == 11u64 {
+                        deleted = true
+                        assert dirty
+                        assert decision.action == .Recreate
+                        assert decision.keeps_buffer && decision.needs_prompt
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert deleted
+        // No repeat while it stays gone.
+        let again: Vec<LiveEvent> = pump_for(mut l, 80u64)
+        for i in 0..again.len() {
+            assert !(again[i] is LiveEvent.FileDeleted { .. })
+        }
+
+        let bad: str = t.join("binary.txt")?
+        std.sys.write_text(bad, "ok")?
+        assert Live.add_file(mut l, 12u64, bad, "ok", false)
+        let bytes: Vec<u8> = []
+        bytes.push(255u8)
+        bytes.push(255u8)
+        std.sys.Fs.write(bad, bytes)?
+        let inacc: Vec<LiveEvent> = pump_for(mut l, 140u64)
+        let reached: bool = false
+        for i in 0..inacc.len() {
+            match inacc[i] {
+                LiveEvent.FileInaccessible { file, decision, .. } => {
+                    if file == 12u64 {
+                        reached = true
+                        assert decision.action == .Retry
+                        assert decision.keeps_buffer && decision.needs_prompt
+                        assert !decision.reads_disk && !decision.writes_disk
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert reached
+    }
+}
+
+test "live reports an external encoding-only rewrite with the same decoded text" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live-enc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f: str = t.join("encoded.txt")?
+        std.sys.Fs.write(f.clone(), aorta.encoding.encode("same body\n", .Utf8)?)?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        assert Live.add_file_encoded(mut l, 31u64, f.clone(), "same body\n", false, aorta.encoding.Encoding.Utf8)
+        // Quiet baseline: no event for the file as registered.
+        let base_evs: Vec<LiveEvent> = pump_for(mut l, 40u64)
+        for i in 0..base_evs.len() {
+            assert !(base_evs[i] is LiveEvent.FileChanged { .. })
+        }
+        // Rewrite the same text as UTF-16LE with a BOM; only the encoding and bytes changed.
+        std.sys.Fs.write(f.clone(), aorta.encoding.encode("same body\n", .Utf16Le)?)?
+        let evs: Vec<LiveEvent> = pump_for(mut l, 140u64)
+        let seen: bool = false
+        for i in 0..evs.len() {
+            match evs[i] {
+                LiveEvent.FileChanged { file, disk, dirty, decision, .. } => {
+                    if file == 31u64 {
+                        seen = true
+                        assert disk == "same body\n"
+                        assert !dirty
+                        assert decision.action == .Reload
+                        assert decision.reads_disk && !decision.needs_prompt
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert seen
+        Live.accept_disk(mut l, 31u64)
+        assert Live.file_base(l, 31u64) == .Some("same body\n")
+        assert Live.file_encoding(l, 31u64) == .Some(aorta.encoding.Encoding.Utf16Le)
+        // Accepting the new baseline does not report the encoding-only change again.
+        let repeat: Vec<LiveEvent> = pump_for(mut l, 80u64)
+        for i in 0..repeat.len() {
+            assert !(repeat[i] is LiveEvent.FileChanged { .. })
+        }
+    }
+}
+
+test "live follows an open file renamed inside the watched folder" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let old: str = t.join("old.txt")?
+        let newp: str = t.join("new.txt")?
+        std.sys.write_text(old, "alpha body")?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        Live.set_rename_grace_ms(mut l, 60u64)
+        let _ = Live.watch_root(mut l, root).unwrap_or(0u32)
+        assert Live.add_file(mut l, 21u64, old, "alpha body", false)
+
+        std.sys.Fs.rename(old, newp)?
+        let evs: Vec<LiveEvent> = pump_for(mut l, 420u64)
+        let renamed: bool = false
+        for i in 0..evs.len() {
+            match evs[i] {
+                LiveEvent.FileRenamed { file, from, to } => {
+                    if file == 21u64 {
+                        renamed = true
+                        assert from == old
+                        assert to == newp
+                    }
+                },
+                LiveEvent.FileDeleted { file, .. } => assert file != 21u64,
+                _ => ()
+            }
+        }
+        assert renamed
+        assert Live.file_path(l, 21u64) == .Some(newp.clone())
+
+        // The new path keeps being watched for changes after the rename.
+        std.sys.write_text(newp, "alpha body changed")?
+        let later: Vec<LiveEvent> = pump_for(mut l, 180u64)
+        let changed: bool = false
+        for i in 0..later.len() {
+            match later[i] {
+                LiveEvent.FileChanged { file, path, base, disk, .. } => {
+                    if file == 21u64 {
+                        changed = true
+                        assert path == newp
+                        assert base == "alpha body"
+                        assert disk == "alpha body changed"
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert changed
+    }
+}
+
+test "live cancel_pending drops debounced tree events and unwatch ignores a root" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let f: str = t.join("pending.txt")?
+        let l: Live = Live.open(250u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        let rid: u32 = Live.watch_root(mut l, root).unwrap_or(0u32)
+        std.sys.write_text(f, "wait")?
+        let waited: u64 = 0u64
+        // Atomic writes can report their staging file before the real target.
+        let pending_target = false
+        while !pending_target && waited < 800u64 {
+            let _ = Live.poll(mut l)
+            for item in l.state.pending { if item.path == f { pending_target = true } }
+            std.time.sleep(std.time.millis(5i64))
+            waited += 5u64
+        }
+        assert pending_target
+        Live.cancel_pending(mut l)
+        let evs: Vec<LiveEvent> = pump_for(mut l, 420u64)
+        assert tree_hits(evs, f, TreeChange.Added) == 0u64
+
+        assert Live.unwatch_root(mut l, rid)
+        let g: str = t.join("ignored.txt")?
+        std.sys.write_text(g, "x")?
+        let evs2: Vec<LiveEvent> = pump_for(mut l, 380u64)
+        assert tree_hits(evs2, g, TreeChange.Added) == 0u64
+    }
+}
+
+test "live rescan diffs the folder and emits one Added plus Rescan" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        let rid: u32 = Live.watch_root(mut l, root).unwrap_or(0u32)
+        let f: str = t.join("scanned.txt")?
+        std.sys.write_text(f, "fresh")?
+        let evs: Vec<LiveEvent> = Live.rescan(mut l, rid)
+        assert tree_hits(evs, f, TreeChange.Added) == 1u64
+        let rescan_seen: bool = false
+        for i in 0..evs.len() {
+            match evs[i] {
+                LiveEvent.Rescan { root: r, root_id } => {
+                    if r == root && root_id == rid { rescan_seen = true }
+                },
+                _ => ()
+            }
+        }
+        assert rescan_seen
+        let later: Vec<LiveEvent> = pump_for(mut l, 160u64)
+        assert tree_hits(later, f, TreeChange.Added) == 0u64
+        assert Live.rescan(mut l, 9999u32).len() == 0u64
+    }
+}
+
+test "live reports an external change written immediately after the editor saves" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live-after-save")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let f: str = t.join("saved.txt")?
+        std.sys.write_text(f.clone(), "v1")?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        let _ = Live.watch_root(mut l, root).unwrap_or(0u32)
+        assert Live.add_file_encoded(mut l, 41u64, f.clone(), "v1", true, aorta.encoding.Encoding.Utf8)
+        // The editor writes its buffer, records the save, and another program overwrites the
+        // file before the watcher gets a chance to poll.
+        std.sys.write_text(f.clone(), "v2 from editor")?
+        Live.mark_saved(mut l, 41u64, f.clone(), "v2 from editor")
+        std.sys.write_text(f.clone(), "external right after save")?
+        let evs: Vec<LiveEvent> = pump_for(mut l, 220u64)
+        let seen: bool = false
+        for i in 0..evs.len() {
+            match evs[i] {
+                LiveEvent.FileChanged { file, base, disk, dirty, decision, .. } => {
+                    if file == 41u64 {
+                        seen = true
+                        assert base == "v2 from editor"
+                        assert disk == "external right after save"
+                        assert !dirty
+                        assert decision.action == .Reload
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert seen
+        assert tree_hits(evs, f, TreeChange.Changed) == 1u64
+    }
+}
+
+test "live reports an external revert to text the editor saved earlier" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live-revert")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f: str = t.join("revert.txt")?
+        std.sys.write_text(f.clone(), "first")?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        assert Live.add_file_encoded(mut l, 42u64, f.clone(), "first", false, aorta.encoding.Encoding.Utf8)
+        // The editor saves "second" once, producing an own-save fingerprint.
+        std.sys.write_text(f.clone(), "second")?
+        Live.mark_saved(mut l, 42u64, f.clone(), "second")
+        let _ = pump_for(mut l, 80u64)
+        // Another program writes "third"; the app accepts it as the new baseline.
+        std.sys.write_text(f.clone(), "third")?
+        let mid: Vec<LiveEvent> = pump_for(mut l, 160u64)
+        let third: bool = false
+        for i in 0..mid.len() {
+            match mid[i] {
+                LiveEvent.FileChanged { file, disk, .. } => {
+                    if file == 42u64 && disk == "third" { third = true }
+                },
+                _ => ()
+            }
+        }
+        assert third
+        Live.accept_disk(mut l, 42u64)
+        assert Live.file_base(l, 42u64) == .Some("third")
+        // Reverting to the old saved text "first" is a real external change, not a stale echo.
+        std.sys.write_text(f.clone(), "first")?
+        let evs: Vec<LiveEvent> = pump_for(mut l, 160u64)
+        let reverted: bool = false
+        for i in 0..evs.len() {
+            match evs[i] {
+                LiveEvent.FileChanged { file, base, disk, dirty, .. } => {
+                    if file == 42u64 {
+                        reverted = true
+                        assert base == "third"
+                        assert disk == "first"
+                        assert !dirty
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert reverted
+    }
+}
+
+test "live hash-only reports an external encoding-only rewrite with the same decoded text" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live-hashed-enc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f: str = t.join("hashed_enc.txt")?
+        std.sys.Fs.write(f.clone(), aorta.encoding.encode("same body\n", .Utf8)?)?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        let h: u64 = text_hash("same body\n")
+        assert Live.add_file_hashed(mut l, 51u64, f.clone(), h, false, aorta.encoding.Encoding.Utf8)
+        assert Live.file_base(l, 51u64) == .Some("")
+        assert Live.file_base_hash(l, 51u64) == .Some(h)
+        assert Live.file_encoding(l, 51u64) == .Some(aorta.encoding.Encoding.Utf8)
+        let base_evs: Vec<LiveEvent> = pump_for(mut l, 40u64)
+        for i in 0..base_evs.len() {
+            assert !(base_evs[i] is LiveEvent.FileChanged { .. })
+        }
+        std.sys.Fs.write(f.clone(), aorta.encoding.encode("same body\n", .Utf16Le)?)?
+        let evs: Vec<LiveEvent> = pump_for(mut l, 140u64)
+        let seen: bool = false
+        for i in 0..evs.len() {
+            match evs[i] {
+                LiveEvent.FileChanged { file, base, disk, dirty, decision, .. } => {
+                    if file == 51u64 {
+                        seen = true
+                        assert base == ""
+                        assert disk == "same body\n"
+                        assert !dirty
+                        assert decision.action == .Reload
+                        assert decision.reads_disk && !decision.needs_prompt
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert seen
+        Live.accept_disk(mut l, 51u64)
+        assert Live.file_base_hash(l, 51u64) == .Some(h)
+        assert Live.file_encoding(l, 51u64) == .Some(aorta.encoding.Encoding.Utf16Le)
+        let repeat: Vec<LiveEvent> = pump_for(mut l, 80u64)
+        for i in 0..repeat.len() {
+            assert !(repeat[i] is LiveEvent.FileChanged { .. })
+        }
+    }
+}
+
+test "live hash-only ignores its own save echo and reports an external write after the save" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live-hashed-save")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let f: str = t.join("hashed_saved.txt")?
+        std.sys.write_text(f.clone(), "v1")?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        Live.set_rename_grace_ms(mut l, 40u64)
+        let _ = Live.watch_root(mut l, root).unwrap_or(0u32)
+        assert Live.add_file_hashed(mut l, 52u64, f.clone(), text_hash("v1"), true, aorta.encoding.Encoding.Utf8)
+        // Editor saves its buffer and records the hash-only save; the echo is suppressed.
+        std.sys.write_text(f.clone(), "v2 from editor")?
+        let h2: u64 = text_hash("v2 from editor")
+        Live.mark_saved_hashed(mut l, 52u64, f.clone(), h2, 14u64, aorta.encoding.Encoding.Utf8)
+        assert !Live.is_dirty(l, 52u64)
+        assert Live.file_base_hash(l, 52u64) == .Some(h2)
+        let evs: Vec<LiveEvent> = pump_for(mut l, 220u64)
+        assert tree_hits(evs, f, TreeChange.Changed) == 0u64
+        for i in 0..evs.len() {
+            assert !(evs[i] is LiveEvent.FileChanged { .. })
+        }
+        // Another program overwrites immediately after the editor saved, before the next poll.
+        std.sys.write_text(f.clone(), "v3 external")?
+        let later: Vec<LiveEvent> = pump_for(mut l, 200u64)
+        let seen: bool = false
+        for i in 0..later.len() {
+            match later[i] {
+                LiveEvent.FileChanged { file, base, disk, dirty, decision, .. } => {
+                    if file == 52u64 {
+                        seen = true
+                        assert base == ""
+                        assert disk == "v3 external"
+                        assert !dirty
+                        assert decision.action == .Reload
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert seen
+    }
+}
+
+test "live hash-only reports an encoding-only rewrite immediately after the editor saves" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live-hashed-after-save-enc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f: str = t.join("hashed_after_save_enc.txt")?
+        std.sys.Fs.write(f.clone(), aorta.encoding.encode("v1\n", .Utf8)?)?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        assert Live.add_file_hashed(mut l, 53u64, f.clone(), text_hash("v1\n"), true, aorta.encoding.Encoding.Utf8)
+        // Editor saves "same\n" as UTF-8 and records the save, then another program rewrites the
+        // identical decoded text as UTF-16LE before the watcher polls.
+        std.sys.Fs.write(f.clone(), aorta.encoding.encode("same\n", .Utf8)?)?
+        let h: u64 = text_hash("same\n")
+        Live.mark_saved_hashed(mut l, 53u64, f.clone(), h, 5u64, aorta.encoding.Encoding.Utf8)
+        std.sys.Fs.write(f.clone(), aorta.encoding.encode("same\n", .Utf16Le)?)?
+        let evs: Vec<LiveEvent> = pump_for(mut l, 220u64)
+        let seen: bool = false
+        for i in 0..evs.len() {
+            match evs[i] {
+                LiveEvent.FileChanged { file, base, disk, .. } => {
+                    if file == 53u64 {
+                        seen = true
+                        assert base == ""
+                        assert disk == "same\n"
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert seen
+    }
+}
+
+test "live hash-only reports an encoding-only rewrite that lands between the save and mark_saved_hashed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live-hashed-save-race-enc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f: str = t.join("hashed_save_race_enc.txt")?
+        std.sys.Fs.write(f.clone(), aorta.encoding.encode("v1\n", .Utf8)?)?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        assert Live.add_file_hashed(mut l, 54u64, f.clone(), text_hash("v1\n"), true, aorta.encoding.Encoding.Utf8)
+        // Editor saves "same\n" as UTF-8. Before it calls mark_saved_hashed, another program
+        // replaces the bytes with the same decoded text in UTF-16LE.
+        std.sys.Fs.write(f.clone(), aorta.encoding.encode("same\n", .Utf8)?)?
+        let h: u64 = text_hash("same\n")
+        std.sys.Fs.write(f.clone(), aorta.encoding.encode("same\n", .Utf16Le)?)?
+        Live.mark_saved_hashed(mut l, 54u64, f.clone(), h, 5u64, aorta.encoding.Encoding.Utf8)
+        let evs: Vec<LiveEvent> = pump_for(mut l, 160u64)
+        let seen: bool = false
+        for i in 0..evs.len() {
+            match evs[i] {
+                LiveEvent.FileChanged { file, disk, .. } => {
+                    if file == 54u64 && disk == "same\n" { seen = true }
+                },
+                _ => ()
+            }
+        }
+        assert seen
+    }
+}
+
+test "live forget_file releases the tracked record and re-adding the id does not accumulate" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live-forget")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f: str = t.join("forget.txt")?
+        std.sys.write_text(f.clone(), "base")?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        assert Live.add_file(mut l, 71u64, f.clone(), "base", false)
+        assert l.state.files.len() == 1u64
+        assert Live.forget_file(mut l, 71u64)
+        assert l.state.files.len() == 0u64
+        assert Live.file_path(l, 71u64) is .None
+        assert !Live.forget_file(mut l, 71u64)
+        assert Live.add_file(mut l, 71u64, f.clone(), "base", false)
+        assert l.state.files.len() == 1u64
+        assert Live.file_path(l, 71u64) == .Some(f.clone())
+        // Repeating open/close cycles keeps at most one record for the id.
+        let n: u64 = 0u64
+        while n < 20u64 {
+            assert Live.forget_file(mut l, 71u64)
+            assert Live.add_file(mut l, 71u64, f.clone(), "base", false)
+            n += 1u64
+        }
+        assert l.state.files.len() == 1u64
+    }
+}
+
+test "live re-registering a baseline clears stale own-save fingerprints for the path" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live-stale-echo")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let f: str = t.join("stale.txt")?
+        std.sys.write_text(f.clone(), "v1")?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        assert Live.add_file_encoded(mut l, 81u64, f.clone(), "v1", false, aorta.encoding.Encoding.Utf8)
+        // The editor saves v2, leaving an own-save fingerprint for the path.
+        std.sys.write_text(f.clone(), "v2")?
+        Live.mark_saved_encoded(mut l, 81u64, f.clone(), "v2", aorta.encoding.Encoding.Utf8)
+        // Re-registering the path with the older baseline must report the current disk text
+        // instead of letting the old v2 fingerprint hide it.
+        assert Live.add_file_encoded(mut l, 81u64, f.clone(), "v1", false, aorta.encoding.Encoding.Utf8)
+        let evs: Vec<LiveEvent> = pump_for(mut l, 140u64)
+        let seen: bool = false
+        for i in 0..evs.len() {
+            match evs[i] {
+                LiveEvent.FileChanged { file, base, disk, .. } => {
+                    if file == 81u64 {
+                        seen = true
+                        assert base == "v1"
+                        assert disk == "v2"
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert seen
+    }
+}
+
+test "live follows a renamed UTF-16 file without a spurious change event" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live-rename-enc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let old: str = t.join("old16.txt")?
+        let newp: str = t.join("new16.txt")?
+        std.sys.Fs.write(old.clone(), aorta.encoding.encode("alpha body", .Utf16Le)?)?
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+        Live.set_rename_grace_ms(mut l, 60u64)
+        let _ = Live.watch_root(mut l, root).unwrap_or(0u32)
+        assert Live.add_file_encoded(mut l, 91u64, old.clone(), "alpha body", false, aorta.encoding.Encoding.Utf16Le)
+        std.sys.Fs.rename(old, newp.clone())?
+        let evs: Vec<LiveEvent> = pump_for(mut l, 420u64)
+        let renamed: bool = false
+        for i in 0..evs.len() {
+            match evs[i] {
+                LiveEvent.FileRenamed { file, to, .. } => {
+                    if file == 91u64 && to == newp { renamed = true }
+                },
+                LiveEvent.FileChanged { file, .. } => {
+                    assert file != 91u64
+                },
+                LiveEvent.FileDeleted { file, .. } => assert file != 91u64,
+                _ => ()
+            }
+        }
+        assert renamed
+        assert Live.file_path(l, 91u64) == .Some(newp.clone())
+        // A later real external rewrite in the same encoding is still reported.
+        std.sys.Fs.write(newp.clone(), aorta.encoding.encode("alpha body 2", .Utf16Le)?)?
+        let later: Vec<LiveEvent> = pump_for(mut l, 180u64)
+        let changed: bool = false
+        for i in 0..later.len() {
+            match later[i] {
+                LiveEvent.FileChanged { file, base, disk, .. } => {
+                    if file == 91u64 {
+                        changed = true
+                        assert base == "alpha body"
+                        assert disk == "alpha body 2"
+                    }
+                },
+                _ => ()
+            }
+        }
+        assert changed
+    }
+}
+
+test "live watch_root reuses ids, re-arms after unwatch and ignores retired roots" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("aorta-live-lifecycle")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root: str = t.path()
+        let l: Live = Live.open(20u64)?
+        defer Live.close(move l)
+        Live.set_poll_ms(mut l, 10u64)
+
+        assert Live.unwatch_root(mut l, 9999u32) == false
+        assert Live.rescan(mut l, 9999u32).is_empty()
+        let rid = Live.watch_root(mut l, root).unwrap_or(0u32)
+        assert rid > 0u32
+        // A second watch_root for the same folder is idempotent and returns the same id.
+        let again = Live.watch_root(mut l, root).unwrap_or(0u32)
+        assert again == rid
+        // A trailing separator and a "." segment spell the same root only after trimming; trailing
+        // separators definitely collapse to the same watched root.
+        let trailing = std.text.concat(std.path.join(root, "sub"), "/")
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        let rid_sub = Live.watch_root(mut l, trailing.clone()).unwrap_or(0u32)
+        assert rid_sub > 0u32 && rid_sub != rid
+        let again_sub = Live.watch_root(mut l, std.path.join(root, "sub")).unwrap_or(0u32)
+        assert again_sub == rid_sub
+        assert Live.unwatch_root(mut l, rid_sub)
+
+        // Retiring the root drops pending events and ignores later filesystem activity.
+        assert Live.unwatch_root(mut l, rid)
+        let ignored: str = std.path.join(root, "ignored.txt")
+        std.sys.write_text(ignored.clone(), "x")?
+        let evs = pump_for(mut l, 160u64)
+        assert tree_hits(evs, ignored.clone(), .Added) == 0u64
+        assert Live.rescan(mut l, rid).is_empty()
+
+        // Re-watching the same folder reuses its id, rescans the snapshot and reports new files.
+        let rearmed = Live.watch_root(mut l, root).unwrap_or(0u32)
+        assert rearmed == rid
+        let fresh: str = std.path.join(root, "fresh.txt")
+        std.sys.write_text(fresh.clone(), "y")?
+        let evs2 = pump_for(mut l, 260u64)
+        assert tree_hits(evs2, fresh, .Added) == 1u64
+        // The file created while retired is already in the re-seeded snapshot, not a new event.
+        assert tree_hits(evs2, ignored, .Added) == 0u64
+    }
+}

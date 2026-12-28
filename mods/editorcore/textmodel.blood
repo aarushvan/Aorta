@@ -1,0 +1,905 @@
+/// Ported from VS Code 1.151.0 src/vs/editor/common/model/textModel.ts, editStack.ts,
+/// pieceTreeTextBuffer/pieceTreeTextBuffer.ts (applyEdits) and pieceTreeTextBufferBuilder.ts.
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// The text lives once, in a chunked rope, so an edit copies the chunks it touches rather than
+/// the whole file. Line endings are normalised to one EOL on load, as upstream does.
+namespace aorta.editorcore
+
+pub struct ModelOptions {
+    pub tab_size: u64 = 4
+    pub indent_size: u64 = 4
+    pub insert_spaces: bool = true
+    pub trim_auto_whitespace: bool = true
+    pub detect_indentation: bool = false
+    /// Used when the text has no line ending of its own.
+    pub default_eol: str = "\n"
+    /// Hold the text byte for byte: no byte order mark is stripped and no line ending is
+    /// rewritten, on load or in edits. For an editor that must save what it opened.
+    pub verbatim: bool = false
+    /// Undo steps kept, and the most text they may hold; 0 keeps everything.
+    pub history_steps: u64 = 0
+    pub history_bytes: u64 = 0
+}
+
+/// One edit request. `text` "" deletes.
+pub struct EditOp {
+    pub range: Range
+    pub text: str
+    pub force_move_markers: bool = false
+    pub is_auto_whitespace_edit: bool = false
+}
+
+pub fn edit(range: Range, text: str) -> EditOp { EditOp { range, text: text.clone() } }
+pub fn insert_at(line: u64, col: u64, text: str) -> EditOp { edit(rng(line, col, line, col), text) }
+
+/// One applied splice, in the order applied (bottom of the document first).
+pub struct ContentChange {
+    pub range: Range
+    pub range_offset: u64
+    pub range_length: u64
+    pub text: str
+    pub force_move_markers: bool
+}
+
+pub struct ApplyResult {
+    /// Edits that undo this call, in the caller's order when the ranges do not touch.
+    pub inverse: Vec<EditOp>
+    pub changes: Vec<ContentChange>
+    pub text_changes: Vec<TextChange>
+}
+
+/// One undo step: every edit made between two stack boundaries.
+pub struct StackElement {
+    pub before_version: u64
+    pub after_version: u64
+    pub before_eol: str
+    pub after_eol: str
+    pub changes: Vec<TextChange>
+    pub before_cursor: Vec<Range> = []
+    pub after_cursor: Vec<Range> = []
+    pub open: bool = true
+}
+
+pub struct TextModel {
+    pub rope: aorta.rope.Rope
+    pub options: ModelOptions
+    priv eol: str
+    priv bom: str = ""
+    priv version: u64 = 1
+    priv alt_version: u64 = 1
+    pub undo_stack: Vec<StackElement> = []
+    pub redo_stack: Vec<StackElement> = []
+    priv marks: DecorationStore = DecorationStore {}
+    priv next_decoration: u64 = 1
+    priv trim_lines: Vec<u64> = []
+}
+
+/// Count `\r\n`, lone `\r` and lone `\n`.
+priv fn count_eols(text: str) -> (u64, u64, u64) {
+    let lf_total: u64 = std.bytes.count_byte(text, 10u8)
+    if std.bytes.count_byte(text, 13u8) == 0 { return (0, 0, lf_total) }
+    let crlf: u64 = 0
+    let cr: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if text.byte(i) == 13u8 {
+            if i + 1 < n && text.byte(i + 1) == 10u8 {
+                crlf += 1
+                i += 1
+            } else {
+                cr += 1
+            }
+        }
+        i += 1
+    }
+    (crlf, cr, lf_total - crlf)
+}
+
+/// Rewrite every `\r\n`, `\r` and `\n` as `eol`.
+pub fn normalize_eol(text: str, eol: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, text.len())
+    let i: u64 = 0
+    let from: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == 13u8 || b == 10u8 {
+            out.push(text[from..i])
+            out.push(eol)
+            if b == 13u8 && i + 1 < n && text.byte(i + 1) == 10u8 { i += 1 }
+            from = i + 1
+        }
+        i += 1
+    }
+    out.push(text[from..n])
+    out
+}
+
+pub fn TextModel.with_options(move text: str, move options: ModelOptions) -> TextModel {
+    let bom: str = ""
+    let body = if !options.verbatim && text.len() >= 3 && text.byte(0) == 239u8 && text.byte(1) == 187u8 && text.byte(2) == 191u8 {
+        bom = text[0..3].clone()
+        text[3..text.len()].clone()
+    } else {
+        move text
+    }
+    // Without a carriage return there is nothing to normalise, and the rope counts the lines while
+    // it is built, so the text is not scanned a second time.
+    let eol: str = ""
+    let final_text: str = ""
+    if std.bytes.count_byte(body, 13u8) == 0 {
+        eol = if std.bytes.find_byte(body, 0, body.len(), 10u8) < body.len() { "\n" } else { options.default_eol.clone() }
+        final_text = move body
+    } else {
+        let (crlf, cr, lf) = count_eols(body)
+        eol = if (cr + crlf) * 2 > crlf + cr + lf { "\r\n" } else { "\n" }
+        let mixed = if options.verbatim { false } else if eol == "\n" { true } else { cr > 0 || lf > 0 }
+        final_text = if mixed { normalize_eol(body, eol) } else { move body }
+    }
+    let rope = aorta.rope.Rope.new(move final_text)
+    rope.set_limits(aorta.rope.Limits { edits: 0, bytes: 0 })
+    let m = TextModel { rope: move rope, options, eol: move eol, bom: move bom }
+    if m.options.detect_indentation {
+        let guess = guess_indentation(m, m.options.tab_size, m.options.insert_spaces)
+        m.options.tab_size = guess.tab_size
+        m.options.insert_spaces = guess.insert_spaces
+        m.options.indent_size = guess.tab_size
+    }
+    m
+}
+
+pub fn TextModel.new(move text: str) -> TextModel { TextModel.with_options(move text, ModelOptions {}) }
+
+// ----- reading -----
+
+pub fn TextModel.eol(m: TextModel) -> str { m.eol.clone() }
+pub fn TextModel.bom(m: TextModel) -> str { m.bom.clone() }
+pub fn TextModel.version_id(m: TextModel) -> u64 { m.version }
+/// Undo and redo restore this, so "dirty" is `alternative_version_id() != saved id`: no second
+/// copy of the text is needed to know whether a buffer matches the disk.
+pub fn TextModel.alternative_version_id(m: TextModel) -> u64 { m.alt_version }
+pub fn TextModel.line_count(m: TextModel) -> u64 { m.rope.line_count() }
+pub fn TextModel.length(m: TextModel) -> u64 { m.rope.len() }
+
+priv fn TextModel.span(m: TextModel, line: u64) -> (u64, u64) {
+    let .Some(s) = m.rope.line_span(line - 1) else { return (m.rope.len(), m.rope.len()) }
+    (s.start, s.end)
+}
+
+pub fn TextModel.line_content(m: TextModel, line: u64) -> str {
+    let (lo, hi) = m.span(line)
+    m.rope.slice(lo, hi) ?? ""
+}
+
+pub fn TextModel.line_length(m: TextModel, line: u64) -> u64 {
+    let (lo, hi) = m.span(line)
+    hi - lo
+}
+
+pub fn TextModel.line_max_column(m: TextModel, line: u64) -> u64 { m.line_length(line) + 1 }
+
+pub fn TextModel.lines_content(m: TextModel) -> Vec<str> {
+    let out: Vec<str> = []
+    let reader = aorta.rope.LineReader.new()
+    if !reader.seek(m.rope, 0u64) { return out }
+    loop {
+        let .Some(lt) = reader.next_line(m.rope, std.u64.MAX) else { break }
+        out.push(lt.text)
+    }
+    out
+}
+
+pub fn TextModel.first_non_whitespace_column(m: TextModel, line: u64) -> u64 {
+    let text = m.line_content(line)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 { return i + 1 }
+    }
+    0
+}
+
+pub fn TextModel.last_non_whitespace_column(m: TextModel, line: u64) -> u64 {
+    let text = m.line_content(line)
+    let i = text.len()
+    while i > 0 {
+        let b = text.byte(i - 1)
+        if b != 32u8 && b != 9u8 { return i + 1 }
+        i -= 1
+    }
+    0
+}
+
+pub fn TextModel.offset_at(m: TextModel, p: Position) -> u64 {
+    let v = m.validate_position(p)
+    let (lo, _) = m.span(v.line)
+    lo + v.col - 1
+}
+
+pub fn TextModel.position_at(m: TextModel, offset: u64) -> Position {
+    let at = std.num.min(offset, m.rope.len())
+    let line = m.rope.line_of(at)
+    let (lo, hi) = m.span(line + 1)
+    let snapped = std.num.min(at, hi)
+    while snapped > lo && !m.rope.is_boundary(snapped) { snapped -= 1 }
+    pos(line + 1, snapped - lo + 1)
+}
+
+/// Clamp a position into the document and off the middle of a character.
+pub fn TextModel.validate_position(m: TextModel, p: Position) -> Position {
+    let count = m.line_count()
+    if p.line < 1 { return pos(1, 1) }
+    if p.line > count { return pos(count, m.line_max_column(count)) }
+    if p.col <= 1 { return pos(p.line, 1) }
+    let (lo, hi) = m.span(p.line)
+    let max = hi - lo + 1
+    if p.col >= max { return pos(p.line, max) }
+    let at = lo + p.col - 1
+    while at > lo && !m.rope.is_boundary(at) { at -= 1 }
+    pos(p.line, at - lo + 1)
+}
+
+/// Move a position by `delta` bytes, stopping at either end of the document.
+pub fn TextModel.modify_position(m: TextModel, p: Position, delta: i64) -> Position {
+    let at = m.offset_at(p).to_i64() + delta
+    m.position_at(if at < 0 { 0 } else { at.to_u64() })
+}
+
+/// The end of a range inside a character moves right; the start moves left.
+pub fn TextModel.validate_range(m: TextModel, r: Range) -> Range {
+    let start = m.validate_position(r.start())
+    let end = m.validate_position(r.end())
+    let raw_end = r.end()
+    if !r.is_empty() && end.line == raw_end.line && end.col < raw_end.col && end.col < m.line_max_column(end.line) {
+        let (lo, hi) = m.span(end.line)
+        let at = lo + end.col
+        while at < hi && !m.rope.is_boundary(at) { at += 1 }
+        end = pos(end.line, at - lo + 1)
+    }
+    Range.from_positions(start, end)
+}
+
+pub fn TextModel.full_model_range(m: TextModel) -> Range {
+    let n = m.line_count()
+    rng(1, 1, n, m.line_max_column(n))
+}
+
+priv fn TextModel.range_offsets(m: TextModel, r: Range) -> (u64, u64) {
+    (m.offset_at(r.start()), m.offset_at(r.end()))
+}
+
+/// Byte offsets of a range already returned by `validate_range`: no second validation and one
+/// line-span lookup when both ends share a line.
+priv fn TextModel.validated_offsets(m: TextModel, r: Range) -> (u64, u64) {
+    let (start_lo, _) = m.span(r.start_line)
+    let lo = start_lo + r.start_col - 1u64
+    let hi = if r.end_line == r.start_line {
+        start_lo + r.end_col - 1u64
+    } else {
+        let (end_lo, _) = m.span(r.end_line)
+        end_lo + r.end_col - 1u64
+    }
+    (lo, hi)
+}
+
+/// Text of a range with `eol` between lines; "" keeps the model's own.
+pub fn TextModel.value_in_range_eol(m: TextModel, r: Range, eol: str) -> str {
+    let (lo, hi) = m.range_offsets(m.validate_range(r))
+    let text = m.rope.slice(lo, hi) ?? ""
+    if eol.len() == 0 || eol == m.eol { return text }
+    normalize_eol(text, eol)
+}
+
+pub fn TextModel.value_in_range(m: TextModel, r: Range) -> str { m.value_in_range_eol(r, "") }
+
+pub fn TextModel.value_length_in_range(m: TextModel, r: Range) -> u64 {
+    let (lo, hi) = m.range_offsets(m.validate_range(r))
+    hi - lo
+}
+
+pub fn TextModel.value(m: TextModel) -> str { m.rope.to_str() }
+
+/// The bytes to write to disk: the BOM the file had, then the text.
+pub fn TextModel.value_with_bom(m: TextModel) -> str {
+    let out = m.bom.clone()
+    m.rope.push_text(mut out)
+    out
+}
+
+// ----- applying edits -----
+
+priv struct Operation {
+    index: u64
+    range: Range
+    offset: u64
+    length: u64
+    text: str
+    eol_count: u64
+    last_line_length: u64
+    force_move: bool
+    auto_whitespace: bool
+}
+
+/// (number of line breaks, length of the first line, length of the last line).
+pub fn count_eol(text: str) -> (u64, u64, u64) {
+    let count: u64 = 0
+    let first: u64 = 0
+    let last_start: u64 = 0
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 13u8 || b == 10u8 {
+            if count == 0 { first = i }
+            count += 1
+            if b == 13u8 && i + 1 < n && text.byte(i + 1) == 10u8 { i += 1 }
+            last_start = i + 1
+        }
+        i += 1
+    }
+    if count == 0 { first = n }
+    (count, first, n - last_start)
+}
+
+priv fn TextModel.operation(m: TextModel, op: EditOp, index: u64) -> Operation {
+    let range = m.validate_range(op.range)
+    let text = op.text.clone()
+    // A trailing lone CR in front of a CRLF line ending would leave CR CR LF behind.
+    if !m.options.verbatim {
+        if text.len() > 0 && text.byte(text.len() - 1) == 13u8 && m.eol == "\r\n" && range.end_col == m.line_max_column(range.end_line) {
+            text = text[0..text.len() - 1].clone()
+        }
+        let (crlf, cr, lf) = count_eols(text)
+        let wrong = if m.eol == "\n" { cr > 0 || crlf > 0 } else { cr > 0 || lf > 0 }
+        if wrong { text = normalize_eol(text, m.eol) }
+    }
+    let (eol_count, _, last) = count_eol(text)
+    let (lo, hi) = m.validated_offsets(range)
+    Operation {
+        index, range, offset: lo, length: hi - lo, text: move text, eol_count, last_line_length: last
+        force_move: op.force_move_markers, auto_whitespace: op.is_auto_whitespace_edit
+    }
+}
+
+/// Where each operation's replacement text ends up. `ops` must be sorted ascending.
+priv fn inverse_ranges(ops: Vec<Operation>) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let prev_end_line: u64 = 0
+    let prev_end_col: u64 = 0
+    for i in 0..ops.len() {
+        let start_line: u64 = 0
+        let start_col: u64 = 0
+        if i == 0 {
+            start_line = ops[0].range.start_line
+            start_col = ops[0].range.start_col
+        } else if ops[i - 1].range.end_line == ops[i].range.start_line {
+            start_line = prev_end_line
+            start_col = prev_end_col + (ops[i].range.start_col - ops[i - 1].range.end_col)
+        } else {
+            start_line = prev_end_line + (ops[i].range.start_line - ops[i - 1].range.end_line)
+            start_col = ops[i].range.start_col
+        }
+        let result = if ops[i].text.len() > 0 {
+            let lines = ops[i].eol_count + 1
+            if lines == 1 {
+                rng(start_line, start_col, start_line, start_col + ops[i].text.len())
+            } else {
+                rng(start_line, start_col, start_line + lines - 1, ops[i].last_line_length + 1)
+            }
+        } else {
+            rng(start_line, start_col, start_line, start_col)
+        }
+        prev_end_line = result.end_line
+        prev_end_col = result.end_col
+        out.push(result)
+    }
+    out
+}
+
+/// Collapse a huge batch (1000 or more operations) into one splice.
+priv fn TextModel.single_operation(m: TextModel, ops: Vec<Operation>) -> Operation {
+    let first = ops[0].range
+    let last = ops[ops.len() - 1].range
+    let entire = rng(first.start_line, first.start_col, last.end_line, last.end_col)
+    let text: str = ""
+    let at = m.offset_at(first.start())
+    let force = false
+    for i in 0..ops.len() {
+        if ops[i].force_move { force = true }
+        if ops[i].offset > at { let _ = m.rope.push_range(at, ops[i].offset, mut text) }
+        text.push(ops[i].text)
+        at = ops[i].offset + ops[i].length
+    }
+    let (eol_count, _, tail) = count_eol(text)
+    let (lo, hi) = m.range_offsets(entire)
+    Operation {
+        index: 0, range: entire, offset: lo, length: hi - lo, text: move text, eol_count, last_line_length: tail
+        force_move: force, auto_whitespace: false
+    }
+}
+
+/// Apply a batch of non-overlapping edits at once. `.None` (and no change) when ranges overlap.
+/// Does not touch the undo stack: `push_edit_operations` does.
+pub fn TextModel.apply_edits(mut m: TextModel, edits: Vec<EditOp>) -> Option<ApplyResult> {
+    let ops: Vec<Operation> = []
+    for i in 0..edits.len() { ops.push(m.operation(edits[i], i)) }
+    ops.sort_by { (a: Operation, b: Operation) -> Ordering =>
+        let c = Range.compare_using_ends(a.range, b.range)
+        if c != .Equal { c } else { a.index.cmp(b.index) }
+    }
+    let touching = false
+    let i: u64 = 0
+    while i + 1 < ops.len() {
+        let end = ops[i].range.end()
+        let next = ops[i + 1].range.start()
+        if next.is_before_or_equal(end) {
+            if next.is_before(end) { return .None }
+            touching = true
+        }
+        i += 1
+    }
+    if ops.len() >= 1000 {
+        let one = m.single_operation(ops)
+        ops = []
+        ops.push(move one)
+    }
+    let ranges = inverse_ranges(ops)
+
+    // Lines that only hold auto-indent whitespace after this edit are trimmed by the next one.
+    let candidate_lines: Vec<u64> = []
+    let candidate_old: Vec<str> = []
+    if m.options.trim_auto_whitespace {
+        for k in 0..ops.len() {
+            if ops[k].auto_whitespace && ops[k].range.is_empty() {
+                let r = ranges[k]
+                for line in r.start_line..=r.end_line {
+                    let old: str = ""
+                    if line == r.start_line {
+                        old = m.line_content(ops[k].range.start_line)
+                        if first_non_whitespace(old) >= 0 { continue }
+                    }
+                    candidate_lines.push(line)
+                    candidate_old.push(move old)
+                }
+            }
+        }
+    }
+
+    let inverse: Vec<EditOp> = []
+    let inverse_index: Vec<u64> = []
+    let text_changes: Vec<TextChange> = []
+    let gained: u64 = 0
+    let lost: u64 = 0
+    for k in 0..ops.len() {
+        let old = m.rope.slice(ops[k].offset, ops[k].offset + ops[k].length) ?? ""
+        let new_offset = ops[k].offset + gained - lost
+        gained += ops[k].text.len()
+        lost += old.len()
+        text_changes.push(text_change(ops[k].offset, old, new_offset, ops[k].text))
+        inverse.push(EditOp { range: ranges[k], text: move old })
+        inverse_index.push(ops[k].index)
+    }
+    if !touching && inverse.len() > 1 {
+        // Ranges do not touch, so the inverse can be handed back in the caller's order.
+        let sorted: Vec<EditOp> = []
+        let sorted_changes: Vec<TextChange> = []
+        let order: Vec<u64> = []
+        for k in 0..inverse.len() { order.push(k) }
+        order.sort_by { (a: u64, b: u64) -> Ordering => inverse_index[a].cmp(inverse_index[b]) }
+        for k in 0..order.len() {
+            let at = order[k]
+            sorted.push(EditOp { range: inverse[at].range, text: inverse[at].text.clone() })
+            sorted_changes.push(text_changes[at].dup())
+        }
+        inverse = move sorted
+        text_changes = move sorted_changes
+    }
+
+    // Apply from the bottom up so earlier offsets stay valid.
+    let changes: Vec<ContentChange> = []
+    let k = ops.len()
+    while k > 0 {
+        k -= 1
+        if ops[k].range.is_empty() && ops[k].text.len() == 0 { continue }
+        let _ = m.rope.replace(ops[k].offset, ops[k].offset + ops[k].length, ops[k].text)
+        changes.push(ContentChange {
+            range: ops[k].range, range_offset: ops[k].offset, range_length: ops[k].length
+            text: ops[k].text.clone(), force_move_markers: ops[k].force_move
+        })
+    }
+
+    let trim: Vec<u64> = []
+    if !candidate_lines.is_empty() {
+        let order: Vec<u64> = []
+        for k2 in 0..candidate_lines.len() { order.push(k2) }
+        order.sort_by { (a: u64, b: u64) -> Ordering => candidate_lines[b].cmp(candidate_lines[a]) }
+        let previous: u64 = 0
+        for k2 in 0..order.len() {
+            let at = order[k2]
+            let line = candidate_lines[at]
+            if line == previous { continue }
+            previous = line
+            let content = m.line_content(line)
+            if content.len() == 0 || content == candidate_old[at] || first_non_whitespace(content) >= 0 { continue }
+            trim.push(line)
+        }
+    }
+    m.trim_lines = move trim
+
+    if !changes.is_empty() {
+        for c in 0..changes.len() {
+            m.marks.accept_replace(changes[c].range_offset, changes[c].range_length, changes[c].text.len(), changes[c].force_move_markers)
+        }
+        m.version += 1
+        m.alt_version = m.version
+    }
+    .Some(ApplyResult { inverse: move inverse, changes: move changes, text_changes: move text_changes })
+}
+
+/// Index of the first byte that is not a space or tab, or -1.
+pub fn first_non_whitespace(text: str) -> i64 {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 { return i.to_i64() }
+    }
+    -1
+}
+
+/// Rewrite the line endings; decorations keep their line and column.
+pub fn TextModel.set_eol(mut m: TextModel, eol: str) {
+    if m.eol == eol { return }
+    let marked = m.marks.touching(0, m.rope.len())
+    let ids: Vec<u64> = []
+    let starts: Vec<Position> = []
+    let ends: Vec<Position> = []
+    for k in 0..marked.len() {
+        let (lo, hi) = m.marks.range(marked[k])
+        ids.push(m.marks.id(marked[k]))
+        starts.push(m.position_at(lo))
+        ends.push(m.position_at(hi))
+    }
+    let text = normalize_eol(m.rope.to_str(), eol)
+    let rope = aorta.rope.Rope.new(move text)
+    rope.set_limits(aorta.rope.Limits { edits: 0, bytes: 0 })
+    m.rope = move rope
+    m.eol = eol.clone()
+    m.version += 1
+    m.alt_version = m.version
+    for k in 0..ids.len() { m.marks.move_to(ids[k], m.offset_at(starts[k]), m.offset_at(ends[k])) }
+}
+
+/// Replace the whole document: a new history, as upstream's setValue.
+pub fn TextModel.set_value(mut m: TextModel, move text: str) {
+    let next = TextModel.with_options(move text, ModelOptions {
+        tab_size: m.options.tab_size, indent_size: m.options.indent_size, insert_spaces: m.options.insert_spaces
+        trim_auto_whitespace: m.options.trim_auto_whitespace, default_eol: m.options.default_eol.clone()
+        verbatim: m.options.verbatim, history_steps: m.options.history_steps, history_bytes: m.options.history_bytes
+    })
+    let version = m.version + 1
+    next.version = version
+    next.alt_version = version
+    next.next_decoration = m.next_decoration
+    m = move next
+}
+
+// ----- undo stack -----
+
+/// Close the current undo step: the next edit starts a new one.
+pub fn TextModel.push_stack_element(mut m: TextModel) {
+    if !m.undo_stack.is_empty() { m.undo_stack[m.undo_stack.len() - 1].open = false }
+}
+
+/// Reopen the last step so the next edit joins it.
+pub fn TextModel.pop_stack_element(mut m: TextModel) {
+    if !m.undo_stack.is_empty() { m.undo_stack[m.undo_stack.len() - 1].open = true }
+}
+
+priv fn TextModel.open_element(mut m: TextModel, before_cursor: Vec<Range>) {
+    m.redo_stack.clear()
+    if !m.undo_stack.is_empty() && m.undo_stack[m.undo_stack.len() - 1].open { return }
+    let cursor: Vec<Range> = []
+    for c in before_cursor { cursor.push(c) }
+    m.undo_stack.push(StackElement {
+        before_version: m.alt_version, after_version: m.alt_version, before_eol: m.eol.clone(), after_eol: m.eol.clone()
+        changes: [], before_cursor: move cursor
+    })
+    m.trim_history()
+}
+
+/// Forget the oldest undo steps beyond the limits. The newest one is the step being written.
+priv fn TextModel.trim_history(mut m: TextModel) {
+    let steps = m.options.history_steps
+    let cap = m.options.history_bytes
+    let drop: u64 = 0
+    let n = m.undo_stack.len()
+    if steps > 0 && n > steps { drop = n - steps }
+    if cap > 0 {
+        let held: u64 = 0
+        let k = n
+        while k > drop {
+            k -= 1
+            for i in 0..m.undo_stack[k].changes.len() {
+                held += m.undo_stack[k].changes[i].old_text.len() + m.undo_stack[k].changes[i].new_text.len()
+            }
+            if held > cap { drop = k + 1; break }
+        }
+    }
+    if drop == 0 { return }
+    let kept: Vec<StackElement> = []
+    let all = std.mem.replace(mut m.undo_stack, [])
+    let at: u64 = 0
+    for element in move all {
+        if at >= drop { kept.push(move element) }
+        at += 1
+    }
+    m.undo_stack = move kept
+}
+
+pub fn TextModel.push_eol(mut m: TextModel, eol: str) {
+    if m.eol == eol { return }
+    m.open_element([])
+    m.set_eol(eol)
+    let last = m.undo_stack.len() - 1
+    m.undo_stack[last].after_eol = m.eol.clone()
+    m.undo_stack[last].after_version = m.alt_version
+}
+
+/// Edit through the undo stack. `before_cursor` is restored by undoing this step.
+/// Returns the inverse edits, or `.None` when the ranges overlap.
+pub fn TextModel.push_edit_operations(mut m: TextModel, before_cursor: Vec<Range>, move edits: Vec<EditOp>) -> Option<Vec<EditOp>> {
+    if m.options.trim_auto_whitespace && !m.trim_lines.is_empty() {
+        m.add_trim_edits(before_cursor, mut edits)
+        m.trim_lines = []
+    }
+    let before_version = m.alt_version
+    let before_eol = m.eol.clone()
+    let .Some(result) = m.apply_edits(edits) else { return .None }
+    m.redo_stack.clear()
+    if m.undo_stack.is_empty() || !m.undo_stack[m.undo_stack.len() - 1].open {
+        let cursor: Vec<Range> = []
+        for c in before_cursor { cursor.push(c) }
+        m.undo_stack.push(StackElement {
+            before_version, after_version: before_version, before_eol, after_eol: m.eol.clone()
+            changes: [], before_cursor: move cursor
+        })
+        m.trim_history()
+    }
+    let ApplyResult { inverse, changes, text_changes } = result
+    let _ = changes
+    // Sorted by old position; ties keep their order.
+    let order: Vec<u64> = []
+    for k in 0..text_changes.len() { order.push(k) }
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        let c = text_changes[a].old_pos.cmp(text_changes[b].old_pos)
+        if c != .Equal { c } else { a.cmp(b) }
+    }
+    let sorted: Vec<TextChange> = []
+    for k in 0..order.len() { sorted.push(text_changes[order[k]].dup()) }
+    let last = m.undo_stack.len() - 1
+    let so_far = std.mem.replace(mut m.undo_stack[last].changes, [])
+    m.undo_stack[last].changes = compress_changes(move so_far, move sorted)
+    m.undo_stack[last].after_eol = m.eol.clone()
+    m.undo_stack[last].after_version = m.alt_version
+    // The new changes can push the stack over the byte cap; trim again after adding them.
+    m.trim_history()
+    .Some(move inverse)
+}
+
+/// Record the cursor state redo should restore for the current step.
+pub fn TextModel.set_after_cursor(mut m: TextModel, cursor: Vec<Range>) {
+    if m.undo_stack.is_empty() { return }
+    let copy: Vec<Range> = []
+    for c in cursor { copy.push(c) }
+    m.undo_stack[m.undo_stack.len() - 1].after_cursor = move copy
+}
+
+priv fn TextModel.add_trim_edits(mut m: TextModel, before_cursor: Vec<Range>, mut edits: Vec<EditOp>) {
+    let incoming: Vec<Range> = []
+    for e in 0..edits.len() { incoming.push(m.validate_range(edits[e].range)) }
+    // Only trim when every cursor has an edit on its lines.
+    for s in before_cursor {
+        let found = false
+        for r in incoming {
+            if !(r.start_line > s.end_line) && !(s.start_line > r.end_line) { found = true }
+        }
+        if !found { return }
+    }
+    let count = incoming.len()
+    for t in 0..m.trim_lines.len() {
+        let line = m.trim_lines[t]
+        let max = m.line_max_column(line)
+        let allow = true
+        for e in 0..count {
+            let r = incoming[e]
+            if line < r.start_line || line > r.end_line { continue }
+            let text = edits[e].text.clone()
+            let n = text.len()
+            if line == r.start_line && r.start_col == max && r.is_empty() && n > 0 && text.byte(0) == 10u8 { continue }
+            if line == r.start_line && r.start_col == 1 && r.is_empty() && n > 0 && text.byte(n - 1) == 10u8 { continue }
+            allow = false
+            break
+        }
+        if allow { edits.push(EditOp { range: rng(line, 1, line, max), text: "" }) }
+    }
+}
+
+pub fn TextModel.can_undo(m: TextModel) -> bool { !m.undo_stack.is_empty() }
+pub fn TextModel.can_redo(m: TextModel) -> bool { !m.redo_stack.is_empty() }
+
+/// Verbatim text is replayed by byte offset: a position cannot name the middle of a CR LF pair
+/// that an edit has just formed. The changes are ascending, so each offset is already in terms of
+/// the text being built.
+priv fn TextModel.replay_bytes(mut m: TextModel, element: StackElement, undoing: bool) {
+    for i in 0..element.changes.len() {
+        let at = if undoing { element.changes[i].old_pos } else { element.changes[i].new_pos }
+        let len = if undoing { element.changes[i].new_text.len() } else { element.changes[i].old_text.len() }
+        let text = if undoing { element.changes[i].old_text.clone() } else { element.changes[i].new_text.clone() }
+        let _ = m.rope.replace(at, at + len, text)
+        m.marks.accept_replace(at, len, text.len(), false)
+    }
+    m.version += 1
+    m.alt_version = if undoing { element.before_version } else { element.after_version }
+    m.eol = if undoing { element.before_eol.clone() } else { element.after_eol.clone() }
+    m.trim_lines = []
+}
+
+priv fn TextModel.replay(mut m: TextModel, element: StackElement, undoing: bool) {
+    if m.options.verbatim {
+        m.replay_bytes(element, undoing)
+        return
+    }
+    let edits: Vec<EditOp> = []
+    for i in 0..element.changes.len() {
+        let at = if undoing { element.changes[i].new_pos } else { element.changes[i].old_pos }
+        let len = if undoing { element.changes[i].new_text.len() } else { element.changes[i].old_text.len() }
+        let range = Range.from_positions(m.position_at(at), m.position_at(at + len))
+        edits.push(EditOp { range, text: if undoing { element.changes[i].old_text.clone() } else { element.changes[i].new_text.clone() } })
+    }
+    let _ = m.apply_edits(edits)
+    m.set_eol(if undoing { element.before_eol.clone() } else { element.after_eol.clone() })
+    m.alt_version = if undoing { element.before_version } else { element.after_version }
+    m.trim_lines = []
+}
+
+/// Undo one step and return the cursor ranges to restore (empty when none were recorded).
+pub fn TextModel.undo(mut m: TextModel) -> Option<Vec<Range>> {
+    if m.undo_stack.is_empty() { return .None }
+    let element: StackElement = try { m.undo_stack.pop()? } catch { NotFound { .. } => return .None, }
+    m.replay(element, true)
+    let cursor: Vec<Range> = []
+    for c in element.before_cursor { cursor.push(c) }
+    element.open = false
+    m.redo_stack.push(move element)
+    .Some(move cursor)
+}
+
+pub fn TextModel.redo(mut m: TextModel) -> Option<Vec<Range>> {
+    if m.redo_stack.is_empty() { return .None }
+    let element: StackElement = try { m.redo_stack.pop()? } catch { NotFound { .. } => return .None, }
+    m.replay(element, false)
+    let cursor: Vec<Range> = []
+    for c in element.after_cursor { cursor.push(c) }
+    m.undo_stack.push(move element)
+    .Some(move cursor)
+}
+
+// ----- decorations -----
+
+pub struct DecorationRange {
+    pub range: Range
+    pub options: DecorationOptions
+}
+
+pub fn TextModel.add_decoration(mut m: TextModel, range: Range, move options: DecorationOptions, owner: u64) -> u64 {
+    let r = m.validate_range(range)
+    let (lo, hi) = m.range_offsets(r)
+    let id = m.next_decoration
+    m.next_decoration += 1
+    options.class_name = clean_class_name(options.class_name)
+    m.marks.add(id, owner, lo, hi, move options)
+    id
+}
+
+pub fn TextModel.decoration_range(m: TextModel, id: u64) -> Option<Range> {
+    let .Some(x) = m.marks.node(id) else { return .None }
+    let (lo, hi) = m.marks.range(x)
+    .Some(Range.from_positions(m.position_at(lo), m.position_at(hi)))
+}
+
+pub fn TextModel.decoration_class(m: TextModel, id: u64) -> str {
+    let .Some(x) = m.marks.node(id) else { return "" }
+    m.marks.class_name(x)
+}
+
+pub fn TextModel.change_decoration_range(mut m: TextModel, id: u64, range: Range) {
+    let (lo, hi) = m.range_offsets(m.validate_range(range))
+    m.marks.move_to(id, lo, hi)
+}
+
+pub fn TextModel.remove_decoration(mut m: TextModel, id: u64) { m.marks.remove(id) }
+
+pub fn TextModel.remove_all_decorations_with_owner(mut m: TextModel, owner: u64) { m.marks.remove_owner(owner) }
+/// Swap the decorations in `old_ids` for `next`, returning the new ids in order.
+pub fn TextModel.delta_decorations(mut m: TextModel, old_ids: Vec<u64>, move next: Vec<DecorationRange>, owner: u64) -> Vec<u64> {
+    for id in old_ids { m.remove_decoration(id) }
+    let ids: Vec<u64> = []
+    for d in move next {
+        let DecorationRange { range, options } = d
+        ids.push(m.add_decoration(range, move options, owner))
+    }
+    ids
+}
+
+/// Ids of decorations that touch `range`, in document order.
+pub fn TextModel.decorations_in_range(m: TextModel, range: Range) -> Vec<u64> {
+    let (lo, hi) = m.range_offsets(m.validate_range(range))
+    let found = m.marks.touching(lo, hi)
+    let ids: Vec<u64> = []
+    for k in 0..found.len() { ids.push(m.marks.id(found[k])) }
+    ids
+}
+
+pub fn TextModel.lines_decorations(m: TextModel, start_line: u64, end_line: u64) -> Vec<u64> {
+    let count = m.line_count()
+    let first = if start_line < 1 { 1 } else if start_line > count { count } else { start_line }
+    let last = if end_line < 1 { 1 } else if end_line > count { count } else { end_line }
+    m.decorations_in_range(rng(first, 1, last, m.line_max_column(last)))
+}
+
+pub fn TextModel.line_decorations(m: TextModel, line: u64) -> Vec<u64> {
+    if line < 1 || line > m.line_count() { return [] }
+    m.lines_decorations(line, line)
+}
+
+pub fn TextModel.all_decorations(m: TextModel) -> Vec<u64> { m.decorations_in_range(m.full_model_range()) }
+
+/// Upstream's LineInjectedText: what to splice into a line when drawing and wrapping it.
+pub struct LineInjectedText {
+    pub line: u64
+    pub column: u64
+    pub content: str
+    pub inline_class: str
+    pub order: u64
+    pub width_em: Option<f64> = .None
+}
+
+pub fn TextModel.injected_text_in_line(m: TextModel, line: u64) -> Vec<LineInjectedText> {
+    let out: Vec<LineInjectedText> = []
+    for id in m.line_decorations(line) {
+        let .Some(x) = m.marks.node(id) else { continue }
+        let (lo, hi) = m.marks.range(x)
+        let start = m.position_at(lo)
+        let end = m.position_at(hi)
+        if start.line == line {
+            if m.marks.before(x) is .Some(b) {
+                out.push(LineInjectedText { line, column: start.col, content: b.content.clone(), inline_class: b.inline_class.clone(), order: 0, width_em: b.width_em })
+            }
+        }
+        if end.line == line {
+            if m.marks.after(x) is .Some(a) {
+                out.push(LineInjectedText { line, column: end.col, content: a.content.clone(), inline_class: a.inline_class.clone(), order: 1, width_em: a.width_em })
+            }
+        }
+    }
+    out.sort_by { (a: LineInjectedText, b: LineInjectedText) -> Ordering =>
+        let c = a.column.cmp(b.column)
+        if c != .Equal { c } else { a.order.cmp(b.order) }
+    }
+    out
+}
+
+pub fn apply_injected_text(line: str, injected: Vec<LineInjectedText>) -> str {
+    if injected.is_empty() { return line.clone() }
+    let out: str = ""
+    let from: u64 = 0
+    for i in 0..injected.len() {
+        let at = injected[i].column - 1
+        out.push(line[from..at])
+        out.push(injected[i].content)
+        from = at
+    }
+    out.push(line[from..line.len()])
+    out
+}

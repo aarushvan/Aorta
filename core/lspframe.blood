@@ -1,0 +1,648 @@
+/// LSP base-protocol stream framing.
+///
+/// A message is an ASCII header block (at least `Content-Length: <bytes>`, optional
+/// `Content-Type`) terminated by a blank CRLF line, followed by exactly that many payload
+/// bytes. [[Framer]] accepts arbitrary byte chunks, keeps partial headers and payloads
+/// between calls, and emits complete UTF-8 payloads. It never performs I/O.
+namespace aorta
+
+/// Largest payload [[Framer.new]] accepts unless a limit is given (16 MiB).
+pub const LSP_DEFAULT_MAX_PAYLOAD: u64 = 16 * 1024 * 1024
+
+/// Largest header block [[Framer.new]] accepts unless a limit is given (8 KiB).
+pub const LSP_DEFAULT_MAX_HEADER: u64 = 8 * 1024
+
+/// Why a framed stream could not be decoded.
+@derive(Copy, Eq, Show)
+pub enum FrameError {
+    /// The pending header block exceeded the configured header cap.
+    HeaderTooLarge
+    /// A header line was malformed (bad CRLF, name, or value bytes).
+    InvalidHeader
+    /// The header block ended without a `Content-Length` field.
+    MissingContentLength
+    /// More than one `Content-Length` field appeared in one header block.
+    DuplicateContentLength
+    /// `Content-Length` was not a decimal number that fits in `u64`.
+    InvalidContentLength
+    /// `Content-Length` exceeded the configured payload cap.
+    PayloadTooLarge
+    /// A `Content-Type` charset other than UTF-8 was requested.
+    UnsupportedCharset
+    /// A complete payload was not well-formed UTF-8.
+    InvalidUtf8
+}
+
+/// Incremental LSP frame decoder over a byte stream.
+///
+/// Feed received bytes to [[Framer.push]] in any split; complete payloads come back as owned
+/// UTF-8 strings. A framing error clears all buffered input, so a failed framer holds nothing.
+pub struct Framer {
+    priv buf: std.bytes.Bytes,
+    priv need: Option<u64>,
+    priv max_payload: u64,
+    priv max_header: u64,
+}
+
+/// Encodes one payload as an LSP frame with a `Content-Length` counted in UTF-8 bytes.
+pub fn lsp_encode(payload: str) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(payload.len() + 32)
+    out.push_str("Content-Length: ")
+    out.push_u64(payload.len())
+    out.push_str("\r\n\r\n")
+    out.push_str(payload)
+    out.finish()
+}
+
+/// Creates a framer with [[LSP_DEFAULT_MAX_PAYLOAD]] and [[LSP_DEFAULT_MAX_HEADER]].
+pub fn Framer.new() -> Framer {
+    Framer.with_limits(LSP_DEFAULT_MAX_PAYLOAD, LSP_DEFAULT_MAX_HEADER)
+}
+
+/// Creates a framer with a custom payload cap and the default header cap.
+pub fn Framer.with_limit(max_payload: u64) -> Framer {
+    Framer.with_limits(max_payload, LSP_DEFAULT_MAX_HEADER)
+}
+
+/// Creates a framer with custom payload and header caps.
+///
+/// `max_payload` is the largest `Content-Length` accepted (a length of zero is allowed).
+/// `max_header` is the largest header block accepted, counted from the first header byte
+/// through the last header byte before the terminating `\r\n\r\n`.
+pub fn Framer.with_limits(max_payload: u64, max_header: u64) -> Framer {
+    Framer {
+        buf: std.bytes.Bytes.new(),
+        need: .None,
+        max_payload: max_payload,
+        max_header: max_header,
+    }
+}
+
+/// Bytes accepted but not yet emitted as a complete frame (a partial header or payload).
+pub fn Framer.pending(f: Framer) -> u64 {
+    f.buf.len()
+}
+
+/// Appends `chunk` and returns every frame completed by it, in stream order.
+///
+/// A chunk may hold part of a header, part of a payload, several frames, or any split of
+/// them. The returned payloads have been checked as UTF-8; a payload itself may contain
+/// CRLF, header-like text, or NUL. On failure the framer discards all buffered input and
+/// fails with the first framing error, so a caller should treat the stream as unusable.
+pub fn Framer.push(mut f: Framer, chunk: [u8]) -> Vec<str> fails { FrameError } {
+    let out: Vec<str> = []
+    if chunk.len() > 0 {
+        f.buf.push_bytes(chunk)
+    }
+    loop {
+        if f.need is .Some(n) {
+            if f.buf.len() < n {
+                break
+            }
+            let payload: str = try {
+                f.buf.to_str_range(0, n)?
+            } catch {
+                std.Malformed { .. } => {
+                    f.reset()
+                    fail FrameError.InvalidUtf8
+                },
+            }
+            f.buf.consume(n)
+            f.need = .None
+            out.push(payload)
+            continue
+        }
+        let found: Option<u64> = try {
+            scan_headers(f.buf, f.max_header)?
+        } catch {
+            e => {
+                f.reset()
+                fail e
+            },
+        }
+        let .Some(end) = found else { break }
+        let length: u64 = try {
+            parse_header_block(f.buf, end, f.max_payload)?
+        } catch {
+            e => {
+                f.reset()
+                fail e
+            },
+        }
+        f.buf.consume(end + 4)
+        f.need = .Some(length)
+    }
+    out
+}
+
+priv fn Framer.reset(mut f: Framer) {
+    f.buf.clear()
+    f.need = .None
+}
+
+/// Finds the blank line ending the pending header block and returns the offset where the
+/// final line's CRLF starts (the end of the header-field bytes). Waits for more bytes when
+/// the terminator may still be split; rejects bare LF, stray CR, and oversized blocks early.
+priv fn scan_headers(buf: std.bytes.Bytes, max_header: u64) -> Option<u64> fails { FrameError } {
+    let n: u64 = buf.len()
+    if n == 0 {
+        return .None
+    }
+    let first: u8 = buf.byte(0)
+    if first == '\n' {
+        fail FrameError.InvalidHeader
+    }
+    if first == '\r' {
+        if n < 2 {
+            return .None
+        }
+        if buf.byte(1) != '\n' {
+            fail FrameError.InvalidHeader
+        }
+        // An empty header block still needs Content-Length, which it cannot have.
+        return .Some(0)
+    }
+    let i: u64 = 0
+    while i < n {
+        if i > max_header {
+            fail FrameError.HeaderTooLarge
+        }
+        let c: u8 = buf.byte(i)
+        if c == '\n' {
+            fail FrameError.InvalidHeader
+        }
+        if c == '\r' {
+            if i + 1 >= n {
+                return .None
+            }
+            if buf.byte(i + 1) != '\n' {
+                fail FrameError.InvalidHeader
+            }
+            if i + 2 >= n {
+                return .None
+            }
+            let after: u8 = buf.byte(i + 2)
+            if after == '\r' {
+                if i + 3 >= n {
+                    return .None
+                }
+                if buf.byte(i + 3) != '\n' {
+                    fail FrameError.InvalidHeader
+                }
+                if i > max_header {
+                    fail FrameError.HeaderTooLarge
+                }
+                return .Some(i)
+            }
+            if after == '\n' {
+                fail FrameError.InvalidHeader
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if n > max_header {
+        fail FrameError.HeaderTooLarge
+    }
+    .None
+}
+
+/// Parses the complete header block `buf[0..end)` into a payload length.
+priv fn parse_header_block(buf: std.bytes.Bytes, end: u64, max_payload: u64) -> u64 fails { FrameError } {
+    let found: Option<u64> = .None
+    let pos: u64 = 0
+    while pos < end {
+        let line_end: u64 = pos
+        while line_end < end && buf.byte(line_end) != '\r' {
+            line_end += 1
+        }
+        parse_header_line(buf, pos, line_end, mut found)?
+        pos = line_end + 2
+    }
+    let .Some(length) = found else {
+        fail FrameError.MissingContentLength
+    }
+    if length > max_payload {
+        fail FrameError.PayloadTooLarge
+    }
+    length
+}
+
+/// Parses one `name: value` header. Unknown fields are ignored after validation.
+priv fn parse_header_line(buf: std.bytes.Bytes, start: u64, end: u64, mut found: Option<u64>) fails { FrameError } {
+    let colon: u64 = start
+    while colon < end && buf.byte(colon) != ':' {
+        colon += 1
+    }
+    if colon == end || colon == start {
+        fail FrameError.InvalidHeader
+    }
+    let k: u64 = start
+    while k < colon {
+        if !is_token_char(buf.byte(k)) {
+            fail FrameError.InvalidHeader
+        }
+        k += 1
+    }
+    let raw_from: u64 = colon + 1
+    let i: u64 = raw_from
+    while i < end {
+        if !is_header_value_char(buf.byte(i)) {
+            fail FrameError.InvalidHeader
+        }
+        i += 1
+    }
+    let vs: u64 = raw_from
+    while vs < end && is_optional_space(buf.byte(vs)) {
+        vs += 1
+    }
+    let ve: u64 = end
+    while ve > vs && is_optional_space(buf.byte(ve - 1)) {
+        ve -= 1
+    }
+    if name_matches(buf, start, colon, "content-length") {
+        if found.is_some() {
+            fail FrameError.DuplicateContentLength
+        }
+        found = .Some(parse_decimal(buf, vs, ve)?)
+    } else if name_matches(buf, start, colon, "content-type") {
+        check_content_type(buf, vs, ve)?
+    }
+}
+
+/// Decimal `Content-Length` value without sign, spaces, or overflow.
+priv fn parse_decimal(buf: std.bytes.Bytes, start: u64, end: u64) -> u64 fails { FrameError } {
+    if start == end {
+        fail FrameError.InvalidContentLength
+    }
+    let value: u64 = 0
+    let i: u64 = start
+    while i < end {
+        let c: u8 = buf.byte(i)
+        if c < '0' || c > '9' {
+            fail FrameError.InvalidContentLength
+        }
+        let digit: u64 = (c - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            fail FrameError.InvalidContentLength
+        }
+        value = value * 10 + digit
+        i += 1
+    }
+    value
+}
+
+/// Checks the optional `charset` parameter of a `Content-Type` header. LSP payloads are
+/// UTF-8; an explicit UTF-8 or UTF8 charset (optionally quoted) is accepted, any other
+/// charset is refused. Parameters other than charset and the media type are ignored.
+priv fn check_content_type(buf: std.bytes.Bytes, start: u64, end: u64) fails { FrameError } {
+    let seg_start: u64 = start
+    let first: bool = true
+    let i: u64 = start
+    while i <= end {
+        if i == end || buf.byte(i) == ';' {
+            if !first {
+                check_charset(buf, seg_start, i)?
+            }
+            first = false
+            seg_start = i + 1
+        }
+        i += 1
+    }
+}
+
+priv fn check_charset(buf: std.bytes.Bytes, start: u64, end: u64) fails { FrameError } {
+    let s: u64 = start
+    let e: u64 = end
+    while s < e && is_optional_space(buf.byte(s)) {
+        s += 1
+    }
+    while e > s && is_optional_space(buf.byte(e - 1)) {
+        e -= 1
+    }
+    if e - s < 8 || !name_matches(buf, s, s + 7, "charset") {
+        return
+    }
+    let at: u64 = s + 7
+    if at < e && !is_optional_space(buf.byte(at)) && buf.byte(at) != '=' {
+        return
+    }
+    while at < e && is_optional_space(buf.byte(at)) {
+        at += 1
+    }
+    if at >= e || buf.byte(at) != '=' {
+        return
+    }
+    at += 1
+    while at < e && is_optional_space(buf.byte(at)) {
+        at += 1
+    }
+    let vs: u64 = at
+    let ve: u64 = e
+    if ve - vs >= 2 && buf.byte(vs) == '"' && buf.byte(ve - 1) == '"' {
+        vs += 1
+        ve -= 1
+    }
+    if !(name_matches(buf, vs, ve, "utf-8") || name_matches(buf, vs, ve, "utf8")) {
+        fail FrameError.UnsupportedCharset
+    }
+}
+
+/// ASCII case-insensitive equality between `buf[start..end)` and a lowercase `name`.
+priv fn name_matches(buf: std.bytes.Bytes, start: u64, end: u64, name: str) -> bool {
+    if end - start != name.len() {
+        return false
+    }
+    let i: u64 = start
+    let j: u64 = 0
+    while i < end {
+        let c: u8 = buf.byte(i)
+        let lower: u8 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lower != name.byte(j) {
+            return false
+        }
+        i += 1
+        j += 1
+    }
+    true
+}
+
+priv fn is_optional_space(c: u8) -> bool {
+    c == ' ' || c == '\t'
+}
+
+/// RFC 7230 token byte, the only shape accepted in a header field name.
+priv fn is_token_char(c: u8) -> bool {
+    if c >= 'a' && c <= 'z' { return true }
+    if c >= 'A' && c <= 'Z' { return true }
+    if c >= '0' && c <= '9' { return true }
+    c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
+        c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' ||
+        c == '`' || c == '|' || c == '~'
+}
+
+/// Printable ASCII or horizontal tab; header values stay on one line and out of controls.
+priv fn is_header_value_char(c: u8) -> bool {
+    c == '\t' || (c >= 32 && c <= 126)
+}
+
+/// Feeds `bytes` to `f` and reports the failure, if any, without unwinding the test.
+priv fn feed_failure(mut f: Framer, bytes: [u8]) -> Option<FrameError> {
+    try {
+        let _ = f.push(bytes)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "lspframe encodes Content-Length in UTF8 bytes" {
+    let payload = "{\"v\":\"\u{e9}\u{1f600}\"}"
+    assert payload.len() == 14
+    let frame = lsp_encode(payload)
+    assert frame == "Content-Length: 14\r\n\r\n$payload"
+    assert lsp_encode("") == "Content-Length: 0\r\n\r\n"
+    assert lsp_encode("{}") == "Content-Length: 2\r\n\r\n{}"
+}
+
+test "lspframe decodes whole and multiple frames per chunk" {
+    let f = Framer.new()
+    let a = "{\"id\":1}"
+    let b = "line1\r\nContent-Length: 3\r\n\r\n\u{65e5}\u{672c}\u{8a9e} \u{1f600}\u{0}"
+    let text: std.text.Builder = std.text.Builder.with_capacity(128)
+    text.push_str(lsp_encode(a))
+    text.push_str(lsp_encode(b))
+    let wire: Vec<u8> = std.bytes.of_str(text.finish())
+    let got = f.push(wire)?
+    assert got.len() == 2
+    assert got[0] == a
+    assert got[1] == b
+    assert f.pending() == 0
+    assert f.push([])?.len() == 0
+}
+
+test "lspframe accepts every split point of header and payload" {
+    let payload = "{\"jsonrpc\":\"2.0\",\"result\":\"caf\u{e9} \u{1f332}\"}"
+    let wire: Vec<u8> = std.bytes.of_str(lsp_encode(payload))
+    let bytes: [u8] = wire.view_of()
+    let header_bytes: u64 = wire.len() - payload.len()
+    assert header_bytes == 22
+    for cut in 1..wire.len() {
+        let f = Framer.new()
+        let first = f.push(bytes[0..cut])?
+        assert first.len() == 0
+        if cut < header_bytes {
+            assert f.pending() == cut
+        } else {
+            assert f.pending() == cut - header_bytes
+        }
+        let second = f.push(bytes[cut..wire.len()])?
+        assert second.len() == 1
+        assert second[0] == payload
+        assert f.pending() == 0
+    }
+}
+
+test "lspframe reassembles a header and payload fed one byte at a time" {
+    let payload = "{\"text\":\"\u{4e2d}\u{6587} \u{1f680}\"}"
+    let wire: Vec<u8> = std.bytes.of_str(lsp_encode(payload))
+    let bytes: [u8] = wire.view_of()
+    let f = Framer.new()
+    let frames: Vec<str> = []
+    for i in 0..wire.len() {
+        let got = f.push(bytes[i..i + 1])?
+        if i + 1 < wire.len() {
+            assert got.len() == 0
+            let header = wire.len() - payload.len()
+            let buffered = if i + 1 < header { i + 1 } else { i + 1 - header }
+            assert f.pending() == buffered
+        } else {
+            assert got.len() == 1
+            frames.push(got[0].clone())
+        }
+    }
+    assert frames.len() == 1
+    assert frames[0] == payload
+    assert f.pending() == 0
+}
+
+test "lspframe waits for payload bytes without consuming trailing frames" {
+    let f = Framer.new()
+    let a = "{\"a\":\"\u{e9}\"}"
+    let wire: Vec<u8> = std.bytes.of_str(lsp_encode(a))
+    let bytes: [u8] = wire.view_of()
+    let header_bytes: u64 = wire.len() - a.len()
+    assert header_bytes == 22
+    let partial = f.push(bytes[0..header_bytes + 2])?
+    assert partial.len() == 0
+    assert f.pending() == 2
+    let rest = f.push(bytes[header_bytes + 2..wire.len()])?
+    assert rest.len() == 1
+    assert rest[0] == a
+    assert f.pending() == 0
+}
+
+test "lspframe header names are case insensitive and unknown fields are ignored" {
+    let f = Framer.new()
+    let wire: Vec<u8> = std.bytes.of_str("content-length: 2\r\nX-Extra: yes\r\n\r\n{}")
+    let got = f.push(wire)?
+    assert got.len() == 1 && got[0] == "{}"
+    let wire2: Vec<u8> = std.bytes.of_str("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length:   002  \r\n\r\nok")
+    let got2 = f.push(wire2)?
+    assert got2.len() == 1 && got2[0] == "ok"
+}
+
+test "lspframe accepts zero length payloads and quoted UTF8 charsets" {
+    let f = Framer.new()
+    let wire: Vec<u8> = std.bytes.of_str(lsp_encode(""))
+    let got = f.push(wire)?
+    assert got.len() == 1 && got[0] == ""
+    let wire2: Vec<u8> = std.bytes.of_str("Content-Type: application/vscode-jsonrpc; charset=\"UTF-8\"\r\nContent-Length: 1\r\n\r\nx")
+    let got2 = f.push(wire2)?
+    assert got2.len() == 1 && got2[0] == "x"
+    let wire3: Vec<u8> = std.bytes.of_str("Content-Type: text/plain; Charset = utf8 ; boundary=x\r\nContent-Length: 1\r\n\r\ny")
+    let got3 = f.push(wire3)?
+    assert got3.len() == 1 && got3[0] == "y"
+}
+
+test "lspframe rejects non UTF8 charsets and malformed header fields" {
+    let f = Framer.with_limit(64)
+    let latin: Vec<u8> = std.bytes.of_str("Content-Type: application/vscode-jsonrpc; charset=iso-8859-1\r\nContent-Length: 1\r\n\r\nx")
+    assert feed_failure(mut f, latin) == .Some(FrameError.UnsupportedCharset)
+    let missing: Vec<u8> = std.bytes.of_str("Content-Type: application/vscode-jsonrpc\r\n\r\n{}")
+    assert feed_failure(mut f, missing) == .Some(FrameError.MissingContentLength)
+    let blank: Vec<u8> = std.bytes.of_str("\r\n{}")
+    assert feed_failure(mut f, blank) == .Some(FrameError.MissingContentLength)
+    let no_colon: Vec<u8> = std.bytes.of_str("Content-Length 2\r\n\r\n{}")
+    assert feed_failure(mut f, no_colon) == .Some(FrameError.InvalidHeader)
+    let space_before: Vec<u8> = std.bytes.of_str("Content-Length : 2\r\n\r\n{}")
+    assert feed_failure(mut f, space_before) == .Some(FrameError.InvalidHeader)
+    let bare_lf: Vec<u8> = std.bytes.of_str("Content-Length: 2\n\n{}")
+    assert feed_failure(mut f, bare_lf) == .Some(FrameError.InvalidHeader)
+    let bad_cr: Vec<u8> = std.bytes.of_str("Content-Length: 2\rX\r\n\r\n{}")
+    assert feed_failure(mut f, bad_cr) == .Some(FrameError.InvalidHeader)
+    let control: Vec<u8> = std.bytes.of_str("X-A: a\u{1}b\r\nContent-Length: 1\r\n\r\nx")
+    assert feed_failure(mut f, control) == .Some(FrameError.InvalidHeader)
+    assert f.pending() == 0
+}
+
+test "lspframe rejects missing duplicate and invalid Content-Length values" {
+    let f = Framer.with_limit(64)
+    let duplicate: Vec<u8> = std.bytes.of_str("Content-Length: 1\r\nContent-Length: 1\r\n\r\nx")
+    assert feed_failure(mut f, duplicate) == .Some(FrameError.DuplicateContentLength)
+    let empty: Vec<u8> = std.bytes.of_str("Content-Length:\r\n\r\nx")
+    assert feed_failure(mut f, empty) == .Some(FrameError.InvalidContentLength)
+    let letters: Vec<u8> = std.bytes.of_str("Content-Length: two\r\n\r\nx")
+    assert feed_failure(mut f, letters) == .Some(FrameError.InvalidContentLength)
+    let negative: Vec<u8> = std.bytes.of_str("Content-Length: -1\r\n\r\nx")
+    assert feed_failure(mut f, negative) == .Some(FrameError.InvalidContentLength)
+    let plus: Vec<u8> = std.bytes.of_str("Content-Length: +1\r\n\r\nx")
+    assert feed_failure(mut f, plus) == .Some(FrameError.InvalidContentLength)
+    let spaced: Vec<u8> = std.bytes.of_str("Content-Length: 1 1\r\n\r\nx")
+    assert feed_failure(mut f, spaced) == .Some(FrameError.InvalidContentLength)
+    let list: Vec<u8> = std.bytes.of_str("Content-Length: 1,1\r\n\r\nx")
+    assert feed_failure(mut f, list) == .Some(FrameError.InvalidContentLength)
+    let overflow: Vec<u8> = std.bytes.of_str("Content-Length: 99999999999999999999999999\r\n\r\nx")
+    assert feed_failure(mut f, overflow) == .Some(FrameError.InvalidContentLength)
+    let non_ascii: Vec<u8> = std.bytes.of_str("Content-Length: \u{e9}\r\n\r\nx")
+    assert feed_failure(mut f, non_ascii) == .Some(FrameError.InvalidHeader)
+    assert f.pending() == 0
+}
+
+test "lspframe enforces the payload cap exactly at the limit" {
+    let f = Framer.with_limit(4)
+    let exact: Vec<u8> = std.bytes.of_str(lsp_encode("abcd"))
+    let got = f.push(exact)?
+    assert got.len() == 1 && got[0] == "abcd"
+    let over: Vec<u8> = std.bytes.of_str("Content-Length: 5\r\n\r\n")
+    assert feed_failure(mut f, over) == .Some(FrameError.PayloadTooLarge)
+    let huge: Vec<u8> = std.bytes.of_str("Content-Length: 18446744073709551615\r\n\r\n")
+    assert feed_failure(mut f, huge) == .Some(FrameError.PayloadTooLarge)
+    assert f.pending() == 0
+    let zero = Framer.with_limit(0)
+    let empty: Vec<u8> = std.bytes.of_str(lsp_encode(""))
+    let empty_got = zero.push(empty)?
+    assert empty_got.len() == 1 && empty_got[0] == ""
+    let one: Vec<u8> = std.bytes.of_str("Content-Length: 1\r\n\r\nx")
+    assert feed_failure(mut zero, one) == .Some(FrameError.PayloadTooLarge)
+}
+
+test "lspframe checks the payload cap before the body arrives" {
+    let f = Framer.with_limit(8)
+    let header: Vec<u8> = std.bytes.of_str("Content-Length: 9\r\n\r\n")
+    assert feed_failure(mut f, header) == .Some(FrameError.PayloadTooLarge)
+    assert f.pending() == 0
+}
+
+test "lspframe enforces the header cap including split writes" {
+    let f = Framer.with_limits(64, 17)
+    let ok: Vec<u8> = std.bytes.of_str("Content-Length: 1\r\n\r\nx")
+    let got = f.push(ok)?
+    assert got.len() == 1 && got[0] == "x"
+    let too_long: Vec<u8> = std.bytes.of_str("Content-Length: 1\r\nX-Pad: 0123456789\r\n\r\nx")
+    assert feed_failure(mut f, too_long) == .Some(FrameError.HeaderTooLarge)
+    let endless: Vec<u8> = std.bytes.of_str("Content-Length: 1\r\nX-Pad: 01234567890123456789")
+    let stream: [u8] = endless.view_of()
+    let g = Framer.with_limits(64, 17)
+    assert feed_failure(mut g, stream[0..17]) == .None
+    assert feed_failure(mut g, stream[17..18]) == .None
+    assert feed_failure(mut g, stream[18..19]) == .None
+    assert feed_failure(mut g, stream[19..20]) == .Some(FrameError.HeaderTooLarge)
+    let exact = Framer.with_limits(64, 17)
+    let exact_wire: Vec<u8> = std.bytes.of_str("Content-Length: 1\r\n\r\nx")
+    let exact_got = exact.push(exact_wire)?
+    assert exact_got.len() == 1 && exact_got[0] == "x"
+}
+
+test "lspframe rejects every malformed UTF8 payload shape" {
+    let prefix: Vec<u8> = std.bytes.of_str("Content-Length: 1\r\n\r\n")
+    let f = Framer.new()
+    let truncated = prefix.slice(0, prefix.len())
+    truncated.push(0xC3u8)
+    assert feed_failure(mut f, truncated) == .Some(FrameError.InvalidUtf8)
+    let overlong = prefix.slice(0, prefix.len())
+    overlong.push(0xC0u8)
+    assert feed_failure(mut f, overlong) == .Some(FrameError.InvalidUtf8)
+    let surrogate_prefix: Vec<u8> = std.bytes.of_str("Content-Length: 3\r\n\r\n")
+    let surrogate = surrogate_prefix.slice(0, surrogate_prefix.len())
+    surrogate.push(0xEDu8)
+    surrogate.push(0xA0u8)
+    surrogate.push(0x80u8)
+    assert feed_failure(mut f, surrogate) == .Some(FrameError.InvalidUtf8)
+    let beyond_prefix: Vec<u8> = std.bytes.of_str("Content-Length: 4\r\n\r\n")
+    let beyond = beyond_prefix.slice(0, beyond_prefix.len())
+    beyond.push(0xF4u8)
+    beyond.push(0x90u8)
+    beyond.push(0x80u8)
+    beyond.push(0x80u8)
+    assert feed_failure(mut f, beyond) == .Some(FrameError.InvalidUtf8)
+    let continuation = prefix.slice(0, prefix.len())
+    continuation.push(0x80u8)
+    assert feed_failure(mut f, continuation) == .Some(FrameError.InvalidUtf8)
+}
+
+test "lspframe checks UTF8 only after the declared payload is complete" {
+    let f = Framer.new()
+    let header: Vec<u8> = std.bytes.of_str("Content-Length: 4\r\n\r\n")
+    let bytes: [u8] = header.view_of()
+    let first = f.push(bytes[0..bytes.len()])?
+    assert first.len() == 0
+    let part: Vec<u8> = [0xF0u8, 0x9Fu8]
+    let second = f.push(part)?
+    assert second.len() == 0
+    let rest: Vec<u8> = [0x98u8, 0x80u8]
+    let third = f.push(rest)?
+    assert third.len() == 1 && third[0] == "\u{1f600}"
+}
+
+test "lspframe recovers empty after a framing error" {
+    let f = Framer.with_limit(8)
+    let bad: Vec<u8> = std.bytes.of_str("Content-Length: 99\r\n\r\n")
+    assert feed_failure(mut f, bad) == .Some(FrameError.PayloadTooLarge)
+    assert f.pending() == 0
+    let good: Vec<u8> = std.bytes.of_str(lsp_encode("ok"))
+    let got = f.push(good)?
+    assert got.len() == 1 && got[0] == "ok"
+    assert f.pending() == 0
+}

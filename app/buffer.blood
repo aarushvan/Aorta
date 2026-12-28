@@ -1,0 +1,941 @@
+/// One open file: text, history, selection, scroll and the caches drawing needs.
+namespace aorta.app
+
+priv const MARK_ROWS: u64 = 64
+priv const EMPTY_HASH: u64 = 0xef46db3751d8e999u64
+pub const TAB_COLS: u64 = 4
+
+pub struct Buffer {
+    media: Media = Media {}
+    id: u64
+    path: Option<str> = .None
+    name: str
+    lang: str = ""
+    manual_language: bool = false
+    /// The text, held once, with its undo history.
+    doc: aorta.editorcore.TextModel
+    /// Size and xxh64 of the file's bytes as last read or written, so a save can refuse to replace
+    /// someone else's change. The defaults are those of an empty file.
+    disk_len: u64 = 0
+    disk_hash: u64 = EMPTY_HASH
+    /// xxh64 of the decoded text on disk, which the file watcher compares.
+    disk_text_hash: u64 = EMPTY_HASH
+    /// The model's alternative version id that matches the file; 0 when none does.
+    saved: u64 = 1
+    encoding: aorta.encoding.Encoding = .Utf8
+    dirty: bool = false
+    anchor: u64 = 0
+    caret: u64 = 0
+    multi: Option<aorta.cursors.Cursors> = .None
+    goal: u64 = 0
+    top: f32 = 0.0
+    left: f32 = 0.0
+    starts: Vec<u64> = []
+    /// Highlighter state at the start of every 64th row, valid for the current text.
+    marks: Vec<aorta.grammars.Lexer> = []
+
+    /// Set while plain characters are typed, so a run of them undoes together.
+    typing: bool = false
+    // vscode-edit integration: byte offsets of closers inserted by auto-closing pairs.
+    auto_closed: Vec<u64> = []
+    // vscode-edit integration: last EditOperationType and whether the next splice joins it.
+    edit_op: u8 = 0
+    undo_merge: bool = false
+    // workspace UX mods: resolved indentation settings for this buffer
+    indent_settings: aorta.editorconfig.Settings = aorta.editorconfig.Settings {}
+    indent_spaces: bool = true
+    indent_size: u64 = 4
+    indent_source: str = "default"
+    // >>> editor-surface state
+    /// Folding model, column selection and bracket depth cache for this buffer.
+    surf: Surface = Surface.new()
+    // <<< editor-surface state
+    // debugger integration: pending line edit so breakpoints can follow edits in App.settle
+    bp_edit: bool = false
+    bp_first: u64 = 0
+    bp_removed: u64 = 0
+    bp_added: u64 = 0
+    /// Decorations standing for this file's breakpoints and bookmarks (app/marks.blood).
+    pins: Vec<Pin> = []
+    pins_rev: u64 = 0
+    /// The words of this file for word based suggestions; edits mark its rows (app/words.blood).
+    words: aorta.editorcore.WordIndex = aorta.editorcore.WordIndex.new(0)
+    /// Revision and key last scanned into the TODO index for this buffer.
+    nav_rev: Option<u64> = .None
+    nav_key: str = ""
+    // vscode-edit integration: cursorUndo/cursorRedo snapshots (plain selection state).
+    cursor_undo: Vec<Vec<u64>> = []
+    cursor_redo: Vec<Vec<u64>> = []
+    /// End of the current typing run; cleared whenever the model history steps or the caret moves.
+    run_end: Option<u64> = .None
+    /// New-text row range touched by the latest edit (for bounded minimap/highlight refresh).
+    pub edit_lo: u64 = 0u64
+    pub edit_hi: u64 = 0u64
+}
+
+priv fn count_newlines(text: str) -> u64 { std.bytes.count_byte(text, 10u8) }
+
+/// The file's bytes are kept exactly: no line ending or byte order mark is rewritten.
+priv fn model_options() -> aorta.editorcore.ModelOptions {
+    aorta.editorcore.ModelOptions {
+        verbatim: true, trim_auto_whitespace: false, history_steps: 5000, history_bytes: 67_108_864
+    }
+}
+
+pub fn Buffer.new(id: u64, path: Option<str>, name: str, move text: str) -> Buffer {
+    let lang = aorta.kind_id(aorta.kind_detect(name, text))
+    let doc = aorta.editorcore.TextModel.with_options(move text, model_options())
+    let b = Buffer { id, path: path.clone(), name: name.clone(), lang: move lang, doc: move doc }
+    b.reindex(0)
+    b.words = aorta.editorcore.WordIndex.new(b.rows())
+    b
+}
+
+/// Rebuild line starts and highlighter marks from `row` on.
+pub fn Buffer.reindex(mut b: Buffer, row: u64) {
+    if b.starts.is_empty() { b.starts.push(0) }
+    let keep = if row + 1 < b.starts.len() { row + 1 } else { b.starts.len() }
+    b.starts.truncate(keep)
+    let from = b.starts[keep - 1]
+    b.doc.rope.push_line_starts(from, mut b.starts)
+    let m = row / MARK_ROWS + 1
+    if b.marks.len() > m { b.marks.truncate(m) }
+    if b.marks.is_empty() { b.marks.push(aorta.grammars.start(b.lang)) }
+    b.edit_lo = 0u64
+    b.edit_hi = if b.rows() > 0u64 { b.rows() - 1u64 } else { 0u64 }
+}
+
+// ----- the file on disk -----
+
+/// Record that the file now holds `bytes`, which decode to the buffer's `text`.
+pub fn Buffer.on_disk(mut b: Buffer, bytes: [u8], text: str) {
+    b.disk_len = bytes.len()
+    b.disk_hash = std.hash.xxh64(bytes, 0)
+    b.disk_text_hash = if b.encoding == .Utf8 { b.disk_hash } else { aorta.live.text_hash(text) }
+}
+
+/// The current text is what the file holds. Typing after this starts a new undo step, so undo
+/// can come back to exactly this state.
+pub fn Buffer.mark_saved(mut b: Buffer) {
+    b.doc.push_stack_element()
+    b.saved = b.doc.alternative_version_id()
+    b.dirty = false
+}
+
+/// The file differs from the text, and no undo step leads back to it.
+pub fn Buffer.mark_unsaved(mut b: Buffer) {
+    b.saved = 0
+    b.dirty = true
+}
+
+/// True when `text`, as decoded from the file, is what the watcher and save last saw there.
+pub fn Buffer.same_as_disk(b: Buffer, text: str) -> bool { aorta.live.text_hash(text) == b.disk_text_hash }
+pub fn Buffer.rows(b: Buffer) -> u64 { b.starts.len() }
+
+// ----- reading the text -----
+
+/// The whole text, copied. Avoid on anything that runs per key or per frame.
+pub fn Buffer.full_text(b: Buffer) -> str { b.doc.value() }
+
+pub fn Buffer.len(b: Buffer) -> u64 { b.doc.length() }
+
+pub fn Buffer.byte(b: Buffer, at: u64) -> u8 { b.doc.rope.byte_at(at) ?? 0u8 }
+
+/// Bytes `[lo, hi)`, which must fall on character boundaries.
+pub fn Buffer.slice(b: Buffer, lo: u64, hi: u64) -> str { b.doc.rope.slice(lo, hi) ?? "" }
+
+/// Changes with every edit, undo and redo; caches compare it.
+pub fn Buffer.rev(b: Buffer) -> u64 { b.doc.version_id() }
+
+pub fn Buffer.undo_len(b: Buffer) -> u64 { b.doc.undo_stack.len() }
+
+pub fn Buffer.redo_len(b: Buffer) -> u64 { b.doc.redo_stack.len() }
+
+/// Offset where `row` starts and where the next one does, terminator included.
+priv fn Buffer.full_row(b: Buffer, row: u64) -> (u64, u64) {
+    (b.starts[row], if row + 1 < b.starts.len() { b.starts[row + 1] } else { b.len() })
+}
+
+/// The nearest grapheme (or CRLF) boundary at or before/after `at`. No cluster crosses a line
+/// break, so only the line holding `at` is read.
+pub fn Buffer.boundary(b: Buffer, at: u64, edge: ui.doc.Edge) -> u64 {
+    let n = b.len()
+    if at >= n { return n }
+    let (lo, hi) = b.full_row(b.row_of(at))
+    lo + ui.doc.boundary(b.slice(lo, hi), at - lo, edge)
+}
+/// The lines from `lines` before `lo` to `lines` after `hi`, and where they start. Enough for
+/// anything that looks no further than the neighbouring lines, without copying the whole file.
+pub fn Buffer.near(b: Buffer, lo: u64, hi: u64, lines: u64) -> (u64, str) {
+    let r0 = b.row_of(lo)
+    let first = if r0 > lines { r0 - lines } else { 0 }
+    let r1 = b.row_of(hi) + lines
+    let last = if r1 < b.rows() { r1 } else { b.rows() - 1 }
+    let base = b.starts[first]
+    let (_, end) = b.full_row(last)
+    (base, b.slice(base, end))
+}
+
+/// The text from `rows` lines above the caret to `rows` below it, and the offset where it starts:
+/// for popups that only look near the caret (completion, signature help).
+pub fn Buffer.text_around_caret(b: Buffer, rows: u64) -> (u64, str) { b.near(b.caret, b.caret, rows) }
+
+/// One level of this buffer's indentation.
+pub fn Buffer.indent_text(b: Buffer) -> str {
+    if b.indent_spaces { std.text.repeat(" ", b.indent_size) } else { "\t".clone() }
+}
+
+/// Byte range of a row without its line ending.
+pub fn Buffer.row_span(b: Buffer, row: u64) -> (u64, u64) {
+    let lo = b.starts[row]
+    let hi = if row + 1 < b.starts.len() { b.starts[row + 1] - 1 } else { b.len() }
+    if hi > lo && b.byte(hi - 1) == 13u8 { return (lo, hi - 1) }
+    (lo, hi)
+}
+
+pub fn Buffer.row_of(b: Buffer, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = b.starts.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if b.starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Screen columns one grapheme takes when it begins at `col`.
+pub fn cell_cols(cluster: str, col: u64) -> u64 {
+    let first = cluster.byte(0)
+    if first == 9u8 { return TAB_COLS - col % TAB_COLS }
+    if first < 128u8 { return 1 }
+    let w = cluster.str_width()
+    if w == 0 { 1 } else { w }
+}
+
+pub fn Buffer.col_of(b: Buffer, at: u64) -> u64 {
+    let (lo, hi) = b.row_span(b.row_of(at))
+    let end = if at < hi { at } else { hi }
+    let stop = end - lo
+    if stop == 0u64 { return 0u64 }
+    let slice_hi = if end < hi && (b.byte(end) & 192u8) == 128u8 {
+        let e = end
+        while e < hi && (b.byte(e) & 192u8) == 128u8 { e += 1u64 }
+        e
+    } else { end }
+    let line = b.slice(lo, slice_hi)
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < stop {
+        let next = std.text.next_grapheme(line, i)
+        col += cell_cols(line[i..next], col)
+        i = next
+    }
+    col
+}
+
+/// VS Code status columns count Unicode code points, expanding tabs to the next stop.
+pub fn Buffer.status_column(b: Buffer, at: u64) -> u64 {
+    let (lo, hi) = b.row_span(b.row_of(at))
+    let line = b.slice(lo, if at < hi { at } else { hi })
+    let tab = if b.indent_size > 0 { b.indent_size } else { 4 }
+    let col: u64 = 0
+    for i in 0..line.len() {
+        let byte = line.byte(i)
+        if byte == 9u8 { col += tab - col % tab }
+        else if byte < 128u8 || byte >= 192u8 { col += 1 }
+    }
+    col + 1
+}
+
+/// Byte offset nearest to a screen column on `row`.
+pub fn Buffer.at_col(b: Buffer, row: u64, want: u64) -> u64 {
+    let (lo, hi) = b.row_span(row)
+    let line = b.slice(lo, hi)
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < line.len() {
+        let next = std.text.next_grapheme(line, i)
+        let w = cell_cols(line[i..next], col)
+        if col + w > want { return lo + if (want - col) * 2 >= w && w > 1 { next } else { i } }
+        col += w
+        i = next
+    }
+    hi
+}
+
+/// The indentation unit for this buffer, from its resolved indentation settings.
+pub fn Buffer.indent_unit(b: Buffer) -> str {
+    if b.indent_spaces {
+        let unit = " ".repeat(b.indent_size)
+        if unit.is_empty() { "    " } else { unit }
+    } else { "\t" }
+}
+
+/// The line ending Enter inserts at `at`: the current row's ending, else an earlier row's.
+pub fn Buffer.eol_at(b: Buffer, at: u64) -> str {
+    let n = b.len()
+    let pos = if at > n { n } else { at }
+    let row = b.row_of(pos)
+    if row + 1 < b.rows() {
+        let next = b.starts[row + 1]
+        if next >= 2 && b.byte(next - 2) == 13u8 && b.byte(next - 1) == 10u8 { return "\r\n" }
+        if next >= 1 && b.byte(next - 1) == 10u8 { return "\n" }
+        if next >= 1 && b.byte(next - 1) == 13u8 { return "\r" }
+    }
+    if row > 0 {
+        let next = b.starts[row]
+        if next >= 2 && b.byte(next - 2) == 13u8 && b.byte(next - 1) == 10u8 { return "\r\n" }
+        if next >= 1 && b.byte(next - 1) == 13u8 { return "\r" }
+    }
+    "\n"
+}
+
+/// Indentation for a new line at `at`: current leading whitespace plus one unit after `{`.
+pub fn Buffer.indent_for_newline_at(b: Buffer, at: u64) -> str {
+    let n = b.len()
+    let pos = if at > n { n } else { at }
+    let row = b.row_of(pos)
+    let (lo, hi) = b.row_span(row)
+    let line_len = hi - lo
+    let rel = if pos < lo { 0u64 } else if pos > hi { line_len } else { pos - lo }
+    let lead: u64 = 0
+    while lead < line_len && (b.byte(lo + lead) == 32u8 || b.byte(lo + lead) == 9u8) { lead += 1 }
+    let base_end = if rel < lead { rel } else { lead }
+    let base = b.slice(lo, lo + base_end)
+    let scan = rel
+    while scan > 0 && (b.byte(lo + scan - 1) == 32u8 || b.byte(lo + scan - 1) == 9u8) { scan -= 1 }
+    if scan > 0 && b.byte(lo + scan - 1) == 123u8 {
+        return std.text.concat(base, b.indent_unit())
+    }
+    base
+}
+
+/// True when `at` is a grapheme cluster boundary (CRLF counts as one cluster).
+pub fn Buffer.is_boundary_at(b: Buffer, at: u64) -> bool {
+    let n = b.len()
+    if at > n { return false }
+    if at == 0 || at == n { return true }
+    let row = b.row_of(at)
+    let (lo, hi) = b.row_span(row)
+    if at <= hi {
+        if hi - lo <= 128u64 {
+            let line = b.slice(lo, hi)
+            return aorta.graphemes.is_boundary(line, at - lo)
+        }
+        let wlo = if at > lo + 64u64 { at - 64u64 } else { lo }
+        while wlo > lo && (b.byte(wlo) & 192u8) == 128u8 { wlo -= 1u64 }
+        let whi = if at + 64u64 < hi { at + 64u64 } else { hi }
+        while whi < hi && (b.byte(whi) & 192u8) == 128u8 { whi += 1u64 }
+        let line = b.slice(wlo, whi)
+        return aorta.graphemes.is_boundary(line, at - wlo)
+    }
+    false
+}
+
+/// Caret after Left at `at`, reading only the row holding the caret.
+pub fn Buffer.cursor_left_at(b: Buffer, at: u64) -> u64 {
+    let n = b.len()
+    if at == 0 || n == 0 { return 0 }
+    let pos = if at > n { n } else { at }
+    let row = b.row_of(pos)
+    let (lo, hi) = b.row_span(row)
+    if pos > lo && pos <= hi {
+        let line = b.slice(lo, hi)
+        return lo + aorta.graphemes.cursor_left(line, pos - lo)
+    }
+    if pos > hi { return hi }
+    if row == 0 { return 0 }
+    let (_, prev_hi) = b.row_span(row - 1)
+    prev_hi
+}
+
+/// Caret after Right at `at`, reading only the row holding the caret.
+pub fn Buffer.cursor_right_at(b: Buffer, at: u64) -> u64 {
+    let n = b.len()
+    if at >= n { return n }
+    let row = b.row_of(at)
+    let (lo, hi) = b.row_span(row)
+    if at < hi {
+        let line = b.slice(lo, hi)
+        return lo + aorta.graphemes.cursor_right(line, at - lo)
+    }
+    if row + 1 < b.rows() { return b.starts[row + 1] }
+    n
+}
+
+/// The word around `at` on its row, as byte offsets.
+pub fn Buffer.word_span_at(b: Buffer, at: u64) -> (u64, u64) {
+    let n = b.len()
+    let pos = if at > n { n } else { at }
+    let row = b.row_of(pos)
+    let (lo, hi) = b.row_span(row)
+    let line = b.slice(lo, hi)
+    let rel = pos - lo
+    let a = rel
+    let z = rel
+    while a > 0 && word_byte_at(line.byte(a - 1)) { a -= 1 }
+    while z < line.len() && word_byte_at(line.byte(z)) { z += 1 }
+    (lo + a, lo + z)
+}
+
+priv fn word_byte_at(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c >= 128u8
+}
+
+/// Run the highlighter over rows `[from, to)`, reading them from the model in one piece.
+priv fn Buffer.lex_rows(b: Buffer, mut lexer: aorta.grammars.Lexer, from: u64, to: u64) {
+    if to <= from { return }
+    let base = b.starts[from]
+    let (_, end) = b.full_row(to - 1)
+    let block = b.slice(base, end)
+    let scratch: Vec<syntax.Span> = []
+    for r in from..to {
+        let (lo, next) = b.full_row(r)
+        let hi = next - base
+        if r + 1 < b.starts.len() { hi -= 1 }
+        if hi > lo - base && block.byte(hi - 1) == 13u8 { hi -= 1 }
+        scratch.clear()
+        aorta.grammars.lex_line(mut lexer, block[lo - base..hi], mut scratch)
+    }
+}
+
+/// Extend highlighter marks so every row up to `row` is within 64 rows of one.
+pub fn Buffer.mark_to(mut b: Buffer, row: u64) {
+    while b.marks.len() <= row / MARK_ROWS {
+        let from = (b.marks.len() - 1) * MARK_ROWS
+        if from + MARK_ROWS >= b.rows() { return }
+        let lexer = b.marks[b.marks.len() - 1].clone()
+        b.lex_rows(mut lexer, from, from + MARK_ROWS)
+        b.marks.push(move lexer)
+    }
+}
+
+/// Highlighter state at the start of `row`.
+pub fn Buffer.lexer_at(b: Buffer, row: u64) -> aorta.grammars.Lexer {
+    let m = row / MARK_ROWS
+    if m >= b.marks.len() { m = b.marks.len() - 1 }
+    let lexer = b.marks[m].clone()
+    let r = m * MARK_ROWS
+    if row - r > MARK_ROWS { return lexer }
+    b.lex_rows(mut lexer, r, row)
+    lexer
+}
+pub fn Buffer.sel(b: Buffer) -> (u64, u64) {
+    if b.anchor < b.caret { (b.anchor, b.caret) } else { (b.caret, b.anchor) }
+}
+
+pub fn Buffer.selected(b: Buffer) -> str {
+    let (lo, hi) = b.sel()
+    b.slice(lo, hi)
+}
+
+/// Shift the cached line starts for one committed splice instead of rescanning to EOF.
+priv fn Buffer.shift_rows(mut b: Buffer, at: u64, deleted: u64, inserted: u64) {
+    let total = b.starts.len()
+    if total == 0 {
+        b.starts.push(0)
+        b.shift_rows(at, deleted, inserted)
+        return
+    }
+    // Row containing the splice start in the pre-edit table.
+    let lo: u64 = 0
+    let hi = total
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if b.starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    let row = lo
+    let keep = lo + 1
+    let old_end = at + deleted
+    let c_lo = keep
+    let c_hi = total
+    while c_lo < c_hi {
+        let mid = c_lo + (c_hi - c_lo) / 2
+        if b.starts[mid] <= old_end { c_lo = mid + 1 } else { c_hi = mid }
+    }
+    let cut = c_lo
+    let tail = total - cut
+    let gen: Vec<u64> = []
+    let piece = b.slice(at, at + inserted)
+    let i: u64 = 0
+    while i < piece.len() {
+        let found = std.bytes.find_byte(piece, i, piece.len(), 10u8)
+        if found >= piece.len() { break }
+        gen.push(at + found + 1)
+        i = found + 1
+    }
+    let gen_len = gen.len()
+    let new_total = keep + gen_len + tail
+    if new_total > total {
+        let grow = new_total - total
+        for _ in 0..grow { b.starts.push(0) }
+    }
+    let t = cut
+    while t < total {
+        b.starts[t] = b.starts[t] - deleted + inserted
+        t += 1
+    }
+    b.words.splice(row, cut - row, gen_len + 1)
+    b.starts.copy_within(keep + gen_len, cut, tail)
+    if new_total < total { b.starts.truncate(new_total) }
+    for j in 0..gen_len { b.starts[keep + j] = gen[j] }
+    let m = row / MARK_ROWS + 1
+    if b.marks.len() > m { b.marks.truncate(m) }
+    if b.marks.is_empty() { b.marks.push(aorta.grammars.start(b.lang)) }
+}
+
+/// Replace `[lo, hi)` and leave the caret after the new text. A nonempty range grows to whole
+/// grapheme clusters and an insertion snaps back to one.
+pub fn Buffer.replace(mut b: Buffer, lo: u64, hi: u64, text: str) -> bool {
+    if b.media.preview { return false }
+    let n = b.len()
+    if lo > n || hi > n { return false }
+    let a = b.boundary(if lo < hi { lo } else { hi }, .Before)
+    let z = if lo == hi { a } else { b.boundary(if lo < hi { hi } else { lo }, .After) }
+    b.splice(a, z, text)
+}
+
+/// Like `replace`, but keeps the exact byte span (no grapheme expansion). Used for VS Code
+/// DeleteLeft, which removes one code point at a time inside a grapheme cluster.
+pub fn Buffer.replace_exact(mut b: Buffer, lo: u64, hi: u64, text: str) -> bool {
+    if b.media.preview { return false }
+    if lo > hi || hi > b.len() { return false }
+    b.splice(lo, hi, text)
+}
+
+/// Record one model splice for the folding surface in old-text coordinates. The text already holds
+/// the inserted bytes while `starts` still describes the old rows, as `surface_before_edit` expects.
+priv fn Buffer.surface_note_edit(mut b: Buffer, at: u64, deleted: u64, inserted: u64) {
+    let n = b.len()
+    let pos = if at < n { at } else { n }
+    let old_rows = b.starts.len()
+    let old_row = b.row_of(pos)
+    let old_start = b.starts[old_row]
+    let old_n = n + deleted - inserted
+    let old_end = if old_row + 1 < old_rows { b.starts[old_row + 1] - 1 } else { old_n }
+    let ins_hi = pos + inserted
+    let scan_hi = if ins_hi < n { ins_hi } else { n }
+    let ins_nl: u64 = 0
+    let last_nl: i64 = -1
+    let check_brackets = b.surf.pairs_ok && !b.surf.pairs_has_brackets
+    let ins_has_bracket = false
+    let ins_all_nl = false
+    if inserted <= 4u64 {
+        // Tiny edits (typing, undo of one character): one chunk walk per byte is cheapest.
+        let i = pos
+        let only_nl = scan_hi - pos == inserted
+        while i < scan_hi {
+            let ch = b.byte(i)
+            if ch == 10u8 { ins_nl += 1; last_nl = i.to_i64() } else { only_nl = false }
+            if check_brackets && is_bracket_byte(ch) { ins_has_bracket = true }
+            i += 1
+        }
+        ins_all_nl = only_nl && ins_nl > 0
+    } else if scan_hi > pos {
+        // Read the inserted range from the rope once: walking it byte by byte through `b.byte`
+        // rescans every chunk for each byte, which is quadratic on large pastes.
+        let seg = b.slice(pos, scan_hi)
+        ins_nl = std.bytes.count_byte(seg, 10u8)
+        ins_all_nl = scan_hi - pos == inserted && ins_nl == inserted
+        match std.bytes.rfind_byte(seg, 10u8) {
+            .Some(rel) => last_nl = (pos + rel).to_i64(),
+            .None => ()
+        }
+        if check_brackets { ins_has_bracket = text_has_bracket(seg) }
+    }
+    let start_col = pos - old_start
+    let new_col = if ins_nl == 0 { start_col + inserted } else if last_nl >= 0 { ins_hi - last_nl.to_u64() - 1 } else { 0 }
+    b.surf.edit_prev_rows = old_rows
+    b.surf.edit_start_row = old_row
+    b.surf.edit_start_col = start_col
+    b.surf.edit_ins_nl = ins_nl
+    b.surf.edit_new_col = new_col
+    b.surf.edit_start_len = old_end - old_start
+    b.surf.edit_ins_has_bracket = ins_has_bracket
+    b.surf.edit_ins_all_nl = ins_all_nl
+}
+
+/// One undoable change of `[a, z)`. `undo_merge` joins it to the step before, as VS Code's
+/// EditOperationType stops decide.
+priv fn Buffer.splice(mut b: Buffer, a: u64, z: u64, text: str) -> bool {
+    let removed = b.slice(a, z)
+    if removed == text { return false }
+    let first = b.row_of(a)
+    let last = b.row_of(z)
+    let range = aorta.editorcore.Range.from_positions(
+        aorta.editorcore.pos(first + 1, a - b.starts[first] + 1),
+        aorta.editorcore.pos(last + 1, z - b.starts[last] + 1))
+    if !b.undo_merge { b.doc.push_stack_element() }
+    b.undo_merge = false
+    let edits: Vec<aorta.editorcore.EditOp> = []
+    edits.push(aorta.editorcore.edit(range, text))
+    let .Some(_) = b.doc.push_edit_operations([], move edits) else { return false }
+    b.multi = .None
+    b.cursor_undo.clear()
+    b.cursor_redo.clear()
+    b.run_end = .None
+    // >>> editor-surface edit
+    b.surface_note_edit(a, z - a, text.len())
+    b.shift_rows(a, z - a, text.len())
+    b.surface_after_edit(first)
+    // <<< editor-surface edit
+    // vscode-edit integration: keep auto-closed closer offsets in step with the splice.
+    b.vscode_after_edit(a, z - a, text.len())
+    let added_rows = count_newlines(text)
+    b.edit_lo = first
+    b.edit_hi = first + added_rows
+    b.dirty = b.doc.alternative_version_id() != b.saved
+    // Record the row range this splice touched; App.settle remaps breakpoints from it.
+    b.bp_edit = true
+    b.bp_first = first
+    b.bp_removed = count_newlines(removed)
+    b.bp_added = count_newlines(text)
+    b.caret = b.boundary(a + text.len(), .After)
+    b.anchor = b.caret
+    b.goal = b.col_of(b.caret)
+    true
+}
+pub fn Buffer.insert(mut b: Buffer, text: str) {
+    if b.multi is .Some(cs) {
+        let (base, window, local) = b.around_cursors(cs)
+        let result = aorta.cursors.cursors_insert(window, local, text)
+        b.commit_multi(base, window, result)
+        return
+    }
+    let (lo, hi) = b.sel()
+    if !b.replace(lo, hi, text.clone()) {
+        // Typing the same text over a selection leaves the document unchanged, but VS Code
+        // still collapses the selection to its end.
+        if lo != hi {
+            b.caret = b.boundary(lo + text.len(), .After)
+            b.anchor = b.caret
+            b.goal = b.col_of(b.caret)
+        }
+    }
+}
+
+/// Commit a whole-text result as one small undoable splice.
+pub fn Buffer.become_text(mut b: Buffer, next: str, anchor: u64, caret: u64) -> bool {
+    let old = b.full_text()
+    if !b.replace_difference(0, old, next) { return false }
+    b.anchor = b.boundary(anchor, .Before)
+    b.caret = b.boundary(caret, .Before)
+    b.goal = b.col_of(b.caret)
+    true
+}
+
+/// `old` is the text at `base`; make it `next` with the one splice between their common ends.
+pub fn Buffer.replace_difference(mut b: Buffer, base: u64, old: str, next: str) -> bool {
+    if old == next { return false }
+    let n = if old.len() < next.len() { old.len() } else { next.len() }
+    let head: u64 = 0
+    while head < n && old.byte(head) == next.byte(head) { head += 1 }
+    head = ui.doc.boundary(old, head, .Before)
+    head = ui.doc.boundary(next, head, .Before)
+    let tail: u64 = 0
+    while tail < n - head && old.byte(old.len() - 1 - tail) == next.byte(next.len() - 1 - tail) { tail += 1 }
+    let cut = ui.doc.boundary(old, old.len() - tail, .After)
+    tail = old.len() - cut
+    cut = ui.doc.boundary(next, next.len() - tail, .After)
+    if next.len() - cut != tail {
+        // The two texts split clusters differently here; replace through the end.
+        tail = 0
+        cut = next.len()
+    }
+    b.undo_merge = false
+    b.replace(base + head, base + old.len() - tail, next[head..cut].clone())
+}
+
+pub fn Buffer.step_history(mut b: Buffer, redo: bool) {
+    b.run_end = .None
+    b.edit_op = 0
+    b.undo_merge = false
+    let possible = if redo { b.doc.can_redo() } else { b.doc.can_undo() }
+    if !possible { return }
+    let old_rows = b.rows()
+    let done = if redo { b.doc.redo() is .Some } else { b.doc.undo() is .Some }
+    if !done { return }
+    // The step just replayed is now on the other stack. Its splices are in ascending order, so
+    // shifting the line table one at a time keeps every offset in the new text's terms.
+    let at: Vec<u64> = []
+    let gone: Vec<u64> = []
+    let came: Vec<u64> = []
+    let top = if redo { b.doc.undo_stack.len() - 1 } else { b.doc.redo_stack.len() - 1 }
+    let count = if redo { b.doc.undo_stack[top].changes.len() } else { b.doc.redo_stack[top].changes.len() }
+    for k in 0..count {
+        let c = if redo { b.doc.undo_stack[top].changes[k].dup() } else { b.doc.redo_stack[top].changes[k].dup() }
+        at.push(if redo { c.new_pos } else { c.old_pos })
+        gone.push(if redo { c.old_text.len() } else { c.new_text.len() })
+        came.push(if redo { c.new_text.len() } else { c.old_text.len() })
+    }
+    b.multi = .None
+    b.cursor_undo.clear()
+    b.cursor_redo.clear()
+    let single = at.len() == 1
+    if single { b.surface_note_edit(at[0], gone[0], came[0]) }
+    for k in 0..at.len() {
+        b.shift_rows(at[k], gone[k], came[k])
+        b.vscode_after_edit(at[k], gone[k], came[k])
+    }
+    if single {
+        b.surface_after_edit(b.row_of(at[0]))
+    } else {
+        // Several splices replayed at once cannot be moved one folding region at a time here.
+        b.surf.fold_ok = false
+        b.surf.pairs_ok = false
+        b.surf.bmarks.clear()
+    }
+    b.dirty = b.doc.alternative_version_id() != b.saved
+    if at.is_empty() { return }
+    let touch_lo = at[0]
+    let touch_hi = at[0] + came[0]
+    for k in 1..at.len() {
+        if at[k] < touch_lo { touch_lo = at[k] }
+        let end_k = at[k] + came[k]
+        if end_k > touch_hi { touch_hi = end_k }
+    }
+    b.edit_lo = b.row_of(touch_lo)
+    let touch_hi_clamped = if touch_hi <= b.len() { touch_hi } else { b.len() }
+    b.edit_hi = b.row_of(if touch_hi < b.len() { touch_hi } else if b.len() > 0 { b.len() - 1 } else { 0 })
+    // Undo lands at the end of the last restored change, as a whole-text splice does;
+    // redo lands at the end of the last replayed change.
+    let spot = at.len() - 1
+    b.caret = b.boundary(at[spot] + came[spot], .After)
+    b.anchor = b.caret
+    b.goal = b.col_of(b.caret)
+    if b.rows() != old_rows {
+        let first = b.row_of(touch_lo)
+        let bp_last = b.row_of(touch_hi_clamped)
+        let added = if bp_last >= first { bp_last - first } else { 0u64 }
+        let new_rows = b.rows()
+        b.bp_edit = true
+        b.bp_first = first
+        b.bp_added = added
+        b.bp_removed = if added + old_rows >= new_rows { added + old_rows - new_rows } else { 0u64 }
+    }
+}
+/// Row range between two texts: common prefix/suffix rows removed and replaced by new rows.
+pub fn line_diff(old: str, new: str) -> (u64, u64, u64) {
+    let old_starts: Vec<u64> = [0u64]
+    for i in 0..old.len() { if old.byte(i) == 10u8 { old_starts.push(i + 1) } }
+    let new_starts: Vec<u64> = [0u64]
+    for i in 0..new.len() { if new.byte(i) == 10u8 { new_starts.push(i + 1) } }
+    let orows = old_starts.len()
+    let nrows = new_starts.len()
+    let prefix: u64 = 0
+    while prefix < orows && prefix < nrows {
+        let oa = old_starts[prefix]
+        let ob = if prefix + 1 < orows { old_starts[prefix + 1] } else { old.len() }
+        let na = new_starts[prefix]
+        let nb = if prefix + 1 < nrows { new_starts[prefix + 1] } else { new.len() }
+        if old[oa..ob] == new[na..nb] { prefix += 1 } else { break }
+    }
+    let suffix: u64 = 0
+    while suffix < orows - prefix && suffix < nrows - prefix {
+        let or = orows - 1 - suffix
+        let nr = nrows - 1 - suffix
+        let oa = old_starts[or]
+        let ob = if or + 1 < orows { old_starts[or + 1] } else { old.len() }
+        let na = new_starts[nr]
+        let nb = if nr + 1 < nrows { new_starts[nr + 1] } else { new.len() }
+        if old[oa..ob] == new[na..nb] { suffix += 1 } else { break }
+    }
+    (prefix, orows - prefix - suffix, nrows - prefix - suffix)
+}
+pub fn Buffer.move_to(mut b: Buffer, at: u64, extend: bool) {
+    let next_caret = b.boundary(at, .Before)
+    let next_anchor = if extend { b.anchor } else { next_caret }
+    if b.multi is .Some(_) || next_caret != b.caret || next_anchor != b.anchor { b.cursor_record() }
+    b.multi = .None
+    b.edit_op = 0
+    b.run_end = .None
+    b.caret = next_caret
+    if !extend { b.anchor = b.caret }
+}
+
+test "columns survive tabs, wide text and CRLF" {
+    let b = Buffer.new(1, .None, "a.txt", "\tx\r\n界b\nend")
+    assert b.rows() == 3
+    assert b.row_span(0) == (0, 2)
+    assert b.col_of(1) == 4
+    assert b.at_col(0, 4) == 1
+    assert b.col_of(b.starts[1] + 3) == 2
+    assert b.at_col(1, 2) == b.starts[1] + 3
+}
+
+test "incremental row table matches a full rebuild across splice shapes" {
+    let b = Buffer.new(1, .None, "a.txt", "one\ntwo\nthree\nfour\r\nfive")
+    assert b.replace(0, 0, "zero\n")
+    let f1 = Buffer.new(2, .None, "a.txt", b.full_text())
+    assert b.starts == f1.starts
+    assert b.replace(5, 9, "TWO\nAND")
+    let f2 = Buffer.new(2, .None, "a.txt", b.full_text())
+    assert b.starts == f2.starts
+    assert b.replace(4, 21, "x\n\ny\n")
+    let f3 = Buffer.new(2, .None, "a.txt", b.full_text())
+    assert b.starts == f3.starts
+    assert b.replace(b.len() - 2, b.len(), "end\n")
+    let f4 = Buffer.new(2, .None, "a.txt", b.full_text())
+    assert b.starts == f4.starts
+    assert b.replace(0, b.len(), "only\nline")
+    let f5 = Buffer.new(2, .None, "a.txt", b.full_text())
+    assert b.starts == f5.starts
+    b.step_history(false)
+    let f6 = Buffer.new(2, .None, "a.txt", b.full_text())
+    assert b.starts == f6.starts && b.dirty
+    b.step_history(true)
+    let f7 = Buffer.new(2, .None, "a.txt", b.full_text())
+    assert b.starts == f7.starts
+}
+
+test "whole text edits undo in one step and track dirty state" {
+    let b = Buffer.new(1, .None, "a.txt", "one\ntwo\nthree")
+    assert b.become_text("one\n2\nthree", 5, 5)
+    assert b.full_text() == "one\n2\nthree" && b.dirty && b.caret == 5
+    b.step_history(false)
+    assert b.full_text() == "one\ntwo\nthree" && !b.dirty
+    b.step_history(true)
+    assert b.full_text() == "one\n2\nthree" && b.starts.len() == 3
+}
+
+test "buffer: col_of handles mid-codepoint offsets, wide text, tabs and CRLF" {
+    let b = Buffer.new(1, .None, "a.txt", "\u{e9}x\r\n\t\u{754c}y\r\n")
+    assert b.rows() == 3
+    assert b.row_span(0) == (0, 3)
+    assert b.col_of(0) == 0
+    // An offset inside the two-byte scalar still measures the scalar it belongs to.
+    assert b.col_of(1) == 1
+    assert b.col_of(2) == 1
+    assert b.col_of(3) == 2
+    // The CR and LF offsets clamp to the end of the row, never reading the terminator.
+    assert b.col_of(4) == 2
+    assert b.col_of(b.starts[1]) == 0
+    assert b.col_of(b.starts[1] + 1) == 4
+    assert b.col_of(b.starts[1] + 2) == 6
+    assert b.col_of(b.starts[1] + 4) == 6
+    assert b.col_of(b.starts[1] + 5) == 7
+    let c = Buffer.new(2, .None, "b.txt", "\u{1f469}\u{200d}\u{1f4bb}b")
+    assert c.col_of(1) == 2
+    assert c.col_of(4) == 2
+    assert c.col_of(12) == 3
+    assert c.col_of(c.len()) == 3
+}
+
+test "E01 buffer: Hindi, emoji ZWJ, combining marks, tabs and mixed CRLF/LF/CR round-trip byte-for-byte" {
+    let orig = "नमस्ते\tप्रक्रिया\r\n👩🏽‍💻🇮🇳\ne\u{0301}\u{0323}x\r\ny\r"
+    let b = Buffer.new(1, .None, "e01.txt", orig.clone())
+    assert b.full_text() == orig
+    assert b.rows() == 4
+    // Row 0 ends before CRLF; row 2 ends before CRLF; bare trailing CR is kept verbatim in full_text.
+    assert b.slice(b.row_span(0).0, b.row_span(0).1) == "नमस्ते\tप्रक्रिया"
+    assert b.slice(b.row_span(2).0, b.row_span(2).1) == "e\u{0301}\u{0323}x"
+    // Walk caret right from 0 to EOF and back left to 0: every stop must be a valid grapheme boundary.
+    let pos: u64 = 0
+    let steps: u64 = 0
+    while pos < b.len() && steps < 100 {
+        let next = b.cursor_right_at(pos)
+        assert next > pos && next <= b.len()
+        assert b.full_text().is_char_boundary(next)
+        let c = b.col_of(next)
+        assert c >= 0
+        pos = next
+        steps += 1
+    }
+    assert pos == b.len()
+    while pos > 0 && steps < 200 {
+        let prev = b.cursor_left_at(pos)
+        assert prev < pos
+        assert b.full_text().is_char_boundary(prev)
+        pos = prev
+        steps += 1
+    }
+    assert pos == 0
+    // Verify edits across Hindi, emoji, combining mark, and CRLF undo back to exact original bytes.
+    let saved_rev = b.rev()
+    assert b.replace(0, 0, "✓\t")
+    assert b.dirty
+    let mid_pos = b.row_span(1).0
+    assert b.replace(mid_pos, mid_pos, "क\u{094d}ष\r\n")
+    let rebuilt = Buffer.new(2, .None, "e01.txt", b.full_text())
+    assert b.starts == rebuilt.starts
+    b.step_history(false)
+    b.step_history(false)
+    assert b.full_text() == orig
+    assert !b.dirty
+    b.step_history(true)
+    b.step_history(true)
+    assert b.full_text() == rebuilt.full_text()
+    assert b.rev() != saved_rev
+    // col_of / at_col on combining marks and emoji ZWJ must stay on grapheme boundaries.
+    let b2 = Buffer.new(3, .None, "e01b.txt", "e\u{0301}\u{0323}\t👩🏽‍💻\r\nहिन्दी")
+    let r0 = b2.row_span(0)
+    assert b2.at_col(0, 0) == r0.0
+    let mid_off = b2.at_col(0, 2)
+    assert b2.is_boundary_at(mid_off)
+    let r1 = b2.row_span(1)
+    assert b2.at_col(1, 0) == r1.0
+    assert b2.at_col(1, 100) == r1.1
+}
+
+test "E10 buffer: deterministic seeded fuzz of 10,000 mixed edits preserves row table, boundaries and undo bytes" {
+    let orig = "fn main() {\r\n    let s = \"नमस्ते 👩🏽‍💻 e\u{0301}\";\n    // bare CR\rhere\n}\n"
+    let b = Buffer.new(1, .None, "fuzz.blood", orig.clone())
+    let samples = ["x", "\n", "\r\n", "\r", "\t", "हि", "👩🏽‍💻", "e\u{0301}", "()", "{}"]
+    let seed: u64 = 123456789u64
+    let edits_done: u64 = 0
+    for step in 0..10_000u64 {
+        seed = (seed * 48271u64) % 2147483647u64
+        let op = (seed >> 3) % 10
+        let n = b.len()
+        if op == 0 && b.doc.can_undo() {
+            b.step_history(false)
+        } else if op == 1 && b.doc.can_redo() {
+            b.step_history(true)
+        } else if op <= 5 {
+            let at = if n > 0 { ((seed >> 7) % (n + 1)) } else { 0 }
+            let ins = samples[((seed >> 11) % samples.len())]
+            if b.replace(at, at, ins) { edits_done += 1 }
+        } else if n > 0 {
+            let p0 = (seed >> 5) % n
+            let span = 1 + ((seed >> 13) % 8)
+            let p1 = if p0 + span < n { p0 + span } else { n }
+            if b.replace(p0, p1, "") { edits_done += 1 }
+        }
+        assert b.caret <= b.len() && b.anchor <= b.len()
+        assert b.rows() >= 1 && b.starts[0] == 0
+        if step % 250 == 0 {
+            let text = b.full_text()
+            let fresh = Buffer.new(2, .None, "fuzz.blood", text.clone())
+            assert b.starts == fresh.starts
+            assert text.is_char_boundary(b.caret)
+            assert text.is_char_boundary(b.anchor)
+            let row = b.row_of(b.caret)
+            let (ra, rz) = b.row_span(row)
+            assert ra <= rz && rz <= b.len()
+            let _ = b.col_of(b.caret)
+            let _ = b.at_col(row, (seed >> 17) % 20)
+        }
+    }
+    assert edits_done > 2000
+    // Final undo sweep must cleanly return to a valid state with matching row table.
+    let guard: u64 = 0
+    while b.doc.can_undo() && guard < 12_000 {
+        b.step_history(false)
+        guard += 1
+    }
+    let f = Buffer.new(3, .None, "fuzz.blood", b.full_text())
+    assert b.starts == f.starts
+}
+
+test "step_history preserves EOF empty row count for breakpoint math" {
+    let b = Buffer.new(1, .None, "eof.txt", "a\n")
+    let len = b.len()
+    assert b.replace(len, len, "b\nc\n")
+    assert b.rows() == 4
+    b.step_history(false)
+    assert b.rows() == 2
+    b.step_history(true)
+    assert b.rows() == 4
+    // Redoing insertion of "b\nc\n" at row 1 ends at the final empty row (row 3), so added == 2.
+    assert b.bp_edit && b.bp_first == 1 && b.bp_added == 2 && b.bp_removed == 0
+}

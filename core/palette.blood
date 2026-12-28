@@ -1,0 +1,482 @@
+/// Fuzzy command-palette filtering and ranking over caller-supplied titles.
+///
+/// The query is trimmed of ASCII whitespace. One leading `>` marks explicit command mode
+/// and is removed before matching, so `>open` searches for `open`; a bare `>` lists every
+/// enabled command in input order. Matching walks whole UTF-8 scalars: ASCII letters fold
+/// case, while non-ASCII scalars must match exactly. Every query scalar must appear in the
+/// title in order, so the match is a fuzzy subsequence rather than a substring.
+///
+/// Scores reward an exact title, a match at the start, word and camel-case boundaries,
+/// adjacent query scalars, and matching letter case, while shorter titles win ties.
+/// Non-matching titles score zero. Equal scores keep the earlier input index first.
+/// Disabled entries are never returned, even for an empty query.
+namespace aorta;
+
+/// A parsed palette query: whether it carried the command prefix and its trimmed search text.
+@derive(Eq)
+pub struct PaletteQuery {
+    /// True when the raw query began with `>` after optional surrounding whitespace.
+    pub command: bool,
+    /// Search text after removing the prefix and trimming surrounding ASCII whitespace.
+    pub text: str,
+}
+
+/// One supplied command-palette entry.
+@derive(Eq)
+pub struct PaletteEntry {
+    /// Title shown in the palette and searched by the fuzzy matcher.
+    pub title: str,
+    /// Disabled entries remain in the caller's registry but are skipped by filtering.
+    pub enabled: bool,
+}
+
+@derive(Copy, Eq)
+priv struct PaletteHit {
+    index: u64,
+    score: u64,
+}
+
+@derive(Copy, Eq)
+priv struct PaletteRange {
+    command: bool,
+    start: u64,
+    end: u64,
+}
+
+const PALETTE_NEG: i64 = -1_000_000_000;
+
+priv fn palette_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+/// Trims ASCII whitespace and removes at most one leading `>` and its trailing whitespace.
+@budget(max_heap_allocs: 0)
+priv fn palette_range(raw: str) -> PaletteRange {
+    let start: u64 = 0
+    let end: u64 = raw.len()
+    while start < end && palette_is_space(raw.byte(start)) { start += 1 }
+    while end > start && palette_is_space(raw.byte(end - 1)) { end -= 1 }
+    let command = start < end && raw.byte(start) == 62
+    if command { start += 1 }
+    while start < end && palette_is_space(raw.byte(start)) { start += 1 }
+    while end > start && palette_is_space(raw.byte(end - 1)) { end -= 1 }
+    PaletteRange { command: command, start: start, end: end }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn palette_scalar_end(text: str, at: u64) -> u64 {
+    let end = at + 1
+    while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+    end
+}
+
+@budget(max_heap_allocs: 0)
+priv fn palette_fold(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Whether a scalar starting at `at` follows a separator or a lower-to-upper camel transition.
+@budget(max_heap_allocs: 0)
+priv fn palette_at_boundary(text: str, at: u64, first: u8) -> bool {
+    if at == 0 { return false }
+    let prev = text.byte(at - 1)
+    if prev == 32 || prev == 9 || prev == 10 || prev == 13 ||
+        prev == 47 || prev == 92 || prev == 58 || prev == 45 || prev == 95 ||
+        prev == 46 || prev == 44 || prev == 59 || prev == 124 || prev == 40 ||
+        prev == 41 || prev == 91 || prev == 93 || prev == 123 || prev == 125 ||
+        prev == 62 || prev == 60 || prev == 61 || prev == 43 || prev == 38 ||
+        prev == 33 || prev == 63 || prev == 35 || prev == 64 || prev == 126 ||
+        prev == 42 {
+        return true
+    }
+    prev >= 97 && prev <= 122 && first >= 65 && first <= 90
+}
+
+/// Whether title scalar `title[ti..te]` matches query scalar `query[qi..qe]`.
+@budget(max_heap_allocs: 0)
+priv fn palette_scalar_eq(
+    title: str, ti: u64, te: u64, query: str, qi: u64, qe: u64,
+) -> bool {
+    let tw = te - ti
+    if tw != qe - qi { return false }
+    if tw == 1 { return palette_fold(title.byte(ti)) == palette_fold(query.byte(qi)) }
+    title[ti..te] == query[qi..qe]
+}
+
+/// Linear greedy fallback for queries longer than the bounded dynamic-programming table.
+@budget(max_heap_allocs: 0)
+priv fn palette_score_long(title: str, query: str, qstart: u64, qend: u64) -> u64 {
+    let qi = qstart
+    let ti: u64 = 0
+    let scalars: u64 = 0
+    let matched: u64 = 0
+    let last_end: u64 = 0
+    let raw: i64 = 0
+    while ti < title.len() && qi < qend {
+        let te = palette_scalar_end(title, ti)
+        let qe = palette_scalar_end(query, qi)
+        if palette_scalar_eq(title, ti, te, query, qi, qe) {
+            let boundary = palette_at_boundary(title, ti, title.byte(ti))
+            let same_case = title[ti..te] == query[qi..qe]
+            let head: i64 = 10
+            if boundary { head += 20 }
+            if same_case { head += 1 }
+            if matched == 0 {
+                if ti == 0 { head += 25 }
+            } else if ti == last_end {
+                head += 15
+            } else {
+                raw -= 3
+            }
+            raw += head
+            last_end = te
+            matched += 1
+            qi = qe
+        }
+        ti = te
+        scalars += 1
+    }
+    if qi != qend { return 0 }
+    if matched == scalars { raw += 60 }
+    raw -= scalars.to_i64()
+    if raw < 1 { return 1 }
+    raw.to_u64()
+}
+
+/// Scores one title against an already trimmed search term `query[qstart..qend]`.
+///
+/// Dynamic programming keeps the best alignment per query scalar, so skipping an earlier
+/// weak match cannot hide a later word-boundary or adjacent match. The table is stack-only
+/// and bounded; extremely long queries use a linear greedy fallback.
+@budget(max_heap_allocs: 0)
+priv fn palette_score_term(title: str, query: str, qstart: u64, qend: u64) -> u64 {
+    if qstart >= qend { return 1 }
+    let qs: [u64; 256] = [0u64; 256]
+    let qe: [u64; 256] = [0u64; 256]
+    let qn: u64 = 0
+    let qi = qstart
+    while qi < qend {
+        let next = palette_scalar_end(query, qi)
+        if qn < 256 {
+            qs[qn] = qi
+            qe[qn] = next
+        }
+        qn += 1
+        qi = next
+    }
+    if qn > 256 { return palette_score_long(title, query, qstart, qend) }
+
+    let end: [i64; 256] = [0i64; 256]
+    let best: [i64; 256] = [0i64; 256]
+    let k: u64 = 0
+    while k < qn {
+        end[k] = PALETTE_NEG
+        best[k] = PALETTE_NEG
+        k += 1
+    }
+
+    let ti: u64 = 0
+    let scalars: u64 = 0
+    while ti < title.len() {
+        let te = palette_scalar_end(title, ti)
+        let boundary = palette_at_boundary(title, ti, title.byte(ti))
+        let j = qn
+        while j > 0 {
+            j -= 1
+            if palette_scalar_eq(title, ti, te, query, qs[j], qe[j]) {
+                let same_case = title[ti..te] == query[qs[j]..qe[j]]
+                let head: i64 = 10
+                if boundary { head += 20 }
+                if ti == 0 { head += 25 }
+                if same_case { head += 1 }
+                if j == 0 {
+                    end[0] = head
+                    if head > best[0] { best[0] = head }
+                } else {
+                    let cand = PALETTE_NEG
+                    let prev_best = best[j - 1]
+                    if prev_best > PALETTE_NEG / 2 {
+                        cand = prev_best - 3 + head
+                        let prev_end = end[j - 1]
+                        if prev_end > PALETTE_NEG / 2 {
+                            let contiguous = prev_end + 15 + head
+                            if contiguous > cand { cand = contiguous }
+                        }
+                    }
+                    end[j] = cand
+                    if cand > best[j] { best[j] = cand }
+                }
+            } else {
+                end[j] = PALETTE_NEG
+            }
+        }
+        scalars += 1
+        ti = te
+    }
+
+    let top = best[qn - 1]
+    if top <= PALETTE_NEG / 2 { return 0 }
+    let raw = top - scalars.to_i64()
+    if scalars == qn { raw += 60 }
+    if raw < 1 { return 1 }
+    raw.to_u64()
+}
+
+/// Parses a raw palette query, reporting command mode and the trimmed search text.
+pub fn palette_query(raw: str) -> PaletteQuery {
+    let range = palette_range(raw)
+    PaletteQuery { command: range.command, text: raw[range.start..range.end].clone() }
+}
+
+/// Fuzzy score for `title` against `query`; zero means no match.
+///
+/// `query` may include surrounding whitespace and a leading `>`. An empty or `>`-only query
+/// scores every title equally with `1`. Disabled state is not part of scoring; use
+/// [[palette_filter_entries]] when entries carry an enabled flag.
+@budget(max_heap_allocs: 0)
+pub fn palette_score(title: str, query: str) -> u64 {
+    let range = palette_range(query)
+    palette_score_term(title, query, range.start, range.end)
+}
+
+/// Indices of the best `limit` enabled matches, best first.
+///
+/// Every supplied title is treated as enabled. Zero-score titles are ignored; equal
+/// scores keep the earlier input index first, so the order is stable. A `limit` of zero
+/// returns no hits. Only `limit` candidates are held, so allocation is bounded by the
+/// requested limit rather than the number of titles.
+pub fn palette_filter(titles: [str], query: str, limit: u64) -> Vec<u64> {
+    if limit == 0 || titles.len() == 0 { return [] }
+    let range = palette_range(query)
+    let capacity = if limit < titles.len() { limit } else { titles.len() }
+    let kept: Vec<PaletteHit> = Vec.with_capacity(capacity)
+    for i in 0u64..titles.len() {
+        let score = palette_score_term(titles[i], query, range.start, range.end)
+        if score == 0 { continue }
+        kept.insert_top_k(PaletteHit { index: i, score: score }, capacity,
+            |a: PaletteHit, b: PaletteHit| -> bool { a.score > b.score })
+    }
+    let out: Vec<u64> = Vec.with_capacity(kept.len())
+    for hit in kept.view_of() { out.push(hit.index) }
+    out
+}
+
+/// Indices of the best `limit` enabled entries, best first.
+///
+/// Disabled entries are skipped before scoring, so they never appear in the result, even
+/// when the search text is empty. Ordering, tie stability and allocation bounds match
+/// [[palette_filter]].
+pub fn palette_filter_entries(entries: [PaletteEntry], query: str, limit: u64) -> Vec<u64> {
+    if limit == 0 || entries.len() == 0 { return [] }
+    let range = palette_range(query)
+    let capacity = if limit < entries.len() { limit } else { entries.len() }
+    let kept: Vec<PaletteHit> = Vec.with_capacity(capacity)
+    for i in 0u64..entries.len() {
+        if !entries[i].enabled { continue }
+        let score = palette_score_term(entries[i].title, query, range.start, range.end)
+        if score == 0 { continue }
+        kept.insert_top_k(PaletteHit { index: i, score: score }, capacity,
+            |a: PaletteHit, b: PaletteHit| -> bool { a.score > b.score })
+    }
+    let out: Vec<u64> = Vec.with_capacity(kept.len())
+    for hit in kept.view_of() { out.push(hit.index) }
+    out
+}
+
+/// Alias for [[palette_filter]].
+pub fn palette_rank(titles: [str], query: str, limit: u64) -> Vec<u64> {
+    palette_filter(titles, query, limit)
+}
+
+/// Alias for [[palette_filter_entries]].
+pub fn palette_rank_entries(entries: [PaletteEntry], query: str, limit: u64) -> Vec<u64> {
+    palette_filter_entries(entries, query, limit)
+}
+
+@budget(max_heap_allocs: 2)
+priv fn palette_filter_bounded(titles: [str], query: str, limit: u64) -> Vec<u64> {
+    palette_filter(titles, query, limit)
+}
+
+@budget(max_heap_allocs: 2)
+priv fn palette_filter_entries_bounded(
+    entries: [PaletteEntry], query: str, limit: u64,
+) -> Vec<u64> {
+    palette_filter_entries(entries, query, limit)
+}
+
+// ---- Tests ----
+
+test "palette.query trims, recognizes one leading > and keeps the rest literal" {
+    let plain = palette_query("  Open File \t")
+    assert !plain.command
+    assert plain.text == "Open File"
+    let command = palette_query("  >  Toggle Sidebar  ")
+    assert command.command
+    assert command.text == "Toggle Sidebar"
+    let bare = palette_query(" > ")
+    assert bare.command
+    assert bare.text == ""
+    let doubled = palette_query(">>open")
+    assert doubled.command
+    assert doubled.text == ">open"
+    let empty = palette_query(" \t\n ")
+    assert !empty.command
+    assert empty.text == ""
+    assert palette_query(">").command && palette_query(">").text == ""
+}
+
+test "palette.score ranks exact, prefix, word-boundary and adjacent matches" {
+    assert palette_score("Open", "open") > palette_score("Open File", "open")
+    assert palette_score("Open File", "open") > palette_score("Reopen", "open")
+    assert palette_score("Open File", "of") > palette_score("Proofread", "of")
+    assert palette_score("Open File", "of") > palette_score("Overflow", "of")
+    assert palette_score("abc", "ab") > palette_score("axb", "ab")
+    assert palette_score("Toggle Sidebar", "ts") > palette_score("cats", "ts")
+    assert palette_score("toggleSidebar", "ts") > palette_score("tables", "ts")
+    assert palette_score("Open", "zz") == 0
+    assert palette_score("Op", "open") == 0
+    assert palette_score("Open", "nepo") == 0
+}
+
+test "palette.score prefers shorter titles and matching case on otherwise equal matches" {
+    assert palette_score("Open", "open") > palette_score("Open A", "open")
+    assert palette_score("open", "open") > palette_score("Open", "open")
+    assert palette_score("Save", "SAVE") > palette_score("save", "SAVE")
+    assert palette_score("Sidebar Toggle", "side") > palette_score("Toggle Sidebar", "side")
+}
+
+test "palette.score handles empty queries, whitespace and a leading >" {
+    assert palette_score("Open File", "") == 1
+    assert palette_score("Anything", "  \t ") == 1
+    assert palette_score("Open File", ">") == 1
+    assert palette_score("Open File", " >  ") == 1
+    assert palette_score("Open File", ">open") == palette_score("Open File", "open")
+    assert palette_score("Open File", " > open ") == palette_score("Open File", "open")
+    assert palette_score("Open File", ">zz") == 0
+}
+
+test "palette.score matches whole Unicode scalars and folds only ASCII letters" {
+    assert palette_score("caf\u{e9} \u{1f332}", "caf\u{e9}\u{1f332}") > 0
+    assert palette_score("caf\u{e9}", "\u{e9}") > 0
+    assert palette_score("\u{e9}\u{ea}", "\u{eb}") == 0
+    assert palette_score("\u{1f332}", "\u{1f333}") == 0
+    assert palette_score("\u{c9}lan", "\u{e9}lan") == 0
+    assert palette_score("\u{c9}lan", "\u{c9}LAN") > 0
+}
+
+test "palette.filter ranks titles, drops misses and keeps ties stable" {
+    let titles: Vec<str> = [
+        "Reopen",
+        "Open File",
+        "Close Window",
+        "Open",
+        "Open File",
+        "Proofread",
+        "Open Folder",
+    ]
+    assert palette_filter(titles.view_of(), "open", 3) == [3u64, 1u64, 4u64]
+    assert palette_filter(titles.view_of(), "open", 1) == [3u64]
+    assert palette_filter(titles.view_of(), "zz", 5) == []
+    assert palette_filter(titles.view_of(), "open", 0) == []
+    assert palette_rank(titles.view_of(), "open", 3) == [3u64, 1u64, 4u64]
+}
+
+test "palette.filter with > uses the same ranking without the prefix" {
+    let titles: [str] = ["Reopen", "Open File", "Close Window", "Open", "Proofread"]
+    assert palette_filter(titles, ">open", 3) == palette_filter(titles, "open", 3)
+    assert palette_filter(titles, " >  open ", 9) == palette_filter(titles, "open", 9)
+    assert palette_filter(titles, "open", 9) == [3u64, 1u64, 0u64]
+    assert palette_filter(titles, ">", 9) == [0u64, 1u64, 2u64, 3u64, 4u64]
+    assert palette_filter(titles, " > ", 2) == [0u64, 1u64]
+    assert palette_filter(titles, ">zz", 9) == []
+}
+
+test "palette.filter empty query keeps input order and truncates cleanly" {
+    let titles: [str] = ["b", "a", "c"]
+    assert palette_filter(titles, "", 2) == [0u64, 1u64]
+    assert palette_filter(titles, "", 9) == [0u64, 1u64, 2u64]
+    assert palette_filter(["only"], "only", 9) == [0u64]
+    assert palette_filter([], "x", 4) == []
+    assert palette_filter(["a", "b"], "a", 0) == []
+}
+
+test "palette.filter later stronger matches displace weaker kept hits" {
+    let titles: [str] = ["axb", "abc", "aXXb", "ab", "zz", "aab"]
+    assert palette_filter(titles, "ab", 2) == [3u64, 1u64]
+    assert palette_filter(titles, "ab", 3) == [3u64, 1u64, 0u64]
+    assert palette_filter(titles, "ab", 4) == [3u64, 1u64, 0u64, 5u64]
+    assert palette_filter(titles, "ab", 9) == [3u64, 1u64, 0u64, 5u64, 2u64]
+}
+
+test "palette.filter picks the best alignment rather than the earliest weak match" {
+    let titles: [str] = ["xopen later", "other", "z open"]
+    assert palette_filter(titles, "open", 2) == [2u64, 0u64]
+    assert palette_score("a xb b", "ab") > palette_score("a xb", "ab")
+    let boundary: [str] = ["a xb", "a xb b"]
+    assert palette_filter(boundary, "ab", 1) == [1u64]
+}
+
+test "palette.filter_entries omits disabled commands for every query" {
+    let entries: [PaletteEntry] = [
+        PaletteEntry { title: "Open", enabled: false },
+        PaletteEntry { title: "Open File", enabled: true },
+        PaletteEntry { title: "Open Recent", enabled: false },
+        PaletteEntry { title: "Open Folder", enabled: true },
+        PaletteEntry { title: "Close", enabled: true },
+    ]
+    assert palette_filter_entries(entries, "open", 9) == [1u64, 3u64]
+    assert palette_filter_entries(entries, ">open", 9) == [1u64, 3u64]
+    assert palette_filter_entries(entries, "open", 1) == [1u64]
+    assert palette_filter_entries(entries, ">", 9) == [1u64, 3u64, 4u64]
+    assert palette_filter_entries(entries, "", 9) == [1u64, 3u64, 4u64]
+    assert palette_filter_entries(entries, ">zz", 9) == []
+    assert palette_filter_entries(entries, "open", 0) == []
+    assert palette_rank_entries(entries, "open", 9) == [1u64, 3u64]
+    let all_disabled: [PaletteEntry] = [
+        PaletteEntry { title: "Open", enabled: false },
+        PaletteEntry { title: "Save", enabled: false },
+    ]
+    assert palette_filter_entries(all_disabled, ">", 9) == []
+    assert palette_filter_entries([], "", 4) == []
+}
+
+test "palette.filter_entries keeps ties stable among enabled commands" {
+    let entries: [PaletteEntry] = [
+        PaletteEntry { title: "Open", enabled: false },
+        PaletteEntry { title: "Open File", enabled: true },
+        PaletteEntry { title: "Open Folder", enabled: true },
+        PaletteEntry { title: "Open File", enabled: true },
+    ]
+    assert palette_filter_entries(entries, "open f", 9) == [1u64, 3u64, 2u64]
+    assert palette_filter_entries(entries, "open", 2) == [1u64, 3u64]
+    assert palette_filter_entries(entries, "open", 3) == [1u64, 3u64, 2u64]
+}
+
+test "palette.filter memory stays bounded by the requested limit" {
+    let titles: Vec<str> = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
+    let got = palette_filter_bounded(titles.view_of(), "a", 3)
+    assert got == [0u64, 1u64, 2u64]
+    let none = palette_filter_bounded(titles.view_of(), "zzz", 3)
+    assert none.len() == 0
+    let entries: Vec<PaletteEntry> = [
+        PaletteEntry { title: "a1", enabled: true },
+        PaletteEntry { title: "a2", enabled: false },
+        PaletteEntry { title: "a3", enabled: true },
+        PaletteEntry { title: "a4", enabled: true },
+        PaletteEntry { title: "a5", enabled: true },
+    ]
+    assert palette_filter_entries_bounded(entries.view_of(), ">a", 2) == [0u64, 2u64]
+}
+
+test "palette long queries still match and rank through the linear fallback" {
+    let long: str = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+    assert long.len() > 256
+    assert palette_score(long, long) > 0
+    assert palette_score(long, ">${long}") > 0
+    assert palette_score("short", long) == 0
+    let inserted = "${long[0..40]}___${long[40..long.len()]}"
+    assert palette_score(long, long) > palette_score(inserted, long)
+    let titles: [str] = [inserted.clone(), long.clone(), "short"]
+    assert palette_filter(titles, long, 2) == [1u64, 0u64]
+}

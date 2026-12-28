@@ -1,0 +1,479 @@
+/// Interactive merge-conflict model.
+///
+/// `parse` reads the two-way (`<<<<<<<`, `=======`, `>>>>>>>`) and diff3
+/// (`|||||||`) marker forms that Git writes. A document is split into the untouched source text
+/// and a list of conflict records; nothing is rewritten until the user accepts a side. Rendering
+/// splices the accepted choice into the source, so every byte outside resolved blocks (including
+/// CRLF and lone CR line endings) is preserved and resolving a conflict never converts line
+/// endings. Malformed marker input is refused as a whole and reported with one-based line numbers.
+///
+/// The merge model is plain owned data (`str`, `Vec`, `Option`, enums), so it fits inside the
+/// app state `S` of `ui.app.Runner.next` (`std.Storable`). There are no handles or processes.
+///
+/// When the merge file changes on disk while it is open, `disk_action` / `Merge.reload_decision`
+/// delegate to `aorta.conflict_decide` in `core/conflicts.blood`, so a dirty buffer is never
+/// reloaded or overwritten without a prompt.
+namespace aorta.merge
+
+/// Which side of a conflict to keep. `Both` writes the current side first, then the incoming
+/// side, with no separator added: each side already carries its own line endings.
+@derive(Copy, Eq, Show)
+pub enum Choice {
+    Current
+    Incoming
+    Both
+}
+
+/// Why a marker layout was refused. Line numbers in `Problem` are one-based.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// `<<<<<<<` appeared before the open conflict was closed.
+    NestedStart
+    /// `|||||||` appeared outside a conflict.
+    StrayBase
+    /// `=======` appeared outside a conflict.
+    StraySeparator
+    /// `>>>>>>>` appeared outside a conflict.
+    StrayEnd
+    /// `>>>>>>>` closed a conflict that had no `=======` separator.
+    MissingSeparator
+    /// The text ended while a conflict was still open.
+    Unclosed
+    /// A second `|||||||` appeared in the base section of one conflict.
+    DuplicateBase
+    /// `|||||||` appeared after the `=======` separator.
+    BaseAfterSeparator
+    /// A second `=======` appeared in the incoming section of one conflict.
+    DuplicateSeparator
+}
+
+/// One refused marker layout at a one-based source line.
+@derive(Copy, Eq, Show)
+pub struct Problem {
+    pub line: u64
+    pub fault: Fault
+}
+
+pub fn Fault.message(f: Fault) -> str {
+    match f {
+        .NestedStart => "a conflict starts inside another conflict"
+        .StrayBase => "base marker outside a conflict"
+        .StraySeparator => "separator outside a conflict"
+        .StrayEnd => "end marker outside a conflict"
+        .MissingSeparator => "conflict has no separator before its end marker"
+        .Unclosed => "conflict is not closed before the end of the text"
+        .DuplicateBase => "second base marker in one conflict"
+        .BaseAfterSeparator => "base marker after the separator"
+        .DuplicateSeparator => "second separator in one conflict"
+    }
+}
+
+/// One conflict block in the source. `start` is the byte offset of the `<<<<<<<` line and `end`
+/// is the byte just past the `>>>>>>>` line terminator. The three payloads are owned copies of
+/// the text between markers, each keeping its original line endings. Safe in app state.
+pub struct Conflict {
+    pub id: u64
+    pub start: u64
+    pub end: u64
+    /// One-based source line of the `<<<<<<<` marker.
+    pub line: u64
+    pub current: str
+    pub base: Option<str> = .None
+    pub incoming: str
+    pub current_label: str = ""
+    pub base_label: str = ""
+    pub incoming_label: str = ""
+    pub choice: Option<Choice> = .None
+}
+
+/// Rendered text and, for each conflict id, its byte range in that text: the accepted payload
+/// after resolution, or the original marker block while unresolved.
+pub struct Rendered {
+    pub text: str
+    pub spans: Vec<Span>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Undo record: which conflict changed and what its choice was before.
+@derive(Copy, Eq, Show)
+struct Step {
+    id: u64
+    previous: Option<Choice>
+}
+
+/// An editable view of a conflicted document. Safe inside the app's `S` type; nothing to close.
+pub struct Merge {
+    source: str
+    conflicts: Vec<Conflict> = []
+    pub cursor: Option<u64> = .None
+    undo: Vec<Step> = []
+}
+
+/// Outcome of `parse`. On failure `ok` is false, `problems` lists every fault found, and `merge`
+/// is an empty model (the caller keeps showing the original buffer, never a rewritten one).
+pub struct Parsed {
+    pub ok: bool
+    pub merge: Merge
+    pub problems: Vec<Problem>
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing
+
+priv fn marker_width(line: str, marker: u8) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == marker { i += 1 }
+    i
+}
+
+priv fn line_label(line: str, width: u64) -> str {
+    line[width..line.len()].trim()
+}
+
+/// Parse conflict markers. Plain text without markers is valid and yields a model with zero
+/// conflicts whose `text()` equals the input. Any malformed marker layout fails the whole parse.
+pub fn parse(text: str) -> Parsed {
+    let n = text.len()
+    let conflicts: Vec<Conflict> = []
+    let problems: Vec<Problem> = []
+    let at: u64 = 0
+    let line_no: u64 = 1
+
+    // 0 = outside, 1 = current, 2 = base, 3 = incoming
+    let mode: u64 = 0
+    let conflict_start: u64 = 0
+    let conflict_line: u64 = 0
+    let width: u64 = 7
+    let cur_start: u64 = 0
+    let cur_end: u64 = 0
+    let base_start: u64 = 0
+    let base_end: u64 = 0
+    let inc_start: u64 = 0
+    let inc_end: u64 = 0
+    let has_base: bool = false
+    let cur_label: str = ""
+    let base_label: str = ""
+    let inc_label: str = ""
+
+    while at < n {
+        let ls = at
+        let j = at
+        while j < n && text.byte(j) != 10u8 && text.byte(j) != 13u8 { j += 1 }
+        let content_end = j
+        let next = j
+        if next < n {
+            if text.byte(next) == 13u8 {
+                next += 1
+                if next < n && text.byte(next) == 10u8 { next += 1 }
+            } else {
+                next += 1
+            }
+        }
+        // A UTF-8 BOM belongs before the first line, not to its marker. Keep it outside the
+        // conflict so resolving the first block preserves it byte-for-byte.
+        let marker_at: u64 = if ls == 0u64 && text.starts_with("\u{feff}") { 3u64 } else { ls }
+        let marker: view str = text[marker_at..content_end]
+        let separator = marker.len() == width && marker_width(marker, 61u8) == width
+
+        if mode == 0u64 {
+            if marker.starts_with("<<<<<<<") {
+                mode = 1u64
+                conflict_start = marker_at
+                conflict_line = line_no
+                cur_start = next
+                has_base = false
+                width = marker_width(marker, 60u8)
+                cur_label = line_label(marker, width)
+                base_label = ""
+                inc_label = ""
+            } else if marker.starts_with("|||||||") {
+                problems.push(Problem { line: line_no, fault: .StrayBase })
+            } else if separator {
+                problems.push(Problem { line: line_no, fault: .StraySeparator })
+            } else if marker.starts_with(">>>>>>>") {
+                problems.push(Problem { line: line_no, fault: .StrayEnd })
+            }
+        } else if mode == 1u64 {
+            if marker.starts_with("<<<<<<<") {
+                problems.push(Problem { line: line_no, fault: .NestedStart })
+            } else if marker_width(marker, 124u8) >= width {
+                cur_end = ls
+                base_start = next
+                has_base = true
+                base_label = line_label(marker, marker_width(marker, 124u8))
+                mode = 2u64
+            } else if separator {
+                cur_end = ls
+                inc_start = next
+                mode = 3u64
+            } else if marker_width(marker, 62u8) >= width {
+                problems.push(Problem { line: line_no, fault: .MissingSeparator })
+                mode = 0u64
+                width = 7
+            }
+        } else if mode == 2u64 {
+            if marker.starts_with("<<<<<<<") {
+                problems.push(Problem { line: line_no, fault: .NestedStart })
+            } else if marker_width(marker, 124u8) >= width {
+                problems.push(Problem { line: line_no, fault: .DuplicateBase })
+            } else if separator {
+                base_end = ls
+                inc_start = next
+                mode = 3u64
+            } else if marker_width(marker, 62u8) >= width {
+                problems.push(Problem { line: line_no, fault: .MissingSeparator })
+                mode = 0u64
+                width = 7
+            }
+        } else {
+            if marker.starts_with("<<<<<<<") {
+                problems.push(Problem { line: line_no, fault: .NestedStart })
+            } else if marker_width(marker, 124u8) >= width {
+                problems.push(Problem { line: line_no, fault: .BaseAfterSeparator })
+            } else if separator {
+                problems.push(Problem { line: line_no, fault: .DuplicateSeparator })
+            } else if marker_width(marker, 62u8) >= width {
+                inc_end = ls
+                inc_label = line_label(marker, marker_width(marker, 62u8))
+                let base_opt: Option<str> = if has_base { Option.Some(text[base_start..base_end].clone()) } else { Option.None }
+                conflicts.push(Conflict {
+                    id: conflicts.len()
+                    start: conflict_start
+                    end: next
+                    line: conflict_line
+                    current: text[cur_start..cur_end].clone()
+                    base: base_opt
+                    incoming: text[inc_start..inc_end].clone()
+                    current_label: cur_label.clone()
+                    base_label: base_label.clone()
+                    incoming_label: inc_label.clone()
+                    choice: Option.None
+                })
+                mode = 0u64
+                width = 7
+            }
+        }
+
+        at = next
+        line_no += 1
+    }
+
+    if mode != 0u64 {
+        problems.push(Problem { line: conflict_line, fault: .Unclosed })
+    }
+
+    let ok = problems.is_empty()
+    let merge = if ok {
+        Merge { source: text.clone(), conflicts: conflicts, cursor: Option.None, undo: [] }
+    } else {
+        Merge { source: "", conflicts: [], cursor: Option.None, undo: [] }
+    }
+    Parsed { ok: ok, merge: merge, problems: problems }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading the model
+
+pub fn Merge.total(m: Merge) -> u64 { m.conflicts.len() }
+
+pub fn Merge.resolved(m: Merge) -> u64 {
+    let count: u64 = 0
+    for c in m.conflicts {
+        if c.choice is .Some(_) { count += 1 }
+    }
+    count
+}
+
+pub fn Merge.unresolved(m: Merge) -> u64 { m.conflicts.len() - Merge.resolved(m) }
+
+pub fn Merge.is_clean(m: Merge) -> bool { Merge.unresolved(m) == 0u64 }
+
+pub fn Merge.can_undo(m: Merge) -> bool { !m.undo.is_empty() }
+
+pub fn Merge.undo_depth(m: Merge) -> u64 { m.undo.len() }
+
+/// A conflict record by id, cloned for drawing. Use `Merge.span` for its place in the text.
+pub fn Merge.conflict(m: Merge, id: u64) -> Option<Conflict> {
+    if id >= m.conflicts.len() { return Option.None }
+    Option.Some(m.conflicts[id].clone())
+}
+
+/// The conflict under the navigation cursor, if any.
+pub fn Merge.focused(m: Merge) -> Option<Conflict> {
+    match m.cursor {
+        .Some(id) => Merge.conflict(m, id)
+        .None => Option.None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rendering
+
+/// Render the current state: resolved blocks become the accepted text (without markers),
+/// unresolved blocks stay byte-for-byte as they appeared in the source.
+pub fn Merge.render(m: Merge) -> Rendered {
+    if m.conflicts.is_empty() { return Rendered { text: m.source.clone(), spans: [] } }
+    let out = std.text.Builder.with_capacity(m.source.len())
+    let spans: Vec<Span> = Vec.with_capacity<Span>(m.conflicts.len())
+    let pos: u64 = 0
+    for c in m.conflicts {
+        if c.start > pos { out.push_str(m.source[pos..c.start]) }
+        let before = out.len()
+        match c.choice {
+            .Some(.Current) => out.push_str(c.current)
+            .Some(.Incoming) => out.push_str(c.incoming)
+            .Some(.Both) => { out.push_str(c.current); out.push_str(c.incoming) }
+            .None => out.push_str(m.source[c.start..c.end])
+        }
+        spans.push(Span { start: before, end: out.len() })
+        pos = c.end
+    }
+    if pos < m.source.len() { out.push_str(m.source[pos..m.source.len()]) }
+    Rendered { text: out.finish(), spans: spans }
+}
+
+/// Just the rendered text.
+pub fn Merge.text(m: Merge) -> str { Merge.render(m).text }
+
+/// Byte range of one conflict in the rendered text.
+pub fn Merge.span(m: Merge, id: u64) -> Option<Span> {
+    let r = Merge.render(m)
+    if id >= r.spans.len() { return Option.None }
+    Option.Some(r.spans[id])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Actions
+
+/// Accept `choice` for conflict `id`. Returns false for an unknown id. Accepting the same choice
+/// twice is a no-op and records no undo step; changing a resolved conflict records one.
+pub fn Merge.accept(mut m: Merge, id: u64, choice: Choice) -> bool {
+    if id >= m.conflicts.len() { return false }
+    let previous = m.conflicts[id].choice
+    if previous == Option.Some(choice) {
+        m.cursor = Option.Some(id)
+        return true
+    }
+    m.undo.push(Step { id: id, previous: previous })
+    m.conflicts[id].choice = Option.Some(choice)
+    m.cursor = Option.Some(id)
+    true
+}
+
+pub fn Merge.accept_current(mut m: Merge, id: u64) -> bool {
+    Merge.accept(mut m, id, .Current)
+}
+
+pub fn Merge.accept_incoming(mut m: Merge, id: u64) -> bool {
+    Merge.accept(mut m, id, .Incoming)
+}
+
+pub fn Merge.accept_both(mut m: Merge, id: u64) -> bool {
+    Merge.accept(mut m, id, .Both)
+}
+
+/// Accept a choice for the conflict under the cursor. False when nothing is focused or the
+/// cursor is stale.
+pub fn Merge.accept_focused(mut m: Merge, choice: Choice) -> bool {
+    match m.cursor {
+        .Some(id) => Merge.accept(mut m, id, choice)
+        .None => false
+    }
+}
+
+/// Undo the newest acceptance or change, restoring the previous choice (possibly unresolved) and
+/// moving the cursor to that conflict. False when there is nothing to undo.
+pub fn Merge.undo(mut m: Merge) -> bool {
+    if m.undo.is_empty() { return false }
+    let step = try { m.undo.pop()? } catch { std.NotFound { .. } => { return false } }
+    m.conflicts[step.id].choice = step.previous
+    m.cursor = Option.Some(step.id)
+    true
+}
+
+/// Select and return the next unresolved conflict after the cursor, wrapping around. Returns
+/// None and leaves the cursor alone when every conflict is resolved.
+pub fn Merge.next(mut m: Merge) -> Option<u64> {
+    let n = m.conflicts.len()
+    if n == 0u64 { return Option.None }
+    let first: u64 = match m.cursor {
+        .Some(c) => (c + 1u64) % n
+        .None => 0u64
+    }
+    let i: u64 = 0
+    while i < n {
+        let id = (first + i) % n
+        if m.conflicts[id].choice is .None {
+            m.cursor = Option.Some(id)
+            return Option.Some(id)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Select and return the previous unresolved conflict before the cursor, wrapping around.
+pub fn Merge.prev(mut m: Merge) -> Option<u64> {
+    let n = m.conflicts.len()
+    if n == 0u64 { return Option.None }
+    let last: u64 = match m.cursor {
+        .Some(c) => if c == 0u64 { n - 1u64 } else { c - 1u64 }
+        .None => n - 1u64
+    }
+    let i: u64 = 0
+    while i < n {
+        let id = (last + n - i) % n
+        if m.conflicts[id].choice is .None {
+            m.cursor = Option.Some(id)
+            return Option.Some(id)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Put the cursor on a conflict without changing it.
+pub fn Merge.focus(mut m: Merge, id: u64) -> bool {
+    if id >= m.conflicts.len() { return false }
+    m.cursor = Option.Some(id)
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Disk-change guard, delegated to core/conflicts.blood
+
+/// What to do when the file behind an open merge changed on disk (`aorta.ConflictKind.Changed`,
+/// through `aorta.conflict_decide`): a clean buffer reloads (`.Reload`), a dirty one needs the
+/// user's decision (`.Compare`, prompt, buffer kept). Never writes the disk.
+pub fn disk_action(dirty: bool) -> aorta.ConflictDecision {
+    aorta.conflict_decide(.Changed, dirty)
+}
+
+pub fn Merge.reload_decision(m: Merge, dirty: bool) -> aorta.ConflictDecision {
+    aorta.conflict_decide(.Changed, dirty)
+}
+
+test "a leading BOM stays outside the first conflict and survives every resolution" {
+    let text = "\u{feff}<<<<<<< HEAD\nours\r\n=======\ntheirs\r\n>>>>>>> topic\n"
+    let p = parse(text)
+    assert p.ok && p.merge.total() == 1
+    let .Some(c) = p.merge.conflict(0) else { assert false; return }
+    assert c.start == 3 && c.current == "ours\r\n" && c.incoming == "theirs\r\n"
+    assert Merge.text(p.merge) == text
+    assert Merge.accept_current(mut p.merge, 0)
+    assert Merge.text(p.merge) == "\u{feff}ours\r\n"
+    let rendered = Merge.render(p.merge)
+    assert rendered.spans[0] == Span { start: 3, end: 9 }
+    assert Merge.accept_incoming(mut p.merge, 0)
+    assert Merge.text(p.merge) == "\u{feff}theirs\r\n"
+    // A BOM alone, or plain text after it, is preserved without inventing a conflict.
+    assert Merge.text(parse("\u{feff}plain\n").merge) == "\u{feff}plain\n"
+    // A malformed first block still reports the fault at line 1.
+    let bad = parse("\u{feff}<<<<<<< HEAD\nours\n")
+    assert !bad.ok && bad.problems == [Problem { line: 1, fault: .Unclosed }]
+}

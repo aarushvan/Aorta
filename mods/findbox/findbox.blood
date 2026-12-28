@@ -1,0 +1,935 @@
+/// Ported from VS Code 1.151.0 src/vs/editor/contrib/find/browser/findController.ts (start
+/// options, seeding, toggles, match actions and replace actions) and
+/// src/vs/editor/contrib/find/browser/findWidgetSearchHistory.ts (history recording rules).
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// `FindBox` is the one value the app keeps in its state: the find/replace state, the find
+/// model (decorations, selection mirror, bounded search job), the widget's regex validation
+/// message and the `aorta.findhistory` MRU. The app applies `Effect`s returned by
+/// `take_effects`, focuses the `Focus` returned by `start`/`open_*`, and calls `advance` while
+/// `is_scanning` is true.
+namespace aorta.findbox
+
+/// Upstream `SEARCH_STRING_MAX_LENGTH`.
+pub const SEARCH_STRING_MAX_LENGTH: u64 = 524_288
+/// findhistory limit used for the widget history (upstream HistoryNavigator limit is 100).
+pub const HISTORY_LIMIT: u64 = 100
+
+/// Which widget input should take keyboard focus.
+@derive(Copy, Eq, Show)
+pub enum Focus { Find, Replace }
+
+/// Keyboard focus target requested by the view (`Act.Focus`) for the custom Tab order.
+@derive(Copy, Eq, Show)
+pub enum Target { None, Find, Replace, Case, Word, Regex, Prev, Next, Selection, Close, Preserve, ReplaceOne, ReplaceAll, Twist, Editor }
+
+/// How long the closed-box options hint stays visible after a toggle (`FindOptionsWidget`).
+pub const OPTIONS_HINT_MS: u64 = 2000
+
+/// `editor.find.seedSearchStringFromSelection` values (`'never' | 'always' | 'selection'`).
+@derive(Copy, Eq, Show)
+pub enum SeedSetting { Never, Always, Selection }
+
+/// `editor.find.autoFindInSelection` values (`'never' | 'always' | 'multiline'`).
+@derive(Copy, Eq, Show)
+pub enum AutoFind { Never, Always, Multiline }
+
+/// Upstream `getSelectionSearchString` seeding mode.
+@derive(Copy, Eq, Show)
+pub enum SeedMode { None, Single, Multiple }
+
+/// Upstream `FindStartFocusAction`.
+@derive(Copy, Eq, Show)
+pub enum StartFocus { NoChange, FindInput, ReplaceInput }
+
+/// Defaults of `EditorOption.find` in VS Code 1.151.0.
+@derive(Copy, Eq, Show)
+pub struct FindConfig {
+    pub loop_back: bool = true
+    pub seed_setting: SeedSetting = .Always
+    pub auto_find: AutoFind = .Never
+    pub cursor_move_on_type: bool = true
+}
+
+/// Upstream `IFindStartOptions` without clipboards/animation.
+@derive(Copy, Eq, Show)
+pub struct StartOptions {
+    pub force_reveal_replace: bool = false
+    pub seed: SeedMode = .None
+    pub seed_non_empty_selection: bool = false
+    pub should_focus: StartFocus = .NoChange
+    pub update_search_scope: bool = false
+    pub loop_back: bool = true
+    pub auto_find: AutoFind = .Never
+}
+
+/// Actions the widget view sends. The app wraps them in its own message type.
+pub enum Act {
+    /// The find input changed (findOnType).
+    Term(str)
+    /// The replace input changed.
+    Replace(str)
+    ToggleReplace
+    ToggleCase
+    ToggleWord
+    ToggleRegex
+    TogglePreserve
+    ToggleSelection
+    /// Next match (Enter in the find input, F3, Next Match button).
+    Next
+    /// Previous match (Shift+Enter in the find input, Shift+F3, Previous Match button).
+    Prev
+    /// Close button / Escape.
+    Close
+    /// Replace (Enter in the replace input / Replace button).
+    ReplaceOne
+    /// Replace All (Ctrl+Alt+Enter / Replace All button).
+    ReplaceAll
+    /// Select all matches (Alt+Enter).
+    SelectAllMatches
+    /// Up in an input: older history entry.
+    HistPrev
+    /// Down in an input: newer history entry / draft.
+    HistNext
+    /// Move keyboard focus (Tab order, toggle arrows, Escape from a toggle). No state change;
+    /// the app focuses the id for the target (see `APP-HOOKS.md` / `app/findbox_hooks.blood`).
+    Focus(Target)
+    /// Drag the left sash to a new width (>= WIDGET_W; narrower drags are ignored).
+    Resize { width: f32 }
+    /// Double-click the sash: maximise to the available width, or restore 419px.
+    ResizeToggle
+    /// Pointer entered (`on = true`) or left the closed-box options hint.
+    OptionsHover { on: bool }
+}
+
+/// Everything the widget needs, in plain `std.Storable` data.
+pub struct FindBox {
+    pub state: FindReplaceState = FindReplaceState {}
+    pub model: FindModel = FindModel.new()
+    /// True while upstream's `FindModelBoundToEditorModel` would exist (widget revealed).
+    pub model_active: bool = false
+    pub history: aorta.findhistory.FindHistory = aorta.findhistory.FindHistory.new(HISTORY_LIMIT)
+    /// Message of the last regex compile refusal, `""` when the query compiled.
+    pub validation: str = ""
+    /// Mirrored primary editor selection and cursor position.
+    pub selection: Span = Span {}
+    pub position: u64 = 0
+    /// Last focus request (the app focuses the id of this field after `open_*`/`act`).
+    pub focus: Focus = .Find
+    /// Keyboard focus target requested by the last `Act.Focus` (the app focuses it and clears it).
+    pub focus_target: Target = .None
+    /// True while the focused find input still holds a freshly seeded query that has not been
+    /// edited. `ui.Field` places the caret at the end of an externally set value (it has no
+    /// select-all-on-focus), so the first typed append replaces the seed like a selected seed.
+    pub seed_untouched: bool = false
+    /// Number of replacements in the last Replace/Replace All plan (for status text).
+    pub last_count: u64 = 0
+    /// User resize state (sash drag): normal width, resized width, or fill the editor width.
+    pub resized: bool = false
+    pub resize_w: f32 = 0.0
+    pub resize_fill: bool = false
+    /// Closed-box options hint (`FindOptionsWidget`): shown after Alt+C/W/R/P with the box
+    /// closed; `options_until` is the app-clock deadline in ms (0 = the app arms it).
+    pub options_on: bool = false
+    pub options_until: u64 = 0
+    pub options_hover: bool = false
+}
+
+pub fn FindBox.new() -> FindBox { FindBox {} }
+
+// ---------------------------------------------------------------------------------------------
+// Seeding helpers
+
+fn is_word_scalar(c: u32) -> bool {
+    (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c == 95u32 || c >= 128u32
+}
+
+/// Word at byte offset `pos` (Unicode letters/digits/`_`, like the default editor word pattern).
+pub fn word_at(text: str, pos: u64) -> str {
+    let n = text.len()
+    let p = if pos > n { n } else { pos }
+    // If `p` is on a word character use it; otherwise try the character before.
+    let at = p
+    if at == n || !is_word_scalar(std.text.decode_char(text, at).c) {
+        if at == 0 { return "" }
+        let prev = text.floor_char_boundary(at - 1)
+        if prev == at || !is_word_scalar(std.text.decode_char(text, prev).c) { return "" }
+        at = prev
+    }
+    let lo = at
+    while lo > 0 {
+        let prev = text.floor_char_boundary(lo - 1)
+        if prev == lo { break }
+        if !is_word_scalar(std.text.decode_char(text, prev).c) { break }
+        lo = prev
+    }
+    let hi = at
+    while hi < n {
+        let d = std.text.decode_char(text, hi)
+        if !is_word_scalar(d.c) { break }
+        hi += d.len
+    }
+    text[lo..hi].clone()
+}
+
+/// True when `sp` covers one line only (no LF inside).
+pub fn selection_is_single_line(text: str, sp: Span) -> bool {
+    let n = text.len()
+    let lo = if sp.lo > n { n } else { sp.lo }
+    let hi = if sp.hi > n { n } else if sp.hi < lo { lo } else { sp.hi }
+    std.bytes.find_byte(text, lo, hi, 10u8) >= hi
+}
+
+/// Upstream `getSelectionSearchString(editor, seedSearchStringFromSelection, seedNonEmptySelection)`.
+pub fn get_selection_search_string(text: str, sel: Span, mode: SeedMode, seed_non_empty_selection: bool) -> Option<str> {
+    let n = text.len()
+    let lo = if sel.lo > n { n } else { sel.lo }
+    let hi = if sel.hi > n { n } else if sel.hi < lo { lo } else { sel.hi }
+    let single = selection_is_single_line(text, Span { lo, hi })
+    let allow = (mode is .Single && single) || mode is .Multiple
+    if !allow { return .None }
+    if lo == hi {
+        let w = word_at(text, lo)
+        if !w.is_empty() && !seed_non_empty_selection { return .Some(w) }
+        .None
+    } else {
+        if hi - lo < SEARCH_STRING_MAX_LENGTH { .Some(text[lo..hi].clone()) } else { .None }
+    }
+}
+
+/// `strings.escapeRegExpCharacters`: `[\\{}*+?|^$.[\]()]`.
+pub fn escape_regex_characters(value: str) -> str {
+    let n = value.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let c = value.byte(i)
+        let special = c == 92u8 || c == 123u8 || c == 125u8 || c == 42u8 || c == 43u8 || c == 63u8
+            || c == 124u8 || c == 94u8 || c == 36u8 || c == 46u8 || c == 91u8 || c == 93u8
+            || c == 40u8 || c == 41u8
+        if special { out.push_byte(92u8) }
+        out.push_byte(c)
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Validation message for the find input (`new RegExp(value, 'gu')` in upstream). Empty when
+/// the query is not a regex or compiles; otherwise the refusal reason.
+pub fn validation_message(term: str, is_regex: bool) -> str {
+    if term.is_empty() || !is_regex { return "" }
+    let q = aorta.regexfind.Query { term: term.clone(), match_case: true, word: false, regex: true, replace: .None }
+    match (try aorta.regexfind.Finder.new(q)) {
+        .Ok(_) => ""
+        .Err(bad) => bad.why.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Applying state changes
+
+fn current_flags(b: FindBox) -> aorta.findhistory.Flags {
+    aorta.findhistory.Flags { match_case: b.state.match_case(), word: b.state.whole_word(), regex: b.state.is_regex() }
+}
+
+priv fn sync_from_state(mut b: FindBox) {
+    b.model.selection = b.selection
+    b.model.position = b.position
+    b.model.cursor_move_on_type = true
+}
+
+/// Apply a state change and let the model react exactly like upstream: close disposes the
+/// model, reveal creates it, every query/option/scope change researches.
+pub fn apply_change(mut b: FindBox, move ch: Change, move_cursor: bool, update_history: bool, text: str) -> StateEvent {
+    if ch.search_string is .Some(_) { b.seed_untouched = false }
+    let ev = change(mut b.state, move ch, move_cursor, update_history)
+    if ev.is_revealed {
+        if b.state.is_revealed() {
+            b.options_on = false
+            b.options_until = 0
+            b.options_hover = false
+            if !b.model_active {
+                b.model = FindModel.new()
+                b.model_active = true
+                sync_from_state(mut b)
+                let cur_sel = b.selection
+                let cur_pos = b.position
+                // Upstream constructor: this.research(false, this._state.searchScope).
+                research(mut b.model, mut b.state, text, false, .FromState, cur_sel, cur_pos)
+            }
+        } else {
+            b.model = FindModel.new()
+            b.model_active = false
+            b.validation = ""
+        }
+    }
+    if ev.search_string {
+        b.validation = validation_message(b.state.search_string(), b.state.is_regex())
+    }
+    if ev.is_regex {
+        b.validation = validation_message(b.state.search_string(), b.state.is_regex())
+    }
+    if b.model_active {
+        sync_from_state(mut b)
+        // on_state_change calls research which reads m.selection/m.position (set above).
+        on_state_change(mut b.model, mut b.state, text, ev)
+        if !b.model.error.is_empty() { b.validation = b.model.error.clone() }
+    }
+    if update_history {
+        let term = b.state.search_string()
+        let rep = b.state.replace_string()
+        if !term.is_empty() || !rep.is_empty() {
+            let _ = b.history.record(term, rep, current_flags(b))
+        }
+    }
+    // The model may have picked/moved the current match during research: mirror it back.
+    if b.model_active { sync_after_model(mut b) }
+    ev
+}
+
+priv fn field_change(mut b: FindBox, move ch: Change, move_cursor: bool, text: str) {
+    b.history.reset_browse()
+    let _ = apply_change(mut b, move ch, move_cursor, true, text)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Start (Ctrl+F, Ctrl+H, F3, Find with Selection)
+
+/// Upstream `FindController._start` + `CommonFindController._start`, without clipboard and
+/// animation. `sel`/`pos` are the current editor selection and cursor. Returns the field the
+/// app should focus.
+pub fn start(mut b: FindBox, text: str, sel: Span, pos: u64, opts: StartOptions) -> Focus {
+    // FindController._start: autoFindInSelection ANDs into updateSearchScope.
+    let update_scope = opts.update_search_scope
+    let single = selection_is_single_line(text, sel)
+    match opts.auto_find {
+        .Always => update_scope = true
+        .Never => ()
+        .Multiline => if !single { update_scope = true }
+    }
+    let was_visible = b.state.is_revealed() && b.model_active
+    b.selection = sel
+    b.position = pos
+
+    // Seeding (upstream CommonFindController._start).
+    let seeded: Option<str> = .None
+    if opts.seed is .Single {
+        if get_selection_search_string(text, sel, .Single, opts.seed_non_empty_selection) is .Some(s) {
+            if !s.is_empty() {
+                if b.state.is_regex() {
+                    seeded = .Some(escape_regex_characters(s))
+                } else {
+                    seeded = .Some(s)
+                }
+            }
+        }
+    } else if opts.seed is .Multiple && !update_scope {
+        if get_selection_search_string(text, sel, .Multiple, false) is .Some(s) {
+            if !s.is_empty() { seeded = .Some(s) }
+        }
+    }
+
+    // Reveal / replace reveal.
+    let replace_revealed = b.state.is_replace_revealed()
+    if opts.force_reveal_replace { replace_revealed = true }
+    else if !was_visible { replace_revealed = false }
+
+    // Dispose the model first (it is recreated by the is_revealed change).
+    b.model = FindModel.new()
+    b.model_active = false
+
+    let seeds_find_input = opts.should_focus is .FindInput && seeded is .Some(_)
+    let ch = Change {
+        search_string: seeded
+        is_revealed: .Some(true)
+        is_replace_revealed: .Some(replace_revealed)
+        search_scope: if update_scope && !sel.empty() { .Set(single_scope(sel)) } else { .Keep }
+        loop_back: .Some(opts.loop_back)
+    }
+    let _ = apply_change(mut b, move ch, false, false, text)
+    if b.state.is_revealed() && !b.model_active {
+        // Ctrl+F / Ctrl+H / F3 pressed while the widget is already revealed: the state did
+        // not transition, so apply_change did not recreate the model we just disposed.
+        b.model = FindModel.new()
+        b.model_active = true
+        sync_from_state(mut b)
+        let cur_sel = b.selection
+        let cur_pos = b.position
+        research(mut b.model, mut b.state, text, false, .FromState, cur_sel, cur_pos)
+        if !b.model.error.is_empty() { b.validation = b.model.error.clone() }
+        sync_after_model(mut b)
+    }
+    // Only a non-empty query seeded into the find input itself is an untouched seed.
+    b.seed_untouched = seeds_find_input
+    // search_scope uses the raw current selections upstream; single-selection apps pass `sel`.
+    match opts.should_focus {
+        .FindInput => { b.focus = .Find; .Find }
+        .ReplaceInput => { b.focus = .Replace; .Replace }
+        .NoChange => b.focus
+    }
+}
+
+/// StartFindAction (Ctrl+F): seed from the single-line selection or word under the cursor,
+/// expand the replace row only if it was already open, focus the find input.
+pub fn open_find(mut b: FindBox, text: str, sel: Span, pos: u64, cfg: FindConfig) -> Focus {
+    let seed: SeedMode = if cfg.seed_setting != .Never { .Single } else { .None }
+    let opts = StartOptions {
+        force_reveal_replace: false
+        seed
+        seed_non_empty_selection: cfg.seed_setting is .Selection
+        should_focus: .FindInput
+        update_search_scope: false
+        loop_back: cfg.loop_back
+        auto_find: cfg.auto_find
+    }
+    start(mut b, text, sel, pos, opts)
+}
+
+/// StartFindReplaceAction (Ctrl+H): reveal the replace row; focus the replace input when the
+/// find input was focused or the selection seeded the search, else focus the find input.
+pub fn open_replace(mut b: FindBox, text: str, sel: Span, pos: u64, find_input_focused: bool, cfg: FindConfig) -> Focus {
+    let single = selection_is_single_line(text, sel)
+    let seed_from_sel = !sel.empty() && single && cfg.seed_setting != .Never && !find_input_focused
+    let should_focus = if find_input_focused || seed_from_sel { StartFocus.ReplaceInput } else { StartFocus.FindInput }
+    let opts = StartOptions {
+        force_reveal_replace: true
+        seed: if seed_from_sel { .Single } else { .None }
+        seed_non_empty_selection: cfg.seed_setting is .Selection
+        should_focus
+        update_search_scope: false
+        loop_back: cfg.loop_back
+        auto_find: cfg.auto_find
+    }
+    start(mut b, text, sel, pos, opts)
+}
+
+/// StartFindWithSelectionAction (seed "multiple" without focusing the widget).
+pub fn find_with_selection(mut b: FindBox, text: str, sel: Span, pos: u64, cfg: FindConfig) -> Focus {
+    let opts = StartOptions {
+        force_reveal_replace: false
+        seed: .Multiple
+        seed_non_empty_selection: false
+        should_focus: .NoChange
+        update_search_scope: false
+        loop_back: cfg.loop_back
+        auto_find: cfg.auto_find
+    }
+    start(mut b, text, sel, pos, opts)
+}
+
+/// Upstream `closeFindWidget`: hide and clear the find scope; focus returns to the editor.
+pub fn close_find_widget(mut b: FindBox, text: str) {
+    let ch = Change { is_revealed: .Some(false), search_scope: .Clear }
+    let _ = apply_change(mut b, move ch, false, false, text)
+    // Leaving history browsing ends it without restoring the draft: the fields keep the
+    // recalled query, which is what the next Ctrl+F shows.
+    b.history.reset_browse()
+    b.seed_untouched = false
+    b.focus = .Find
+}
+
+/// Upstream `matchFindAction(editor, next)`: move to the next/previous match; when that does
+/// not land on a match (no model, or selection unchanged) start the find widget with the seed
+/// rules (focus unchanged) and try once more. F3 / Shift+F3 / Enter / Shift+Enter use this.
+pub fn match_action(mut b: FindBox, text: str, next: bool, cfg: FindConfig) {
+    let prev = b.selection
+    let had_model = b.model_active
+    if had_model {
+        sync_from_state(mut b)
+        let effects_before = b.model.effects.len()
+        if next { move_to_next(mut b.model, mut b.state, text) } else { move_to_prev(mut b.model, mut b.state, text) }
+        sync_after_model(mut b)
+        // An unchanged target (single match, or wrapping to the same match) still queued a
+        // Reveal. Keep it instead of restarting the search, which would drop the effect (and
+        // leave an async large-file scan with nothing revealed yet).
+        if !span_eq(prev, b.selection) || b.model.effects.len() > effects_before { return }
+    }
+    // Upstream: runMatch() landed on nothing, so start() (no focus change) and try again.
+    let seed: SeedMode = if b.state.search_string().is_empty() && cfg.seed_setting != .Never { .Single } else { .None }
+    let opts = StartOptions {
+        force_reveal_replace: false
+        seed
+        seed_non_empty_selection: cfg.seed_setting is .Selection
+        should_focus: .NoChange
+        update_search_scope: false
+        loop_back: cfg.loop_back
+        auto_find: cfg.auto_find
+    }
+    let cur_sel = b.selection
+    let cur_pos = b.position
+    let _ = start(mut b, text, cur_sel, cur_pos, opts)
+    if b.model_active {
+        sync_from_state(mut b)
+        if next { move_to_next(mut b.model, mut b.state, text) } else { move_to_prev(mut b.model, mut b.state, text) }
+        sync_after_model(mut b)
+    }
+}
+
+fn single_scope(s: Span) -> Vec<Span> {
+    let v: Vec<Span> = Vec.with_capacity(1)
+    v.push(s)
+    v
+}
+
+pub fn next_match_action(mut b: FindBox, text: str, cfg: FindConfig) {
+    match_action(mut b, text, true, cfg)
+}
+
+pub fn prev_match_action(mut b: FindBox, text: str, cfg: FindConfig) {
+    match_action(mut b, text, false, cfg)
+}
+
+priv fn sync_after_model(mut b: FindBox) {
+    b.selection = b.model.selection
+    b.position = b.model.position
+}
+
+// ---------------------------------------------------------------------------------------------
+// Toggles (upstream CommonFindController.toggle*)
+
+fn toggle_on(mut b: FindBox, text: str, which: u8) {
+    b.history.reset_browse()
+    let ch = match which {
+        0u8 => Change { match_case: .Some(!b.state.match_case()) }
+        1u8 => Change { whole_word: .Some(!b.state.whole_word()) }
+        2u8 => Change { is_regex: .Some(!b.state.is_regex()) }
+        _ => Change { preserve_case: .Some(!b.state.preserve_case()) }
+    }
+    let _ = apply_change(mut b, move ch, false, true, text)
+}
+
+pub fn toggle_case_sensitive(mut b: FindBox, text: str) { toggle_on(mut b, text, 0u8) }
+pub fn toggle_whole_words(mut b: FindBox, text: str) { toggle_on(mut b, text, 1u8) }
+pub fn toggle_regex(mut b: FindBox, text: str) { toggle_on(mut b, text, 2u8) }
+pub fn toggle_preserve_case(mut b: FindBox, text: str) { toggle_on(mut b, text, 3u8) }
+
+/// Update the active `editor.wordSeparators` string and re-run the search if it changed.
+pub fn set_word_separators(mut b: FindBox, separators: str, text: str) {
+    let _ = apply_change(mut b, Change { word_separators: .Some(separators.clone()) }, false, false, text)
+}
+
+/// Upstream `toggleSearchScope`: on -> the current non-empty selection(s) become the scope;
+/// off -> clear the scope. (`sel` is the primary selection; the app passes all selections.)
+pub fn toggle_search_scope_with(mut b: FindBox, text: str, sels: Vec<Span>) {
+    b.history.reset_browse()
+    if b.state.search_scope is .Some(_) {
+        let ch = Change { search_scope: .Clear }
+        let _ = apply_change(mut b, move ch, true, true, text)
+    } else {
+        let scopes: Vec<Span> = []
+        for s in sels {
+            if !s.empty() { scopes.push(s) }
+        }
+        if !scopes.is_empty() {
+            let ch = Change { search_scope: .Set(scopes) }
+            let _ = apply_change(mut b, move ch, true, true, text)
+        }
+    }
+}
+
+pub fn toggle_search_scope(mut b: FindBox, text: str, sel: Span) {
+    let sels: Vec<Span> = []
+    sels.push(sel)
+    toggle_search_scope_with(mut b, text, sels)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Navigation and replacements
+
+pub fn next_match(mut b: FindBox, text: str) {
+    if !b.model_active { return }
+    sync_from_state(mut b)
+    move_to_next(mut b.model, mut b.state, text)
+    sync_after_model(mut b)
+}
+
+pub fn prev_match(mut b: FindBox, text: str) {
+    if !b.model_active { return }
+    sync_from_state(mut b)
+    move_to_prev(mut b.model, mut b.state, text)
+    sync_after_model(mut b)
+}
+
+pub fn go_to_match(mut b: FindBox, text: str, index: u64) {
+    if !b.model_active { return }
+    sync_from_state(mut b)
+    move_to_match(mut b.model, mut b.state, index)
+    sync_after_model(mut b)
+}
+
+pub fn replace_one(mut b: FindBox, text: str) {
+    if !b.model_active { return }
+    sync_from_state(mut b)
+    replace(mut b.model, mut b.state, text)
+    sync_after_model(mut b)
+    b.last_count = 1u64
+}
+
+pub fn do_replace_all(mut b: FindBox, text: str) {
+    if !b.model_active { return }
+    sync_from_state(mut b)
+    replace_all(mut b.model, mut b.state, text)
+    sync_after_model(mut b)
+    // Count the Replace effect if one was queued.
+    for e in b.model.effects {
+        if e is .Replace { b.last_count = e.count }
+    }
+}
+
+pub fn do_select_all_matches(mut b: FindBox, text: str) {
+    if !b.model_active { return }
+    sync_from_state(mut b)
+    select_all_matches(mut b.model, mut b.state, text)
+    sync_after_model(mut b)
+}
+
+/// Drain the queued effects (Reveal, Replace, SelectAll).
+pub fn take_effects(mut b: FindBox) -> Vec<Effect> {
+    b.model.take_effects()
+}
+
+pub fn is_scanning(b: FindBox) -> bool { b.model_active && (b.model.is_scanning() || b.model.is_replacing()) }
+
+/// True while a large-text Replace All or Select All Matches job runs in slices.
+pub fn is_replacing(b: FindBox) -> bool { b.model_active && b.model.is_replacing() }
+
+/// True while the closed-box options hint should be drawn (`options_on` and not expired; hover
+/// keeps it up). `options_until == 0` with no hover means the app has not armed the deadline yet.
+pub fn options_visible(b: FindBox, now_ms: u64) -> bool {
+    b.options_on && !b.state.is_revealed() && (b.options_hover || now_ms < b.options_until)
+}
+
+/// Advance a bounded search slice; returns true while still scanning.
+pub fn tick(mut b: FindBox, text: str) -> bool {
+    if !b.model_active { return false }
+    let more = advance(mut b.model, mut b.state, text)
+    sync_after_model(mut b)
+    if !b.model.error.is_empty() { b.validation = b.model.error.clone() }
+    more
+}
+
+/// Mirror an editor text change made outside the find widget (typing, undo, paste...).
+/// Upstream content change: set start position to the cursor and research(false).
+pub fn editor_changed(mut b: FindBox, text: str, sel: Span, pos: u64) {
+    b.selection = sel
+    b.position = pos
+    if !b.model_active { return }
+    content_changed(mut b.model, mut b.state, text, sel, pos, false)
+    if !b.model.error.is_empty() { b.validation = b.model.error.clone() }
+}
+
+/// Mirror an editor selection/cursor change made outside the widget (click, arrows, undo/redo).
+pub fn editor_selection(mut b: FindBox, sel: Span, pos: u64, explicit: bool) {
+    b.selection = sel
+    b.position = pos
+    if b.model_active { cursor_moved(mut b.model, sel, pos, explicit) }
+}
+
+/// Marks beside the scrollbar for the current matches (see `FindDecorations.marks`).
+pub fn marks(b: FindBox, rows: u64, viewport_h: f32, row_of: |u64| -> u64) -> Marks {
+    if !b.model_active { return Marks {} }
+    b.model.decorations.marks(rows, viewport_h, row_of)
+}
+
+/// Spans of all currently stored matches (for editor highlights).
+pub fn match_spans(b: FindBox) -> Vec<Span> {
+    if !b.model_active { return [] }
+    b.model.decorations.matches.clone()
+}
+
+/// Number of stored match spans (0 while no model is active).
+pub fn match_count(b: FindBox) -> u64 {
+    if !b.model_active { return 0 }
+    b.model.decorations.matches.len()
+}
+
+/// One stored match span by index (indices are ascending document order).
+pub fn match_at(b: FindBox, index: u64) -> Span {
+    if !b.model_active { return Span {} }
+    let spans = b.model.decorations.matches
+    if index < spans.len() { spans[index] } else { Span {} }
+}
+
+/// Index range `[start, end)` of stored matches that can satisfy the editor-row test
+/// `sp.lo < hi && sp.hi > lo`. Matches are stored in ascending, non-overlapping search order,
+/// so both bounds are binary searches instead of walking every match on every painted row.
+pub fn matches_in_range(b: FindBox, lo: u64, hi: u64) -> (u64, u64) {
+    if !b.model_active { return (0u64, 0u64) }
+    let spans = b.model.decorations.matches
+    let n = spans.len()
+    let a: u64 = 0u64
+    let z = n
+    while a < z {
+        let mid = a + (z - a) / 2u64
+        if spans[mid].hi <= lo { a = mid + 1u64 } else { z = mid }
+    }
+    let start = a
+    a = start
+    z = n
+    while a < z {
+        let mid = a + (z - a) / 2u64
+        if spans[mid].lo < hi { a = mid + 1u64 } else { z = mid }
+    }
+    (start, a)
+}
+
+pub fn current_index(b: FindBox) -> u64 {
+    if !b.model_active { return 0 }
+    b.model.decorations.current_position
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistence (query, replace, toggles and MRU history)
+
+priv fn persist_escape(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != 92u8 && c != 10u8 && c != 13u8 && c != 9u8 { continue }
+        out.push(s[from..i])
+        if c == 92u8 {
+            out.push("\\\\")
+        } else if c == 10u8 {
+            out.push("\\n")
+        } else if c == 13u8 {
+            out.push("\\r")
+        } else {
+            out.push("\\t")
+        }
+        from = i + 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+priv fn persist_unescape(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 92u8 && i + 1 < s.len() {
+            let d = s.byte(i + 1)
+            if d == 92u8 || d == 110u8 || d == 114u8 || d == 116u8 {
+                out.push(s[from..i])
+                if d == 92u8 {
+                    out.push("\\")
+                } else if d == 110u8 {
+                    out.push("\n")
+                } else if d == 114u8 {
+                    out.push("\r")
+                } else {
+                    out.push("\t")
+                }
+                i += 2
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+priv fn persist_bit(b: bool) -> str { if b { "1" } else { "0" } }
+priv fn is_persist_bit(c: u8) -> bool { c == 48u8 || c == 49u8 }
+
+/// Serialize the persisted find/replace state (query, replace, actual toggles) and MRU history
+/// as a single UTF-8 text document. Uses the same line escaping as `aorta.findhistory`.
+pub fn FindBox.persist_text(b: FindBox) -> str {
+    let out = "findbox-v1\nflags\t"
+    out.push(persist_bit(b.state.actual_match_case()))
+    out.push(persist_bit(b.state.actual_whole_word()))
+    out.push(persist_bit(b.state.actual_is_regex()))
+    out.push(persist_bit(b.state.actual_preserve_case()))
+    out.push("\nquery\t")
+    out.push(persist_escape(b.state.search_string()))
+    out.push("\nreplace\t")
+    out.push(persist_escape(b.state.replace_string()))
+    out.push("\n")
+    out.push(b.history.to_lines())
+    out
+}
+
+/// Restore persisted find/replace state and MRU history written by [[FindBox.persist_text]].
+/// Leaves the widget hidden and skips malformed/unknown lines safely.
+pub fn FindBox.restore_text(mut b: FindBox, text: str) {
+    let query: Option<str> = .None
+    let repl: Option<str> = .None
+    let mc: Option<bool> = .None
+    let ww: Option<bool> = .None
+    let rx: Option<bool> = .None
+    let pc: Option<bool> = .None
+    let hist_lines = ""
+    let has_hist = false
+    for line in text.lines() {
+        if line == "findbox-v1" || line.is_empty() { continue }
+        if line.starts_with("flags\t") {
+            let f = line[6..line.len()]
+            if f.len() == 4u64 && is_persist_bit(f.byte(0)) && is_persist_bit(f.byte(1)) && is_persist_bit(f.byte(2)) && is_persist_bit(f.byte(3)) {
+                mc = .Some(f.byte(0) == 49u8)
+                ww = .Some(f.byte(1) == 49u8)
+                rx = .Some(f.byte(2) == 49u8)
+                pc = .Some(f.byte(3) == 49u8)
+            }
+            continue
+        }
+        if line.starts_with("query\t") {
+            let q = line[6..line.len()].clone()
+            query = .Some(persist_unescape(q))
+            continue
+        }
+        if line.starts_with("replace\t") {
+            let r = line[8..line.len()].clone()
+            repl = .Some(persist_unescape(r))
+            continue
+        }
+        if line.starts_with("v1\t") {
+            hist_lines.push(line)
+            hist_lines.push("\n")
+            has_hist = true
+        }
+    }
+    let ch = Change {
+        search_string: query
+        replace_string: repl
+        match_case: mc
+        whole_word: ww
+        is_regex: rx
+        preserve_case: pc
+    }
+    let _ = change(mut b.state, move ch, false, false)
+    b.seed_untouched = false
+    if has_hist {
+        b.history = aorta.findhistory.FindHistory.from_lines(hist_lines, HISTORY_LIMIT)
+    } else {
+        b.history = aorta.findhistory.FindHistory.new(HISTORY_LIMIT)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// History browsing (Up / Down in the inputs)
+
+pub fn history_prev(mut b: FindBox, text: str) {
+    let cur = aorta.findhistory.Entry { term: b.state.search_string(), replace: b.state.replace_string(), flags: current_flags(b) }
+    if b.history.prev(cur) is .Some(e) {
+        apply_history_entry(mut b, e, text)
+    }
+}
+
+pub fn history_next(mut b: FindBox, text: str) {
+    if b.history.next() is .Some(e) {
+        apply_history_entry(mut b, e, text)
+    }
+}
+
+priv fn apply_history_entry(mut b: FindBox, e: aorta.findhistory.Entry, text: str) {
+    let ch = Change {
+        search_string: .Some(e.term.clone())
+        replace_string: .Some(e.replace.clone())
+        match_case: .Some(e.flags.match_case)
+        whole_word: .Some(e.flags.word)
+        is_regex: .Some(e.flags.regex)
+    }
+    let _ = apply_change(mut b, move ch, true, false, text)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Widget message handling
+
+priv fn show_options(mut b: FindBox) {
+    if !b.state.is_revealed() {
+        b.options_on = true
+        b.options_until = 0
+        b.options_hover = false
+    }
+}
+
+/// Handle one widget action. Returns the field the app should focus next (only `Close` and
+/// history recall can change focus; the app may focus `findbox.focus` after every call).
+pub fn act(mut b: FindBox, move act_in: Act, text: str) -> Focus {
+    match move act_in {
+        .Term(t) => {
+            let next = t
+            if b.seed_untouched {
+                // The field has no selection, so a fresh seeded query sits before the caret and
+                // typing appends to it. The first typed append replaces the seed (as if the seed
+                // were selected); any other edit (backspace, caret move, history) applies as-is.
+                let q = b.state.search_string()
+                if !q.is_empty() && next.len() > q.len() && next.starts_with(q) {
+                    next = next[q.len()..next.len()].clone()
+                }
+            }
+            b.seed_untouched = false
+            field_change(mut b, Change { search_string: .Some(next) }, true, text)
+            b.focus = .Find
+        }
+        .Replace(t) => {
+            b.history.reset_browse()
+            let _ = apply_change(mut b, Change { replace_string: .Some(t) }, false, true, text)
+            b.focus = .Replace
+        }
+        .ToggleReplace => {
+            let ch = Change { is_replace_revealed: .Some(!b.state.is_replace_revealed()) }
+            let _ = apply_change(mut b, move ch, false, true, text)
+        }
+        .ToggleCase => {
+            let closed = !b.state.is_revealed()
+            toggle_case_sensitive(mut b, text)
+            if closed { show_options(mut b) }
+        }
+        .ToggleWord => {
+            let closed = !b.state.is_revealed()
+            toggle_whole_words(mut b, text)
+            if closed { show_options(mut b) }
+        }
+        .ToggleRegex => {
+            let closed = !b.state.is_revealed()
+            toggle_regex(mut b, text)
+            if closed { show_options(mut b) }
+        }
+        .TogglePreserve => {
+            let closed = !b.state.is_revealed()
+            toggle_preserve_case(mut b, text)
+            if closed { show_options(mut b) }
+        }
+        .ToggleSelection => {
+            let sel = b.selection
+            toggle_search_scope(mut b, text, sel)
+        }
+        .Next => match_action(mut b, text, true, FindConfig {})
+        .Prev => match_action(mut b, text, false, FindConfig {})
+        .Close => close_find_widget(mut b, text)
+        .ReplaceOne => replace_one(mut b, text)
+        .ReplaceAll => do_replace_all(mut b, text)
+        .SelectAllMatches => do_select_all_matches(mut b, text)
+        .HistPrev => history_prev(mut b, text)
+        .HistNext => history_next(mut b, text)
+        .Focus(t) => { b.focus_target = t }
+        .Resize { width } => {
+            if width >= WIDGET_W {
+                b.resized = true
+                b.resize_fill = false
+                b.resize_w = width
+            }
+        }
+        .ResizeToggle => {
+            if !b.resized || b.resize_w == WIDGET_W {
+                b.resized = true
+                b.resize_fill = true
+                b.resize_w = 0.0
+            } else {
+                b.resized = false
+                b.resize_fill = false
+                b.resize_w = 0.0
+            }
+        }
+        .OptionsHover { on } => {
+            if b.options_on {
+                b.options_hover = on
+                if !on { b.options_until = 0 }
+            }
+        }
+    }
+    b.focus
+}

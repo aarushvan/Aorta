@@ -1,0 +1,1162 @@
+/// Untitled text editors: resource allocation, model state and the service that owns untitled
+/// models. Ported from:
+/// - `../upstream/vscode/src/vs/workbench/services/untitled/common/untitledTextEditorModel.ts`
+/// - `../upstream/vscode/src/vs/workbench/services/untitled/common/untitledTextEditorService.ts`
+/// - `../upstream/vscode/src/vs/workbench/services/untitled/common/untitledTextEditorInput.ts`
+/// - `../upstream/vscode/src/vs/workbench/services/untitled/common/untitledTextEditorHandler.ts`
+///
+/// Events follow the rest of `aorta.store`: subscribe with `on_*` to get a listener handle,
+/// then drain queued events with the matching `take_*` call. No callbacks are stored.
+namespace aorta.store
+
+pub const UNTITLED_SCHEME: str = "untitled"
+pub const PLAINTEXT_LANGUAGE_ID: str = "plaintext"
+pub const NO_TYPE_ID: str = ""
+pub const ACTIVE_EDITOR_LANGUAGE_ID: str = "$\u{7b}activeEditorLanguage}"
+pub const LANGUAGE_DETECTION_SOURCE: str = "languageDetection"
+pub const DEFAULT_ENCODING: str = "utf8"
+pub const FIRST_LINE_NAME_MAX_LENGTH: u64 = 40
+pub const FIRST_LINE_NAME_CANDIDATE_MAX_LENGTH: u64 = 400
+
+/// Options for `create` / `resolve` (mirrors `IExistingUntitledTextEditorOptions`).
+pub struct UntitledNewOptions {
+    initial_value: Option<str> = .None
+    language_id: Option<str> = .None
+    encoding: Option<str> = .None
+    origin: Option<str> = .None
+    untitled_resource: Option<str> = .None
+    associated_resource: Option<AssociatedResource> = .None
+}
+
+/// Resource components associated with an untitled editor.
+pub struct AssociatedResource {
+    authority: str = ""
+    path: str = ""
+    query: str = ""
+    fragment: str = ""
+}
+
+/// Event payload for `onDidSave`.
+pub struct UntitledSaveEvent {
+    source: str
+    target: str
+}
+
+priv struct StrListener {
+    id: u64
+    active: bool = true
+    events: Vec<str> = []
+}
+
+priv struct SaveListener {
+    id: u64
+    active: bool = true
+    events: Vec<UntitledSaveEvent> = []
+}
+
+/// The model behind one untitled buffer (mirrors `UntitledTextEditorModel`).
+pub struct UntitledTextEditorModel {
+    resource: str = ""
+    has_associated_file_path: bool = false
+    initial_value: Option<str> = .None
+    preferred_language_id: Option<str> = .None
+    preferred_encoding: Option<str> = .None
+    configured_encoding: str = "utf8"
+    configured_label_format: str = "content"
+    cached_model_first_line_words: Option<str> = .None
+    language_id: Option<str> = .None
+    has_language_set_explicitly: bool = false
+    text_editor_model: Option<str> = .None
+    dirty: bool = false
+    resolved: bool = false
+    disposed: bool = false
+    backup: Option<str> = .None
+    backup_was_resolved: bool = false
+    ignore_dirty_on_model_content_change: bool = false
+
+    // Event counters. A subscriber takes a baseline and observes increments.
+    content_events: u64 = 0
+    dirty_events: u64 = 0
+    name_events: u64 = 0
+    encoding_events: u64 = 0
+    revert_events: u64 = 0
+    will_dispose_events: u64 = 0
+}
+
+// ---- Name helpers ----
+
+priv fn ascii_alnum(cp: u32) -> bool {
+    (cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+}
+
+priv fn word_like(cp: u32) -> bool {
+    if ascii_alnum(cp) { return true }
+    if cp < 128u32 { return false }
+    if (cp >= 0x2000u32 && cp <= 0x206fu32) || (cp >= 0x2190u32 && cp <= 0x2bffu32)
+        || (cp >= 0x3000u32 && cp <= 0x303fu32) || (cp >= 0x1f000u32 && cp <= 0x1faffu32) {
+        return false
+    }
+    true
+}
+
+/// Mirrors the first-line candidate logic of `updateNameFromFirstLine`: trim, collapse
+/// whitespace, drop U+202E, cap at 40 UTF-16 code units without splitting a grapheme, and
+/// require at least one word character.
+pub fn first_line_name_candidate(text: str) -> Option<str> {
+    // First line only.
+    let n = text.len()
+    let end: u64 = 0
+    while end < n {
+        if text.byte(end) == 10u8 { break }
+        end += 1
+    }
+    let line: str = text[0..end].clone()
+    if line.ends_with("\r") { line = line[0..line.len() - 1u64].clone() }
+
+    // Trim the first-line candidate at 400 UTF-16 code units.
+    let capped: str = ""
+    let i: u64 = 0
+    let units: u64 = 0
+    while i < line.len() {
+        let next = std.text.next_grapheme(line, i)
+        let u: u64 = 0
+        let j: u64 = i
+        while j < next {
+            let d = std.text.decode_char_bounded(line, j, next)
+            let cp: u32 = d.c
+            u += if cp > 0xffffu32 { 2u64 } else { 1u64 }
+            if d.len == 0 { j = next } else { j += d.len }
+        }
+        if units + u > FIRST_LINE_NAME_CANDIDATE_MAX_LENGTH { break }
+        capped.push(line[i..next].clone())
+        units += u
+        i = next
+        if i >= line.len() { break }
+    }
+
+    // Trim, collapse whitespace runs to a single space, drop RTL override (U+202E).
+    let trimmed: str = ""
+    let raw = capped.trim()
+    let k: u64 = 0
+    let in_space = false
+    while k < raw.len() {
+        let d = std.text.decode_char_bounded(raw, k, raw.len())
+        let cp: u32 = d.c
+        if cp == 0x202eu32 {
+            k += if d.len == 0 { 1u64 } else { d.len }
+            continue
+        }
+        if std.text.is_whitespace(d.c) {
+            if !in_space && !trimmed.is_empty() { trimmed.push(" ") }
+            in_space = true
+        } else {
+            let len = if d.len == 0 { 1u64 } else { d.len }
+            trimmed.push(raw[k..k + len].clone())
+            in_space = false
+        }
+        k += if d.len == 0 { 1u64 } else { d.len }
+    }
+    while trimmed.ends_with(" ") { trimmed = trimmed[0..trimmed.len() - 1u64].clone() }
+
+    if trimmed.is_empty() { return .None }
+
+    // Cap at 40 UTF-16 code units, grapheme-aware.
+    let out: str = ""
+    let g: u64 = 0
+    let count: u64 = 0
+    while g < trimmed.len() && count < FIRST_LINE_NAME_MAX_LENGTH {
+        let next = std.text.next_grapheme(trimmed, g)
+        let u: u64 = 0
+        let j: u64 = g
+        while j < next {
+            let d = std.text.decode_char_bounded(trimmed, j, next)
+            let cp: u32 = d.c
+            u += if cp > 0xffffu32 { 2u64 } else { 1u64 }
+            j += if d.len == 0 { 1u64 } else { d.len }
+        }
+        if count + u > FIRST_LINE_NAME_MAX_LENGTH { break }
+        out.push(trimmed[g..next].clone())
+        count += u
+        g = next
+    }
+    if out.is_empty() { return .None }
+
+    // `ensureValidWordDefinition().exec(...)`: require at least one word character.
+    let has_word = false
+    let p: u64 = 0
+    while p < out.len() {
+        let d = std.text.decode_char_bounded(out, p, out.len())
+        let cp: u32 = d.c
+        if word_like(cp) { has_word = true }
+        p += if d.len == 0 { 1u64 } else { d.len }
+    }
+    if !has_word { return .None }
+    .Some(out)
+}
+
+/// Basename of an untitled URI, mirroring `labelService.getUriBasenameLabel`.
+pub fn untitled_basename(resource: str) -> str {
+    let path = untitled_path(resource.clone())
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 47u8 { start = i + 1u64 }
+        i += 1
+    }
+    path[start..path.len()].clone()
+}
+
+/// Path portion of an `untitled:` URI.
+pub fn untitled_path(resource: str) -> str {
+    if !resource.starts_with("untitled:") { return resource.clone() }
+    let rest = resource[9..resource.len()].clone()
+    let out: str = ""
+    let i: u64 = 0
+    // Strip authority of `untitled://authority/path`.
+    if rest.starts_with("//") {
+        let slash: u64 = rest.len()
+        let j: u64 = 2
+        while j < rest.len() {
+            if rest.byte(j) == 47u8 { slash = j; break }
+            j += 1
+        }
+        i = if slash < rest.len() { slash } else { rest.len() }
+    }
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == 63u8 || b == 35u8 { break }
+        out.push(rest[i..i + 1u64].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn matches_untitled_counter(path: str) -> bool {
+    if !path.starts_with("Untitled-") { return false }
+    let tail = path[9..path.len()]
+    if tail.is_empty() { return false }
+    let i: u64 = 0
+    while i < tail.len() {
+        let b = tail.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        i += 1
+    }
+    true
+}
+
+// ---- Model methods ----
+
+pub fn UntitledTextEditorModel.new(
+    resource: str,
+    has_associated_file_path: bool,
+    initial_value: Option<str>,
+    preferred_language_id: Option<str>,
+    preferred_encoding: Option<str>,
+    configured_encoding: str,
+    label_format: str,
+) -> UntitledTextEditorModel {
+    let has_initial = match initial_value { .Some(v) => !v.is_empty(), .None => false }
+    let explicit = preferred_language_id is .Some(_)
+    UntitledTextEditorModel {
+        resource: resource.clone(),
+        has_associated_file_path,
+        initial_value: initial_value.clone(),
+        preferred_language_id: preferred_language_id.clone(),
+        preferred_encoding: preferred_encoding.clone(),
+        configured_encoding: configured_encoding.clone(),
+        configured_label_format: label_format.clone(),
+        language_id: preferred_language_id.clone(),
+        has_language_set_explicitly: explicit,
+        dirty: has_associated_file_path || has_initial,
+    }
+}
+
+pub fn UntitledTextEditorModel.get_encoding(m: UntitledTextEditorModel) -> Option<str> {
+    if m.preferred_encoding is .Some(_) { m.preferred_encoding.clone() } else { .Some(m.configured_encoding.clone()) }
+}
+
+pub fn UntitledTextEditorModel.set_encoding(mut m: UntitledTextEditorModel, encoding: str) -> bool {
+    let old = m.get_encoding()
+    m.preferred_encoding = .Some(encoding.clone())
+    if old != .Some(encoding.clone()) {
+        m.encoding_events += 1
+        return true
+    }
+    false
+}
+
+pub fn UntitledTextEditorModel.get_language_id(m: UntitledTextEditorModel) -> Option<str> {
+    m.language_id.clone()
+}
+
+/// Sets the language. `source` mirrors the optional source string of `setLanguageId`.
+/// Detection is not explicit; everything else marks the language as explicitly set.
+pub fn UntitledTextEditorModel.set_language_id(mut m: UntitledTextEditorModel, language_id: str, source: Option<str>) {
+    m.language_id = .Some(language_id.clone())
+    m.preferred_language_id = .Some(language_id.clone())
+    let from_detection = match source { .Some(s) => s == LANGUAGE_DETECTION_SOURCE, .None => false }
+    if !from_detection { m.has_language_set_explicitly = true }
+}
+
+pub fn UntitledTextEditorModel.is_dirty(m: UntitledTextEditorModel) -> bool { m.dirty }
+pub fn UntitledTextEditorModel.is_modified(m: UntitledTextEditorModel) -> bool { m.dirty }
+pub fn UntitledTextEditorModel.is_resolved(m: UntitledTextEditorModel) -> bool { m.text_editor_model is .Some(_) }
+pub fn UntitledTextEditorModel.is_disposed(m: UntitledTextEditorModel) -> bool { m.disposed }
+pub fn UntitledTextEditorModel.is_readonly(m: UntitledTextEditorModel) -> bool { false }
+pub fn UntitledTextEditorModel.has_text_model(m: UntitledTextEditorModel) -> bool { m.text_editor_model is .Some(_) }
+pub fn UntitledTextEditorModel.backup_was_resolved(m: UntitledTextEditorModel) -> bool { m.backup_was_resolved }
+
+pub fn UntitledTextEditorModel.get_value(m: UntitledTextEditorModel) -> Option<str> {
+    m.text_editor_model.clone()
+}
+
+pub fn UntitledTextEditorModel.name(m: UntitledTextEditorModel) -> str {
+    if m.configured_label_format == "content" && !m.has_associated_file_path {
+        if m.cached_model_first_line_words is .Some(words) { return words.clone() }
+    }
+    untitled_basename(m.resource.clone())
+}
+
+pub fn UntitledTextEditorModel.content_events(m: UntitledTextEditorModel) -> u64 { m.content_events }
+pub fn UntitledTextEditorModel.dirty_events(m: UntitledTextEditorModel) -> u64 { m.dirty_events }
+pub fn UntitledTextEditorModel.name_events(m: UntitledTextEditorModel) -> u64 { m.name_events }
+pub fn UntitledTextEditorModel.encoding_events(m: UntitledTextEditorModel) -> u64 { m.encoding_events }
+pub fn UntitledTextEditorModel.revert_events(m: UntitledTextEditorModel) -> u64 { m.revert_events }
+pub fn UntitledTextEditorModel.will_dispose_events(m: UntitledTextEditorModel) -> u64 { m.will_dispose_events }
+
+pub fn UntitledTextEditorModel.set_dirty(mut m: UntitledTextEditorModel, dirty: bool) {
+    if m.dirty == dirty { return }
+    m.dirty = dirty
+    m.dirty_events += 1
+}
+
+priv fn UntitledTextEditorModel.update_name_from_first_line(mut m: UntitledTextEditorModel, text: str) {
+    if m.has_associated_file_path { return }
+    let candidate = first_line_name_candidate(text.clone())
+    let changed = m.cached_model_first_line_words != candidate
+    if changed {
+        m.cached_model_first_line_words = candidate
+        m.name_events += 1
+    }
+}
+
+priv fn UntitledTextEditorModel.on_text_changed(mut m: UntitledTextEditorModel, text: str, first_line_touched: bool) {
+    if !m.ignore_dirty_on_model_content_change {
+        if !m.has_associated_file_path && text.is_empty() {
+            m.set_dirty(false)
+        } else {
+            m.set_dirty(true)
+        }
+    }
+    if first_line_touched {
+        m.update_name_from_first_line(text.clone())
+    }
+    m.content_events += 1
+}
+
+/// Mirrors `model.textEditorModel.setValue(value)`.
+pub fn UntitledTextEditorModel.set_value(mut m: UntitledTextEditorModel, value: str) {
+    if m.text_editor_model is .None { return }
+    m.text_editor_model = .Some(value.clone())
+    m.on_text_changed(value.clone(), true)
+}
+
+/// Inserts `insert_text` at 1-based `line`/`column`. Edits outside the first line do not
+/// re-evaluate the untitled name.
+pub fn UntitledTextEditorModel.apply_edit(mut m: UntitledTextEditorModel, insert_text: str, line: u64, column: u64) {
+    let .Some(text) = m.text_editor_model.clone() else { return }
+    let cur_line: u64 = 1
+    let offset: u64 = 0
+    while cur_line < line && offset < text.len() {
+        if text.byte(offset) == 10u8 { cur_line += 1 }
+        offset += 1
+    }
+    let col: u64 = 1
+    while col < column && offset < text.len() && text.byte(offset) != 10u8 {
+        offset += 1
+        col += 1
+    }
+    let updated: str = text[0..offset].clone()
+    updated.push(insert_text.clone())
+    updated.push(text[offset..text.len()].clone())
+    m.text_editor_model = .Some(updated.clone())
+    m.on_text_changed(updated.clone(), line == 1)
+}
+
+/// Starts resolving content (backup lookup and decoding stage). `finish_resolve` commits it
+/// after re-checking disposal, so a caller can model disposal while a decode is pending.
+pub fn UntitledTextEditorModel.begin_resolve(mut m: UntitledTextEditorModel) -> Option<str> {
+    if m.disposed { return .None }
+    if m.text_editor_model is .Some(_) { return .None }
+    m.backup_was_resolved = true
+    match m.backup.clone() {
+        .Some(v) => .Some(v.clone()),
+        .None => .Some(m.initial_value.clone() ?? ""),
+    }
+}
+
+pub fn UntitledTextEditorModel.finish_resolve(mut m: UntitledTextEditorModel, contents: str) {
+    if m.disposed { return }
+    if m.text_editor_model is .None {
+        m.text_editor_model = .Some(contents.clone())
+        let has_backup = m.backup is .Some(_)
+        let has_initial = match m.initial_value { .Some(v) => !v.is_empty(), .None => false }
+        if has_backup || has_initial {
+            m.update_name_from_first_line(contents.clone())
+        }
+        m.set_dirty(m.has_associated_file_path || has_backup || has_initial)
+        if has_backup || has_initial {
+            m.content_events += 1
+        }
+    }
+    m.resolved = m.text_editor_model is .Some(_)
+}
+
+pub fn UntitledTextEditorModel.resolve(mut m: UntitledTextEditorModel) {
+    if m.disposed { return }
+    if m.text_editor_model is .None {
+        let contents = m.begin_resolve() ?? ""
+        m.finish_resolve(contents.clone())
+    } else {
+        m.resolved = true
+    }
+}
+
+pub fn UntitledTextEditorModel.revert(mut m: UntitledTextEditorModel) {
+    if m.disposed { return }
+    m.ignore_dirty_on_model_content_change = true
+    m.text_editor_model = .Some("")
+    m.content_events += 1
+    m.ignore_dirty_on_model_content_change = false
+    m.set_dirty(false)
+    m.revert_events += 1
+}
+
+pub fn UntitledTextEditorModel.dispose(mut m: UntitledTextEditorModel) {
+    if m.disposed { return }
+    m.will_dispose_events += 1
+    m.disposed = true
+}
+
+/// Backup content: the current text if resolved, otherwise the initial value if present.
+pub fn UntitledTextEditorModel.backup_content(m: UntitledTextEditorModel) -> Option<str> {
+    if m.text_editor_model is .Some(text) { return .Some(text.clone()) }
+    m.initial_value.clone()
+}
+
+/// Mirrors `UntitledTextEditorService`.
+pub struct UntitledTextEditorService {
+    priv models: Vec<UntitledTextEditorModel> = []
+    priv next_untitled: u64 = 1
+    priv default_language: Option<str> = .None
+    priv active_editor_language_id: Option<str> = .None
+    priv configured_encoding: str = "utf8"
+    priv label_format: str = "content"
+    priv next_listener_id: u64 = 1
+    priv create_listeners: Vec<StrListener> = []
+    priv dirty_listeners: Vec<StrListener> = []
+    priv encoding_listeners: Vec<StrListener> = []
+    priv label_listeners: Vec<StrListener> = []
+    priv will_dispose_listeners: Vec<StrListener> = []
+    priv save_listeners: Vec<SaveListener> = []
+    priv resolved_backups: Vec<str> = []
+    priv revert_log: Vec<str> = []
+}
+
+pub fn new_untitled_text_editor_service() -> UntitledTextEditorService {
+    UntitledTextEditorService {}
+}
+
+priv fn model_index(svc: UntitledTextEditorService, resource: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < svc.models.len() {
+        if svc.models[i].resource == resource { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn UntitledTextEditorService.get(svc: UntitledTextEditorService, resource: str) -> Option<UntitledTextEditorModel> {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => .Some(svc.models[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn UntitledTextEditorService.get_value(svc: UntitledTextEditorService, resource: str) -> Option<str> {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => svc.models[i].get_value(),
+        .None => .None,
+    }
+}
+
+pub fn UntitledTextEditorService.model_count(svc: UntitledTextEditorService) -> u64 { svc.models.len() }
+
+pub fn UntitledTextEditorService.dirty_count(svc: UntitledTextEditorService) -> u64 {
+    let count: u64 = 0
+    for m in svc.models {
+        if m.dirty { count += 1 }
+    }
+    count
+}
+
+pub fn UntitledTextEditorService.is_dirty(svc: UntitledTextEditorService, resource: str) -> bool {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => svc.models[i].dirty,
+        .None => false,
+    }
+}
+
+// ---- Configuration (simplified configuration service) ----
+
+pub fn UntitledTextEditorService.set_default_language(mut svc: UntitledTextEditorService, language_id: Option<str>) {
+    svc.default_language = language_id.clone()
+}
+
+pub fn UntitledTextEditorService.set_active_editor_language_id(mut svc: UntitledTextEditorService, language_id: Option<str>) {
+    svc.active_editor_language_id = language_id.clone()
+}
+
+pub fn UntitledTextEditorService.set_configured_encoding(mut svc: UntitledTextEditorService, encoding: str) {
+    svc.configured_encoding = encoding.clone()
+    for i in 0..svc.models.len() {
+        svc.models[i].configured_encoding = encoding.clone()
+    }
+}
+
+pub fn UntitledTextEditorService.set_label_format(mut svc: UntitledTextEditorService, format: str) {
+    if format != "content" && format != "name" { return }
+    svc.label_format = format.clone()
+    for i in 0..svc.models.len() {
+        if svc.models[i].configured_label_format != format {
+            svc.models[i].configured_label_format = format.clone()
+            let r = svc.models[i].resource.clone()
+            emit_str(mut svc.label_listeners, r)
+        }
+    }
+}
+
+// ---- Listener plumbing ----
+
+priv fn emit_str(mut listeners: Vec<StrListener>, value: str) {
+    for i in 0..listeners.len() {
+        if listeners[i].active {
+            listeners[i].events.push(value.clone())
+        }
+    }
+}
+
+priv fn take_str(mut listeners: Vec<StrListener>, id: u64) -> Vec<str> {
+    for i in 0..listeners.len() {
+        if listeners[i].id == id {
+            let out = listeners[i].events.clone()
+            listeners[i].events = []
+            return out
+        }
+    }
+    []
+}
+
+priv fn dispose_str(mut listeners: Vec<StrListener>, id: u64) {
+    for i in 0..listeners.len() {
+        if listeners[i].id == id {
+            listeners[i].active = false
+            listeners[i].events = []
+        }
+    }
+}
+
+pub fn UntitledTextEditorService.on_did_create(mut svc: UntitledTextEditorService) -> u64 {
+    let id = svc.next_listener_id
+    svc.next_listener_id += 1
+    svc.create_listeners.push(StrListener { id })
+    id
+}
+
+pub fn UntitledTextEditorService.on_did_change_dirty(mut svc: UntitledTextEditorService) -> u64 {
+    let id = svc.next_listener_id
+    svc.next_listener_id += 1
+    svc.dirty_listeners.push(StrListener { id })
+    id
+}
+
+pub fn UntitledTextEditorService.on_did_change_encoding(mut svc: UntitledTextEditorService) -> u64 {
+    let id = svc.next_listener_id
+    svc.next_listener_id += 1
+    svc.encoding_listeners.push(StrListener { id })
+    id
+}
+
+pub fn UntitledTextEditorService.on_did_change_label(mut svc: UntitledTextEditorService) -> u64 {
+    let id = svc.next_listener_id
+    svc.next_listener_id += 1
+    svc.label_listeners.push(StrListener { id })
+    id
+}
+
+pub fn UntitledTextEditorService.on_will_dispose(mut svc: UntitledTextEditorService) -> u64 {
+    let id = svc.next_listener_id
+    svc.next_listener_id += 1
+    svc.will_dispose_listeners.push(StrListener { id })
+    id
+}
+
+pub fn UntitledTextEditorService.on_did_save(mut svc: UntitledTextEditorService) -> u64 {
+    let id = svc.next_listener_id
+    svc.next_listener_id += 1
+    svc.save_listeners.push(SaveListener { id })
+    id
+}
+
+pub fn UntitledTextEditorService.take_did_create(mut svc: UntitledTextEditorService, id: u64) -> Vec<str> {
+    take_str(mut svc.create_listeners, id)
+}
+pub fn UntitledTextEditorService.take_did_change_dirty(mut svc: UntitledTextEditorService, id: u64) -> Vec<str> {
+    take_str(mut svc.dirty_listeners, id)
+}
+pub fn UntitledTextEditorService.take_did_change_encoding(mut svc: UntitledTextEditorService, id: u64) -> Vec<str> {
+    take_str(mut svc.encoding_listeners, id)
+}
+pub fn UntitledTextEditorService.take_did_change_label(mut svc: UntitledTextEditorService, id: u64) -> Vec<str> {
+    take_str(mut svc.label_listeners, id)
+}
+pub fn UntitledTextEditorService.take_will_dispose(mut svc: UntitledTextEditorService, id: u64) -> Vec<str> {
+    take_str(mut svc.will_dispose_listeners, id)
+}
+pub fn UntitledTextEditorService.take_did_save(mut svc: UntitledTextEditorService, id: u64) -> Vec<UntitledSaveEvent> {
+    for i in 0..svc.save_listeners.len() {
+        if svc.save_listeners[i].id == id {
+            let out = svc.save_listeners[i].events.clone()
+            svc.save_listeners[i].events = []
+            return out
+        }
+    }
+    []
+}
+
+pub fn UntitledTextEditorService.dispose_listener(mut svc: UntitledTextEditorService, id: u64) {
+    dispose_str(mut svc.create_listeners, id)
+    dispose_str(mut svc.dirty_listeners, id)
+    dispose_str(mut svc.encoding_listeners, id)
+    dispose_str(mut svc.label_listeners, id)
+    dispose_str(mut svc.will_dispose_listeners, id)
+    for i in 0..svc.save_listeners.len() {
+        if svc.save_listeners[i].id == id {
+            svc.save_listeners[i].active = false
+            svc.save_listeners[i].events = []
+        }
+    }
+}
+
+// ---- URI / option massage ----
+
+priv fn associated_to_resource(ar: AssociatedResource) -> str {
+    let out: str = "untitled:"
+    if !ar.authority.is_empty() {
+        out.push("//")
+        out.push(ar.authority.clone())
+    }
+    out.push(ar.path.clone())
+    if !ar.query.is_empty() {
+        out.push("?")
+        out.push(ar.query.clone())
+    }
+    if !ar.fragment.is_empty() {
+        out.push("#")
+        out.push(ar.fragment.clone())
+    }
+    out
+}
+
+pub fn UntitledTextEditorService.is_untitled_with_associated_resource(svc: UntitledTextEditorService, resource: str) -> bool {
+    if !resource.starts_with("untitled:") { return false }
+    let path = untitled_path(resource.clone())
+    if path.len() <= 1 { return false }
+    !matches_untitled_counter(path.clone())
+}
+
+/// Creates (or returns the existing) model for an untitled resource. Returns its resource URI.
+pub fn UntitledTextEditorService.create(mut svc: UntitledTextEditorService, options: UntitledNewOptions) -> str {
+    let has_associated = false
+    let resource: Option<str> = .None
+
+    match options.associated_resource.clone() {
+        .Some(ar) => {
+            has_associated = true
+            resource = .Some(associated_to_resource(ar))
+        }
+        .None => {
+            if options.untitled_resource is .Some(r) && r.starts_with("untitled:") {
+                resource = .Some(r.clone())
+            }
+        }
+    }
+
+    if resource is .Some(r) {
+        if model_index(svc, r.clone()) is .Some(_) { return r.clone() }
+    }
+
+    let language: Option<str> = .None
+    if options.language_id is .Some(l) && !l.is_empty() {
+        language = .Some(l.clone())
+    } else if !has_associated {
+        if svc.default_language is .Some(d) && !d.is_empty() {
+            language = .Some(d.clone())
+        }
+    }
+    if language is .Some(l) && l == ACTIVE_EDITOR_LANGUAGE_ID {
+        language = svc.active_editor_language_id.clone()
+    }
+
+    let final_resource: str = ""
+    match resource {
+        .Some(r) => { final_resource = r }
+        .None => {
+            let counter = svc.next_untitled
+            loop {
+                let candidate = "untitled:Untitled-$counter"
+                if model_index(svc, candidate.clone()) is .None {
+                    final_resource = candidate
+                    svc.next_untitled = counter + 1u64
+                    break
+                }
+                counter += 1u64
+            }
+        }
+    }
+
+    let model = UntitledTextEditorModel.new(
+        final_resource.clone(),
+        has_associated,
+        options.initial_value.clone(),
+        language,
+        options.encoding.clone(),
+        svc.configured_encoding.clone(),
+        svc.label_format.clone(),
+    )
+    let is_dirty = model.is_dirty()
+    svc.models.push(model)
+
+    emit_str(mut svc.create_listeners, final_resource.clone())
+    if is_dirty {
+        emit_str(mut svc.dirty_listeners, final_resource.clone())
+    }
+    final_resource
+}
+
+/// Resolves the model for the given options and returns its resource URI.
+pub fn UntitledTextEditorService.resolve(mut svc: UntitledTextEditorService, options: UntitledNewOptions) -> str {
+    let r = svc.create(options)
+    let _ = svc.resolve_model(r.clone())
+    r
+}
+
+/// Convenience wrapper for the common no-options case.
+pub fn UntitledTextEditorService.create_new(mut svc: UntitledTextEditorService) -> str {
+    svc.create(UntitledNewOptions {})
+}
+
+pub fn UntitledTextEditorService.resolve_model(mut svc: UntitledTextEditorService, resource: str) -> Option<str> {
+    let .Some(idx) = model_index(svc, resource.clone()) else { return .None }
+    let m = svc.models[idx].clone()
+    let dirty_before = m.dirty_events
+    let name_before = m.name_events
+    let prepared = m.begin_resolve()
+    if prepared is .Some(_) && !svc.resolved_backups.contains(resource.clone()) {
+        svc.resolved_backups.push(resource.clone())
+    }
+    match prepared {
+        .Some(contents) => {
+            if m.disposed {
+                svc.models[idx] = m
+                return .None
+            }
+            m.finish_resolve(contents.clone())
+        }
+        .None => {
+            if m.disposed {
+                svc.models[idx] = m
+                return .None
+            }
+            m.resolved = m.text_editor_model is .Some(_)
+        }
+    }
+    let dirty_after = m.dirty_events
+    let name_after = m.name_events
+    svc.models[idx] = m
+    if dirty_after > dirty_before {
+        emit_str(mut svc.dirty_listeners, resource.clone())
+    }
+    if name_after > name_before {
+        emit_str(mut svc.label_listeners, resource.clone())
+    }
+    .Some(resource.clone())
+}
+
+/// First half of a two-phase resolve (backup lookup / decode). Returns content to finish with.
+pub fn UntitledTextEditorService.begin_resolve(mut svc: UntitledTextEditorService, resource: str) -> Option<str> {
+    let .Some(idx) = model_index(svc, resource.clone()) else { return .None }
+    let m = svc.models[idx].clone()
+    let out = m.begin_resolve()
+    if out is .Some(_) && !svc.resolved_backups.contains(resource.clone()) {
+        svc.resolved_backups.push(resource.clone())
+    }
+    svc.models[idx] = m
+    out
+}
+
+/// Whether the backup service was consulted for `resource` (mirrors `resolved.has(model)`).
+pub fn UntitledTextEditorService.was_backup_looked_up(svc: UntitledTextEditorService, resource: str) -> bool {
+    svc.resolved_backups.contains(resource)
+}
+
+/// Second half of resolve; does nothing if the model was disposed in between.
+pub fn UntitledTextEditorService.finish_resolve(mut svc: UntitledTextEditorService, resource: str, contents: str) -> bool {
+    let .Some(idx) = model_index(svc, resource.clone()) else { return false }
+    let m = svc.models[idx].clone()
+    let dirty_before = m.dirty_events
+    let name_before = m.name_events
+    m.finish_resolve(contents.clone())
+    let dirty_after = m.dirty_events
+    let name_after = m.name_events
+    let created = m.text_editor_model is .Some(_) && !m.disposed
+    svc.models[idx] = m
+    if dirty_after > dirty_before { emit_str(mut svc.dirty_listeners, resource.clone()) }
+    if name_after > name_before { emit_str(mut svc.label_listeners, resource.clone()) }
+    created
+}
+
+pub fn UntitledTextEditorService.store_backup(mut svc: UntitledTextEditorService, resource: str, content: str) {
+    if model_index(svc, resource.clone()) is .Some(idx) {
+        svc.models[idx].backup = .Some(content.clone())
+    }
+}
+
+pub fn UntitledTextEditorService.backup_was_resolved(svc: UntitledTextEditorService, resource: str) -> bool {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => svc.models[i].backup_was_resolved,
+        .None => false,
+    }
+}
+
+pub fn UntitledTextEditorService.set_value(mut svc: UntitledTextEditorService, resource: str, value: str) {
+    let .Some(idx) = model_index(svc, resource.clone()) else { return }
+    let m = svc.models[idx].clone()
+    let dirty_before = m.dirty_events
+    let name_before = m.name_events
+    let had = m.text_editor_model is .Some(_)
+    if !had { return }
+    m.set_value(value.clone())
+    let dirty_after = m.dirty_events
+    let name_after = m.name_events
+    svc.models[idx] = m
+    if dirty_after > dirty_before { emit_str(mut svc.dirty_listeners, resource.clone()) }
+    if name_after > name_before { emit_str(mut svc.label_listeners, resource.clone()) }
+}
+
+pub fn UntitledTextEditorService.apply_edit(mut svc: UntitledTextEditorService, resource: str, insert_text: str, line: u64, column: u64) {
+    let .Some(idx) = model_index(svc, resource.clone()) else { return }
+    let m = svc.models[idx].clone()
+    if m.text_editor_model is .None { return }
+    let dirty_before = m.dirty_events
+    let name_before = m.name_events
+    m.apply_edit(insert_text.clone(), line, column)
+    let dirty_after = m.dirty_events
+    let name_after = m.name_events
+    svc.models[idx] = m
+    if dirty_after > dirty_before { emit_str(mut svc.dirty_listeners, resource.clone()) }
+    if name_after > name_before { emit_str(mut svc.label_listeners, resource.clone()) }
+}
+
+pub fn UntitledTextEditorService.set_encoding(mut svc: UntitledTextEditorService, resource: str, encoding: str) -> bool {
+    let .Some(idx) = model_index(svc, resource.clone()) else { return false }
+    let m = svc.models[idx].clone()
+    let changed = m.set_encoding(encoding.clone())
+    svc.models[idx] = m
+    if changed {
+        emit_str(mut svc.encoding_listeners, resource.clone())
+    }
+    changed
+}
+
+pub fn UntitledTextEditorService.set_language_id(mut svc: UntitledTextEditorService, resource: str, language_id: str, source: Option<str>) {
+    let .Some(idx) = model_index(svc, resource.clone()) else { return }
+    let m = svc.models[idx].clone()
+    m.set_language_id(language_id.clone(), source)
+    svc.models[idx] = m
+}
+
+/// Reverts just the model (content becomes empty, dirty false). Does not dispose it.
+pub fn UntitledTextEditorService.revert_model(mut svc: UntitledTextEditorService, resource: str) {
+    let .Some(idx) = model_index(svc, resource.clone()) else { return }
+    let m = svc.models[idx].clone()
+    let dirty_before = m.dirty_events
+    let revert_before = m.revert_events
+    m.revert()
+    let dirty_after = m.dirty_events
+    if m.revert_events > revert_before { svc.revert_log.push(resource.clone()) }
+    svc.models[idx] = m
+    if dirty_after > dirty_before { emit_str(mut svc.dirty_listeners, resource.clone()) }
+}
+
+pub fn UntitledTextEditorService.dispose_model(mut svc: UntitledTextEditorService, resource: str) {
+    let .Some(idx) = model_index(svc, resource.clone()) else { return }
+    let m = svc.models[idx].clone()
+    m.dispose()
+    emit_str(mut svc.will_dispose_listeners, resource.clone())
+    svc.models.retain { x => x.resource != resource }
+}
+
+pub fn UntitledTextEditorService.notify_did_save(mut svc: UntitledTextEditorService, source: str, target: str) {
+    let ev = UntitledSaveEvent { source: source.clone(), target: target.clone() }
+    for i in 0..svc.save_listeners.len() {
+        if svc.save_listeners[i].active {
+            svc.save_listeners[i].events.push(ev.clone())
+        }
+    }
+}
+
+pub fn UntitledTextEditorService.name(svc: UntitledTextEditorService, resource: str) -> str {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => svc.models[i].name(),
+        .None => "",
+    }
+}
+
+pub fn UntitledTextEditorService.encoding(svc: UntitledTextEditorService, resource: str) -> Option<str> {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => svc.models[i].get_encoding(),
+        .None => .None,
+    }
+}
+
+pub fn UntitledTextEditorService.language_id(svc: UntitledTextEditorService, resource: str) -> Option<str> {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => svc.models[i].get_language_id(),
+        .None => .None,
+    }
+}
+
+pub fn UntitledTextEditorService.has_language_set_explicitly(svc: UntitledTextEditorService, resource: str) -> bool {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => svc.models[i].has_language_set_explicitly,
+        .None => false,
+    }
+}
+
+pub fn UntitledTextEditorService.has_associated_file_path(svc: UntitledTextEditorService, resource: str) -> bool {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => svc.models[i].has_associated_file_path,
+        .None => false,
+    }
+}
+
+pub fn UntitledTextEditorService.is_resolved(svc: UntitledTextEditorService, resource: str) -> bool {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => svc.models[i].is_resolved(),
+        .None => false,
+    }
+}
+
+pub fn UntitledTextEditorService.has_text_model(svc: UntitledTextEditorService, resource: str) -> bool {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => svc.models[i].has_text_model(),
+        .None => false,
+    }
+}
+
+pub fn UntitledTextEditorService.backup_content(svc: UntitledTextEditorService, resource: str) -> Option<str> {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => svc.models[i].backup_content(),
+        .None => .None,
+    }
+}
+
+pub fn UntitledTextEditorService.content_event_count(svc: UntitledTextEditorService, resource: str) -> u64 {
+    match model_index(svc, resource.clone()) { .Some(i) => svc.models[i].content_events, .None => 0u64 }
+}
+pub fn UntitledTextEditorService.name_event_count(svc: UntitledTextEditorService, resource: str) -> u64 {
+    match model_index(svc, resource.clone()) { .Some(i) => svc.models[i].name_events, .None => 0u64 }
+}
+pub fn UntitledTextEditorService.dirty_event_count(svc: UntitledTextEditorService, resource: str) -> u64 {
+    match model_index(svc, resource.clone()) { .Some(i) => svc.models[i].dirty_events, .None => 0u64 }
+}
+pub fn UntitledTextEditorService.encoding_event_count(svc: UntitledTextEditorService, resource: str) -> u64 {
+    match model_index(svc, resource.clone()) { .Some(i) => svc.models[i].encoding_events, .None => 0u64 }
+}
+pub fn UntitledTextEditorService.revert_event_count(svc: UntitledTextEditorService, resource: str) -> u64 {
+    match model_index(svc, resource.clone()) {
+        .Some(i) => svc.models[i].revert_events,
+        .None => {
+            let count: u64 = 0
+            for r in svc.revert_log { if r == resource { count += 1 } }
+            count
+        }
+    }
+}
+pub fn UntitledTextEditorService.will_dispose_event_count(svc: UntitledTextEditorService, resource: str) -> u64 {
+    match model_index(svc, resource.clone()) { .Some(i) => svc.models[i].will_dispose_events, .None => 0u64 }
+}
+
+/// Mirrors `canDispose`: dirty models return `Pending` until they are reverted or saved.
+@derive(Copy, Eq)
+pub enum CanDispose {
+    Ready,
+    Pending,
+}
+
+pub fn UntitledTextEditorService.can_dispose(svc: UntitledTextEditorService, resource: str) -> CanDispose {
+    match model_index(svc, resource.clone()) {
+        .None => .Ready,
+        .Some(i) => if svc.models[i].dirty { .Pending } else { .Ready },
+    }
+}
+
+pub fn CanDispose.is_ready(d: CanDispose) -> bool { d is .Ready }
+pub fn CanDispose.is_pending(d: CanDispose) -> bool { d is .Pending }
+
+// ---- UntitledTextEditorInput (lightweight port used by callers/tests) ----
+
+/// Capability flags for editor inputs; only `Untitled` is set for untitled inputs.
+@derive(Copy, Eq)
+pub enum EditorInputCapability {
+    Untitled,
+    Readonly,
+    Singleton,
+    RequiresTrust,
+    Scratchpad,
+}
+
+pub struct UntitledTextEditorInput {
+    resource: str = ""
+    disposed: bool = false
+}
+
+pub fn new_untitled_text_editor_input(resource: str) -> UntitledTextEditorInput {
+    UntitledTextEditorInput { resource: resource.clone() }
+}
+
+pub fn UntitledTextEditorInput.resource(input: UntitledTextEditorInput) -> str { input.resource.clone() }
+pub fn UntitledTextEditorInput.is_disposed(input: UntitledTextEditorInput) -> bool { input.disposed }
+pub fn UntitledTextEditorInput.is_readonly(input: UntitledTextEditorInput, svc: UntitledTextEditorService) -> bool {
+    match svc.get(input.resource.clone()) { .Some(m) => m.is_readonly(), .None => false }
+}
+pub fn UntitledTextEditorInput.is_dirty(input: UntitledTextEditorInput, svc: UntitledTextEditorService) -> bool {
+    svc.is_dirty(input.resource.clone())
+}
+pub fn UntitledTextEditorInput.name(input: UntitledTextEditorInput, svc: UntitledTextEditorService) -> str {
+    svc.name(input.resource.clone())
+}
+pub fn UntitledTextEditorInput.get_language_id(input: UntitledTextEditorInput, svc: UntitledTextEditorService) -> Option<str> {
+    svc.language_id(input.resource.clone())
+}
+pub fn UntitledTextEditorInput.set_language_id(input: UntitledTextEditorInput, mut svc: UntitledTextEditorService, language_id: str, source: Option<str>) {
+    svc.set_language_id(input.resource.clone(), language_id.clone(), source)
+}
+pub fn UntitledTextEditorInput.has_language_set_explicitly(input: UntitledTextEditorInput, svc: UntitledTextEditorService) -> bool {
+    svc.has_language_set_explicitly(input.resource.clone())
+}
+pub fn UntitledTextEditorInput.has_capability(input: UntitledTextEditorInput, capability: EditorInputCapability) -> bool {
+    capability is .Untitled
+}
+
+/// Resolves the input's model and returns its resource. Disposing the input before resolve
+/// leaves it detached, mirroring the reference cleanup in `UntitledTextEditorInput.resolve`.
+pub fn UntitledTextEditorInput.resolve(input: UntitledTextEditorInput, mut svc: UntitledTextEditorService) -> str {
+    let r = input.resource.clone()
+    if input.disposed { return r }
+    let _ = svc.resolve_model(r.clone())
+    r
+}
+
+/// Reverts the model, then disposes the input and its model (model revert fires input dispose).
+pub fn UntitledTextEditorInput.revert(mut input: UntitledTextEditorInput, mut svc: UntitledTextEditorService) {
+    let r = input.resource.clone()
+    if !input.disposed {
+        svc.revert_model(r.clone())
+        svc.dispose_model(r)
+        input.disposed = true
+    }
+}
+
+pub fn UntitledTextEditorInput.dispose(mut input: UntitledTextEditorInput, mut svc: UntitledTextEditorService) {
+    let r = input.resource.clone()
+    if !input.disposed {
+        svc.dispose_model(r)
+        input.disposed = true
+    }
+}
+
+/// Result of `toUntyped`.
+pub struct UntypedEditorInput {
+    force_untitled: bool = true
+    resource: Option<str> = .None
+    contents: Option<str> = .None
+    language_id: Option<str> = .None
+    encoding: Option<str> = .None
+}
+
+pub struct UntypedOptions {
+    preserve_view_state: Option<u64> = .None
+    preserve_resource: bool = false
+}
+
+pub fn UntitledTextEditorInput.to_untyped(input: UntitledTextEditorInput, svc: UntitledTextEditorService, options: UntypedOptions) -> UntypedEditorInput {
+    let r = input.resource.clone()
+    let out = UntypedEditorInput {
+        force_untitled: true,
+        resource: .Some(r.clone()),
+        contents: .None,
+        language_id: .None,
+        encoding: .None,
+    }
+    if options.preserve_view_state is .Some(_) {
+        out.encoding = svc.encoding(r.clone())
+        out.language_id = svc.language_id(r.clone())
+        let model = svc.get(r.clone())
+        match model {
+            .Some(m) => {
+                if m.is_modified() {
+                    out.contents = m.get_value()
+                }
+                let associated = m.has_associated_file_path
+                if out.contents is .Some(_) && !associated && !options.preserve_resource {
+                    out.resource = .None
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+pub fn UntypedEditorInput.force_untitled(u: UntypedEditorInput) -> bool { u.force_untitled }
+pub fn UntypedEditorInput.contents(u: UntypedEditorInput) -> Option<str> { u.contents.clone() }
+pub fn UntypedEditorInput.resource(u: UntypedEditorInput) -> Option<str> { u.resource.clone() }
+
+// ---- Working-copy editor handler ----
+
+/// Identifier passed to `handles` / `is_open`.
+pub struct WorkingCopyIdentifier {
+    resource: str = ""
+    type_id: str = ""
+}
+
+pub struct UntitledTextEditorWorkingCopyEditorHandler {}
+
+pub fn new_untitled_working_copy_editor_handler() -> UntitledTextEditorWorkingCopyEditorHandler {
+    UntitledTextEditorWorkingCopyEditorHandler {}
+}
+
+pub fn UntitledTextEditorWorkingCopyEditorHandler.handles(h: UntitledTextEditorWorkingCopyEditorHandler, working_copy: WorkingCopyIdentifier) -> bool {
+    working_copy.resource.starts_with("untitled:") && working_copy.type_id == NO_TYPE_ID
+}
+
+/// Matches any editor (untitled input or custom editor) sharing the same untitled resource.
+pub fn UntitledTextEditorWorkingCopyEditorHandler.is_open(
+    h: UntitledTextEditorWorkingCopyEditorHandler,
+    working_copy: WorkingCopyIdentifier,
+    editor_resource: str,
+) -> bool {
+    if !h.handles(working_copy.clone()) { return false }
+    working_copy.resource == editor_resource
+}

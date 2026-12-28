@@ -1,0 +1,184 @@
+/// Save and crash-recovery integrity hooks for the desktop editor.
+///
+/// `mods/interruptsave` finds and removes staging files left by a save that was killed before its
+/// atomic rename. `mods/fileintegrity` verifies text before encoding and reads each saved target
+/// back to prove the bytes on disk are complete, decodable and round-trip through their encoding.
+/// Opening, saving, and session recovery call these helpers so interrupted writes and external
+/// corruption are caught automatically instead of surfacing later as a broken file.
+namespace aorta.app
+
+/// Clean up staging files left beside `path` by an interrupted save. Returns how many leftover
+/// files were removed. The target itself is never modified here.
+pub fn App.recover_interrupted_save(mut s: App, path: str) -> u64 needs { std.sys.Fs } {
+    let found = aorta.interruptsave.find_leftovers(path)
+    if found.is_empty() { return 0u64 }
+    let removed = aorta.interruptsave.cleanup_leftovers(path)
+    if removed > 0u64 {
+        s.recovered_leftovers += removed
+        s.say("Removed ${removed} leftover file(s) from an interrupted save of ${base_name(path)}.", false)
+    } else {
+        s.say("Could not remove leftover files from an interrupted save of ${base_name(path)}.", true)
+    }
+    removed
+}
+
+/// Refuse a save whose text would not survive its encoding unchanged.
+pub fn App.text_saveable(s: App, text: str, enc: aorta.encoding.Encoding) -> bool {
+    aorta.fileintegrity.text_round_trips(text, enc)
+}
+
+/// Read `path` back after a save and verify the bytes are present, exact, decodable and
+/// round-trip. Records failures in `integrity_failures` and reports them to the user.
+pub fn App.verify_saved_target(mut s: App, path: str, expected: [u8]) -> bool needs { std.sys.Fs } {
+    let check = aorta.fileintegrity.verify_saved(path, expected)
+    if check.ok() { return true }
+    s.integrity_failures += 1u64
+    let name = base_name(path)
+    if !check.exists {
+        s.say("${name} was saved but is no longer on disk; the file may have been moved or damaged.", true)
+    } else if !check.matches {
+        s.say("${name} on disk does not match what was just saved; the file may have changed or been damaged.", true)
+    } else if !check.decodable || !check.round_trip {
+        s.say("${name} was written in a damaged form and could not be verified; keep the buffer until this is fixed.", true)
+    } else {
+        s.say("${name} could not be verified after saving.", true)
+    }
+    false
+}
+
+test "opening and saving clean leftover staging files from an interrupted save" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-app-interrupt-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "note.txt")
+        let stage = std.path.join(dir.path(), ".note.txt.blood-tmp-4242-0")
+        let sibling_stage = std.path.join(dir.path(), ".other.txt.blood-tmp-4242-0")
+        std.sys.write_text(path.clone(), "old\r\n")?
+        std.sys.write_text(stage.clone(), "new partial")?
+        std.sys.write_text(sibling_stage.clone(), "other")?
+        let s = App {}
+        s.open_path(path.clone())
+        assert s.bufs.len() == 1 && s.bufs[0].full_text() == "old\r\n"
+        assert s.recovered_leftovers == 1u64 && !s.bad
+        assert s.notice.contains("interrupted save")
+        assert !std.sys.Fs.exists(stage)? && std.sys.Fs.exists(sibling_stage)?
+        // A later save cleans residue from another interrupted save of this same file.
+        std.sys.write_text(stage.clone(), "newer partial")?
+        s.bufs[0].insert("more ")
+        assert s.save_at(0) && !s.bufs[0].dirty && !s.bad
+        assert s.recovered_leftovers == 2u64
+        assert !std.sys.Fs.exists(stage)?
+        assert std.sys.Fs.read_text(path)? == "more old\r\n"
+        assert std.sys.Fs.read_text(sibling_stage)? == "other"
+    }
+}
+
+test "saved target verification accepts clean saves and reports missing or damaged files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-app-verify-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "note.txt")
+        let bytes = aorta.encoding.encode("caf\u{e9}\r\n", .Utf8Bom)?
+        std.sys.Fs.write(path.clone(), bytes.clone())?
+        let s = App {}
+        assert s.verify_saved_target(path.clone(), bytes.view_of())
+        assert s.integrity_failures == 0u64 && !s.bad
+        // A mismatching target is surfaced without pretending the save is sound.
+        let other = aorta.encoding.encode("other\r\n", .Utf8Bom)?
+        assert !s.verify_saved_target(path.clone(), other.view_of())
+        assert s.integrity_failures == 1u64 && s.bad
+        assert s.notice.contains("does not match")
+        // Invalid bytes saved in place are flagged as damaged.
+        let bad: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8, 0xFFu8, 0xFEu8]
+        std.sys.Fs.write(path.clone(), bad.clone())?
+        assert !s.verify_saved_target(path.clone(), bad.view_of())
+        assert s.integrity_failures == 2u64 && s.bad
+        assert s.notice.contains("damaged form")
+        // A missing file is a failure, not a silent pass.
+        std.sys.Fs.remove(path.clone())?
+        assert !s.verify_saved_target(path.clone(), bytes.view_of())
+        assert s.integrity_failures == 3u64 && s.notice.contains("no longer on disk")
+    }
+}
+
+test "text save gate accepts supported encodings" {
+    let s = App {}
+    assert s.text_saveable("text \u{1f333}\r\n".clone(), .Utf8)
+    assert s.text_saveable("text \u{6f22}\u{5b57}\r\n".clone(), .Utf16Le)
+    assert s.text_saveable("text \u{6f22}\u{5b57}\r\n".clone(), .Utf16Be)
+}
+
+test "crash recovery cleans interrupted-save residue and keeps a draft when disk text is damaged" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-app-damaged-recovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data = temp.join("data")?
+        let file = temp.join("dirty.txt")?
+        let stage = temp.join(".dirty.txt.blood-tmp-777-0")?
+        std.sys.write_text(file.clone(), "on disk\n")?
+        scope {
+            let first = App {}
+            first.session_dir = data.clone()
+            first.open_path(file.clone())
+            first.bufs[0].insert("unsaved ")
+            assert first.bufs[0].dirty
+            let store = first.store_for_session()
+            assert store.problem is .None
+            let claim = aorta.store.claim(mut store)
+            defer aorta.store.release(store, move claim)
+            first.session_sync(store)
+        }
+        // An interrupted save left staging residue and the target became undecodable bytes.
+        std.sys.write_text(stage.clone(), "partial new")?
+        let corrupt: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8, 0xFFu8, 0xFEu8, 0x00u8]
+        std.sys.Fs.write(file.clone(), corrupt.clone())?
+        let second = App {}
+        second.session_dir = data.clone()
+        let store2 = second.store_for_session()
+        assert store2.problem is .None
+        let claim2 = aorta.store.claim(mut store2)
+        defer aorta.store.release(store2, move claim2)
+        second.session_startup(store2)
+        assert second.recovered_leftovers == 1u64 && !std.sys.Fs.exists(stage)?
+        assert second.integrity_failures == 1u64
+        assert second.session_note.contains("could not be read as text")
+        // The unsaved snapshot survives as an untitled draft; the damaged file is not overwritten.
+        let draft_found = false
+        for b in second.bufs {
+            if b.path is .None && b.dirty && b.full_text() == "unsaved on disk\n" { draft_found = true }
+        }
+        assert draft_found
+        assert std.sys.Fs.read(file)? == corrupt
+    }
+}
+
+test "session warnings surface once and store problems reach the status notice" {
+    let s = App {}
+    s.session_set_note("Disk is full")
+    assert s.bad && s.notice == "Disk is full" && s.session_note == "Disk is full"
+    s.notice = ""
+    s.bad = false
+    s.session_set_note("Disk is full")
+    assert s.notice.is_empty() && !s.bad
+    s.session_set_note("A new warning")
+    assert s.bad && s.notice == "A new warning"
+}
+
+test "store problems are shown through the status notice at startup" {
+    provide { std.sys.Host } {
+        let bad_store = aorta.store.open_store("relative/path")
+        assert bad_store.problem is .Some(_)
+        let s = App {}
+        assert s.session_surface_store_problem(bad_store)
+        assert s.bad && s.notice.contains("full path")
+        s.notice = ""
+        s.bad = false
+        s.session_surface_startup_warning(bad_store)
+        assert s.bad && s.notice.contains("full path")
+        s.session_set_note("The previous session was damaged.")
+        s.say("Could not jump to line 3.", true)
+        s.session_surface_startup_warning(bad_store)
+        assert s.bad && s.notice.contains("full path") && s.notice.contains("previous session was damaged")
+        assert s.notice.contains("Could not jump to line 3")
+    }
+}

@@ -1,0 +1,1029 @@
+/// Workbench URL contribution: trusted domains parsing/matching/config updates, the `Open URL`
+/// action, opener URL validation and external link confirmation, ported from VS Code 1.151.0
+///   src/vs/workbench/contrib/url/browser/trustedDomains.ts
+///   src/vs/workbench/contrib/url/browser/trustedDomainService.ts
+///   src/vs/workbench/contrib/url/browser/trustedDomainsValidator.ts
+///   src/vs/workbench/contrib/url/browser/trustedDomainsFileSystemProvider.ts
+///   src/vs/workbench/contrib/url/browser/url.contribution.ts
+///   src/vs/platform/url/common/trustedDomains.ts (via platform_url.blood)
+///
+/// The UI services are represented as plain owned data so the whole contribution is deterministic
+/// and headless:
+/// - `UrlStorage` stores scoped application/workspace values and records change keys;
+/// - `TrustedDomainService` caches the static trusted-domain list (`WindowIdleValue`) and refreshes
+///   it when `TRUSTED_DOMAINS_STORAGE_KEY` changes in APPLICATION scope;
+/// - `OpenerValidatorContributions` records link-protection dialog prompts (`custom`, `detail`,
+///   buttons) and uses `dialog_choice` to model the chosen dialog button;
+/// - `configure_opener_trusted_domains_handler` receives the picked quick-pick item and returns the
+///   new trusted-domain list / editor resource.
+///
+/// Copyright (c) Microsoft Corporation. MIT License. License text: THIRD-PARTY-NOTICES.md.
+namespace aorta.palette
+
+// ---------------------------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------------------------
+
+pub const TRUSTED_DOMAINS_URI: str = "trustedDomains:/Trusted Domains"
+pub const TRUSTED_DOMAINS_STORAGE_KEY: str = "http.linkProtectionTrustedDomains"
+pub const TRUSTED_DOMAINS_CONTENT_STORAGE_KEY: str = "http.linkProtectionTrustedDomainsContent"
+pub const MAX_NATIVE_DIALOG_DETAIL_LENGTH: u64 = 1000
+pub const OPEN_URL_ACTION_ID: str = "workbench.action.url.openUrl"
+pub const OPEN_URL_ACTION_STORAGE_KEY: str = "workbench.action.url.openUrl.lastInput"
+pub const MANAGE_TRUSTED_DOMAIN_COMMAND_ID: str = "workbench.action.manageTrustedDomain"
+pub const TRUSTED_DOMAINS_PROMPT_IN_TRUSTED_WORKSPACE_KEY: str = "workbench.trustedDomains.promptInTrustedWorkspace"
+pub const CONFIG_HELP_TEXT_PRE: str = "// Links matching one or more entries in the list below can be opened without link protection.\n// The following examples show what entries can look like:\n// - \"https://microsoft.com\": Matches this specific domain using https\n// - \"https://microsoft.com:8080\": Matches this specific domain on this port using https\n// - \"https://microsoft.com:*\": Matches this specific domain on any port using https\n// - \"https://microsoft.com/foo\": Matches https://microsoft.com/foo and https://microsoft.com/foo/bar,\n//   but not https://microsoft.com/foobar or https://microsoft.com/bar\n// - \"https://*.microsoft.com\": Match all domains ending in \"microsoft.com\" using https\n// - \"microsoft.com\": Match this specific domain using either http or https\n// - \"*.microsoft.com\": Match all domains ending in \"microsoft.com\" using either http or https\n// - \"http://192.168.0.1: Matches this specific IP using http\n// - \"http://192.168.0.*: Matches all IP's with this prefix using http\n// - \"*\": Match all domains using either http or https\n//\n"
+pub const CONFIG_HELP_TEXT_AFTER: str = "//\n// You can use the \"Manage Trusted Domains\" command to open this file.\n// Save this file to apply the trusted domains rules.\n"
+pub const CONFIG_PLACEHOLDER_TEXT: str = "[\n\t// \"https://microsoft.com\"\n]"
+
+// ---------------------------------------------------------------------------------------------
+// Small string/collection helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn urlc_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let ly = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+priv fn urlc_contains(s: str, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > s.len() { return false }
+    let i: u64 = 0
+    while i + needle.len() <= s.len() {
+        let mut_ok = true
+        for k in 0..needle.len() {
+            if s.byte(i + k) != needle.byte(k) {
+                mut_ok = false
+                break
+            }
+        }
+        if mut_ok { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn urlc_index_of(s: str, needle: str, from: u64) -> u64 {
+    if needle.len() == 0 { return from }
+    if from + needle.len() > s.len() { return s.len() }
+    let i = from
+    while i + needle.len() <= s.len() {
+        let mut_ok = true
+        for k in 0..needle.len() {
+            if s.byte(i + k) != needle.byte(k) {
+                mut_ok = false
+                break
+            }
+        }
+        if mut_ok { return i }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn urlc_cat3(a: str, b: str, c: str) -> str {
+    let s = a.clone()
+    s.push(b.clone())
+    s.push(c.clone())
+    s
+}
+
+priv fn urlc_vec_contains(v: Vec<str>, needle: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == needle { return true }
+    }
+    false
+}
+
+priv fn urlc_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn urlc_uri_scheme_is(u: UrlUri, scheme: str) -> bool {
+    urlc_eq_ci(u.scheme.clone(), scheme)
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON / JSONC helpers (parse + compact stringify for string arrays)
+// ---------------------------------------------------------------------------------------------
+
+pub fn trusted_domains_to_json(domains: Vec<str>) -> str {
+    let out = "["
+    for i in 0..domains.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(std.json.encode(std.json.Value.Str { value: domains[i].clone() }))
+    }
+    out.push("]")
+    out
+}
+
+/// JSON.parse of the trusted-domains storage value. Invalid JSON (or a non-array) yields `[]`.
+pub fn parse_trusted_domains_json(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parsed = try { std.json.decode<std.json.Value>(src)? } catch { _ => return out }
+    match parsed {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i) {
+                    .Str { value } => out.push(value.clone()),
+                    _ => ()
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+/// Strips JSONC line/block comments and trailing commas outside string literals.
+pub fn strip_jsonc(text: str) -> str {
+    let no_comments = std.bytes.Bytes.new()
+    let n = text.len()
+    let mut_in_string = false
+    let mut_escape = false
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if mut_in_string {
+            no_comments.push_byte(b)
+            if mut_escape { mut_escape = false }
+            else if b == 92u8 { mut_escape = true }
+            else if b == 34u8 { mut_in_string = false }
+            i += 1
+            continue
+        }
+        if b == 34u8 {
+            mut_in_string = true
+            no_comments.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == 47u8 && i + 1 < n && text.byte(i + 1) == 47u8 {
+            i += 2
+            while i < n && text.byte(i) != 10u8 && text.byte(i) != 13u8 { i += 1 }
+            if i < n {
+                no_comments.push_byte(text.byte(i))
+                i += 1
+            }
+            continue
+        }
+        if b == 47u8 && i + 1 < n && text.byte(i + 1) == 42u8 {
+            i += 2
+            while i + 1 < n && !(text.byte(i) == 42u8 && text.byte(i + 1) == 47u8) { i += 1 }
+            if i + 1 < n { i += 2 } else { i = n }
+            continue
+        }
+        no_comments.push_byte(b)
+        i += 1
+    }
+    let src = no_comments.to_str() ?? ""
+    // Remove trailing commas before `]` or `}`.
+    let out = std.bytes.Bytes.new()
+    let m = src.len()
+    mut_in_string = false
+    mut_escape = false
+    let j: u64 = 0
+    while j < m {
+        let b = src.byte(j)
+        if mut_in_string {
+            out.push_byte(b)
+            if mut_escape { mut_escape = false }
+            else if b == 92u8 { mut_escape = true }
+            else if b == 34u8 { mut_in_string = false }
+            j += 1
+            continue
+        }
+        if b == 34u8 {
+            mut_in_string = true
+            out.push_byte(b)
+            j += 1
+            continue
+        }
+        if b == 44u8 {
+            let k = j + 1
+            while k < m {
+                let w = src.byte(k)
+                if w == 32u8 || w == 9u8 || w == 10u8 || w == 13u8 { k += 1 } else { break }
+            }
+            if k < m && (src.byte(k) == 93u8 || src.byte(k) == 125u8) {
+                j += 1
+                continue
+            }
+        }
+        out.push_byte(b)
+        j += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_jsonc_value(text: str) -> Option<std.json.Value> {
+    let clean = strip_jsonc(text)
+    try { .Some(std.json.decode<std.json.Value>(clean)?) } catch { _ => .None }
+}
+
+pub fn parse_jsonc_trusted_domains(text: str) -> Option<Vec<str>> {
+    match parse_jsonc_value(text) {
+        .Some(v) => match v {
+            .List { items } => {
+                let out: Vec<str> = []
+                for i in 0..items.len() {
+                    match items.get(i) {
+                        .Str { value } => out.push(value.clone()),
+                        _ => return .None
+                    }
+                }
+                .Some(out)
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Storage service model (IStorageService)
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum UrlStorageScope {
+    Application
+    Workspace
+}
+
+@derive(Eq, Copy)
+pub enum UrlStorageTarget {
+    User
+    Machine
+}
+
+@derive(Eq)
+pub struct UrlStorageEntry {
+    pub key: str
+    pub value: str
+    pub scope: UrlStorageScope
+    pub target: UrlStorageTarget
+}
+
+/// Deterministic `IStorageService`: scoped key/value storage plus the application-scope change
+/// notification that `TrustedDomainService` listens to.
+pub struct UrlStorage {
+    pub entries: Vec<UrlStorageEntry> = []
+    /// Keys whose APPLICATION-scope value changed, in order.
+    pub change_events: Vec<str> = []
+}
+
+pub fn UrlStorage.new() -> UrlStorage { UrlStorage {} }
+
+pub fn UrlStorage.get(s: UrlStorage, key: str, scope: UrlStorageScope) -> Option<str> {
+    let i: u64 = s.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = s.entries[i].clone()
+        if e.key == key && e.scope == scope { return .Some(e.value) }
+    }
+    .None
+}
+
+/// Stores `value`, returning true when the scoped value actually changed.
+pub fn UrlStorage.store(mut s: UrlStorage, key: str, value: str, scope: UrlStorageScope, target: UrlStorageTarget) -> bool {
+    let old: Option<str> = .None
+    let found: u64 = s.entries.len()
+    for i in 0..s.entries.len() {
+        if s.entries[i].key == key && s.entries[i].scope == scope {
+            old = .Some(s.entries[i].value.clone())
+            found = i
+        }
+    }
+    let changed = true
+    match old {
+        .Some(prev) => if prev == value { changed = false }
+        .None => ()
+    }
+    if found < s.entries.len() {
+        s.entries[found].value = value.clone()
+        s.entries[found].target = target
+    } else {
+        s.entries.push(UrlStorageEntry { key: key.clone(), value: value.clone(), scope, target })
+    }
+    if changed {
+        if scope is .Application { s.change_events.push(key.clone()) }
+    }
+    changed
+}
+
+pub fn UrlStorage.remove(mut s: UrlStorage, key: str, scope: UrlStorageScope) -> bool {
+    let removed = false
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if s.entries[i].key == key && s.entries[i].scope == scope {
+            let _removed = s.entries.remove(i) ?? UrlStorageEntry { key: "".clone(), value: "".clone(), scope: .Application, target: .User }
+            removed = true
+        } else {
+            i += 1
+        }
+    }
+    if removed && scope is .Application { s.change_events.push(key.clone()) }
+    removed
+}
+
+// ---------------------------------------------------------------------------------------------
+// trustedDomains.ts: static config, storage parsing and configure quick pick
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct StaticTrustedDomains {
+    pub default_trusted_domains: Vec<str>
+    pub trusted_domains: Vec<str>
+}
+
+/// `readStaticTrustedDomains(accessor)`: product + additional trusted domains are defaults;
+/// storage `http.linkProtectionTrustedDomains` is parsed as JSON and falls back to `[]` on error.
+pub fn read_static_trusted_domains(storage_value: Option<str>, product_trusted_domains: Vec<str>, additional_trusted_domains: Vec<str>) -> StaticTrustedDomains {
+    let defaults: Vec<str> = []
+    for i in 0..product_trusted_domains.len() { defaults.push(product_trusted_domains[i].clone()) }
+    for i in 0..additional_trusted_domains.len() { defaults.push(additional_trusted_domains[i].clone()) }
+    let trusted: Vec<str> = []
+    match storage_value {
+        .Some(src) => if src.len() > 0 { trusted = parse_trusted_domains_json(src) }
+        .None => ()
+    }
+    StaticTrustedDomains { default_trusted_domains: defaults, trusted_domains: trusted }
+}
+
+/// `readStaticTrustedDomains` using the application scope storage key.
+pub fn read_static_trusted_domains_from_storage(storage: UrlStorage, product_trusted_domains: Vec<str>, additional_trusted_domains: Vec<str>) -> StaticTrustedDomains {
+    read_static_trusted_domains(storage.get(TRUSTED_DOMAINS_STORAGE_KEY, .Application), product_trusted_domains, additional_trusted_domains)
+}
+
+/// `readTrustedDomains(accessor)` awaits the same static result.
+pub fn read_trusted_domains(storage: UrlStorage, product_trusted_domains: Vec<str>, additional_trusted_domains: Vec<str>) -> StaticTrustedDomains {
+    read_static_trusted_domains_from_storage(storage, product_trusted_domains, additional_trusted_domains)
+}
+
+/// `ConfigureTrustedDomainsQuickPickItem`: `id` is `"trust"` or `"manage"`.
+@derive(Eq)
+pub struct ConfigureTrustedDomainsQuickPickItem {
+    pub label: str
+    pub id: str
+    pub to_trust: str
+    pub picked: bool = false
+}
+
+fn urlc_js_to_number_integer(text: str) -> bool {
+    // Number.isInteger(+segment): empty/whitespace is 0, a leading +/- and digits/one decimal with
+    // only zero fractional digits are still integers.
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i += 1 } else { break }
+    }
+    let end = n
+    while end > i {
+        let b = text.byte(end - 1)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { end -= 1 } else { break }
+    }
+    if i == end { return true }
+    if text.byte(i) == 43u8 || text.byte(i) == 45u8 { i += 1 }
+    if i == end { return false }
+    let saw_dot = false
+    let saw_digit = false
+    let frac_nonzero = false
+    while i < end {
+        let b = text.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            saw_digit = true
+            if saw_dot && b != 48u8 { frac_nonzero = true }
+        } else if b == 46u8 && !saw_dot && saw_digit {
+            saw_dot = true
+        } else {
+            return false
+        }
+        i += 1
+    }
+    if !saw_digit { return false }
+    !frac_nonzero
+}
+
+fn urlc_is_ip_authority(authority: str) -> bool {
+    let segments = authority.split(".")
+    if segments.len() != 4 { return false }
+    for i in 0..segments.len() {
+        let segment = segments[i].clone()
+        let colon_parts = segment.split(":")
+        let head = if colon_parts.len() > 0 { colon_parts[0].clone() } else { "".clone() }
+        if !urlc_js_to_number_integer(segment.clone()) && !urlc_js_to_number_integer(head) {
+            return false
+        }
+    }
+    true
+}
+
+/// `configureOpenerTrustedDomainsHandler` option list (before quick-pick selection).
+pub fn configure_trusted_domains_options(domain_to_configure: str) -> Vec<ConfigureTrustedDomainsQuickPickItem> {
+    let parsed = url_parse(domain_to_configure.clone())
+    let segments = parsed.authority.split(".")
+    let seg_len = segments.len()
+    let first = if seg_len >= 2 { segments[seg_len - 2].clone() } else { "".clone() }
+    let domain_end = first.clone()
+    if seg_len >= 2 {
+        domain_end = first
+        domain_end.push(".")
+        domain_end.push(segments[seg_len - 1].clone())
+    } else if seg_len == 1 {
+        domain_end = segments[0].clone()
+    }
+    let top_level_domain = "*."
+    top_level_domain.push(domain_end.clone())
+    let options: Vec<ConfigureTrustedDomainsQuickPickItem> = []
+
+    let trust_label = "Trust "
+    trust_label.push(domain_to_configure.clone())
+    options.push(ConfigureTrustedDomainsQuickPickItem {
+        label: trust_label
+        id: "trust".clone()
+        to_trust: domain_to_configure.clone()
+        picked: true
+    })
+
+    let is_ip = urlc_is_ip_authority(parsed.authority.clone())
+    if is_ip {
+        if urlc_contains(parsed.authority.clone(), ":") {
+            let parts = parsed.authority.split(":")
+            let base = if parts.len() > 0 { parts[0].clone() } else { "".clone() }
+            let label = "Trust "
+            label.push(base.clone())
+            label.push(" on all ports")
+            options.push(ConfigureTrustedDomainsQuickPickItem {
+                label
+                id: "trust".clone()
+                to_trust: urlc_cat3(base.clone(), "", ":*")
+            })
+        }
+    } else {
+        let label = "Trust "
+        label.push(domain_end.clone())
+        label.push(" and all its subdomains")
+        options.push(ConfigureTrustedDomainsQuickPickItem {
+            label
+            id: "trust".clone()
+            to_trust: top_level_domain.clone()
+        })
+    }
+
+    options.push(ConfigureTrustedDomainsQuickPickItem {
+        label: "Trust all domains (disables link protection)".clone()
+        id: "trust".clone()
+        to_trust: "*".clone()
+    })
+    options.push(ConfigureTrustedDomainsQuickPickItem {
+        label: "Manage Trusted Domains".clone()
+        id: "manage".clone()
+        to_trust: "".clone()
+    })
+    options
+}
+
+@derive(Eq)
+pub struct ConfigureTrustedDomainsResult {
+    /// Returned trusted domains (upstream returns `[]` when nothing was picked/changed).
+    pub domains: Vec<str>
+    /// Editor resource opened for "Manage Trusted Domains" (with the originating resource fragment).
+    pub opened_uri: Option<str>
+}
+
+/// `configureOpenerTrustedDomainsHandler`, separated from the quick-pick UI: `picked` is the
+/// selected option (or `.None` for cancel).
+pub fn configure_opener_trusted_domains_handler(trusted_domains: Vec<str>, domain_to_configure: str, resource: UrlUri, picked: Option<ConfigureTrustedDomainsQuickPickItem>, mut storage: UrlStorage) -> ConfigureTrustedDomainsResult {
+    match picked {
+        .None => ConfigureTrustedDomainsResult { domains: [], opened_uri: .None }
+        .Some(item) => {
+            if item.id == "manage" {
+                let uri = TRUSTED_DOMAINS_URI
+                uri.push("#")
+                uri.push(url_format(resource.clone()))
+                ConfigureTrustedDomainsResult { domains: trusted_domains.clone(), opened_uri: .Some(uri) }
+            } else if item.id == "trust" {
+                let item_to_trust = item.to_trust.clone()
+                if !urlc_vec_contains(trusted_domains.clone(), item_to_trust.clone()) {
+                    storage.remove(TRUSTED_DOMAINS_CONTENT_STORAGE_KEY, .Application)
+                    let next: Vec<str> = []
+                    for i in 0..trusted_domains.len() { next.push(trusted_domains[i].clone()) }
+                    next.push(item_to_trust.clone())
+                    storage.store(TRUSTED_DOMAINS_STORAGE_KEY, trusted_domains_to_json(next.clone()), .Application, .User)
+                    ConfigureTrustedDomainsResult { domains: next, opened_uri: .None }
+                } else {
+                    ConfigureTrustedDomainsResult { domains: [], opened_uri: .None }
+                }
+            } else {
+                ConfigureTrustedDomainsResult { domains: [], opened_uri: .None }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// TrustedDomainService
+// ---------------------------------------------------------------------------------------------
+
+/// `TrustedDomainService`: caches static domains and refreshes the cache when the application
+/// storage key changes. `isValid` always re-reads defaults + stored domains, like upstream.
+pub struct TrustedDomainService {
+    pub product_trusted_domains: Vec<str> = []
+    pub additional_trusted_domains: Vec<str> = []
+    pub storage: UrlStorage = UrlStorage {}
+    pub on_did_change_trusted_domains_count: u64 = 0
+    priv cache: Option<Vec<str>> = .None
+}
+
+pub fn TrustedDomainService.new(storage: UrlStorage, product_trusted_domains: Vec<str>, additional_trusted_domains: Vec<str>) -> TrustedDomainService {
+    let s = TrustedDomainService {
+        product_trusted_domains: product_trusted_domains.clone()
+        additional_trusted_domains: additional_trusted_domains.clone()
+        storage: storage.clone()
+    }
+    s.recompute_cache()
+    s
+}
+
+priv fn TrustedDomainService.recompute_cache(mut s: TrustedDomainService) -> Vec<str> {
+    let statics = read_static_trusted_domains_from_storage(s.storage.clone(), s.product_trusted_domains.clone(), s.additional_trusted_domains.clone())
+    let all: Vec<str> = []
+    for i in 0..statics.default_trusted_domains.len() { all.push(statics.default_trusted_domains[i].clone()) }
+    for i in 0..statics.trusted_domains.len() { all.push(statics.trusted_domains[i].clone()) }
+    s.cache = .Some(all.clone())
+    all
+}
+
+/// `get trustedDomains()`: value of the cached `WindowIdleValue`.
+pub fn TrustedDomainService.trusted_domains(mut s: TrustedDomainService) -> Vec<str> {
+    match s.cache {
+        .Some(v) => v.clone()
+        .None => s.recompute_cache()
+    }
+}
+
+/// `isValid(resource)`: reads defaults + stored domains every time and matches `resource`.
+pub fn TrustedDomainService.is_valid(s: TrustedDomainService, resource: UrlUri) -> bool {
+    let statics = read_static_trusted_domains_from_storage(s.storage.clone(), s.product_trusted_domains.clone(), s.additional_trusted_domains.clone())
+    let all: Vec<str> = []
+    for i in 0..statics.default_trusted_domains.len() { all.push(statics.default_trusted_domains[i].clone()) }
+    for i in 0..statics.trusted_domains.len() { all.push(statics.trusted_domains[i].clone()) }
+    is_url_domain_trusted(resource, all)
+}
+
+/// Storage `onDidChangeValue(APPLICATION, TRUSTED_DOMAINS_STORAGE_KEY)` handler: disposes the
+/// cached idle value, re-creates it, and fires `onDidChangeTrustedDomains`.
+pub fn TrustedDomainService.apply_storage_change(mut s: TrustedDomainService, key: str) -> bool {
+    if key != TRUSTED_DOMAINS_STORAGE_KEY { return false }
+    s.cache = .None
+    let all = s.recompute_cache()
+    let _ = all
+    s.on_did_change_trusted_domains_count += 1
+    true
+}
+
+/// Stores the new trusted-domain list and fires the change notification if it changed.
+pub fn TrustedDomainService.set_trusted_domains(mut s: TrustedDomainService, domains: Vec<str>) -> bool {
+    let changed = s.storage.store(TRUSTED_DOMAINS_STORAGE_KEY, trusted_domains_to_json(domains), .Application, .User)
+    if changed { s.apply_storage_change(TRUSTED_DOMAINS_STORAGE_KEY) }
+    changed
+}
+
+// ---------------------------------------------------------------------------------------------
+// TrustedDomainsFileSystemProvider content read/write
+// ---------------------------------------------------------------------------------------------
+
+pub fn compute_trusted_domain_content(default_trusted_domains: Vec<str>, trusted_domains: Vec<str>, configuring: Option<str>) -> str {
+    let content = CONFIG_HELP_TEXT_PRE.clone()
+    if default_trusted_domains.len() > 0 {
+        content.push("// By default, VS Code trusts \"localhost\" as well as the following domains:\n")
+        for i in 0..default_trusted_domains.len() {
+            content.push("// - \"")
+            content.push(default_trusted_domains[i].clone())
+            content.push("\"\n")
+        }
+    } else {
+        content.push("// By default, VS Code trusts \"localhost\".\n")
+    }
+    content.push(CONFIG_HELP_TEXT_AFTER.clone())
+    let has_configuring = false
+    match configuring {
+        .Some(c) => if c.len() > 0 {
+            content.push("\n// Currently configuring trust for ")
+            content.push(c.clone())
+            content.push("\n")
+            has_configuring = true
+        }
+        .None => ()
+    }
+    let _ = has_configuring
+    if trusted_domains.len() == 0 {
+        content.push(CONFIG_PLACEHOLDER_TEXT.clone())
+    } else {
+        content.push("[\n")
+        for i in 0..trusted_domains.len() {
+            content.push("  ")
+            content.push(std.json.encode(std.json.Value.Str { value: trusted_domains[i].clone() }))
+            if i + 1 < trusted_domains.len() { content.push(",") }
+            content.push("\n")
+        }
+        content.push("]")
+    }
+    content
+}
+
+/// `readFile`: returns the cached content when it still contains the help text, the configuring
+/// fragment, and every default/trusted domain; otherwise recomputes it.
+pub fn read_trusted_domains_file(storage: UrlStorage, default_trusted_domains: Vec<str>, trusted_domains: Vec<str>, configuring: Option<str>) -> str {
+    let cached = storage.get(TRUSTED_DOMAINS_CONTENT_STORAGE_KEY, .Application)
+    let configuring_text = match configuring {
+        .Some(c) => c.clone()
+        .None => "".clone()
+    }
+    let reuse = false
+    match cached {
+        .Some(content) => {
+            reuse = true
+            if urlc_index_of(content.clone(), CONFIG_HELP_TEXT_PRE, 0) >= content.len() { reuse = false }
+            if urlc_index_of(content.clone(), CONFIG_HELP_TEXT_AFTER, 0) >= content.len() { reuse = false }
+            if urlc_index_of(content.clone(), configuring_text, 0) >= content.len() { reuse = false }
+            if reuse {
+                for i in 0..default_trusted_domains.len() {
+                    if !urlc_contains(content.clone(), default_trusted_domains[i].clone()) { reuse = false }
+                }
+                for i in 0..trusted_domains.len() {
+                    if !urlc_contains(content.clone(), trusted_domains[i].clone()) { reuse = false }
+                }
+            }
+        }
+        .None => ()
+    }
+    match cached {
+        .Some(content) => if reuse { return content } else { compute_trusted_domain_content(default_trusted_domains, trusted_domains, configuring) }
+        .None => compute_trusted_domain_content(default_trusted_domains, trusted_domains, configuring)
+    }
+}
+
+/// `writeFile`: parses the JSONC content; on success stores both the content and the compact
+/// trusted-domain JSON. Parse failures are ignored (no storage change), like upstream's empty catch.
+pub fn write_trusted_domains_file(content: str, mut storage: UrlStorage) -> bool {
+    match parse_jsonc_value(content.clone()) {
+        .Some(v) => {
+            storage.store(TRUSTED_DOMAINS_CONTENT_STORAGE_KEY, content, .Application, .User)
+            storage.store(TRUSTED_DOMAINS_STORAGE_KEY, std.json.encode(v), .Application, .User)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Placeholder-to-cursor logic from `openInEditor`: find the first `[` and put the cursor after
+/// it, or at the first token when the array is non-empty. Returns a byte offset.
+pub fn trusted_domains_cursor_offset(content: str) -> Option<u64> {
+    let n = content.len()
+    let i: u64 = 0
+    let in_string = false
+    let escape = false
+    while i < n {
+        let b = content.byte(i)
+        if in_string {
+            if escape { escape = false }
+            else if b == 92u8 { escape = true }
+            else if b == 34u8 { in_string = false }
+            i += 1
+            continue
+        }
+        if b == 34u8 { in_string = true; i += 1; continue }
+        if b == 47u8 && i + 1 < n && content.byte(i + 1) == 47u8 {
+            i += 2
+            while i < n && content.byte(i) != 10u8 && content.byte(i) != 13u8 { i += 1 }
+            continue
+        }
+        if b == 47u8 && i + 1 < n && content.byte(i + 1) == 42u8 {
+            i += 2
+            while i + 1 < n && !(content.byte(i) == 42u8 && content.byte(i + 1) == 47u8) { i += 1 }
+            if i + 1 < n { i += 2 } else { i = n }
+            continue
+        }
+        if b == 91u8 {
+            let after = i + 1
+            let j = after
+            loop {
+                while j < n {
+                    let w = content.byte(j)
+                    if w == 32u8 || w == 9u8 || w == 10u8 || w == 13u8 { j += 1 } else { break }
+                }
+                if j + 1 < n && content.byte(j) == 47u8 && content.byte(j + 1) == 47u8 {
+                    j += 2
+                    while j < n && content.byte(j) != 10u8 && content.byte(j) != 13u8 { j += 1 }
+                    continue
+                }
+                if j + 1 < n && content.byte(j) == 47u8 && content.byte(j + 1) == 42u8 {
+                    j += 2
+                    while j + 1 < n && !(content.byte(j) == 42u8 && content.byte(j + 1) == 47u8) { j += 1 }
+                    if j + 1 < n { j += 2 } else { j = n }
+                    continue
+                }
+                break
+            }
+            if j < n && content.byte(j) != 93u8 { return .Some(j) }
+            return .Some(after)
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Opener validation and external link confirmation
+// ---------------------------------------------------------------------------------------------
+
+/// `URI | string` input accepted by `validateLink`.
+@derive(Eq)
+pub enum LinkResource {
+    Text(str)
+    Uri(UrlUri)
+}
+
+/// `allowCommands` in `OpenOptions`.
+@derive(Eq)
+pub enum CommandAllowance {
+    No
+    All
+    Allowlist(Vec<str>)
+}
+
+/// `OpenOptions` subset used by `OpenerValidatorContributions`.
+@derive(Eq)
+pub struct UrlOpenOptions {
+    pub allow_contributed_openers: bool = false
+    pub from_workspace: bool = false
+    pub allow_commands: CommandAllowance = .No
+}
+
+pub fn UrlOpenOptions.default() -> UrlOpenOptions { UrlOpenOptions {} }
+
+pub fn LinkResource.as_uri(r: LinkResource) -> UrlUri {
+    match r {
+        .Text(s) => url_parse(s)
+        .Uri(u) => u.clone()
+    }
+}
+
+/// A recorded `IDialogService.prompt` call.
+@derive(Eq)
+pub struct LinkPromptRecord {
+    pub custom: bool
+    pub detail: str
+    pub message: str
+    pub buttons: Vec<str>
+    pub has_cancel_button: bool
+}
+
+@derive(Eq, Copy)
+pub enum DialogChoice {
+    Open
+    Copy
+    Configure
+    Cancel
+}
+
+/// `OpenerValidatorContributions`: validates command/http(s) links and asks for confirmation for
+/// untrusted http(s) links. The fields model the injected services and observable side effects.
+pub struct OpenerValidatorContributions {
+    pub product_name_short: str = "Code"
+    pub is_workspace_trusted: bool = false
+    /// Result returned by `requestWorkspaceTrust`; `.None` is upstream `undefined`.
+    pub trust_request_result: Option<bool> = .None
+    pub prompt_in_trusted_workspace: bool = false
+    /// Injected `ITrustedDomainService` (MockTrustedDomainService in the upstream test).
+    pub trusted_domains: Vec<str> = []
+    /// Storage owned by the validator for the "Configure Trusted Domains" button.
+    pub storage: UrlStorage = UrlStorage {}
+    pub product_trusted_domains: Vec<str> = []
+    pub additional_trusted_domains: Vec<str> = []
+    pub prompts: Vec<LinkPromptRecord> = []
+    pub trust_request_count: u64 = 0
+    pub clipboard_writes: Vec<str> = []
+    /// Dialog button selected by the next untrusted-link prompt.
+    pub dialog_choice: DialogChoice = .Cancel
+    /// Quick-pick item selected by the "Configure Trusted Domains" dialog button.
+    pub configure_pick: Option<ConfigureTrustedDomainsQuickPickItem> = .None
+    /// Last editor resource opened by the manage/default action.
+    pub opened_editor_uri: Option<str> = .None
+}
+
+pub fn OpenerValidatorContributions.new() -> OpenerValidatorContributions {
+    OpenerValidatorContributions {}
+}
+
+pub fn OpenerValidatorContributions.with_workspace_trust(mut s: OpenerValidatorContributions, is_trusted: bool, trust_request_result: Option<bool>) -> OpenerValidatorContributions {
+    s.is_workspace_trusted = is_trusted
+    s.trust_request_result = trust_request_result
+    s.clone()
+}
+
+pub fn OpenerValidatorContributions.with_trusted_domains(mut s: OpenerValidatorContributions, domains: Vec<str>) -> OpenerValidatorContributions {
+    s.trusted_domains = domains.clone()
+    s.clone()
+}
+
+/// Formats the link detail shown in the external-link dialog and reports whether the detail is
+/// long enough to require the custom dialog (`detail.length > 1000`).
+pub fn format_external_link_detail(resource: LinkResource) -> (str, bool) {
+    let detail = match resource {
+        .Text(s) => s.clone()
+        .Uri(u) => {
+            let formatted = u.scheme.clone()
+            formatted.push("://")
+            formatted.push(u.authority.clone())
+            formatted.push(u.path.clone())
+            let tail = ""
+            if u.query.len() > 0 {
+                tail.push("?")
+                tail.push(u.query.clone())
+            }
+            if u.fragment.len() > 0 {
+                tail.push("#")
+                tail.push(u.fragment.clone())
+            }
+            let remaining = if formatted.len() < 60u64 { 60u64 - formatted.len() } else { 0u64 }
+            let min_keep = if remaining > 5u64 { remaining } else { 5u64 }
+            let keep = if min_keep < tail.len() { min_keep } else { tail.len() }
+            if keep == tail.len() {
+                formatted.push(tail.clone())
+            } else {
+                formatted.push(tail[0..1].clone())
+                formatted.push("...")
+                let start = tail.len() - keep + 1
+                formatted.push(tail[start..tail.len()].clone())
+            }
+            formatted
+        }
+    }
+    let custom = detail.len() > MAX_NATIVE_DIALOG_DETAIL_LENGTH
+    (detail, custom)
+}
+
+/// `validateLink(resource, openOptions)`.
+pub fn OpenerValidatorContributions.validate_link(mut s: OpenerValidatorContributions, resource: LinkResource, open_options: UrlOpenOptions) -> bool {
+    let resource_uri = resource.as_uri()
+
+    // Command links from an untrusted workspace require a workspace trust request when commands
+    // are explicitly allowed by the opener call.
+    let commands_allowed = match open_options.allow_commands.clone() {
+        .No => false
+        .All => true
+        .Allowlist(list) => urlc_vec_contains(list.clone(), resource_uri.path.clone())
+    }
+    if urlc_uri_scheme_is(resource_uri.clone(), "command")
+        && !s.is_workspace_trusted
+        && commands_allowed
+    {
+        let message: Option<str> = .None
+        if open_options.from_workspace {
+            message = .Some("Running a command from a link requires trusting this workspace.".clone())
+        }
+        match message {
+            .Some(_) => {
+                s.trust_request_count += 1
+                return s.trust_request_result == .Some(true)
+            }
+            .None => ()
+        }
+    }
+
+    if !urlc_uri_scheme_is(resource_uri.clone(), "http") && !urlc_uri_scheme_is(resource_uri.clone(), "https") {
+        return true
+    }
+
+    if open_options.from_workspace && s.is_workspace_trusted && !s.prompt_in_trusted_workspace {
+        return true
+    }
+
+    // TrustedDomainService.isValid(resourceUri) (MockTrustedDomainService in tests).
+    if is_url_domain_trusted(resource_uri.clone(), s.trusted_domains.clone()) {
+        return true
+    }
+
+    let (detail, custom) = format_external_link_detail(resource.clone())
+    let message = "Do you want "
+    message.push(s.product_name_short.clone())
+    message.push(" to open the external website?")
+    let labels: Vec<str> = []
+    labels.push("&&Open".clone())
+    labels.push("&&Copy".clone())
+    labels.push("Configure &&Trusted Domains".clone())
+    s.prompts.push(LinkPromptRecord {
+        custom
+        detail: detail.clone()
+        message
+        buttons: labels
+        has_cancel_button: true
+    })
+
+    match s.dialog_choice {
+        .Open => true
+        .Copy => {
+            let copied = match resource {
+                .Text(text) => text.clone()
+                .Uri(u) => url_format(u)
+            }
+            s.clipboard_writes.push(copied)
+            false
+        }
+        .Configure => {
+            let statics = read_static_trusted_domains_from_storage(s.storage.clone(), s.product_trusted_domains.clone(), s.additional_trusted_domains.clone())
+            let domain_to_open = resource_uri.scheme.clone()
+            domain_to_open.push("://")
+            domain_to_open.push(resource_uri.authority.clone())
+            let local_storage = s.storage.clone()
+            let result = configure_opener_trusted_domains_handler(
+                statics.trusted_domains.clone(),
+                domain_to_open,
+                resource_uri.clone(),
+                s.configure_pick.clone(),
+                mut local_storage,
+            )
+            s.storage = local_storage
+            s.opened_editor_uri = result.opened_uri.clone()
+            // Trust all domains
+            if urlc_vec_contains(result.domains.clone(), "*".clone()) { return true }
+            // Trust current domain
+            if is_url_domain_trusted(resource_uri.clone(), result.domains.clone()) { return true }
+            false
+        }
+        .Cancel => false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Open URL action & Manage Trusted Domains command (url.contribution.ts, trustedDomains.ts)
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct OpenedUrl {
+    pub resource: str
+    pub allow_contributed_openers: bool
+}
+
+@derive(Eq)
+pub struct OpenUrlOutcome {
+    pub prompt: str
+    pub initial_value: str
+    pub opened: Option<OpenedUrl>
+    pub stored_value: Option<str>
+}
+
+/// `OpenUrlAction.run`: reads the workspace last input, prompts with `input`, opens truthy input
+/// with `{ allowContributedOpeners: true }`, and stores it in WORKSPACE scope (MACHINE target).
+/// `input` is the quick-input result (`.None` = cancelled).
+pub fn run_open_url_action(input: Option<str>, mut storage: UrlStorage) -> OpenUrlOutcome {
+    let value = match storage.get(OPEN_URL_ACTION_STORAGE_KEY, .Workspace) {
+        .Some(v) => v.clone()
+        .None => "".clone()
+    }
+    let outcome = OpenUrlOutcome {
+        prompt: "URL to open".clone()
+        initial_value: value.clone()
+        opened: .None
+        stored_value: .None
+    }
+    match input {
+        .Some(text) => if text.len() > 0 {
+            // openerService.open(input, { allowContributedOpeners: true })
+            outcome.opened = .Some(OpenedUrl { resource: text.clone(), allow_contributed_openers: true })
+            storage.store(OPEN_URL_ACTION_STORAGE_KEY, text.clone(), .Workspace, .Machine)
+            outcome.stored_value = .Some(text.clone())
+        }
+        .None => ()
+    }
+    outcome
+}
+
+/// `workbench.action.manageTrustedDomain` handler: opens the trusted domains JSONC resource.
+pub fn manage_trusted_domain_command(mut s: OpenerValidatorContributions) -> str {
+    s.opened_editor_uri = .Some(TRUSTED_DOMAINS_URI.clone())
+    TRUSTED_DOMAINS_URI.clone()
+}
+
+/// The command palette entry for `workbench.action.manageTrustedDomain`.
+pub fn manage_trusted_domain_description() -> str { "Manage Trusted Domains".clone() }
+
+/// `OpenUrlAction` command metadata.
+pub fn open_url_action_title() -> str { "Open URL".clone() }
+pub fn open_url_action_category() -> str { "Developer".clone() }
+
+pub fn manage_trusted_domain_command_id() -> str { MANAGE_TRUSTED_DOMAIN_COMMAND_ID.clone() }

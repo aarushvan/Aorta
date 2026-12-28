@@ -1,0 +1,482 @@
+/// What to look for, and finding it inside one text. No files, threads or UI here.
+/// Replacement templates follow VS Code 1.151.0 `services/search/common/replace.ts`
+/// (ported in replace_pattern.blood). Copyright (c) Microsoft Corporation. MIT License.
+namespace aorta.search
+
+/// Bytes of whole lines searched between two looks at the stop flag.
+priv const WINDOW: u64 = 65_536
+/// A regular expression skips lines longer than this: one search step cannot be interrupted.
+pub const LONG_LINE: u64 = 262_144
+priv const EXCERPT: u64 = 200
+priv const LEAD: u64 = 40
+/// VS Code's platform file ceiling (`rawSearchService.ts`: 16 GB); 0 means unlimited.
+pub const DEFAULT_MAX_BYTES: u64 = 17_179_869_184
+
+pub struct Query {
+    term: str = ""
+    match_case: bool = false
+    word: bool = false
+    regex: bool = false
+    /// `search.smartCase`: case-insensitive while the pattern has no uppercase letter.
+    smart_case: bool = false
+    /// `preserveCase` / `toggleSearchPreserveCase`.
+    preserve_case: bool = false
+    /// Comma-separated globs such as `src, *.{ts,tsx}`. Empty includes every file.
+    include: str = ""
+    exclude: str = ""
+    /// `.Some` asks for a replacement preview. With `regex`, `$1`, `$name` and `$$` expand.
+    replace: Option<str> = .None
+    /// `search.maxResults`. 0 is unlimited (VS Code's `null`); the panel shows VS Code's
+    /// limit warning when a non-zero limit is reached.
+    max_hits: u64 = 0
+    /// Files larger than this are skipped. Default is VS Code's 16 GB platform ceiling.
+    max_bytes: u64 = DEFAULT_MAX_BYTES
+}
+
+/// One match. `lo..hi` are bytes in the file; `at..at + len` is the same text inside `excerpt`.
+pub struct Hit {
+    lo: u64
+    hi: u64
+    /// One-based.
+    line: u64
+    excerpt: str
+    at: u64
+    len: u64
+    with: str = ""
+}
+
+pub struct Finder {
+    priv m: regex.Matcher
+    priv by_line: bool
+    priv whole_buffer: bool
+    priv has_captures: bool
+    priv template: Option<ReplacePattern>
+    /// Whole Word on a literal search uses VS Code's `isValidMatch` word separators.
+    priv literal_word: bool
+    priv word_case: bool
+    priv preserve: bool
+}
+
+/// Port of `strings.containsUppercaseCharacter(s, ignoreEscaped)` from VS Code base/common/strings.ts:
+/// true when any scalar has a lowercase mapping; with `ignore_escaped`, a scalar directly after a
+/// backslash in a regular expression is skipped (`\S`, `\W`, ...).
+pub fn has_uppercase_character(s: str, ignore_escaped: bool) -> bool {
+    let at: u64 = 0
+    let escaped = false
+    while at < s.len {
+        let d = std.text.decode_char_bounded(s, at, s.len)
+        let c: u32 = d.c
+        let step = if d.len > 0 { d.len } else { 1 }
+        let skip = escaped && ignore_escaped
+        let was_backslash = c == 92u32
+        escaped = was_backslash && !escaped
+        if !skip && !was_backslash && std.text.lower_char(std.text.Char(c)) != std.text.Char(c) { return true }
+        at += step
+    }
+    false
+}
+
+/// Port of `QueryBuilder.isCaseSensitive` case handling: `search.smartCase` turns on
+/// case-sensitive matching when the pattern has an uppercase character.
+pub fn effective_case_sensitive(q: Query) -> bool {
+    q.match_case || (q.smart_case && has_uppercase_character(q.term, q.regex))
+}
+
+pub fn Finder.new(q: Query) -> Finder fails { regex.Refused } {
+    let cs = effective_case_sensitive(q)
+    let p = if cs { "" } else { "(?i)" }
+    let whole_buffer = multiline_needs_full_scan(q)
+    if q.regex {
+        if whole_buffer { p.push("(?mR)") }
+        p.push(q.term)
+    } else if whole_buffer {
+        p.push(multiline_literal_source(q.term))
+    } else {
+        p.push(quoted(q.term))
+    }
+    let m = regex.Matcher.compile(p, regex.CompileOptions { word: q.word && q.regex })?
+    // Unknown `$n` groups stay literal during expansion (JavaScript GetSubstitution); they never
+    // fail the search itself.
+    let template: Option<ReplacePattern> = if q.replace is .Some(t) {
+        .Some(ReplacePattern.new(t.clone(), q.regex))
+    } else {
+        Option<ReplacePattern>.None
+    }
+    let has_captures = q.regex && m.capture_names().len > 1
+    Finder {
+        m: move m, by_line: q.regex && !whole_buffer, whole_buffer, has_captures, template
+        literal_word: q.word && !q.regex
+        word_case: cs
+        preserve: q.preserve_case
+    }
+}
+
+/// `term` with every regex metacharacter escaped.
+priv fn quoted(term: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..term.len() {
+        let c = term.byte(i)
+        if c < 128u8 && "\\.^$|?*+()[]{}".contains(term[i..i + 1]) {
+            out.push(term[from..i])
+            out.push("\\")
+            from = i
+        }
+    }
+    out.push(term[from..term.len()])
+    out
+}
+
+/// Where a scan of one text has got to. Call [[Finder.next]] until it returns `.End`.
+pub struct Scan {
+    priv lo: u64 = 0
+    priv hi: u64 = 0
+    priv at: u64 = 0
+    /// End of the last match, so an empty match right behind it is dropped.
+    priv last: Option<u64> = .None
+    priv counted: u64 = 0
+    priv line: u64 = 1
+    priv begun: bool = false
+    long_lines: u64 = 0
+    priv scratch: regex.Scratch = regex.Scratch.new()
+}
+
+pub enum Step {
+    Found(Hit)
+    /// Nothing yet; a good moment to look at a stop flag.
+    More
+    End
+}
+
+/// The next match, or `.More` after a bounded amount of work.
+pub fn Finder.next(f: Finder, mut s: Scan, text: str) -> Step {
+    let work: u64 = 0
+    loop {
+        if work >= WINDOW { return .More }
+        if !s.begun || s.at > s.hi {
+            let from = if s.begun { next_line(text, s.hi) } else { Option.Some(0u64) }
+            let .Some(lo) = from else { return .End }
+            s.begun = true
+            s.lo = lo
+            s.at = lo
+            s.last = .None
+            s.hi = if f.whole_buffer { text.len() } else if f.by_line { line_end(text, lo) } else { window_end(text, lo) }
+            if f.by_line && s.hi - s.lo > LONG_LINE {
+                s.long_lines += 1
+                work += s.hi - s.lo + 1
+                s.at = s.hi + 1
+                continue
+            }
+        }
+        let hay: view str = text[s.lo..s.hi]
+        let hit = f.m.find_bytes_at_scratch(hay, s.at - s.lo, mut s.scratch)
+        if hit is .Some(sp) {
+            let lo = s.lo + sp.lo
+            let hi = s.lo + sp.hi
+            let stale = lo == hi && s.last is .Some(l) && l == lo
+            s.last = .Some(hi)
+            let next = if hi > lo { hi } else { after_char(text, hi) }
+            work += next - s.at
+            s.at = next
+            if stale { continue }
+            if f.literal_word && !word_is_whole_match(text, lo, hi, WordConfig { match_case: f.word_case }) {
+                continue
+            }
+            return .Found(f.describe(mut s, text, lo, hi))
+        } else {
+            work += s.hi - s.at + 1
+            s.at = s.hi + 1
+        }
+    }
+}
+
+priv fn after_char(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+    i
+}
+
+/// End of the line holding `from`, without its line ending.
+priv fn line_end(text: str, from: u64) -> u64 {
+    std.bytes.find_byte2(text, from, text.len(), 13u8, 10u8)
+}
+
+priv fn after_line_break(text: str, at: u64) -> u64 {
+    if text.byte(at) == 13u8 && at + 1 < text.len() && text.byte(at + 1) == 10u8 { at + 2 } else { at + 1 }
+}
+
+/// Start of the line after the one ending at `hi`.
+priv fn next_line(text: str, hi: u64) -> Option<u64> {
+    if hi >= text.len() { return .None }
+    let start = after_line_break(text, hi)
+    if start < text.len() { .Some(start) } else { .None }
+}
+
+priv fn window_end(text: str, from: u64) -> u64 {
+    if text.len() - from <= WINDOW { return text.len() }
+    line_end(text, from + WINDOW)
+}
+
+priv fn Finder.describe(f: Finder, mut s: Scan, text: str, lo: u64, hi: u64) -> Hit {
+    while s.counted < lo {
+        let br = std.bytes.find_byte2(text, s.counted, lo, 13u8, 10u8)
+        if br == lo { s.counted = lo; break }
+        let next = after_line_break(text, br)
+        if next > lo { s.counted = br; break }
+        s.line += 1
+        s.counted = next
+    }
+    let start = lo
+    while start > s.lo && lo - start < LEAD && text.byte(start - 1) != 10u8 && text.byte(start - 1) != 13u8 { start -= 1 }
+    start = text.floor_char_boundary(start)
+    while start < lo && (text.byte(start) == 32u8 || text.byte(start) == 9u8) { start += 1 }
+    let cap = text.floor_char_boundary(start + std.num.min(EXCERPT, text.len() - start))
+    let stop = if hi >= cap { cap } else { std.bytes.find_byte2(text, hi, cap, 13u8, 10u8) }
+    let shown = if hi < stop { hi } else { stop }
+    Hit {
+        lo, hi, line: s.line
+        excerpt: text[start..stop].clone()
+        at: lo - start
+        len: if shown > lo { shown - lo } else { 0 }
+        with: f.replacement(text[s.lo..s.hi], lo - s.lo, hi - s.lo)
+    }
+}
+
+/// A finder for `q` with `replacement` and `preserve` set, so previews can be recomputed on
+/// existing hits without scanning the workspace again. `.None` when the pattern is invalid.
+pub fn preview_finder(q: Query, replacement: str, preserve: bool) -> Option<Finder> {
+    let made = try Finder.new(Query {
+        term: q.term.clone(), match_case: q.match_case, word: q.word, regex: q.regex
+        smart_case: q.smart_case, preserve_case: preserve
+        replace: .Some(replacement.clone())
+    })
+    match move made {
+        .Ok(f) => .Some(move f)
+        .Err(_) => Option<Finder>.None
+    }
+}
+
+/// Replacement text for one existing hit, from its preview excerpt.
+pub fn Finder.with_for(f: Finder, h: Hit) -> str {
+    let end = if h.len > 0 && h.at + h.len <= h.excerpt.len { h.at + h.len } else { h.at }
+    f.replacement(h.excerpt, h.at, end)
+}
+
+/// The replacement text for one match, using the ported VS Code `ReplacePattern` rules.
+priv fn Finder.replacement(f: Finder, hay: str, lo: u64, hi: u64) -> str {
+    let .Some(rp) = f.template else { return "" }
+    if !rp.has_parameters {
+        if f.preserve { return preserve_case(hay[lo..hi].clone(), rp.pattern.clone()) }
+        return rp.pattern.clone()
+    }
+    if f.has_captures {
+        if f.m.captures_at(hay, lo) is .Some(caps) {
+            return rp.with_caps(hay, caps, f.preserve)
+        }
+    }
+    let caps = regex.Captures.span(lo, hi)
+    rp.with_caps(hay, caps, f.preserve)
+}
+
+/// `text` with each hit replaced, or `.None` when the hits do not fit it.
+pub fn splice(text: str, hits: [Hit]) -> Option<str> {
+    let out = ""
+    std.text.reserve(mut out, text.len())
+    let at: u64 = 0
+    for h in hits {
+        if h.lo < at || h.hi < h.lo || h.hi > text.len() { return .None }
+        if !text.is_char_boundary(h.lo) || !text.is_char_boundary(h.hi) { return .None }
+        out.push(text[at..h.lo])
+        out.push(h.with)
+        at = h.hi
+    }
+    out.push(text[at..text.len()])
+    .Some(out)
+}
+
+/// Globs from a comma-separated list. Commas inside `{}` or `[...]`, and escaped `\,`, belong
+/// to the glob. Backslash path separators become `/`, while `\,` becomes a literal comma.
+pub fn parse_globs(list: str) -> Vec<walk.Glob> {
+    let out: Vec<walk.Glob> = []
+    let n = list.len()
+    // Split into trimmed pieces first so escapes are decoded once per piece.
+    let pieces: Vec<str> = []
+    let from: u64 = 0
+    let depth: u64 = 0
+    let in_class = false
+    let i: u64 = 0
+    while i < n {
+        let c = list.byte(i)
+        if c == 92u8 && i + 1 < n {
+            // Keep the escaped pair together; a `\,` is not a separator.
+            i += 2
+            continue
+        }
+        if in_class {
+            if c == 93u8 { in_class = false }
+            i += 1
+            continue
+        }
+        if c == 91u8 {
+            in_class = true
+        } else if c == 123u8 {
+            depth += 1
+        } else if c == 125u8 && depth > 0 {
+            depth -= 1
+        } else if c == 44u8 && depth == 0 {
+            let p = list[from..i].trim()
+            if !p.is_empty() { pieces.push(p) }
+            from = i + 1
+        }
+        i += 1
+    }
+    if from < n {
+        let p = list[from..n].trim()
+        if !p.is_empty() { pieces.push(p) }
+    }
+    for raw in pieces {
+        // Decode `\,` to a literal comma and other backslashes to `/` separators.
+        let one = ""
+        if raw.contains("\\") {
+            let k: u64 = 0
+            let start: u64 = 0
+            while k < raw.len() {
+                if raw.byte(k) == 92u8 {
+                    one.push(raw[start..k])
+                    if k + 1 < raw.len() && raw.byte(k + 1) == 44u8 {
+                        // `\,` is a literal comma; any other backslash is a path separator.
+                        one.push(",")
+                        k += 2
+                    } else {
+                        one.push("/")
+                        k += 1
+                    }
+                    start = k
+                } else {
+                    k += 1
+                }
+            }
+            one.push(raw[start..raw.len()])
+        } else {
+            one = raw.clone()
+        }
+        while one.starts_with("./") { one = one[2..one.len()].clone() }
+        if !one.is_empty() { out.push(walk.Glob.parse_case_insensitive(one)) }
+    }
+    out
+}
+
+/// Whether the file, or a folder above it, matches one of `globs`. No globs match everything.
+pub fn included(globs: [walk.Glob], rel: str) -> bool {
+    if globs.len() == 0 { return true }
+    for g in globs {
+        if g.matches(rel, .File) { return true }
+        for i in 0..rel.len() {
+            if rel.byte(i) == 47u8 && g.matches(rel[0..i], .Dir) { return true }
+        }
+    }
+    false
+}
+
+priv fn all_hits(q: Query, text: str) -> Vec<Hit> fails { regex.Refused } {
+    let f = Finder.new(q)?
+    let s = Scan {}
+    let out: Vec<Hit> = []
+    loop {
+        match f.next(mut s, text) {
+            .Found(h) => out.push(h)
+            .More => ()
+            .End => break
+        }
+    }
+    out
+}
+
+priv fn replaced(q: Query, text: str) -> str fails { regex.Refused } {
+    splice(text, all_hits(q, text)?) ?? "bad splice"
+}
+
+test "case, whole word and literal punctuation" {
+    let text = "Cat cat concat\n(cat) c.t\n"
+    assert all_hits(Query { term: "cat" }, text)?.len() == 4
+    assert all_hits(Query { term: "cat", match_case: true }, text)?.len() == 3
+    assert all_hits(Query { term: "cat", word: true }, text)?.len() == 3
+    let dot = all_hits(Query { term: "c.t" }, text)?
+    assert dot.len() == 1 && dot[0].line == 2 && dot[0].excerpt == "(cat) c.t" && dot[0].at == 6
+    assert all_hits(Query { term: "(cat)" }, text)?.len() == 1
+    assert all_hits(Query { term: "É" }, "é É")?.len() == 2
+}
+
+test "regex anchors work on each line and leave line endings alone" {
+    let text = "one\r\ntwo\r\n\r\nend"
+    let starts = all_hits(Query { term: "^", regex: true }, text)?
+    assert starts.len() == 4 && starts[3].line == 4
+    assert replaced(Query { term: "$", regex: true, replace: .Some(";") }, text)? == "one;\r\ntwo;\r\n;\r\nend;"
+    assert replaced(Query { term: "(\\w)(\\w+)", regex: true, replace: .Some("$2$1") }, text)? == "neo\r\nwot\r\n\r\nnde"
+    assert replaced(Query { term: "o", replace: .Some("$1") }, "foo")? == "f$1$1"
+}
+
+test "bad patterns are refused and unknown replacement groups stay literal" {
+    let bad = try Finder.new(Query { term: "(", regex: true })
+    assert bad is .Err(_)
+    // JavaScript String.replace leaves a reference to a missing group as written.
+    let group = try Finder.new(Query { term: "a", regex: true, replace: .Some("$2") })
+    assert group is .Ok(_)
+    let .Ok(f) = move group else { return }
+    let s = Scan {}
+    let .Found(h) = f.next(mut s, "cat") else { return }
+    assert h.with == "$2"
+}
+
+test "line numbers and excerpts survive window edges and long lines" {
+    let text = ""
+    for i in 0..9000u64 { text.push(if i == 8999 { "\t  needle here\n" } else { "0123456789 abc\n" }) }
+    let hits = all_hits(Query { term: "NEEDLE" }, text)?
+    assert hits.len() == 1 && hits[0].line == 9000 && hits[0].excerpt == "needle here"
+    let long = ""
+    for _ in 0..5000u64 { long.push("界") }
+    long.push("x")
+    for _ in 0..5000u64 { long.push("界") }
+    let one = all_hits(Query { term: "x" }, long)?
+    assert one.len() == 1 && one[0].excerpt.len() <= EXCERPT
+    assert one[0].excerpt[one[0].at..one[0].at + one[0].len] == "x"
+}
+
+test "globs split on commas outside braces and match folders" {
+    let g = parse_globs("src, *.{ts,tsx} , .\\docs\\*.md,")
+    assert g.len() == 3
+    assert included(g, "src/deep/a.c") && included(g, "lib/b.TSX") && included(g, "docs/x.md")
+    assert !included(g, "lib/src.c") && included([], "any")
+    // Escaped commas and character-class commas stay in one glob; only `\,` loses its backslash.
+    let tricky = parse_globs("a\\,b.ts, file[0-9,].txt")
+    assert tricky.len() == 2
+    assert included(tricky.clone(), "src/a,b.ts") && included(tricky.clone(), "file,.txt")
+    assert !included(tricky, "b.ts")
+}
+
+
+test "file search keeps CRLF together and recognizes lone CR boundaries" {
+    let text = "é\rone\r\ntwo\nend"
+    let hits = all_hits(Query { term: "^.", regex: true }, text)?
+    assert hits.len() == 4
+    assert hits[1].line == 2 && hits[1].excerpt == "one"
+    assert hits[2].line == 3 && hits[2].excerpt == "two"
+    assert replaced(Query { term: "one\ntwo", replace: .Some("both") }, text)? == "é\rboth\nend"
+    assert replaced(Query { term: "(one)\\r\\n(two)", regex: true, replace: .Some("$2 $1") }, text)? == "é\rtwo one\nend"
+}
+
+test "rejected empty match at the end of a line still reaches following matches" {
+    let hits = all_hits(Query { term: "x*", regex: true }, "x\r\nxx")?
+    assert hits.len() == 2 && hits[1].lo == 3 && hits[1].hi == 5
+}
+
+test "whole-word rejection yields before exhausting a dense line" {
+    let text = ""
+    for _ in 0..WINDOW { text.push("xx") }
+    text.push(" x")
+    let f = Finder.new(Query { term: "x", word: true })?
+    let s = Scan {}
+    assert f.next(mut s, text) is .More
+    let hits = all_hits(Query { term: "x", word: true }, text)?
+    assert hits.len() == 1 && hits[0].lo == text.len() - 1
+}

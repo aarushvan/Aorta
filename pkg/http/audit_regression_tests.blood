@@ -1,0 +1,171 @@
+namespace http
+
+test "trace context converts to and from std.log span context" {
+    let parsed = TraceContext.parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") ?? TraceContext {}
+    let .Some(sc) = parsed.to_span_context() else { assert false; return }
+    assert sc.trace_id.to_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert sc.span_id.to_hex() == "00f067aa0ba902b7"
+    assert sc.flags == 1u8
+    let .Some(back) = TraceContext.from_span_context(sc) else { assert false; return }
+    assert back == parsed
+    assert back.format() == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+}
+
+test "trace context rejects zero identifiers and future version round-trips as version 00" {
+    assert TraceContext.parse("00-00000000000000000000000000000000-00f067aa0ba902b7-01") is .None
+    assert TraceContext.parse("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01") is .None
+    let empty = TraceContext {}
+    assert empty.to_span_context() is .None
+    let future = TraceContext.parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-extra") ?? TraceContext {}
+    assert future.to_span_context() is .None
+    assert future.format() == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+}
+
+test "chunked decoder handles one-byte partial reads, extensions, trailers and bounds" {
+    // One-byte-at-a-time feed must match the whole-buffer decode exactly.
+    let wire = b"4;foo=bar\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trace: 1\r\n\r\n"
+    let whole: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d0 = ChunkedDecoder.new()
+    let used = d0.feed(wire, mut whole)?
+    assert used == wire.len()
+    assert d0.is_done()
+    assert whole.view_of() == b"Wikipedia"
+
+    let partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d1 = ChunkedDecoder.new()
+    let i: u64 = 0
+    while i < wire.len() {
+        let _ = d1.feed(wire[i..i + 1u64], mut partial)?
+        if i + 1u64 < wire.len() { assert !d1.is_done() }
+        i += 1u64
+    }
+    assert d1.is_done()
+    assert partial.view_of() == b"Wikipedia"
+
+    // Truncated stream: finish must fail until the terminating chunk arrived.
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d2 = ChunkedDecoder.new()
+    let _ = d2.feed(b"5\r\nhello\r\n0\r\n", mut out2)?
+    assert !d2.is_done()
+    let truncated = try { d2.finish()?; false } catch { _ => true }
+    assert truncated
+
+    // Declared body beyond max_body is refused before copy.
+    let out3: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d3 = ChunkedDecoder.new()
+    let too_big = try { let _ = d3.feed_bounded(b"5\r\nhello\r\n0\r\n\r\n", mut out3, 4u64)?; false } catch { _ => true }
+    assert too_big
+    assert out3.len() == 0u64
+}
+
+test "chunked decoder rejects malformed sizes, line endings, extensions and trailers" {
+    let bad_cases: [str; 7] = [
+        "z\r\n",
+        "\r\n",
+        "4\nWiki\r\n0\r\n\r\n",
+        "4\r\nWikiXX0\r\n\r\n",
+        "fffffffffffffffff\r\n",
+        "4;bad name\r\nWiki\r\n0\r\n\r\n",
+        "0\r\nContent-Length: 1\r\n\r\n",
+    ]
+    for c in bad_cases {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let d = ChunkedDecoder.new()
+        let bad = try { let _ = d.feed(c, mut out)?; false } catch { _ => true }
+        assert bad
+    }
+}
+
+priv fn audit_head_rejects(rx: [u8]) -> bool {
+    try {
+        let scan: u64 = 0u64
+        let end = http.scan_head(rx, mut scan)?
+        let _ = http.parse_head(rx, end)?
+        false
+    } catch { _ => true }
+}
+
+test "http head parser refuses malformed headers and partial reads converge" {
+    let valid = b"GET /x HTTP/1.1\r\nHost: example\r\nX-Test: ok\r\n\r\n"
+    assert !audit_head_rejects(valid)
+    assert audit_head_rejects(b"GET / HTTP/1.1\r\nHost: a\r\nBad Header: x\r\n\r\n")
+    assert audit_head_rejects(b"GET / HTTP/1.1\r\nHost: a\r\nX : y\r\n\r\n")
+    assert audit_head_rejects(b"GET / HTTP/1.1\r\nHost: a\r\nX: a\x00b\r\n\r\n")
+    assert audit_head_rejects(b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    assert audit_head_rejects(b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n")
+    assert audit_head_rejects(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+    assert audit_head_rejects(b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")
+
+    // Growing one byte at a time must report More until the final CRLF arrives.
+    let scan: u64 = 0u64
+    let i: u64 = 1u64
+    while i <= valid.len() {
+        let step = http.next_head(valid[0..i], mut scan)
+        if i < valid.len() {
+            assert step is .More
+        } else {
+            match step {
+                .Whole { head, end } => {
+                    assert end == valid.len()
+                    assert head.method is .Get
+                    assert head.content_length == 0u64
+                },
+                _ => assert false,
+            }
+        }
+        i += 1u64
+    }
+}
+
+test "websocket and hpack reject truncated framing" {
+    assert http.ws_decode_frame(b"\x81", 64u64) is .Incomplete
+    assert http.ws_decode_frame(b"\x81\x7e\x00", 64u64) is .Incomplete
+    assert http.ws_decode_frame(b"\x81\x85\x01\x02\x03", 64u64) is .Incomplete
+    assert http.ws_decode_frame(b"\x81\x05he", 64u64) is .Incomplete
+    assert http.ws_decode_frame(b"\x81\x05hello", 4u64) is .TooLarge { .. }
+    assert http.ws_decode_frame(b"\x81\x7e\x00\x05hello", 64u64) is .Malformed
+
+    let hp = Hpack.new()
+    let bad: Vec<Vec<u8>> = []
+    bad.push([0x00u8, 0x80u8].to_vec())
+    bad.push([0x00u8, 0x03u8, 0x61u8].to_vec())
+    bad.push([0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8].to_vec())
+    for b in bad {
+        let refused = try { let _ = hp.decode(b.view_of())?; false } catch { _ => true }
+        assert refused
+    }
+}
+
+test "timer wheel preserves u64 max and near-max deadlines without overflow" {
+    let w = TimerWheel.new()
+    w.set(0u64, .Some(std.u64.MAX))
+    w.set(1u64, .Some(std.u64.MAX - 1u64))
+    w.set(2u64, .Some(0u64))
+    assert w.next() == .Some(0u64)
+    assert w.next_cached() == .Some(0u64)
+    assert w.pop_due(0u64) == .Some(2u64)
+    assert w.next() == .Some(std.u64.MAX - 1u64)
+    assert w.pop_due(std.u64.MAX - 2u64) is .None
+    assert w.pop_due(std.u64.MAX - 1u64) == .Some(1u64)
+    assert w.next() == .Some(std.u64.MAX)
+    assert w.pop_due(std.u64.MAX) == .Some(0u64)
+    assert w.next() is .None
+    assert w.is_empty()
+
+    // Re-arm and cancel a far deadline; cancel must clear the wheel.
+    w.set(7u64, .Some(std.u64.MAX))
+    w.set(7u64, .None)
+    assert w.next() is .None
+    assert w.due_of(7u64) is .None
+}
+
+test "websocket validates borrowed unmasked payloads before allocating an owned frame" {
+    let allocs = std.perf.heap_allocs()
+    assert http.ws_decode_frame(b"\x81\x02\xc3\x20", 64u64) is .Malformed
+    assert http.ws_decode_frame(b"\x88\x03\x03\xe8\xff", 64u64) is .Malformed
+    assert std.perf.heap_allocs() == allocs
+    let wire = http.ws_encode_frame(true, 1u8, b"\xc3\x20", .Some([1u8, 2u8, 3u8, 4u8]))
+    assert http.ws_decode_frame(wire.view_of(), 64u64) is .Malformed
+    assert http.ws_decode_frame(b"\x88\x02\x03\xe8", 64u64) is .Frame { consumed: 4u64, .. }
+    assert http.ws_decode_frame(b"\x01\x01\xc3", 64u64) is .Frame { consumed: 3u64, .. }
+}

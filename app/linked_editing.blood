@@ -1,0 +1,672 @@
+/// Linked editing for markup tags.
+///
+/// Ported from VS Code 1.151.0:
+///   src/vs/editor/contrib/linkedEditing/browser/linkedEditing.ts
+/// Copyright (c) Microsoft Corporation. MIT License.
+/// License text: THIRD-PARTY-NOTICES.md.
+///
+/// The contribution keeps a list of tracked ranges; range 0 is the reference range containing
+/// the cursor. Text edits that touch the reference range are mirrored to every other range using
+/// the same common-prefix/common-suffix splice as upstream, after validating the reference text
+/// against the provider's word pattern (or the language word pattern when the provider has none).
+/// Edits outside the reference range simply refresh the linked ranges for the new cursor.
+namespace aorta.app
+
+/// Half-open byte range `[start, end)` in the edited text.
+@derive(Copy, Eq, Show)
+pub struct LinkedRange {
+    pub start: u64,
+    pub end: u64
+}
+
+/// Byte range edit used when mirroring the reference range to its partners.
+@derive(Eq, Show)
+pub struct LinkedEdit {
+    pub start: u64,
+    pub end: u64,
+    pub text: str
+}
+
+/// Where linked-editing ranges come from. `Tag` is the built-in HTML/XML/JSX provider; `Word`
+/// mirrors the whole-word mock provider used by the upstream contribution test suite.
+@derive(Copy, Eq, Show)
+pub enum LinkedProvider {
+    Tag
+    Word
+}
+
+/// Separator set used by the upstream test provider (`USUAL_WORD_SEPARATORS`).
+pub const LINKED_WORD_SEPARATORS: str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/? \t"
+
+// ---------------------------------------------------------------------------
+// Small regexp subset for word-pattern validation
+// ---------------------------------------------------------------------------
+
+priv struct PatClass {
+    any: bool = false,
+    negate: bool = false,
+    special: u8 = 0u8,
+    ranges: Vec<(u8, u8)> = []
+}
+
+priv struct PatAtom {
+    cls: PatClass,
+    min: u64 = 1u64,
+    max: u64 = 1u64,
+    unbounded: bool = false
+}
+
+priv fn pat_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn pat_is_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+priv fn pat_is_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+priv fn pat_add_shorthand(mut ranges: Vec<(u8, u8)>, code: u8) {
+    if code == 100u8 || code == 68u8 {
+        ranges.push((48u8, 57u8))
+    } else if code == 119u8 || code == 87u8 {
+        ranges.push((48u8, 57u8))
+        ranges.push((65u8, 90u8))
+        ranges.push((95u8, 95u8))
+        ranges.push((97u8, 122u8))
+    } else if code == 115u8 || code == 83u8 {
+        ranges.push((9u8, 10u8))
+        ranges.push((13u8, 13u8))
+        ranges.push((32u8, 32u8))
+    }
+}
+
+priv fn pat_class_has(cls: PatClass, b: u8) -> bool {
+    let hit = false
+    if cls.any {
+        hit = b != 10u8 && b != 13u8
+    } else if cls.special != 0u8 {
+        if cls.special == 100u8 || cls.special == 68u8 { hit = pat_is_digit(b) }
+        else if cls.special == 119u8 || cls.special == 87u8 { hit = pat_is_word(b) }
+        else if cls.special == 115u8 || cls.special == 83u8 { hit = pat_is_space(b) }
+        if cls.special == 68u8 || cls.special == 87u8 || cls.special == 83u8 { hit = !hit }
+    } else {
+        for r in cls.ranges {
+            if b >= r.0 && b <= r.1 { hit = true }
+        }
+    }
+    if cls.negate { !hit } else { hit }
+}
+
+priv fn pat_unescape(b: u8) -> u8 { b }
+
+/// Parse a `[...]` class starting at `at` (which points at `[`). Returns `(class, next_index)`.
+priv fn pat_parse_class(p: str, at: u64) -> (PatClass, u64) {
+    let cls = PatClass {}
+    let i = at + 1
+    if i < p.len() && p.byte(i) == 94u8 {
+        cls.negate = true
+        i = i + 1
+    }
+    while i < p.len() && p.byte(i) != 93u8 {
+        let c = p.byte(i)
+        if c == 92u8 && i + 1 < p.len() {
+            let e = p.byte(i + 1)
+            if e == 100u8 || e == 68u8 || e == 119u8 || e == 87u8 || e == 115u8 || e == 83u8 {
+                pat_add_shorthand(mut cls.ranges, e)
+                i = i + 2
+                continue
+            }
+            let lit = pat_unescape(e)
+            cls.ranges.push((lit, lit))
+            i = i + 2
+            continue
+        }
+        if i + 2 < p.len() && p.byte(i + 1) == 45u8 && p.byte(i + 2) != 93u8 {
+            let hi = p.byte(i + 2)
+            let lo = c
+            if lo <= hi { cls.ranges.push((lo, hi)) } else { cls.ranges.push((hi, lo)) }
+            i = i + 3
+            continue
+        }
+        cls.ranges.push((c, c))
+        i = i + 1
+    }
+    if i < p.len() && p.byte(i) == 93u8 { i = i + 1 }
+    (cls, i)
+}
+
+priv fn pat_parse(p0: str) -> Option<Vec<PatAtom>> {
+    let p = p0.trim()
+    if p.len() >= 2 && p.byte(0) == 47u8 {
+        // /pattern/flags
+        let last = std.bytes.find_byte(p, 1u64, p.len(), 47u8)
+        if last < p.len() { p = p[1..last].clone() }
+    }
+    let atoms: Vec<PatAtom> = []
+    let n = p.len()
+    let i: u64 = 0
+    while i < n {
+        let c = p.byte(i)
+        if c == 94u8 && i == 0 { i = i + 1; continue }
+        if c == 36u8 && i + 1 == n { i = i + 1; continue }
+        if c == 40u8 || c == 41u8 || c == 124u8 { return .None }
+        let cls = PatClass {}
+        if c == 91u8 {
+            let (parsed, next) = pat_parse_class(p, i)
+            cls = parsed
+            i = next
+        } else if c == 46u8 {
+            cls.any = true
+            i = i + 1
+        } else if c == 92u8 && i + 1 < n {
+            let e = p.byte(i + 1)
+            if e == 100u8 || e == 68u8 || e == 119u8 || e == 87u8 || e == 115u8 || e == 83u8 {
+                cls.special = e
+            } else {
+                cls.ranges.push((e, e))
+            }
+            i = i + 2
+        } else {
+            cls.ranges.push((c, c))
+            i = i + 1
+        }
+        let atom = PatAtom { cls: cls }
+        if i < n {
+            let q = p.byte(i)
+            if q == 43u8 { atom.min = 1u64; atom.unbounded = true; i = i + 1 }
+            else if q == 42u8 { atom.min = 0u64; atom.unbounded = true; i = i + 1 }
+            else if q == 63u8 { atom.min = 0u64; atom.max = 1u64; i = i + 1 }
+            else if q == 123u8 {
+                let close = std.bytes.find_byte(p, i + 1u64, n, 125u8)
+                if close < n {
+                    let body = p[i + 1..close].clone()
+                    let comma = std.bytes.find_byte(body, 0u64, body.len(), 44u8)
+                    if comma < body.len() {
+                        let lo = body[0..comma].clone().trim().parse_u64() ?? 0u64
+                        let hi_text = body[comma + 1..body.len()].clone().trim()
+                        atom.min = lo
+                        if !hi_text.is_empty() {
+                            atom.max = hi_text.parse_u64() ?? lo
+                        } else {
+                            atom.unbounded = true
+                        }
+                    } else {
+                        let cnum = body.clone().trim().parse_u64() ?? 0u64
+                        atom.min = cnum
+                        atom.max = cnum
+                    }
+                    i = close + 1
+                }
+            }
+        }
+        atoms.push(atom)
+    }
+    .Some(atoms)
+}
+
+priv fn pat_match_from(atoms: Vec<PatAtom>, ai: u64, value: str, vi: u64) -> bool {
+    if ai >= atoms.len() { return vi >= value.len() }
+    let atom = atoms[ai]
+    let max_count = if atom.unbounded { value.len() - vi } else { atom.max }
+    let count: u64 = 0
+    while count < max_count && vi + count < value.len() && pat_class_has(atom.cls, value.byte(vi + count)) {
+        count = count + 1
+    }
+    let take = count
+    let valid = true
+    while valid {
+        if take >= atom.min && take <= max_count {
+            if pat_match_from(atoms, ai + 1, value, vi + take) { return true }
+        }
+        if take == 0 || take < atom.min { break }
+        take = take - 1
+    }
+    false
+}
+
+/// Whether `value` is fully accepted by `pattern`, modeling upstream's
+/// `referenceValue.match(pattern)` length check. The empty string is always allowed (upstream
+/// gets a null match of length 0, equal to the empty reference length).
+pub fn linked_word_pattern_allows(pattern: str, value: str) -> bool {
+    if value.len() == 0 { return true }
+    if pattern.len() == 0 { return true }
+    match pat_parse(pattern) {
+        .Some(atoms) => pat_match_from(atoms, 0u64, value, 0u64),
+        .None => {
+            // Unsupported expression: accept when every byte is a letter/digit/underscore.
+            for bi in 0..value.len() {
+                if !pat_is_word(value.byte(bi)) { return false }
+            }
+            true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------
+
+pub fn linked_is_markup_lang(lang: str) -> bool {
+    lang == "html" || lang == "xml" || lang == "jsx" || lang == "tsx" || lang == "xhtml" || lang == "svg"
+}
+
+/// Built-in HTML/XML/JSX linked-editing range provider: the names of a paired opening and
+/// closing tag (or the single name of a self-closing / HTML void tag).
+pub fn linked_tag_ranges(text: str, pos: u64, lang: str) -> Vec<LinkedRange> {
+    let out: Vec<LinkedRange> = []
+    if !linked_is_markup_lang(lang) { return out }
+    let mode = if lang == "html" || lang == "xhtml" || lang == "svg" { aorta.linkededit.Mode.Html } else { aorta.linkededit.Mode.Xml }
+    match aorta.linkededit.tag_at(text, pos, mode) {
+        .None => return out,
+        .Some(tag) => {
+            let name = text[tag.name_lo..tag.name_hi].clone()
+            match aorta.linkededit.rename_at(text, pos, name, mode) {
+                .Refused(_) => return out,
+                .Renamed(r) => {
+                    out.push(LinkedRange { start: r.open_lo, end: r.open_hi })
+                    if r.paired {
+                        out.push(LinkedRange { start: r.close_lo, end: r.close_hi })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Upstream test-suite mock provider: all case-sensitive whole-word occurrences of the word at
+/// `pos`, separated by `USUAL_WORD_SEPARATORS`.
+pub fn linked_word_ranges(text: str, pos: u64, seps: str = LINKED_WORD_SEPARATORS) -> Vec<LinkedRange> {
+    let out: Vec<LinkedRange> = []
+    match word_at_offset(text, pos, seps) {
+        .None => {}
+        .Some((a, z)) => {
+            let word = text[a..z].clone()
+            for h in word_occurrences(text, word, seps) {
+                out.push(LinkedRange { start: h.start, end: h.end })
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Range tracking and edits
+// ---------------------------------------------------------------------------
+
+/// Track one range through replacing `[lo, hi)` with `inserted` bytes using VS Code's
+/// `AlwaysGrowsWhenTypingAtEdges` behavior.
+pub fn linked_track_range(r: LinkedRange, lo: u64, hi: u64, inserted: u64) -> LinkedRange {
+    let delta: i64 = inserted.to_i64() - (hi - lo).to_i64()
+    let map_start = if r.start < lo {
+        r.start
+    } else if r.start > hi {
+        (r.start.to_i64() + delta).to_u64()
+    } else if r.start == lo {
+        lo
+    } else {
+        lo + inserted
+    }
+    let map_end = if r.end < lo {
+        r.end
+    } else if r.end > hi {
+        (r.end.to_i64() + delta).to_u64()
+    } else if r.end == lo && lo != hi {
+        lo
+    } else {
+        lo + inserted
+    }
+    // A nonempty range whose start was inside a pure deletion collapses cleanly; keep ordering.
+    let start = if map_start > map_end { map_end } else { map_start }
+    LinkedRange { start: start, end: map_end }
+}
+
+pub fn linked_ranges_intersect(r: LinkedRange, lo: u64, hi: u64) -> bool {
+    if hi < r.start || lo > r.end { return false }
+    true
+}
+
+priv fn linked_map_cursor(pos: u64, lo: u64, hi: u64, inserted: u64) -> u64 {
+    let delta: i64 = inserted.to_i64() - (hi - lo).to_i64()
+    if lo == hi {
+        if pos < lo { return pos }
+        if pos > lo { return (pos.to_i64() + delta).to_u64() }
+        return pos
+    }
+    if pos < lo { return pos }
+    if pos >= hi { return (pos.to_i64() + delta).to_u64() }
+    lo + inserted
+}
+
+priv fn linked_has_newline(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { return true }
+    }
+    false
+}
+
+priv fn linked_common_prefix(a: str, b: str) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n && a.byte(i) == b.byte(i) { i = i + 1 }
+    i
+}
+
+priv fn linked_common_suffix(a: str, b: str) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n && a.byte(a.len() - 1 - i) == b.byte(b.len() - 1 - i) { i = i + 1 }
+    i
+}
+
+priv fn linked_apply_edits(text: str, edits: Vec<LinkedEdit>) -> str {
+    if edits.len() == 0 { return text.clone() }
+    let out = std.text.Builder.with_capacity(text.len() + 16)
+    let from: u64 = 0
+    for e in edits {
+        if e.start >= from && e.end >= e.start && e.end <= text.len() {
+            out.push_str(text[from..e.start])
+            out.push_str(e.text)
+            from = e.end
+        }
+    }
+    if from <= text.len() { out.push_str(text[from..text.len()]) }
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// LinkedEditingContribution state and operations
+// ---------------------------------------------------------------------------
+
+pub struct LinkedEditing {
+    pub provider: LinkedProvider = .Tag,
+    pub lang: str = "html",
+    pub language_word_pattern: str = "[a-zA-Z]+",
+    pub response_word_pattern: str = "",
+    pub word_pattern: str = "",
+    pub ranges: Vec<LinkedRange> = [],
+    pub enabled: bool = true
+}
+
+pub fn LinkedEditing.new(provider: LinkedProvider, lang: str, language_word_pattern: str, response_word_pattern: str) -> LinkedEditing {
+    LinkedEditing {
+        provider: provider,
+        lang: lang.clone(),
+        language_word_pattern: language_word_pattern.clone(),
+        response_word_pattern: response_word_pattern.clone(),
+        word_pattern: "",
+        ranges: [],
+        enabled: true
+    }
+}
+
+pub fn LinkedEditing.clear(mut st: LinkedEditing) {
+    st.ranges.truncate(0)
+}
+
+pub fn LinkedEditing.has_ranges(st: LinkedEditing) -> bool { st.ranges.len() > 0 }
+
+pub fn LinkedEditing.reference(st: LinkedEditing) -> Option<LinkedRange> {
+    if st.ranges.len() == 0 { return .None }
+    .Some(st.ranges[0])
+}
+
+/// Recompute ranges for the current cursor position. `force` mirrors `updateRanges(true)` from
+/// the `editor.action.linkedEditing` action.
+pub fn LinkedEditing.update_ranges(mut st: LinkedEditing, b: Buffer, force: bool) {
+    if b.multi is .Some(_) {
+        st.clear()
+        return
+    }
+    if !st.enabled && !force {
+        st.clear()
+        return
+    }
+    let text = b.full_text()
+    let pos = b.caret
+    let ranges = match st.provider {
+        .Tag => linked_tag_ranges(text, pos, st.lang),
+        .Word => linked_word_ranges(text, pos, LINKED_WORD_SEPARATORS)
+    }
+    st.word_pattern = if st.response_word_pattern.is_empty() { st.language_word_pattern.clone() } else { st.response_word_pattern.clone() }
+    if ranges.len() == 0 {
+        st.clear()
+        return
+    }
+    let found = false
+    let idx: u64 = 0
+    let k: u64 = 0
+    while k < ranges.len() && !found {
+        let r = ranges[k]
+        if pos >= r.start && pos <= r.end {
+            found = true
+            idx = k
+        }
+        k = k + 1
+    }
+    if !found {
+        st.clear()
+        return
+    }
+    let ordered: Vec<LinkedRange> = []
+    ordered.push(ranges[idx])
+    let j: u64 = 0
+    while j < ranges.len() {
+        if j != idx { ordered.push(ranges[j]) }
+        j = j + 1
+    }
+    st.ranges = ordered
+}
+
+/// Mirror the reference range to every partner range.
+pub fn LinkedEditing.sync_ranges(mut st: LinkedEditing, mut b: Buffer) {
+    st.sync_ranges_merge(mut b, false)
+}
+
+pub fn LinkedEditing.sync_ranges_merge(mut st: LinkedEditing, mut b: Buffer, merge_sync: bool) {
+    if st.ranges.len() == 0 { return }
+    let reference = st.ranges[0]
+    if reference.start > reference.end || reference.end > b.len() {
+        st.clear()
+        return
+    }
+    let text = b.full_text()
+    let reference_value = text[reference.start..reference.end].clone()
+    if linked_has_newline(reference_value) {
+        st.clear()
+        return
+    }
+    if st.word_pattern.len() > 0 && !linked_word_pattern_allows(st.word_pattern, reference_value) {
+        st.clear()
+        return
+    }
+    let originals = st.ranges.clone()
+    let next = std.text.Builder.with_capacity(text.len() + 16)
+    let from: u64 = 0
+    let new_caret = b.caret
+    let new_anchor = b.anchor
+    let ranges = st.ranges.clone()
+    let cum: i64 = 0
+    let did_edit = false
+    let k: u64 = 1
+    while k < originals.len() {
+        let mirror = originals[k]
+        let edit_start = mirror.start
+        let edit_end = mirror.start
+        let edit_text = "".clone()
+        let has_edit = false
+        if mirror.start <= mirror.end && mirror.end <= text.len() {
+            let old_value = text[mirror.start..mirror.end].clone()
+            if linked_has_newline(old_value) {
+                if old_value != reference_value {
+                    edit_start = mirror.start
+                    edit_end = mirror.end
+                    edit_text = reference_value.clone()
+                    has_edit = true
+                }
+            } else {
+                let pre = linked_common_prefix(old_value, reference_value)
+                let old_rem = old_value[pre..old_value.len()].clone()
+                let new_rem = reference_value[pre..reference_value.len()].clone()
+                let suf = linked_common_suffix(old_rem, new_rem)
+                edit_start = mirror.start + pre
+                edit_end = mirror.end - suf
+                edit_text = new_rem[0..new_rem.len() - suf].clone()
+                if edit_start != edit_end || !edit_text.is_empty() { has_edit = true }
+            }
+        }
+        if has_edit {
+            did_edit = true
+            if edit_start >= from {
+                next.push_str(text[from..edit_start])
+            }
+            let ins = edit_text.len()
+            next.push_str(edit_text)
+            from = edit_end
+            let lo = (edit_start.to_i64() + cum).to_u64()
+            let hi = (edit_end.to_i64() + cum).to_u64()
+            for ri in 0..ranges.len() {
+                ranges[ri] = linked_track_range(ranges[ri], lo, hi, ins)
+            }
+            new_caret = linked_map_cursor(new_caret, lo, hi, ins)
+            new_anchor = linked_map_cursor(new_anchor, lo, hi, ins)
+            cum = cum + ins.to_i64() - (hi - lo).to_i64()
+        }
+        k = k + 1
+    }
+    if !did_edit { return }
+    if from <= text.len() { next.push_str(text[from..text.len()]) }
+    let next_text = next.finish()
+    if next_text == text { return }
+    let head = linked_common_prefix(text, next_text)
+    let tail = linked_common_suffix(text[head..text.len()], next_text[head..next_text.len()])
+    let mid = next_text[head..next_text.len() - tail].clone()
+    b.undo_merge = merge_sync
+    b.replace_exact(head, text.len() - tail, mid)
+    b.undo_merge = false
+    b.anchor = new_anchor
+    b.caret = new_caret
+    b.goal = b.col_of(new_caret)
+    b.edit_op = 0
+    st.ranges = ranges
+}
+/// Apply an edit as an editor command would: user edit first, then mirror synchronization when
+/// the change intersects the reference range, otherwise refresh linked ranges.
+pub fn LinkedEditing.apply_edit(mut st: LinkedEditing, mut b: Buffer, lo: u64, hi: u64, text: str, move_cursor: bool, merge: bool = false) {
+    let n = b.len()
+    let clamp_lo = if lo > n { n } else { lo }
+    let clamp_hi = if hi > n { n } else { hi }
+    let from = if clamp_lo < clamp_hi { clamp_lo } else { clamp_hi }
+    let to = if clamp_lo < clamp_hi { clamp_hi } else { clamp_lo }
+    let old_caret = b.caret
+    let old_anchor = b.anchor
+    let intersects = st.ranges.len() > 0 && linked_ranges_intersect(st.ranges[0], from, to)
+    // Track existing ranges through the user's edit before applying mirror edits.
+    let inserted = text.len()
+    for ri in 0..st.ranges.len() {
+        st.ranges[ri] = linked_track_range(st.ranges[ri], from, to, inserted)
+    }
+    b.undo_merge = false
+    let changed = b.replace(from, to, text)
+    if !move_cursor {
+        // executeEdits without end cursor state leaves the selection where it was.
+        b.anchor = old_anchor
+        b.caret = old_caret
+        b.goal = b.col_of(old_caret)
+    }
+    if changed {
+        if intersects {
+            st.sync_ranges_merge(mut b, merge)
+        } else {
+            st.update_ranges(b, true)
+        }
+    } else if !move_cursor {
+        b.anchor = old_anchor
+        b.caret = old_caret
+        b.goal = b.col_of(old_caret)
+    }
+}
+
+/// Typing or pasting `text` at the current selection/caret.
+pub fn LinkedEditing.type_text(mut st: LinkedEditing, mut b: Buffer, text: str) {
+    let (lo, hi) = b.sel()
+    st.apply_edit(mut b, lo, hi, text, true)
+}
+
+pub fn LinkedEditing.paste_text(mut st: LinkedEditing, mut b: Buffer, text: str) {
+    let (lo, hi) = b.sel()
+    st.apply_edit(mut b, lo, hi, text, true)
+}
+
+/// Direct `editor.executeEdits` equivalent with no cursor-state change.
+pub fn LinkedEditing.execute_edit(mut st: LinkedEditing, mut b: Buffer, lo: u64, hi: u64, text: str) {
+    st.apply_edit(mut b, lo, hi, text, false)
+}
+
+/// Core DeleteLeft: remove the selection, or one grapheme left of the caret.
+pub fn LinkedEditing.delete_left(mut st: LinkedEditing, mut b: Buffer) {
+    let (lo, hi) = b.sel()
+    if lo != hi {
+        st.apply_edit(mut b, lo, hi, "", true, true)
+        return
+    }
+    if lo == 0 { return }
+    let (base, near) = b.near(lo, lo, 1)
+    let target = base + aorta.graphemes.cursor_left(near, lo - base)
+    st.apply_edit(mut b, target, lo, "", true, true)
+}
+
+/// DeleteWordLeft over the language word characters (separators split words, as in the mock
+/// language's `/[a-zA-Z]+/` word pattern).
+pub fn LinkedEditing.delete_word_left(mut st: LinkedEditing, mut b: Buffer) {
+    let (lo, hi) = b.sel()
+    if lo != hi {
+        st.apply_edit(mut b, lo, hi, "", true)
+        return
+    }
+    let text = b.full_text()
+    let p = lo
+    while p > 0 && word_highlight_is_separator(text.byte(p - 1), LINKED_WORD_SEPARATORS) { p = p - 1 }
+    while p > 0 && !word_highlight_is_separator(text.byte(p - 1), LINKED_WORD_SEPARATORS) { p = p - 1 }
+    st.apply_edit(mut b, p, lo, "", true)
+}
+
+/// DeleteAllLeft from the start of the caret's line (or the selection).
+pub fn LinkedEditing.delete_all_left(mut st: LinkedEditing, mut b: Buffer) {
+    let (lo, hi) = b.sel()
+    if lo != hi {
+        st.apply_edit(mut b, lo, hi, "", true)
+        return
+    }
+    let row = b.row_of(lo)
+    let (line_start, _) = b.row_span(row)
+    st.apply_edit(mut b, line_start, lo, "", true)
+}
+
+// ---------------------------------------------------------------------------
+// App command integration
+// ---------------------------------------------------------------------------
+
+/// VS Code command ids of the linked editing contribution:
+///   editor.action.linkedEditing  — start linked editing at the cursor (force range update)
+///   cancelLinkedEditingInput     — clear linked editing ranges
+/// Returns true when `id` belongs to this contribution.
+pub fn App.linked_editing_command(mut s: App, id: str) -> bool {
+    match id {
+        "editor.action.linkedEditing" => {
+            if s.has_file() {
+                let i = s.active
+                let text = s.bufs[i].full_text()
+                let pos = s.bufs[i].caret
+                let lang = s.bufs[i].lang.clone()
+                let ranges = linked_tag_ranges(text, pos, lang)
+                let found = false
+                for r in ranges {
+                    if pos >= r.start && pos <= r.end { found = true }
+                }
+                if found { s.linked_editing = true }
+            }
+            true
+        }
+        "cancelLinkedEditingInput" => true,
+        _ => false
+    }
+}

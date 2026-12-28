@@ -1,0 +1,757 @@
+/// User interaction, activity and idle tracking.
+///
+/// Ported from VS Code 1.151.0:
+///   src/vs/platform/userInteraction/browser/userInteractionService.ts
+///   src/vs/platform/userInteraction/browser/userInteractionServiceImpl.ts
+///   src/vs/workbench/services/userActivity/common/userActivityService.ts
+///   src/vs/workbench/services/userActivity/browser/domActivityTracker.ts
+///   src/vs/workbench/services/userAttention/browser/userAttentionBrowser.ts
+///
+/// The DOM listeners are deliberately left out: every browser event is represented by an
+/// explicit method call and all time is driven by the caller through `advance_by` / `advance_to`.
+/// That keeps the idle debounce, held marks, attention debounce, attention timeout and
+/// multi-window aggregation completely deterministic and testable without a browser.
+namespace aorta.chrome
+
+/// `MARK_INACTIVE_DEBOUNCE` from userActivityService.ts.
+pub const USER_MARK_INACTIVE_DEBOUNCE_MS: u64 = 10_000
+
+/// Activity events keep the user attentive for this long (UserAttentionServiceEnv).
+pub const USER_ATTENTION_ACTIVITY_DEBOUNCE_MS: u64 = 500
+
+/// `USER_ATTENTION_TIMEOUT_MS` from userAttentionBrowser.ts.
+pub const USER_ATTENTION_TIMEOUT_MS: u64 = 60_000
+
+/// `CHECK_INTERVAL` from domActivityTracker.ts.
+pub const USER_ACTIVITY_CHECK_INTERVAL_MS: u64 = 30_000
+
+/// `MIN_INTERVALS_WITHOUT_ACTIVITY` from domActivityTracker.ts.
+pub const USER_ACTIVITY_MIN_INTERVALS_WITHOUT_ACTIVITY: u64 = 2
+
+/// `DomActivityTracker.onInterval`: after incrementing the interval counter, the tracker clears
+/// its active hold once the count reaches `MIN_INTERVALS_WITHOUT_ACTIVITY` (2 × 30 s = 60 s).
+pub fn dom_activity_interval_triggers_inactive(intervals_without_activity: u64) -> bool {
+    intervals_without_activity + 1u64 == USER_ACTIVITY_MIN_INTERVALS_WITHOUT_ACTIVITY
+}
+
+/// Worst-case detection delay documented in domActivityTracker.ts:
+/// `CHECK_INTERVAL * (MIN_INTERVALS_WITHOUT_ACTIVITY + 1)`.
+pub fn dom_activity_max_detection_ms() -> u64 {
+    USER_ACTIVITY_CHECK_INTERVAL_MS * (USER_ACTIVITY_MIN_INTERVALS_WITHOUT_ACTIVITY + 1u64)
+}
+
+/// `IModifierKeyStatus` from userInteractionService.ts. Keyboard events update one window's
+/// modifier snapshot; the pure port stores it per window so multi-window reads stay separate.
+@derive(Copy, Eq, Show)
+pub struct ModifierKeyStatus {
+    pub ctrl_key: bool = false
+    pub shift_key: bool = false
+    pub alt_key: bool = false
+    pub meta_key: bool = false
+}
+
+/// A focus/hover tracker value from `UserInteractionService.createFocusTracker` /
+/// `createHoverTracker`: its initial state plus whether it is still registered in its store.
+@derive(Copy, Eq, Show)
+pub struct InteractionTracker {
+    pub focused: bool = false
+    pub hovered: bool = false
+    pub disposed: bool = false
+}
+
+/// A focus/hover observation belonging to one window. Trackers are keyed by window id.
+@derive(Eq, Show)
+pub struct TrackedInteraction {
+    pub window: str = ""
+    pub tracker_id: u64 = 0
+    pub focused: bool = false
+    pub hovered: bool = false
+}
+
+/// Options accepted by `mark_active`, matching `IMarkActiveOptions`.
+@derive(Copy, Eq, Show)
+pub struct MarkActiveOptions {
+    /// Delay in milliseconds before the mark starts holding activity. 0 activates immediately.
+    pub when_held_for: u64 = 0
+    /// Only extend activity if the window is already active (avoids background work marking
+    /// the user active, VS Code #237386).
+    pub extend_only: bool = false
+}
+
+/// The handle returned by `mark_active`. Pass it back to `dispose_handle` (the equivalent of
+/// calling `handle.dispose()`). It mirrors `IDisposable`; invalid handles are `Disposable.None`.
+@derive(Eq, Show)
+pub struct ActiveHandle {
+    pub id: u64 = 0
+    pub window: str = ""
+    pub valid: bool = false
+}
+
+@derive(Eq, Show)
+pub struct WindowInteraction {
+    pub id: str = ""
+    pub focused: bool = false
+    /// `UserActivityService.isActive` for this window; starts true ("the user just opened it").
+    pub is_active: bool = false
+    /// Number of non-disposed immediate marks currently holding this window active.
+    pub active_count: u64 = 0
+    /// Pending `MARK_INACTIVE_DEBOUNCE` deadline. `None` when no debounce is running.
+    pub mark_inactive_due: Option<u64> = .None
+    /// Last time `is_active` became true, used by `wasTrueRecently` / attention timeout.
+    pub last_active_ms: Option<u64> = .None
+    /// True while an activity event is within its 500 ms debounce window.
+    pub attention_active: bool = false
+    /// Deadline at which the 500 ms attention debounce clears; repeated events push it out.
+    pub attention_due: Option<u64> = .None
+    /// Last modifier key state observed in this window.
+    pub modifiers: ModifierKeyStatus = ModifierKeyStatus {},
+}
+
+@derive(Eq, Show)
+struct HandleState {
+    id: u64
+    window: str
+    /// True until the `whenHeldFor` delay elapses; a pending handle does not hold activity yet.
+    pending: bool
+    disposed: bool
+}
+
+@derive(Eq, Show)
+enum TimerKind {
+    MarkInactive { window: str }
+    ActivateHandle { handle: u64 }
+    ClearAttention { window: str }
+}
+
+@derive(Eq, Show)
+struct Timer {
+    seq: u64
+    due: u64
+    kind: TimerKind
+    fired: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct IdleListener {
+    pub id: u64 = 0
+    pub disposed: bool = false
+}
+
+/// One `onDidChangeIdle` notification as observed by an active listener.
+@derive(Copy, Eq, Show)
+pub struct IdleChange {
+    pub listener_id: u64 = 0
+    pub idle: bool = false
+    pub at_ms: u64 = 0
+}
+
+/// Pure, deterministic port of the user-interaction/activity/attention services.
+///
+/// Global idle is the aggregate of all windows: the user is active while *any* window has an
+/// active `UserActivityService` state (initial true, or held by at least one mark). Every window
+/// also has independent attention state driven by its own DOM activity events.
+pub struct UserInteractionService {
+    pub now_ms: u64 = 0
+    pub windows: Vec<WindowInteraction> = []
+    handles: Vec<HandleState> = []
+    timers: Vec<Timer> = []
+    next_seq: u64 = 0
+    next_handle_id: u64 = 0
+    next_listener_id: u64 = 0
+    next_tracker_id: u64 = 0
+    listeners: Vec<IdleListener> = []
+    /// Aggregate idle state (`!any window is_active`). With no windows the global state is idle.
+    pub global_idle: bool = true
+    pub last_idle_change_ms: Option<u64> = .None
+    /// Ordered log of `onDidChangeIdle` notifications delivered to listeners.
+    pub idle_events: Vec<IdleChange> = []
+    /// Focus/hover tracker states from `createFocusTracker` / `createHoverTracker`.
+    pub tracked: Vec<TrackedInteraction> = []
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn window_index(svc: UserInteractionService, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < svc.windows.len() {
+        if svc.windows[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn handle_index(svc: UserInteractionService, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < svc.handles.len() {
+        if svc.handles[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn listener_index(svc: UserInteractionService, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < svc.listeners.len() {
+        if svc.listeners[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn any_window_active(svc: UserInteractionService) -> bool {
+    let i: u64 = 0
+    while i < svc.windows.len() {
+        if svc.windows[i].is_active { return true }
+        i += 1
+    }
+    false
+}
+
+/// Recompute the aggregated global idle state and notify listeners on a real transition.
+/// A window going active while another window is already active does not fire an event.
+priv fn refresh_global_idle(mut svc: UserInteractionService) {
+    let idle = !any_window_active(svc)
+    if idle == svc.global_idle { return }
+    svc.global_idle = idle
+    svc.last_idle_change_ms = Option.Some(svc.now_ms)
+    let i: u64 = 0
+    while i < svc.listeners.len() {
+        if !svc.listeners[i].disposed {
+            svc.idle_events.push(IdleChange {
+                listener_id: svc.listeners[i].id,
+                idle: idle,
+                at_ms: svc.now_ms,
+            })
+        }
+        i += 1
+    }
+}
+
+priv fn schedule(mut svc: UserInteractionService, due: u64, move kind: TimerKind) {
+    svc.next_seq += 1
+    svc.timers.push(Timer { seq: svc.next_seq, due: due, kind: kind, fired: false })
+}
+
+priv fn ensure_window(mut svc: UserInteractionService, id: str, focused: bool, initially_active: bool) -> bool {
+    match window_index(svc, id) {
+        .Some(_) => false,
+        .None => {
+            svc.windows.push(WindowInteraction {
+                id: id.clone(),
+                focused: focused,
+                is_active: initially_active,
+                active_count: 0,
+                mark_inactive_due: .None,
+                last_active_ms: if initially_active { Option.Some(svc.now_ms) } else { Option.None },
+                attention_active: false,
+                attention_due: .None,
+                modifiers: ModifierKeyStatus {},
+            })
+            refresh_global_idle(mut svc)
+            true
+        }
+    }
+}
+
+/// Give `window` one more immediate active hold. Transitions the window from inactive to active
+/// on the first hold, cancelling any pending inactivity debounce and emitting the idle transition.
+priv fn acquire_active(mut svc: UserInteractionService, window: str) {
+    match window_index(svc, window) {
+        .None => { }
+        .Some(i) => {
+            if svc.windows[i].active_count == 0u64 {
+                svc.windows[i].is_active = true
+                svc.windows[i].mark_inactive_due = .None
+                svc.windows[i].last_active_ms = Option.Some(svc.now_ms)
+            }
+            svc.windows[i].active_count += 1
+            refresh_global_idle(mut svc)
+        }
+    }
+}
+
+/// Release one immediate active hold. When the last hold is released, schedule the shared
+/// 10-second inactivity debounce for that window.
+priv fn release_active(mut svc: UserInteractionService, window: str) {
+    match window_index(svc, window) {
+        .None => { }
+        .Some(i) => {
+            if svc.windows[i].active_count > 0u64 { svc.windows[i].active_count -= 1 }
+            if svc.windows[i].active_count == 0u64 && svc.windows[i].is_active {
+                let due = svc.now_ms + USER_MARK_INACTIVE_DEBOUNCE_MS
+                svc.windows[i].mark_inactive_due = Option.Some(due)
+                schedule(mut svc, due, move .MarkInactive { window: window.clone() })
+            }
+        }
+    }
+}
+
+/// Run every timer due at or before `target`, in (due, insertion) order, moving `now_ms`
+/// through each deadline so timers scheduled by a callback see the correct clock.
+priv fn run_timers_until(mut svc: UserInteractionService, target: u64) {
+    let guard: u64 = 0
+    while guard < 100_000u64 {
+        guard += 1
+        // Find the earliest un-fired timer whose deadline is <= target.
+        let best: Option<u64> = Option.None
+        let best_due: u64 = 0
+        let best_seq: u64 = 0
+        let i: u64 = 0
+        while i < svc.timers.len() {
+            let t = svc.timers[i].clone()
+            if !t.fired && t.due <= target {
+                let better = match best {
+                    .None => true,
+                    .Some(_) => t.due < best_due || (t.due == best_due && t.seq < best_seq),
+                }
+                if better {
+                    best = Option.Some(i)
+                    best_due = t.due
+                    best_seq = t.seq
+                }
+            }
+            i += 1
+        }
+        match best {
+            .None => { break }
+            .Some(ti) => {
+                let timer = svc.timers[ti].clone()
+                svc.timers[ti].fired = true
+                if svc.now_ms < timer.due { svc.now_ms = timer.due }
+                match timer.kind {
+                    .MarkInactive { window } => {
+                        match window_index(svc, window) {
+                            .None => { }
+                            .Some(wi) => {
+                                if svc.windows[wi].mark_inactive_due is .Some(due)
+                                    && due == timer.due
+                                    && svc.windows[wi].active_count == 0u64
+                                    && svc.windows[wi].is_active {
+                                    svc.windows[wi].mark_inactive_due = .None
+                                    svc.windows[wi].is_active = false
+                                    refresh_global_idle(mut svc)
+                                }
+                            }
+                        }
+                    }
+                    .ActivateHandle { handle } => {
+                        match handle_index(svc, handle) {
+                            .None => { }
+                            .Some(hi) => {
+                                if !svc.handles[hi].disposed && svc.handles[hi].pending {
+                                    svc.handles[hi].pending = false
+                                    let window = svc.handles[hi].window.clone()
+                                    acquire_active(mut svc, window)
+                                }
+                            }
+                        }
+                    }
+                    .ClearAttention { window } => {
+                        match window_index(svc, window) {
+                            .None => { }
+                            .Some(wi) => {
+                                if svc.windows[wi].attention_due is .Some(due) && due == timer.due {
+                                    svc.windows[wi].attention_due = Option.None
+                                    svc.windows[wi].attention_active = false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if svc.now_ms < target { svc.now_ms = target }
+}
+
+// ---------------------------------------------------------------------------
+// Service lifecycle and clock
+// ---------------------------------------------------------------------------
+
+pub fn UserInteractionService.new() -> UserInteractionService {
+    UserInteractionService {}
+}
+
+/// Register a window. Its `UserActivityService` starts active, matching VS Code's assumption
+/// that opening a window is itself user activity.
+pub fn UserInteractionService.add_window(mut svc: UserInteractionService, id: str, focused: bool) -> bool {
+    ensure_window(mut svc, id, focused, true)
+}
+
+/// Register a window that starts inactive (useful for testing aggregation on cold windows).
+pub fn UserInteractionService.add_inactive_window(mut svc: UserInteractionService, id: str, focused: bool) -> bool {
+    ensure_window(mut svc, id, focused, false)
+}
+
+/// Advance the virtual clock by `delta_ms`, executing every timer that becomes due.
+pub fn UserInteractionService.advance_by(mut svc: UserInteractionService, delta_ms: u64) {
+    run_timers_until(mut svc, svc.now_ms + delta_ms)
+}
+
+/// Advance the virtual clock to an absolute `target_ms`; going backwards is a no-op.
+pub fn UserInteractionService.advance_to(mut svc: UserInteractionService, target_ms: u64) {
+    if target_ms <= svc.now_ms { return }
+    run_timers_until(mut svc, target_ms)
+}
+
+// ---------------------------------------------------------------------------
+// markActive / isActive
+// ---------------------------------------------------------------------------
+
+/// `IUserActivityService.markActive`. Multiple consumers may hold marks at once; the window
+/// stays active until every handle is disposed and the 10-second debounce has elapsed.
+pub fn UserInteractionService.mark_active(mut svc: UserInteractionService, window: str, opts: MarkActiveOptions) -> ActiveHandle {
+    let idx = match window_index(svc, window) {
+        .Some(i) => i,
+        .None => {
+            let _ = ensure_window(mut svc, window, false, false)
+            match window_index(svc, window) {
+                .Some(i) => i,
+                .None => { return ActiveHandle {} }
+            }
+        }
+    }
+
+    // extendOnly on an inactive window returns Disposable.None and does not create a hold.
+    if opts.extend_only && !svc.windows[idx].is_active {
+        return ActiveHandle {}
+    }
+
+    svc.next_handle_id += 1
+    let id = svc.next_handle_id
+
+    if opts.when_held_for > 0u64 {
+        svc.handles.push(HandleState { id: id, window: window.clone(), pending: true, disposed: false })
+        let due = svc.now_ms + opts.when_held_for
+        schedule(mut svc, due, move .ActivateHandle { handle: id })
+        return ActiveHandle { id: id, window: window.clone(), valid: true }
+    }
+
+    svc.handles.push(HandleState { id: id, window: window.clone(), pending: false, disposed: false })
+    acquire_active(mut svc, window.clone())
+    ActiveHandle { id: id, window: window.clone(), valid: true }
+}
+
+/// `IDisposable.dispose` for a handle returned by `mark_active`. Disposing twice, or disposing an
+/// invalid handle (`Disposable.None`), is a no-op and returns false.
+pub fn UserInteractionService.dispose_handle(mut svc: UserInteractionService, handle: ActiveHandle) -> bool {
+    if !handle.valid { return false }
+    match handle_index(svc, handle.id) {
+        .None => false,
+        .Some(hi) => {
+            if svc.handles[hi].disposed { return false }
+            svc.handles[hi].disposed = true
+            if svc.handles[hi].pending { return true }
+            let window = svc.handles[hi].window.clone()
+            release_active(mut svc, window)
+            true
+        }
+    }
+}
+
+/// Convenience for `mark_active` with default options.
+pub fn UserInteractionService.mark_active_now(mut svc: UserInteractionService, window: str) -> ActiveHandle {
+    UserInteractionService.mark_active(mut svc, window, MarkActiveOptions {})
+}
+
+/// Whether one window's activity state is currently active.
+pub fn UserInteractionService.is_window_active(svc: UserInteractionService, window: str) -> bool {
+    match window_index(svc, window) {
+        .Some(i) => svc.windows[i].is_active,
+        .None => false,
+    }
+}
+
+/// Number of immediate holds currently keeping a window active (pending held marks excluded).
+pub fn UserInteractionService.active_hold_count(svc: UserInteractionService, window: str) -> u64 {
+    match window_index(svc, window) {
+        .Some(i) => svc.windows[i].active_count,
+        .None => 0u64,
+    }
+}
+
+/// Aggregated `isUserActive`: true while any window is active.
+pub fn UserInteractionService.is_user_active(svc: UserInteractionService) -> bool {
+    any_window_active(svc)
+}
+
+/// Aggregated idle state, the inverse of `is_user_active`.
+pub fn UserInteractionService.is_idle(svc: UserInteractionService) -> bool {
+    !any_window_active(svc)
+}
+
+// ---------------------------------------------------------------------------
+// Activity events and attention timeout
+// ---------------------------------------------------------------------------
+
+/// Report one DOM activity event (`keydown`, `mousemove`, `mousedown` or `touchstart`) in a
+/// window. This mirrors `UserAttentionServiceEnv._markUserActivity`: the first event makes the
+/// window attentive immediately; every event (including repeats) restarts the 500 ms debounce;
+/// when the last debounce fires, attention clears.
+pub fn UserInteractionService.report_activity(mut svc: UserInteractionService, window: str) {
+    let idx = match window_index(svc, window) {
+        .Some(i) => i,
+        .None => {
+            let _ = ensure_window(mut svc, window, false, false)
+            match window_index(svc, window) {
+                .Some(i) => i,
+                .None => { return }
+            }
+        }
+    }
+    svc.windows[idx].attention_active = true
+    let due = svc.now_ms + USER_ATTENTION_ACTIVITY_DEBOUNCE_MS
+    svc.windows[idx].attention_due = Option.Some(due)
+    schedule(mut svc, due, move .ClearAttention { window: window.clone() })
+}
+
+/// `UserAttentionServiceEnv.isUserActive`: true for 500 ms after the most recent activity event.
+pub fn UserInteractionService.is_attention_active(svc: UserInteractionService, window: str) -> bool {
+    match window_index(svc, window) {
+        .Some(i) => svc.windows[i].attention_active,
+        .None => false,
+    }
+}
+
+/// `wasTrueRecently(isUserActive, USER_ATTENTION_TIMEOUT_MS)`: true while the window is active or
+/// was active less than 60 seconds ago. This is `hasUserAttention` / "user attentive" state.
+pub fn UserInteractionService.is_user_attentive(svc: UserInteractionService, window: str) -> bool {
+    match window_index(svc, window) {
+        .None => false,
+        .Some(i) => {
+            let w = svc.windows[i].clone()
+            if w.is_active { return true }
+            match w.last_active_ms {
+                .Some(t) => svc.now_ms >= t && svc.now_ms - t < USER_ATTENTION_TIMEOUT_MS,
+                .None => false,
+            }
+        }
+    }
+}
+
+/// Aggregate attention: true if any window is attentive.
+pub fn UserInteractionService.has_user_attention(svc: UserInteractionService) -> bool {
+    let i: u64 = 0
+    while i < svc.windows.len() {
+        let w = svc.windows[i].clone()
+        if w.is_active { return true }
+        match w.last_active_ms {
+            .Some(t) => {
+                if svc.now_ms >= t && svc.now_ms - t < USER_ATTENTION_TIMEOUT_MS { return true }
+            }
+            .None => { }
+        }
+        i += 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Focus, modifiers and tracker helpers from IUserInteractionService
+// ---------------------------------------------------------------------------
+
+pub fn UserInteractionService.set_window_focus(mut svc: UserInteractionService, window: str, focused: bool) -> bool {
+    match window_index(svc, window) {
+        .None => false,
+        .Some(i) => {
+            svc.windows[i].focused = focused
+            true
+        }
+    }
+}
+
+/// `isVsCodeFocused` aggregated over every registered window.
+pub fn UserInteractionService.is_window_focused(svc: UserInteractionService, window: str) -> bool {
+    match window_index(svc, window) {
+        .Some(i) => svc.windows[i].focused,
+        .None => false,
+    }
+}
+
+pub fn UserInteractionService.any_window_focused(svc: UserInteractionService) -> bool {
+    let i: u64 = 0
+    while i < svc.windows.len() {
+        if svc.windows[i].focused { return true }
+        i += 1
+    }
+    false
+}
+
+/// Simulates `ModifierKeyEmitter` updating the modifier key status in one window.
+pub fn UserInteractionService.set_modifier_keys(mut svc: UserInteractionService, window: str, status: ModifierKeyStatus) -> bool {
+    match window_index(svc, window) {
+        .None => false,
+        .Some(i) => {
+            svc.windows[i].modifiers = status
+            true
+        }
+    }
+}
+
+/// `readModifierKeyStatus` for a window. Missing windows report all-false, matching a fresh
+/// `ModifierKeyEmitter` before any key event.
+pub fn UserInteractionService.read_modifier_key_status(svc: UserInteractionService, window: str) -> ModifierKeyStatus {
+    match window_index(svc, window) {
+        .Some(i) => svc.windows[i].modifiers,
+        .None => ModifierKeyStatus {},
+    }
+}
+
+/// `createFocusTracker` / `createHoverTracker` / `createDomFocusTracker` in pure form. The
+/// tracker is registered in the window's store and can later be updated (focus/blur or
+/// mouseenter/mouseleave) or disposed; a disposed tracker no longer changes.
+pub fn UserInteractionService.create_tracker(mut svc: UserInteractionService, window: str, focused: bool, hovered: bool) -> u64 {
+    svc.next_tracker_id += 1
+    let id = svc.next_tracker_id
+    svc.tracked.push(TrackedInteraction {
+        window: window.clone(),
+        tracker_id: id,
+        focused: focused,
+        hovered: hovered,
+    })
+    id
+}
+
+pub fn UserInteractionService.tracker_state(svc: UserInteractionService, id: u64) -> InteractionTracker {
+    let i: u64 = 0
+    while i < svc.tracked.len() {
+        if svc.tracked[i].tracker_id == id {
+            return InteractionTracker {
+                focused: svc.tracked[i].focused,
+                hovered: svc.tracked[i].hovered,
+                disposed: false,
+            }
+        }
+        i += 1
+    }
+    InteractionTracker { focused: false, hovered: false, disposed: true }
+}
+
+/// Simulate a focus change (`tracker.onDidFocus` / `onDidBlur`) on a live tracker.
+pub fn UserInteractionService.set_tracker_focus(mut svc: UserInteractionService, tracker_id: u64, focused: bool) -> bool {
+    let i: u64 = 0
+    while i < svc.tracked.len() {
+        if svc.tracked[i].tracker_id == tracker_id {
+            svc.tracked[i].focused = focused
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Simulate mouse enter/leave on a live hover tracker.
+pub fn UserInteractionService.set_tracker_hover(mut svc: UserInteractionService, tracker_id: u64, hovered: bool) -> bool {
+    let i: u64 = 0
+    while i < svc.tracked.len() {
+        if svc.tracked[i].tracker_id == tracker_id {
+            svc.tracked[i].hovered = hovered
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Dispose a tracker's `DisposableStore` entry: its observable no longer updates.
+pub fn UserInteractionService.dispose_tracker(mut svc: UserInteractionService, tracker_id: u64) -> bool {
+    let i: u64 = 0
+    while i < svc.tracked.len() {
+        if svc.tracked[i].tracker_id == tracker_id {
+            let _ = try { svc.tracked.remove(i)? } catch { std.NotFound { .. } => TrackedInteraction {} }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// onDidChangeIdle listener / subscription semantics
+// ---------------------------------------------------------------------------
+
+/// Subscribe to aggregated idle transitions (`onDidChangeIdle`). Returns a subscription id
+/// handed to `dispose_subscription`. Only transitions after subscribing are delivered.
+pub fn UserInteractionService.on_did_change_idle(mut svc: UserInteractionService) -> u64 {
+    svc.next_listener_id += 1
+    let id = svc.next_listener_id
+    svc.listeners.push(IdleListener { id: id, disposed: false })
+    id
+}
+
+/// Alias with the subscription-style name used by the tests.
+pub fn UserInteractionService.subscribe_idle(mut svc: UserInteractionService) -> u64 {
+    UserInteractionService.on_did_change_idle(mut svc)
+}
+
+/// Remove a listener. The subscription id remains readable as a handle, but disposing it again
+/// returns false and it receives no further events.
+pub fn UserInteractionService.dispose_subscription(mut svc: UserInteractionService, listener_id: u64) -> bool {
+    match listener_index(svc, listener_id) {
+        .None => false,
+        .Some(i) => {
+            if svc.listeners[i].disposed { return false }
+            svc.listeners[i].disposed = true
+            true
+        }
+    }
+}
+
+/// Number of live listeners currently subscribed.
+pub fn UserInteractionService.listener_count(svc: UserInteractionService) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < svc.listeners.len() {
+        if !svc.listeners[i].disposed { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// Events delivered to one listener, in order.
+pub fn UserInteractionService.events_for(svc: UserInteractionService, listener_id: u64) -> Vec<IdleChange> {
+    let out: Vec<IdleChange> = []
+    for e in svc.idle_events {
+        if e.listener_id == listener_id { out.push(e) }
+    }
+    out
+}
+
+/// Number of transitions delivered to one listener.
+pub fn UserInteractionService.event_count_for(svc: UserInteractionService, listener_id: u64) -> u64 {
+    UserInteractionService.events_for(svc, listener_id).len()
+}
+
+/// The most recent transition delivered to one listener, if any.
+pub fn UserInteractionService.last_event_for(svc: UserInteractionService, listener_id: u64) -> Option<IdleChange> {
+    let events = UserInteractionService.events_for(svc, listener_id)
+    if events.is_empty() { return Option.None }
+    Option.Some(events[events.len() - 1u64])
+}
+
+/// Clear the recorded event log without touching subscriptions or current state.
+pub fn UserInteractionService.clear_idle_events(mut svc: UserInteractionService) {
+    svc.idle_events.clear()
+}
+
+/// Force global activity to become idle immediately, bypassing the debounce. Mostly useful for
+/// tests and for teardown; all outstanding handles are disposed first so later disposal is a
+/// no-op. Listeners are notified only if the aggregate state actually changes.
+pub fn UserInteractionService.reset_to_idle(mut svc: UserInteractionService) {
+    let i: u64 = 0
+    while i < svc.handles.len() {
+        svc.handles[i].disposed = true
+        svc.handles[i].pending = false
+        i += 1
+    }
+    let j: u64 = 0
+    while j < svc.windows.len() {
+        svc.windows[j].active_count = 0
+        svc.windows[j].mark_inactive_due = Option.None
+        svc.windows[j].is_active = false
+        j += 1
+    }
+    refresh_global_idle(mut svc)
+}

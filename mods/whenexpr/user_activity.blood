@@ -1,0 +1,449 @@
+/// VS Code 1.151.0 workbench/services/userActivity port (pure Blood, no DOM).
+///
+/// Ports:
+///   src/vs/workbench/services/userActivity/common/userActivityService.ts
+///     (IUserActivityService, IMarkActiveOptions, UserActivityService,
+///      MARK_INACTIVE_DEBOUNCE = 10_000, markActive, isActive,
+///      onDidChangeIsActive, whenHeldFor, extendOnly, RunOnceScheduler debounce)
+///   src/vs/workbench/services/userActivity/browser/domActivityTracker.ts
+///     (DomActivityTracker interval/activity state machine, headless: DOM events are
+///      explicit calls and all scheduling runs on an explicit virtual clock)
+///
+/// Time is completely virtual: `advance_by` / `advance_to` run every timer that
+/// becomes due in deterministic (due, insertion) order. No wall clock, DOM,
+/// window or handle outside the service value is used.
+namespace aorta.useractivity
+
+/// `MARK_INACTIVE_DEBOUNCE` from userActivityService.ts.
+pub const MARK_INACTIVE_DEBOUNCE: u64 = 10_000
+
+/// `CHECK_INTERVAL` from domActivityTracker.ts.
+pub const DOM_CHECK_INTERVAL: u64 = 30_000
+
+/// `MIN_INTERVALS_WITHOUT_ACTIVITY` from domActivityTracker.ts.
+pub const DOM_MIN_INTERVALS_WITHOUT_ACTIVITY: u64 = 2
+
+/// Maximum time before inactivity is reported: 2 * 30s interval check plus the
+/// 10s mark-inactive debounce (test constant is `3 * 30_000`).
+pub const DOM_MAX_TIME_TO_BECOME_IDLE: u64 = 3u64 * 30_000u64
+
+/// `IMarkActiveOptions`.
+@derive(Copy, Eq, Show)
+pub struct MarkActiveOptions {
+    /// `whenHeldFor`: delay in milliseconds before the mark starts holding activity.
+    /// 0 activates immediately (upstream tests truthiness of `opts.whenHeldFor`).
+    pub when_held_for: u64 = 0
+    /// `extendOnly`: only create a hold if the service is already active (#237386).
+    pub extend_only: bool = false
+}
+
+/// `IDisposable` returned by `markActive`. `valid == false` models `Disposable.None`.
+@derive(Copy, Eq, Show)
+pub struct ActivityHandle {
+    pub id: u64 = 0
+    pub valid: bool = false
+}
+
+/// Subscription returned by `onDidChangeIsActive`. `Disposable.none` is invalid.
+@derive(Copy, Eq, Show)
+pub struct ActivityListener {
+    pub id: u64 = 0
+    pub valid: bool = false
+}
+
+/// One delivered `onDidChangeIsActive` event.
+@derive(Copy, Eq, Show)
+pub struct ActivityChange {
+    pub seq: u64 = 0
+    pub listener_id: u64 = 0
+    pub active: bool = false
+    pub at_ms: u64 = 0
+}
+
+@derive(Eq, Show)
+struct HandleState {
+    id: u64
+    /// True for a `whenHeldFor` mark whose delay has not elapsed yet.
+    pending: bool
+    disposed: bool
+}
+
+@derive(Copy, Eq, Show)
+struct ListenerState {
+    id: u64
+    disposed: bool
+}
+
+@derive(Eq, Show)
+enum TimerKind {
+    /// `RunOnceScheduler` mark-inactive debounce.
+    MarkInactive
+    /// `disposableTimeout` created by `whenHeldFor`.
+    ActivateHandle { handle: u64 }
+    /// `WindowIntervalTimer` tick owned by the DomActivityTracker.
+    TrackerTick { generation: u64 }
+}
+
+@derive(Eq, Show)
+struct Timer {
+    seq: u64
+    due: u64
+    kind: TimerKind
+    fired: bool
+    cancelled: bool
+}
+
+/// Headless DomActivityTracker state. Attached to a service with
+/// `attach_dom_activity_tracker`; interaction is reported with `dom_activity`.
+@derive(Eq, Show)
+pub struct TrackerState {
+    pub attached: bool = false
+    pub intervals_without_activity: u64 = 0
+    pub interval_active: bool = false
+    generation: u64 = 0
+    /// `MutableDisposable activeMutex.value` (the tracker's own activity hold).
+    mutex_handle: ActivityHandle = ActivityHandle {},
+}
+
+/// Pure port of `UserActivityService` + the headless interval state machine of
+/// `DomActivityTracker`.
+pub struct UserActivityService {
+    /// Virtual clock in milliseconds, starts at 0 (sinon.useFakeTimers()).
+    pub now_ms: u64 = 0
+    /// `active` reference count of immediate holds.
+    pub active_count: u64 = 0
+    /// Deadline of the currently scheduled mark-inactive debounce, if any.
+    pub mark_inactive_due: Option<u64> = .None
+    /// Ordered log of delivered `onDidChangeIsActive` notifications.
+    pub change_events: Vec<ActivityChange> = []
+    pub tracker: TrackerState = TrackerState {},
+    is_active_flag: bool = true,
+    handles: Vec<HandleState> = [],
+    listeners: Vec<ListenerState> = [],
+    timers: Vec<Timer> = [],
+    next_seq: u64 = 0,
+    next_handle_id: u64 = 0,
+    next_listener_id: u64 = 0,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn handle_index(svc: UserActivityService, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < svc.handles.len() {
+        if svc.handles[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn listener_index(svc: UserActivityService, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < svc.listeners.len() {
+        if svc.listeners[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn schedule(mut svc: UserActivityService, due: u64, move kind: TimerKind) {
+    svc.next_seq += 1
+    svc.timers.push(Timer {
+        seq: svc.next_seq,
+        due: due,
+        kind: kind,
+        fired: false,
+        cancelled: false,
+    })
+}
+
+/// Cancel the current mark-inactive debounce (`RunOnceScheduler.cancel`). Pending
+/// timers remain in the queue but are rejected by the deadline check.
+priv fn cancel_mark_inactive(mut svc: UserActivityService) {
+    svc.mark_inactive_due = Option.None
+}
+
+priv fn fire_active_change(mut svc: UserActivityService, active: bool) {
+    let i: u64 = 0
+    while i < svc.listeners.len() {
+        if !svc.listeners[i].disposed {
+            svc.next_seq += 1
+            let lid = svc.listeners[i].id
+            svc.change_events.push(ActivityChange {
+                seq: svc.next_seq,
+                listener_id: lid,
+                active: active,
+                at_ms: svc.now_ms,
+            })
+        }
+        i += 1
+    }
+}
+
+/// Run every timer due at or before `target` in (due, insertion) order, moving
+/// `now_ms` through each deadline so callbacks observe the exact virtual time.
+priv fn run_timers_until(mut svc: UserActivityService, target: u64) {
+    let guard: u64 = 0
+    while guard < 100_000u64 {
+        guard += 1
+        let best: Option<u64> = Option.None
+        let best_due: u64 = 0
+        let best_seq: u64 = 0
+        let i: u64 = 0
+        while i < svc.timers.len() {
+            let t = svc.timers[i].clone()
+            if !t.fired && !t.cancelled && t.due <= target {
+                let better = match best {
+                    .None => true,
+                    .Some(_) => t.due < best_due || (t.due == best_due && t.seq < best_seq),
+                }
+                if better {
+                    best = Option.Some(i)
+                    best_due = t.due
+                    best_seq = t.seq
+                }
+            }
+            i += 1
+        }
+        match best {
+            .None => { break }
+            .Some(ti) => {
+                let timer = svc.timers[ti].clone()
+                svc.timers[ti].fired = true
+                if svc.now_ms < timer.due { svc.now_ms = timer.due }
+                match timer.kind {
+                    .MarkInactive => {
+                        let matches = match svc.mark_inactive_due {
+                            .Some(due) => due == timer.due,
+                            .None => false,
+                        }
+                        if matches && svc.active_count == 0u64 && svc.is_active_flag {
+                            svc.mark_inactive_due = Option.None
+                            svc.is_active_flag = false
+                            fire_active_change(mut svc, false)
+                        }
+                    }
+                    .ActivateHandle { handle } => {
+                        match handle_index(svc, handle) {
+                            .None => { }
+                            .Some(hi) => {
+                                if !svc.handles[hi].disposed && svc.handles[hi].pending {
+                                    svc.handles[hi].pending = false
+                                    acquire_active(mut svc)
+                                }
+                            }
+                        }
+                    }
+                    .TrackerTick { generation } => {
+                        if svc.tracker.attached
+                            && svc.tracker.interval_active
+                            && svc.tracker.generation == generation {
+                            tracker_on_interval(mut svc, generation, timer.due)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if svc.now_ms < target { svc.now_ms = target }
+}
+
+/// Upstream `markActive` immediate-hold branch: `if (++this.active === 1)`.
+priv fn acquire_active(mut svc: UserActivityService) {
+    svc.active_count += 1
+    if svc.active_count == 1u64 {
+        svc.is_active_flag = true
+        fire_active_change(mut svc, true)
+        cancel_mark_inactive(mut svc)
+    }
+}
+
+/// Upstream dispose: `if (--this.active === 0) this.markInactive.schedule()`.
+priv fn release_active(mut svc: UserActivityService) {
+    if svc.active_count == 0u64 { return }
+    svc.active_count -= 1
+    if svc.active_count == 0u64 {
+        let due = svc.now_ms + MARK_INACTIVE_DEBOUNCE
+        svc.mark_inactive_due = Option.Some(due)
+        schedule(mut svc, due, move .MarkInactive)
+    }
+}
+
+priv fn tracker_on_activity(mut svc: UserActivityService) {
+    if !svc.tracker.attached { return }
+    if svc.tracker.intervals_without_activity == DOM_MIN_INTERVALS_WITHOUT_ACTIVITY {
+        // `activeMutex.value = userActivityService.markActive()`: dispose the
+        // previous hold (if any), then acquire a fresh one.
+        let old = svc.tracker.mutex_handle
+        let _ = UserActivityService.dispose_handle(mut svc, old)
+        let h = UserActivityService.mark_active(mut svc, MarkActiveOptions {})
+        svc.tracker.mutex_handle = h
+        // `intervalTimer.cancelAndSet(onInterval, CHECK_INTERVAL, targetWindow)`.
+        svc.tracker.generation += 1
+        let gen = svc.tracker.generation
+        svc.tracker.interval_active = true
+        schedule(mut svc, svc.now_ms + DOM_CHECK_INTERVAL, move .TrackerTick { generation: gen })
+    }
+    svc.tracker.intervals_without_activity = 0
+}
+
+priv fn tracker_on_interval(mut svc: UserActivityService, generation: u64, fired_due: u64) {
+    svc.tracker.intervals_without_activity += 1
+    if svc.tracker.intervals_without_activity == DOM_MIN_INTERVALS_WITHOUT_ACTIVITY {
+        // `activeMutex.clear(); intervalTimer.cancel();`
+        let old = svc.tracker.mutex_handle
+        svc.tracker.mutex_handle = ActivityHandle {}
+        svc.tracker.interval_active = false
+        svc.tracker.generation += 1
+        let _ = UserActivityService.dispose_handle(mut svc, old)
+    } else {
+        // Interval timer re-arms for the next CHECK_INTERVAL with the same generation.
+        schedule(
+            mut svc,
+            fired_due + DOM_CHECK_INTERVAL,
+            move .TrackerTick { generation: generation },
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Construction and virtual clock
+// ---------------------------------------------------------------------------
+
+pub fn UserActivityService.new() -> UserActivityService {
+    // Note: isActive starts true, matching VS Code ("the user just did something
+    // to open the window").
+    UserActivityService {}
+}
+
+/// `IUserActivityService.isActive`.
+pub fn UserActivityService.is_active(svc: UserActivityService) -> bool {
+    svc.is_active_flag
+}
+
+/// `UserActivityService.markActive(opts)`. Multiple consumers hold marks; the
+/// service only goes inactive when every hold is disposed and the 10s debounce
+/// has elapsed.
+pub fn UserActivityService.mark_active(
+    mut svc: UserActivityService,
+    opts: MarkActiveOptions,
+) -> ActivityHandle {
+    if opts.extend_only && !svc.is_active_flag {
+        return ActivityHandle {}
+    }
+
+    svc.next_handle_id += 1
+    let id = svc.next_handle_id
+
+    if opts.when_held_for > 0u64 {
+        // `const store = new DisposableStore(); store.add(disposableTimeout(
+        //   () => store.add(this.markActive()), opts.whenHeldFor)); return store;`
+        svc.handles.push(HandleState { id: id, pending: true, disposed: false })
+        let due = svc.now_ms + opts.when_held_for
+        schedule(mut svc, due, move .ActivateHandle { handle: id })
+        return ActivityHandle { id: id, valid: true }
+    }
+
+    svc.handles.push(HandleState { id: id, pending: false, disposed: false })
+    acquire_active(mut svc)
+    ActivityHandle { id: id, valid: true }
+}
+
+/// `IDisposable.dispose` for a handle from `mark_active`. Disposing twice or
+/// disposing `Disposable.None` is a no-op returning false.
+pub fn UserActivityService.dispose_handle(
+    mut svc: UserActivityService,
+    handle: ActivityHandle,
+) -> bool {
+    if !handle.valid { return false }
+    match handle_index(svc, handle.id) {
+        .None => false,
+        .Some(hi) => {
+            if svc.handles[hi].disposed { return false }
+            svc.handles[hi].disposed = true
+            if svc.handles[hi].pending { return true }
+            release_active(mut svc)
+            true
+        }
+    }
+}
+
+/// `onDidChangeIsActive` subscription.
+pub fn UserActivityService.on_did_change_is_active(
+    mut svc: UserActivityService,
+) -> ActivityListener {
+    svc.next_listener_id += 1
+    let id = svc.next_listener_id
+    svc.listeners.push(ListenerState { id: id, disposed: false })
+    ActivityListener { id: id, valid: true }
+}
+
+/// Dispose an `onDidChangeIsActive` subscription.
+pub fn UserActivityService.dispose_listener(
+    mut svc: UserActivityService,
+    listener: ActivityListener,
+) -> bool {
+    if !listener.valid { return false }
+    match listener_index(svc, listener.id) {
+        .None => false,
+        .Some(li) => {
+            if svc.listeners[li].disposed { return false }
+            svc.listeners[li].disposed = true
+            true
+        }
+    }
+}
+
+/// Advance the virtual clock by `delta_ms`, running all due timers.
+pub fn UserActivityService.advance_by(mut svc: UserActivityService, delta_ms: u64) {
+    run_timers_until(mut svc, svc.now_ms + delta_ms)
+}
+
+/// Advance the virtual clock to absolute `target_ms`; going backwards is a no-op.
+pub fn UserActivityService.advance_to(mut svc: UserActivityService, target_ms: u64) {
+    if target_ms <= svc.now_ms { return }
+    run_timers_until(mut svc, target_ms)
+}
+
+// ---------------------------------------------------------------------------
+// DomActivityTracker (browser/domActivityTracker.ts, headless)
+// ---------------------------------------------------------------------------
+
+/// Construct the tracker for the service: sets `intervalsWithoutActivity`,
+/// grabs the initial `activeMutex` hold, registers the document listeners and
+/// calls `onActivity(mainWindow)` (which replaces the hold and starts the
+/// 30s interval timer).
+pub fn UserActivityService.attach_dom_activity_tracker(mut svc: UserActivityService) {
+    if svc.tracker.attached { return }
+    svc.tracker.attached = true
+    svc.tracker.intervals_without_activity = DOM_MIN_INTERVALS_WITHOUT_ACTIVITY
+    svc.tracker.interval_active = false
+    // line 39: activeMutex.value = userActivityService.markActive();
+    let initial = UserActivityService.mark_active(mut svc, MarkActiveOptions {})
+    svc.tracker.mutex_handle = initial
+    // line 64: onActivity(mainWindow);
+    tracker_on_activity(mut svc)
+}
+
+/// One document activity event (`touchstart`, `mousedown` or `keydown`) on the
+/// main window. All three upstream listeners call `onActivity(window)`.
+pub fn UserActivityService.dom_activity(mut svc: UserActivityService) {
+    tracker_on_activity(mut svc)
+}
+
+/// `touchstart` document listener.
+pub fn UserActivityService.dom_touchstart(mut svc: UserActivityService) {
+    tracker_on_activity(mut svc)
+}
+
+/// `mousedown` document listener.
+pub fn UserActivityService.dom_mousedown(mut svc: UserActivityService) {
+    tracker_on_activity(mut svc)
+}
+
+/// `keydown` document listener.
+pub fn UserActivityService.dom_keydown(mut svc: UserActivityService) {
+    tracker_on_activity(mut svc)
+}

@@ -1,0 +1,176 @@
+# aorta.signature
+
+Signature help for Blood source without a language server: parses function declarations from
+the buffer, finds the call surrounding the caret and its active argument (including nested
+calls, groups, brackets, braces, strings and comments), matches and cycles overloads, and draws
+a caret-anchored popup.
+
+## What works
+
+- **Blood signature model** (`parse(text)`): returns every `fn` declaration in source order
+  (free functions and dotted receiver methods, exported or not, including declarations inside
+  bodies). Handles multi-line parameter lists, generic lists and bounds (`<A, B: A -> B>`),
+  nested types (`(A, B)`, `Map<str, Vec<u64>>`, `[u8; 4]`, `fn(u64) -> u64`), defaults
+  (`b: u64 = 0u64`, strings, closures, nested calls), `mut`/`move` qualifiers, `self`, variadic
+  `...args: T` (and trailing `..`), return types, and `needs`/`fails`/`requires`/`ensures`/
+  `where` clauses. Comments (line and nested block), strings and character literals are
+  skipped, so `fn` lookalikes and attributes (`@derive(...)`) are not declarations.
+  Each `Signature` carries `name`, a compact one-line `label`, parsed `params` with byte spans
+  into `label`, `ret`, `kind` (`.Function`/`.Method`), `is_public`, zero-based `line`,
+  `min_args` and `variadic`. `Signature.accepts(argc)`, `Signature.param_index(active)` and
+  `Signature.active_range(active)` answer arity and highlight questions (extra arguments map
+  to the last parameter of a variadic signature; out-of-range arguments highlight nothing).
+- **Call and nested argument detection** (`call_at(text, caret)`): scans to the caret with a
+  stack of open `(`, `[`, `{`. The active call is the innermost enclosing `(` that starts a
+  call; its argument index counts only commas at that call's own level. So
+  `foo(bar(1, 2|` gives `bar` argument 1, `foo((a, b|` gives `foo` argument 0, and
+  `foo(bar(1, 2), |` gives `foo` argument 1. Commas inside nested calls, grouping parentheses,
+  arrays, struct literals, closure bodies, strings, char literals, line comments and nested
+  block comments do not advance the argument. Returns `Call { callee, name, name_start,
+  name_end, open, arg, arg_start, arg_end }`; `callee` is the full written path (`a.b.open`,
+  `std.text.join`, `r#test`) and `name` its last segment. Explicit generic arguments before
+  the call (`rank<u64, str>(`, `obj.pick<Vec<u64>>(`) are not part of the callee. Grouping and
+  control-flow parentheses (`if (`, `while (`, `return (`, `fn name(`, `@attr(`) are not
+  calls. The caret is clamped to `text.len()`; after the closing `)` there is no call.
+- **Overload matching and cycling** (`overloads(sigs, callee)`, `Help`): candidates are ordered
+  by match quality then source line: exact declared name, receiver methods ending in `.name`
+  for a dotted call, receiver methods for a bare call, then a bare function for a dotted call.
+  `best_index(sigs, argc)` picks the default overload: first signature that accepts the
+  argument count (fewer parameters first, fixed before variadic on a tie), else the closest
+  that still needs more arguments, else the one with the largest capacity. `Help.update` opens
+  for the call under the caret, follows the argument count until the user cycles, and keeps a
+  manually chosen overload while the same call stays under the caret. `cycle_next` /
+  `cycle_prev` wrap around, `select(index)` picks directly, `dismiss()` hides the popup for
+  this call only (Escape), `trigger()` reopens the same call, `close()` clears everything.
+  Changing callee or moving to another call (including a nested call) resets the manual
+  choice. `apply(Msg)` handles `.Next`, `.Prev`, `.Pick { index }` and `.Close`.
+- **Popup** (`view.blood`): `place(anchor, view_w, view_h)` positions a one-line panel
+  (`POPUP_W` 440, `ROW_H` 26, padding 10x7, margin 8) below the caret, flipping above near
+  the bottom or keeping it inside a small window. `popup_view` draws the active signature with
+  the active parameter highlighted in the accent color and semibold, an overload counter
+  (`2/3`) at the right when more than one matches, and clips the label with an ellipsis.
+  It is a non-modal overlay (clicks outside reach the editor). Up/Down cycle overloads and
+  are bound only while more than one overload matches; the wheel cycles; Escape dismisses.
+  Colors default to `Look {}` (values from `app/theme.blood`: panel `0x211A18`, edge `0x382C28`,
+  text `0xE8DFD8`, muted `0xA89C95`, accent `0xD9584C`).
+
+## State placement
+
+Everything is plain owned data and fits in the `S` type of `ui.app.Runner.next`
+(`std.Storable`): the parsed index (`Vec<Signature>`) and a `Help` (overloads, active index,
+active parameter, call identity, argument count, manual/dismissed flags). `Signature`,
+`Param`, `Call`, `Help`, `Msg`, `Span` and `SigKind` are checked against `std.Storable` in the
+tests. There are no channels, processes, windows or linear handles to keep outside `S`.
+
+## App calls
+
+The module does not depend on `app/`; add `Dep { name: "aorta.signature" }` to the app's
+dependencies. Keep in app state (`S`):
+
+```
+mut sigs: Vec<aorta.signature.Signature> = []
+mut help: aorta.signature.Help = aorta.signature.Help.new()
+```
+
+### On buffer text change
+
+- After the buffer text changes (same path that updates syntax/highlight, debounced if you
+  like; `parse` walks the whole text): `sigs = aorta.signature.parse(text)`.
+  Existing `Help.overloads` are copies, so call `help.update` afterwards before drawing.
+
+### On input / caret move
+
+- After every edit or caret movement while typing (and after reparsing):
+  `let open = s.help.update(text, caret, s.sigs)` — `text` is the full buffer, `caret` the
+  UTF-8 byte offset. `update` returns whether the popup is open. It closes and clears when the
+  caret leaves a call or nothing matches; a dismissed call stays closed until the caret moves
+  to another call.
+- Explicit shortcut (for example Ctrl+Shift+Space) or to reopen after Escape:
+  `s.help.trigger(text, caret, s.sigs)`.
+- If the editor receives a press outside the popup, call `s.help.dismiss()`.
+- Popup messages: wrap `aorta.signature.Msg` in an app message and call
+  `let _ = s.help.apply(move m);`. `Msg.Close` dismisses; `.Next`/`.Prev` cycle; `.Pick { index }`
+  selects. If you prefer to handle keys yourself, skip the popup's key bindings and call
+  `cycle_next`/`cycle_prev`/`dismiss` directly (for example on Ctrl+Down / Ctrl+Up).
+- To draw a chosen overload immediately after a key, the popup redraws from `help` each frame;
+  no extra copy is needed.
+
+### Each frame
+
+- `aorta.signature.popup_view(mut v, s.help, anchor, look, |move m| .Sig { m: move m })`
+  last inside the stack that fills the window, after the editor (same placement as the
+  completion popup). `anchor` is the caret's view-space left/top and line height computed by
+  the app from buffer row/column, cell width and scroll offsets, as
+  `aorta.signature.Anchor { x, y, line_h }`. `look` can be `aorta.signature.Look {}` or
+  fields copied from `c_raised()`, `c_edge()`, `c_text()`, `c_muted()`, `c_accent()`.
+  The view reads `help.open`, `help.overloads`, `help.active`, `help.active_param`.
+
+### On exit
+
+- Nothing to stop or close: `Help` and `Vec<Signature>` own no processes, windows or handles.
+  Drop them with app state.
+
+## Public API (`namespace aorta.signature`)
+
+- Parse/query: `parse(text) -> Vec<Signature>`, `Signature.accepts(s, argc) -> bool`,
+  `Signature.param_index(s, active) -> Option<u64>`, `Signature.active_range(s, active) ->
+  Option<Span>`, `simple_name(name) -> str`.
+- Calls: `call_at(text, caret) -> Option<Call>`.
+- Overloads: `overloads(sigs, callee) -> Vec<Signature>`, `best_index(sigs, argc) -> u64`.
+- State (`Help`): `Help.new`, `update`, `trigger`, `dismiss`, `close`, `is_open`, `len`,
+  `current`, `cycle_next`, `cycle_prev`, `select`, `apply`.
+- View: `place(anchor, view_w, view_h) -> Placement`, `popup_view`, `panel_id(parent)`,
+  constants `POPUP_W`, `ROW_H`, `PAD_X`, `PAD_Y`, `MARGIN`, `GAP`.
+- Types: `Span`, `SigKind`, `Param`, `Signature`, `Call`, `Msg`, `Help`, `Anchor`, `Look`,
+  `Placement`.
+
+## Test command and output
+
+From `Aorta`:
+
+```
+tools\hb.ps1 -Lane signature check mods/signature
+ok: check
+
+tools\hb.ps1 -Lane signature test mods/signature --engine native
+ok listed=0 picked=16 executed=16 passed=16 failed=0 skipped=0 refused=0
+```
+
+`signature.blood` tests parsing (plain/exported/dotted/generic/multiline, nested types,
+defaults, variadic, bodyless trait methods, comments/strings/attributes/lookalikes, Unicode,
+nested functions), parameter spans and arity queries, call detection (simple, caret positions,
+nested calls/groups/arrays/struct literals/closures, strings/chars/line and nested block
+comments, unterminated literals, non-call parentheses, dotted/raw/generic callees, clamping),
+overload ordering and default selection, manual cycling/dismissal/trigger/close/messages, and
+`std.Storable`. `view_tests.blood` tests placement and drives the popup through a real
+headless `ui.Scene` (drawing, rect at the anchor, Up/Down cycling and wrapping, Escape,
+trigger, panel click blocking, outside click reaching the editor, wheel, flipping above and
+small windows).
+
+## Known gaps
+
+- Lexical, not semantic: the parser indexes declarations in the buffer only; it does not
+  resolve receiver types, namespaces, imports or scopes. A bare `open(` offers `.open` methods
+  too (after exact matches), and a dotted call `x.open(` cannot tell which receiver type `x`
+  has, so all `.open` methods are candidates in source-line order. There is no LSP slot or
+  transport; an LSP layer would need its own adapter to build `Signature` values.
+- Signatures are not type-checked or validated: arity only orders overloads and highlights
+  parameters, it never reports errors. Effect clauses are parsed but omitted from the
+  displayed label (`label` is `fn name<generics>(params) -> ret`).
+- Generic handling is heuristic: `<` starts a generic list only when it directly follows an
+  identifier (or `>`) and is followed by an identifier, `[` or `(` without spaces; angle
+  brackets in default expressions are treated as comparisons, so an explicit generic call
+  with a top-level comma inside a default value is not tracked.
+- Parameters split on top-level commas outside nested `()`, `[]`, `{}` and generic `<>`;
+  struct literals in defaults are tracked only after the default `=` starts.
+- One-line popup with ellipsis clipping (no wrapping). If the active parameter falls beyond
+  the clipped part it is not visible. Clicking the panel does nothing; a pointer can only
+  cycle with the wheel or the app's key map.
+- `Help.update` counts arguments from the text before the caret only; an existing argument
+  after the caret is ignored until the caret passes it. `arg_count` treats an all-whitespace
+  first argument as zero arguments.
+- `parse` walks the whole buffer on each call and `Help.update` clones matching signatures;
+  both are linear in buffer size and fine for a typing/debounce path, not per-frame on very
+  large files without caching the parse result. `Help.update` itself scans from the start of
+  the text to the caret on every call.
+- CRLF is handled as whitespace; all offsets are UTF-8 byte offsets (not UTF-16 columns).

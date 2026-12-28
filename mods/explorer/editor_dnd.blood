@@ -1,0 +1,715 @@
+/// Editor drag and drop, ported from VS Code 1.151.0
+/// `src/vs/editor/contrib/dnd/browser/dragAndDropCommand.ts` and
+/// `src/vs/editor/contrib/dnd/browser/dnd.ts`.
+///
+/// The port is pure owned data so it is headless and `std.Storable` friendly:
+/// - [[DndTextModel]] is the small slice of `ITextModel` the command reads/writes.
+/// - [[DragAndDropCommand]] mirrors `DragAndDropCommand`: edit computation
+///   (move deletes the source, copy keeps it), target selection tracking and
+///   the before/after/inside rules.
+/// - [[DragAndDropControllerState]] mirrors `DragAndDropController`: mouse and
+///   modifier state, one drag selection, the `dnd-target` drop decoration and
+///   the drop decision (move vs copy, drop-inside-selection no-op, multi-cursor
+///   range adjustment).
+///
+/// Positions are 1-based (`line`, `column`) like VS Code's `Position`/`Range`;
+/// columns and offsets are UTF-8 bytes in this pure model.
+namespace aorta.explorer;
+
+/// VS Code `Position`.
+@derive(Eq, Copy)
+pub struct DndPosition {
+    pub line: u64 = 1
+    pub column: u64 = 1
+}
+
+pub fn DndPosition.new(line: u64, column: u64) -> DndPosition {
+    DndPosition { line: line, column: column }
+}
+
+pub fn DndPosition.equals(a: DndPosition, b: DndPosition) -> bool {
+    a.line == b.line && a.column == b.column
+}
+
+pub fn DndPosition.is_before(a: DndPosition, b: DndPosition) -> bool {
+    a.line < b.line || (a.line == b.line && a.column < b.column)
+}
+
+/// Normalized `Range` (`start <= end`).
+@derive(Eq, Copy)
+pub struct DndRange {
+    pub start: DndPosition = DndPosition.new(1u64, 1u64)
+    pub end: DndPosition = DndPosition.new(1u64, 1u64)
+}
+
+pub fn DndRange.from_points(a: DndPosition, b: DndPosition) -> DndRange {
+    if b.is_before(a) {
+        DndRange { start: b, end: a }
+    } else {
+        DndRange { start: a, end: b }
+    }
+}
+
+pub fn DndRange.collapsed(position: DndPosition) -> DndRange {
+    DndRange { start: position, end: position }
+}
+
+/// `Range.containsPosition`: edges are inclusive.
+pub fn DndRange.contains_position(range: DndRange, position: DndPosition) -> bool {
+    if position.line < range.start.line || position.line > range.end.line { return false }
+    if position.line == range.start.line && position.column < range.start.column { return false }
+    if position.line == range.end.line && position.column > range.end.column { return false }
+    true
+}
+
+pub fn DndRange.equals(a: DndRange, b: DndRange) -> bool {
+    a.start.equals(b.start) && a.end.equals(b.end)
+}
+
+/// VS Code `Selection` restricted to the fields used by drag and drop:
+/// `selectionStart` and `selectionEnd` are normalized, `position` is not needed
+/// because every selection produced by the drop command is forward.
+@derive(Eq, Copy)
+pub struct DndSelection {
+    pub start: DndPosition = DndPosition.new(1u64, 1u64)
+    pub end: DndPosition = DndPosition.new(1u64, 1u64)
+}
+
+/// `new Selection(selectionStart..., selectionEnd...)`.
+pub fn DndSelection.from_points(a: DndPosition, b: DndPosition) -> DndSelection {
+    let r = DndRange.from_points(a, b)
+    DndSelection { start: r.start, end: r.end }
+}
+
+/// `new Selection(line, column, line, column)`.
+pub fn DndSelection.collapsed(position: DndPosition) -> DndSelection {
+    DndSelection { start: position, end: position }
+}
+
+pub fn DndSelection.range(selection: DndSelection) -> DndRange {
+    DndRange { start: selection.start, end: selection.end }
+}
+
+pub fn DndSelection.contains_position(selection: DndSelection, position: DndPosition) -> bool {
+    selection.range().contains_position(position)
+}
+
+pub fn DndSelection.equals(a: DndSelection, b: DndSelection) -> bool {
+    a.start.equals(b.start) && a.end.equals(b.end)
+}
+
+pub fn DndSelection.is_empty(selection: DndSelection) -> bool {
+    selection.start.equals(selection.end)
+}
+
+/// One `builder.addEditOperation(range, text)` call; `None` text is deletion.
+@derive(Eq)
+pub struct DndEditOperation {
+    pub range: DndRange = DndRange {}
+    pub text: Option<str> = .None
+}
+
+/// The tiny `ITextModel` surface needed by `DragAndDropCommand`.
+@derive(Eq)
+pub struct DndTextModel {
+    pub text: str = ""
+}
+
+pub fn DndTextModel.new(text: str) -> DndTextModel {
+    DndTextModel { text: text.clone() }
+}
+
+pub fn DndTextModel.value(model: DndTextModel) -> str {
+    model.text.clone()
+}
+
+/// Byte offset for a 1-based position, clamped to the line's end and to the
+/// model bounds so out-of-range drop targets are harmless.
+pub fn DndTextModel.offset_at(model: DndTextModel, position: DndPosition) -> u64 {
+    let text = model.text
+    let n = text.len()
+    let line: u64 = if position.line < 1u64 { 1u64 } else { position.line }
+    let cur_line: u64 = 1u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n && cur_line < line {
+        if text.byte(i) == 10u8 {
+            cur_line += 1u64
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if cur_line < line { return n }
+    let line_end = line_start
+    while line_end < n && text.byte(line_end) != 10u8 {
+        line_end += 1u64
+    }
+    let col: u64 = if position.column < 1u64 { 1u64 } else { position.column }
+    let off = line_start + col - 1u64
+    if off > line_end { line_end } else { off }
+}
+
+/// Position for a byte offset; offsets at a line break map to the end of the
+/// preceding line and the past-the-end offset maps to the last line's end.
+pub fn DndTextModel.position_at(model: DndTextModel, offset: u64) -> DndPosition {
+    let text = model.text
+    let n = text.len()
+    let target = if offset > n { n } else { offset }
+    let line: u64 = 1u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < target {
+        if text.byte(i) == 10u8 {
+            line += 1u64
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    DndPosition.new(line, target - line_start + 1u64)
+}
+
+/// `model.getValueInRange(range)`.
+pub fn DndTextModel.get_value_in_range(model: DndTextModel, range: DndRange) -> str {
+    let a = model.offset_at(range.start)
+    let b = model.offset_at(range.end)
+    if b <= a { return "" }
+    model.text[a..b].clone()
+}
+
+/// Applies edit operations whose ranges refer to the original model. Like the
+/// editor's `EditOperation` builder, operations are applied from the end of the
+/// document backwards, so original offsets stay valid. Insertions at the same
+/// offset keep their builder order.
+pub fn DndTextModel.apply_operations(model: DndTextModel, operations: Vec<DndEditOperation>) -> DndTextModel {
+    let count = operations.len()
+    if count == 0u64 { return DndTextModel { text: model.text.clone() } }
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let texts: Vec<str> = []
+    let done: Vec<bool> = []
+    for i in 0..count {
+        let op = operations[i]
+        starts.push(model.offset_at(op.range.start))
+        ends.push(model.offset_at(op.range.end))
+        match op.text {
+            .Some(t) => texts.push(t.clone()),
+            .None => texts.push("".clone())
+        }
+        done.push(false)
+    }
+    let out = model.text.clone()
+    for _ in 0..count {
+        let best: u64 = 0u64
+        let best_start: u64 = 0u64
+        let found = false
+        for i in 0..count {
+            if !done[i] {
+                let s = starts[i]
+                // Equal offsets keep builder order (earlier operation first).
+                if !found || s > best_start {
+                    best = i
+                    best_start = s
+                    found = true
+                }
+            }
+        }
+        if !found { break }
+        done[best] = true
+        let a = starts[best]
+        let b = ends[best]
+        if b < a { continue }
+        let before = out[0..a].clone()
+        let after = out[b..out.len()].clone()
+        out = "${before}${texts[best]}${after}"
+    }
+    DndTextModel { text: out }
+}
+
+/// Result of executing a [[DragAndDropCommand]].
+@derive(Eq)
+pub struct DndCommandResult {
+    pub model: DndTextModel = DndTextModel {}
+    pub selection: DndSelection = DndSelection {}
+}
+
+/// Port of `DragAndDropCommand`.
+@derive(Eq)
+pub struct DragAndDropCommand {
+    pub selection: DndSelection = DndSelection {}
+    pub target_position: DndPosition = DndPosition.new(1u64, 1u64)
+    pub copy: bool = false
+    /// The selection tracked by `computeCursorState`; `None` until
+    /// [[DragAndDropCommand.get_edit_operations]] has run.
+    pub target_selection: Option<DndSelection> = .None
+}
+
+pub fn DragAndDropCommand.new(selection: DndSelection, target_position: DndPosition, copy: bool) -> DragAndDropCommand {
+    DragAndDropCommand {
+        selection: selection,
+        target_position: target_position,
+        copy: copy,
+        target_selection: .None
+    }
+}
+
+/// Port of `getEditOperations`. Adds the delete operation for a move, the
+/// insertion at the drop position, and computes `target_selection` with the
+/// upstream before/after/inside branches (including copy beside the selection).
+pub fn DragAndDropCommand.get_edit_operations(
+    mut cmd: DragAndDropCommand,
+    model: DndTextModel
+) -> Vec<DndEditOperation> {
+    let sel = cmd.selection
+    let target = cmd.target_position
+    let text = model.get_value_in_range(sel.range())
+    let ops: Vec<DndEditOperation> = []
+    if !cmd.copy {
+        ops.push(DndEditOperation { range: sel.range(), text: .None })
+    }
+    ops.push(DndEditOperation {
+        range: DndRange.collapsed(target),
+        text: .Some(text)
+    })
+
+    if sel.contains_position(target) && !(
+        cmd.copy && (
+            sel.end.equals(target) || sel.start.equals(target)
+        )
+    ) {
+        cmd.target_selection = .Some(sel)
+        return ops
+    }
+
+    let single_line = sel.start.line == sel.end.line
+
+    if cmd.copy {
+        cmd.target_selection = .Some(DndSelection.from_points(
+            DndPosition.new(target.line, target.column),
+            DndPosition.new(
+                sel.end.line - sel.start.line + target.line,
+                if single_line {
+                    target.column + sel.end.column - sel.start.column
+                } else {
+                    sel.end.column
+                }
+            )
+        ))
+        return ops
+    }
+
+    if target.line > sel.end.line {
+        // Drag the selection downwards.
+        cmd.target_selection = .Some(DndSelection.from_points(
+            DndPosition.new(
+                target.line - sel.end.line + sel.start.line,
+                target.column
+            ),
+            DndPosition.new(
+                target.line,
+                if single_line {
+                    target.column + sel.end.column - sel.start.column
+                } else {
+                    sel.end.column
+                }
+            )
+        ))
+        return ops
+    }
+
+    if target.line < sel.end.line {
+        // Drag the selection upwards.
+        cmd.target_selection = .Some(DndSelection.from_points(
+            DndPosition.new(target.line, target.column),
+            DndPosition.new(
+                target.line + sel.end.line - sel.start.line,
+                if single_line {
+                    target.column + sel.end.column - sel.start.column
+                } else {
+                    sel.end.column
+                }
+            )
+        ))
+        return ops
+    }
+
+    // The target position is on the same line as the selection's end position.
+    if sel.end.column <= target.column {
+        // After the selection's end position.
+        cmd.target_selection = .Some(DndSelection.from_points(
+            DndPosition.new(
+                target.line - sel.end.line + sel.start.line,
+                target.column - sel.end.column + sel.start.column
+            ),
+            DndPosition.new(
+                target.line,
+                if single_line { target.column } else { sel.end.column }
+            )
+        ))
+    } else {
+        // Before the selection's end position. Since the selection does not
+        // contain the target, this is a one-line selection dragged backwards.
+        cmd.target_selection = .Some(DndSelection.from_points(
+            DndPosition.new(
+                target.line - sel.end.line + sel.start.line,
+                target.column
+            ),
+            DndPosition.new(
+                target.line,
+                target.column + sel.end.column - sel.start.column
+            )
+        ))
+    }
+    ops
+}
+
+/// `computeCursorState`: returns `target_selection`, falling back to the drag
+/// selection when no edit was computed.
+pub fn DragAndDropCommand.compute_cursor_state(cmd: DragAndDropCommand) -> DndSelection {
+    match cmd.target_selection {
+        .Some(s) => s,
+        .None => cmd.selection
+    }
+}
+
+/// Executes the command against a [[DndTextModel]] and returns the new model
+/// plus the tracked selection, matching `Editor.executeCommand` followed by
+/// `computeCursorState`.
+pub fn DragAndDropCommand.execute(mut cmd: DragAndDropCommand, model: DndTextModel) -> DndCommandResult {
+    let ops = cmd.get_edit_operations(model.clone())
+    let next = model.apply_operations(ops)
+    DndCommandResult { model: next, selection: cmd.compute_cursor_state() }
+}
+
+/// `hasTriggerModifier`: Alt on macOS, Ctrl elsewhere.
+pub fn dnd_has_trigger_modifier(is_mac: bool, alt: bool, ctrl: bool) -> bool {
+    if is_mac { alt } else { ctrl }
+}
+
+/// `MouseTargetType` subset used by `_hitContent` / `_hitMargin`.
+@derive(Eq, Copy)
+pub enum DndMouseTargetType {
+    ContentText,
+    ContentEmpty,
+    GutterGlyphMargin,
+    GutterLineNumbers,
+    GutterDecorations,
+    Other,
+}
+
+pub fn DndMouseTargetType.is_content(t: DndMouseTargetType) -> bool {
+    t is .ContentText || t is .ContentEmpty
+}
+
+pub fn DndMouseTargetType.is_margin(t: DndMouseTargetType) -> bool {
+    t is .GutterGlyphMargin || t is .GutterLineNumbers || t is .GutterDecorations
+}
+
+/// `EditorOption.mouseStyle` values touched by the controller.
+@derive(Eq, Copy)
+pub enum DndMouseStyle { Default, Copy, Text }
+
+/// The single `dnd-target` decoration created by `showAt`.
+@derive(Eq)
+pub struct DndDecoration {
+    pub range: DndRange = DndRange {}
+    pub class_name: str = "dnd-target"
+}
+
+/// Outcome of `_onEditorMouseDrop`.
+@derive(Eq)
+pub enum DndDropOutcome {
+    NoOp,
+    SetSelections(Vec<DndSelection>),
+    Execute(DragAndDropCommand),
+}
+
+/// `DragAndDropController` state helpers. The editor's option update,
+/// decorations collection and undo-stop calls are represented as fields
+/// (`mouse_style`, `decoration`, `revealed`, `undo_stops`).
+@derive(Eq)
+pub struct DragAndDropControllerState {
+    pub enabled: bool = true,
+    pub column_selection: bool = false,
+    pub mouse_down: bool = false,
+    pub modifier_pressed: bool = false,
+    pub drag_selection: Option<DndSelection> = .None,
+    pub decoration: Option<DndDecoration> = .None,
+    pub mouse_style: DndMouseStyle = .Text,
+    pub revealed: Option<DndPosition> = .None,
+    pub undo_stops: u64 = 0u64,
+}
+
+pub fn DragAndDropControllerState.new(enabled: bool, column_selection: bool) -> DragAndDropControllerState {
+    DragAndDropControllerState {
+        enabled: enabled,
+        column_selection: column_selection,
+        mouse_down: false,
+        modifier_pressed: false,
+        drag_selection: .None,
+        decoration: .None,
+        mouse_style: .Text,
+        revealed: .None,
+        undo_stops: 0u64
+    }
+}
+
+pub fn DragAndDropControllerState.accepts_drag(state: DragAndDropControllerState) -> bool {
+    state.enabled && !state.column_selection
+}
+
+/// `onEditorKeyDown`.
+pub fn DragAndDropControllerState.on_key_down(mut state: DragAndDropControllerState, trigger: bool) {
+    if !state.accepts_drag() { return }
+    if trigger { state.modifier_pressed = true }
+    if state.mouse_down && trigger { state.mouse_style = .Copy }
+}
+
+/// `onEditorKeyUp`; `key_is_trigger` is `e.keyCode === TRIGGER_KEY_VALUE`.
+pub fn DragAndDropControllerState.on_key_up(
+    mut state: DragAndDropControllerState,
+    trigger: bool,
+    key_is_trigger: bool
+) {
+    if !state.accepts_drag() { return }
+    if trigger { state.modifier_pressed = false }
+    if state.mouse_down && key_is_trigger { state.mouse_style = .Default }
+}
+
+pub fn DragAndDropControllerState.on_mouse_down(mut state: DragAndDropControllerState) {
+    state.mouse_down = true
+}
+
+pub fn DragAndDropControllerState.on_mouse_up(mut state: DragAndDropControllerState) {
+    state.mouse_down = false
+    state.mouse_style = .Text
+}
+
+/// `onDidBlurEditorWidget` / `onDidBlurEditorText`.
+pub fn DragAndDropControllerState.on_blur(mut state: DragAndDropControllerState) {
+    state.remove_decoration()
+    state.drag_selection = .None
+    state.mouse_down = false
+    state.modifier_pressed = false
+}
+
+/// `dispose`.
+pub fn DragAndDropControllerState.dispose(mut state: DragAndDropControllerState) {
+    state.remove_decoration()
+    state.drag_selection = .None
+    state.mouse_down = false
+    state.modifier_pressed = false
+}
+
+/// `possibleSelections = selections.filter(s => target && s.containsPosition(target))`;
+/// a drag starts only when exactly one selection contains the drag position.
+pub fn dnd_drag_selection_for(
+    selections: Vec<DndSelection>,
+    target: Option<DndPosition>
+) -> Option<DndSelection> {
+    match target {
+        .None => .None,
+        .Some(position) => {
+            let matches: Vec<DndSelection> = []
+            for i in 0..selections.len() {
+                if selections[i].contains_position(position) {
+                    matches.push(selections[i])
+                }
+            }
+            if matches.len() == 1u64 { .Some(matches[0]) } else { .None }
+        }
+    }
+}
+
+/// `showAt(position)`: a collapsed `dnd-target` decoration plus reveal.
+pub fn DragAndDropControllerState.show_at(mut state: DragAndDropControllerState, position: DndPosition) {
+    state.decoration = .Some(DndDecoration {
+        range: DndRange.collapsed(position),
+        class_name: "dnd-target"
+    })
+    state.revealed = .Some(position)
+}
+
+pub fn DragAndDropControllerState.remove_decoration(mut state: DragAndDropControllerState) {
+    state.decoration = .None
+}
+
+/// `_onEditorMouseDrag`.
+pub fn DragAndDropControllerState.on_mouse_drag(
+    mut state: DragAndDropControllerState,
+    selections: Vec<DndSelection>,
+    target: Option<DndPosition>,
+    trigger: bool
+) -> bool {
+    if !state.accepts_drag() { return false }
+    match state.drag_selection {
+        .None => {
+            match dnd_drag_selection_for(selections, target) {
+                .Some(s) => state.drag_selection = .Some(s),
+                .None => return false
+            }
+        }
+        .Some(_) => {}
+    }
+    state.mouse_style = if trigger { .Copy } else { .Default }
+    match target {
+        .None => {}
+        .Some(position) => {
+            match state.drag_selection {
+                .Some(drag) => {
+                    if drag.contains_position(position) {
+                        state.remove_decoration()
+                    } else {
+                        state.show_at(position)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    true
+}
+
+/// `_onEditorMouseDropCanceled`.
+pub fn DragAndDropControllerState.on_mouse_drop_canceled(mut state: DragAndDropControllerState) {
+    state.mouse_style = .Text
+    state.remove_decoration()
+    state.drag_selection = .None
+    state.mouse_down = false
+}
+
+/// Multi-cursor adjustment used when no drag selection was started: with Shift
+/// the primary selection's start is extended to the cursor, otherwise every
+/// selection containing the cursor collapses to the cursor and all others stay.
+pub fn dnd_adjust_selections_for_drop(
+    selections: Vec<DndSelection>,
+    primary: Option<DndSelection>,
+    cursor: DndPosition,
+    shift: bool
+) -> Vec<DndSelection> {
+    let out: Vec<DndSelection> = []
+    if shift {
+        match primary {
+            .Some(p) => out.push(DndSelection.from_points(p.start, cursor)),
+            .None => {}
+        }
+        return out
+    }
+    for i in 0..selections.len() {
+        let s = selections[i]
+        if s.contains_position(cursor) {
+            out.push(DndSelection.collapsed(cursor))
+        } else {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// The controller's drop condition for an active drag:
+/// `!dragSelection.containsPosition(target) || ((trigger || modifierPressed) &&
+/// (end == target || start == target))` ("paste beside the selection").
+pub fn dnd_can_execute_drop(
+    drag_selection: DndSelection,
+    target: DndPosition,
+    trigger_or_modifier: bool,
+    trigger_or_held: bool
+) -> bool {
+    if !drag_selection.contains_position(target) { return true }
+    trigger_or_held && (
+        drag_selection.end.equals(target) || drag_selection.start.equals(target)
+    )
+}
+
+fn dnd_finish_drop(mut state: DragAndDropControllerState) {
+    state.mouse_style = .Text
+    state.remove_decoration()
+    state.drag_selection = .None
+    state.mouse_down = false
+}
+
+/// `_onEditorMouseDrop`. Returns the command the editor would execute, or the
+/// selection replacement when no drag started. A drop inside the dragged
+/// selection (except a modifier copy at either edge) is a no-op. State is
+/// always cleared and the mouse style reset to `text`, as upstream.
+pub fn DragAndDropControllerState.on_mouse_drop(
+    mut state: DragAndDropControllerState,
+    target_type: DndMouseTargetType,
+    target_position: Option<DndPosition>,
+    shift: bool,
+    trigger: bool,
+    primary: Option<DndSelection>,
+    selections: Vec<DndSelection>
+) -> DndDropOutcome {
+    let hit = target_type.is_content() || target_type.is_margin()
+    match target_position {
+        .Some(raw) => {
+            if !hit {
+                dnd_finish_drop(mut state)
+                return .NoOp
+            }
+            let cursor = DndPosition.new(raw.line, raw.column)
+            let attempt = trigger || state.modifier_pressed
+            match state.drag_selection {
+                .None => {
+                    let next = dnd_adjust_selections_for_drop(selections, primary, cursor, shift)
+                    dnd_finish_drop(mut state)
+                    return .SetSelections(next)
+                }
+                .Some(drag) => {
+                    let can = dnd_can_execute_drop(drag, cursor, attempt, attempt)
+                    dnd_finish_drop(mut state)
+                    if can {
+                        state.undo_stops += 2u64
+                        return .Execute(DragAndDropCommand.new(drag, cursor, attempt))
+                    }
+                    return .NoOp
+                }
+            }
+        }
+        .None => {
+            dnd_finish_drop(mut state)
+            return .NoOp
+        }
+    }
+}
+
+/// Convenience for a full drag/drop flow on a model: runs the controller drop
+/// and, when it returns a command, executes it. Returns the controller's
+/// outcome and (when executed) the resulting model and tracked selection.
+@derive(Eq)
+pub struct DndDropResult {
+    pub outcome: DndDropOutcome = DndDropOutcome.NoOp,
+    pub model: Option<DndTextModel> = .None,
+    pub selection: Option<DndSelection> = .None,
+}
+
+pub fn DragAndDropControllerState.drop_and_execute(
+    mut state: DragAndDropControllerState,
+    model: DndTextModel,
+    target_type: DndMouseTargetType,
+    target_position: Option<DndPosition>,
+    shift: bool,
+    trigger: bool,
+    primary: Option<DndSelection>,
+    selections: Vec<DndSelection>
+) -> DndDropResult {
+    let outcome = state.on_mouse_drop(target_type, target_position, shift, trigger, primary, selections)
+    match outcome {
+        .Execute(cmd) => {
+            let res = cmd.execute(model)
+            DndDropResult {
+                outcome: .Execute(cmd),
+                model: .Some(res.model.clone()),
+                selection: .Some(res.selection)
+            }
+        }
+        .SetSelections(sels) => {
+            DndDropResult {
+                outcome: .SetSelections(sels.clone()),
+                model: .None,
+                selection: .None
+            }
+        }
+        .NoOp => DndDropResult { outcome: .NoOp, model: .None, selection: .None }
+    }
+}

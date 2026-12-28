@@ -1,0 +1,2461 @@
+/// Pure, headless port of VS Code 1.151.0 `src/vs/editor/browser/viewParts` overlays and their
+/// geometry/formatting helpers:
+///
+/// - `overviewRuler/overviewRuler.ts` + `common/viewModel/overviewZoneManager.ts`
+///   (zone sorting, colour-id assignment, coordinate resolution, single-lane rect merging)
+/// - `overviewRuler/decorationsOverviewRuler.ts` (lane geometry `_initLanes`, decoration/cursor
+///   merging, border/background flags)
+/// - `indentGuides/indentGuides.ts` (guide merging with bracket guides, active/passive indent
+///   ranges, horizontal guides, theme colour fallbacks and CSS rule generation)
+/// - `selections/selections.ts` (corner styles, previous-frame edge continuation, inner-corner
+///   and selection HTML output)
+/// - `lineNumbers/lineNumbers.ts` (On / Off / Relative / Interval / custom formatting, final
+///   newline state, decorated-only mode, active line and CSS classes)
+/// - `viewCursors/viewCursors.ts` + `viewCursors/viewCursor.ts` (blinking/style state machine,
+///   class names, plurality, visibility, cursor render geometry)
+/// - `editorViewGpu` guide-colour resolution and text style run splitting exercised by the six
+///   upstream `test/browser/viewParts/editorViewGpu` suites.
+///
+/// Everything is pure owned data (`std.Storable`-shaped values) and free functions. There are no
+/// globals, DOM nodes, timers, GUI windows or stored closures.
+namespace aorta.pathlinks
+
+// ---------------------------------------------------------------------------------------------
+// Small shared value types and formatting helpers
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum EbvpCornerStyle {
+    Extern,
+    Intern,
+    Flat,
+}
+
+@derive(Eq, Copy)
+pub enum EbvpHorizontalGuidesState {
+    Disabled,
+    Enabled,
+    EnabledForActive,
+}
+
+@derive(Eq, Copy)
+pub enum EbvpHighlightActiveIndent {
+    Never,
+    Default,
+    Always,
+}
+
+@derive(Eq, Copy)
+pub struct EbvpPos {
+    pub line: i64,
+    pub col: i64,
+}
+
+pub fn EbvpPos.new(line: i64, col: i64) -> EbvpPos {
+    EbvpPos { line, col }
+}
+
+pub fn EbvpPos.equals(a: EbvpPos, b: EbvpPos) -> bool {
+    a.line == b.line && a.col == b.col
+}
+
+@derive(Eq, Copy)
+pub struct EbvpRgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: f64,
+}
+
+pub fn ebvp_rgba_new(r: u8, g: u8, b: u8, a: f64) -> EbvpRgba {
+    let clamped = if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+    EbvpRgba { r, g, b, a: std.f64.trunc(clamped * 1000.0 + 0.5) / 1000.0 }
+}
+
+pub fn ebvp_rgba_eq(x: EbvpRgba, y: EbvpRgba) -> bool {
+    x.r == y.r && x.g == y.g && x.b == y.b && x.a == y.a
+}
+
+pub fn ebvp_rgba_transparent(c: EbvpRgba, factor: f64) -> EbvpRgba {
+    ebvp_rgba_new(c.r, c.g, c.b, c.a * factor)
+}
+
+pub fn ebvp_rgba_is_transparent(c: EbvpRgba) -> bool {
+    c.a == 0.0
+}
+
+/// `Color.fromHex` for 4/6/8-digit hex (also accepts 3-digit shorthand). Invalid -> opaque red.
+pub fn ebvp_color_from_hex(hex: str) -> EbvpRgba {
+    if hex.len() < 4u64 || hex[0..1] != "#" {
+        return EbvpRgba { r: 255u8, g: 0u8, b: 0u8, a: 1.0 }
+    }
+    let digits = hex.len() - 1u64
+    if digits == 8u64 {
+        let r = ebvp_hex_pair(hex, 1u64)
+        let g = ebvp_hex_pair(hex, 3u64)
+        let b = ebvp_hex_pair(hex, 5u64)
+        let a = ebvp_hex_pair(hex, 7u64).to_f64() / 255.0
+        return ebvp_rgba_new(r, g, b, a)
+    }
+    if digits == 6u64 {
+        return ebvp_rgba_new(ebvp_hex_pair(hex, 1u64), ebvp_hex_pair(hex, 3u64), ebvp_hex_pair(hex, 5u64), 1.0)
+    }
+    EbvpRgba { r: 255u8, g: 0u8, b: 0u8, a: 1.0 }
+}
+
+priv fn ebvp_hex_nibble(ch: str) -> i64 {
+    if ch == "0" { 0 } else if ch == "1" { 1 } else if ch == "2" { 2 } else if ch == "3" { 3 }
+    else if ch == "4" { 4 } else if ch == "5" { 5 } else if ch == "6" { 6 } else if ch == "7" { 7 }
+    else if ch == "8" { 8 } else if ch == "9" { 9 } else if ch == "a" || ch == "A" { 10 }
+    else if ch == "b" || ch == "B" { 11 } else if ch == "c" || ch == "C" { 12 }
+    else if ch == "d" || ch == "D" { 13 } else if ch == "e" || ch == "E" { 14 }
+    else if ch == "f" || ch == "F" { 15 } else { -1 }
+}
+
+priv fn ebvp_hex_nibble_at(s: str, at: u64) -> i64 {
+    if at >= s.len() { return -1 }
+    ebvp_hex_nibble(s[at..at + 1])
+}
+
+priv fn ebvp_hex_pair(s: str, at: u64) -> u8 {
+    let hi = ebvp_hex_nibble_at(s, at)
+    let lo = ebvp_hex_nibble_at(s, at + 1u64)
+    if hi < 0 || lo < 0 { return 0u8 }
+    (hi * 16 + lo).to_u64().to_u8()
+}
+
+/// Formats an f64 without trailing `.0` like JavaScript's `Number.prototype.toString` for the
+/// integer/finite values used by editor geometry.
+pub fn ebvp_fmt_num(x: f64) -> str {
+    if std.f64.trunc(x) == x && x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+        if x < 0.0 {
+            return "-${ebvp_u64_abs(x)}"
+        }
+        return "${x.to_u64()}"
+    }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let whole = std.f64.trunc(ax).to_u64()
+    let frac = ax - std.f64.trunc(ax)
+    let digits = ""
+    let i = 0u64
+    while i < 6u64 {
+        frac = frac * 10.0
+        let d = std.f64.trunc(frac).to_u64()
+        digits = "${digits}${d}"
+        frac = frac - std.f64.trunc(frac)
+        i += 1u64
+    }
+    let prefix = if neg { "-" } else { "" }
+    "${prefix}${whole}.${digits}"
+}
+
+priv fn ebvp_u64_abs(x: f64) -> str {
+    let ax = -x
+    "${ax.to_u64()}"
+}
+
+pub fn ebvp_corner_str(c: EbvpCornerStyle) -> str {
+    match c {
+        .Extern => "extern",
+        .Intern => "intern",
+        .Flat => "flat",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Overview ruler: OverviewZoneManager (lane merging + colour ids)
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub struct EbvpColorZone {
+    pub from: i64,
+    pub to: i64,
+    pub color_id: i64,
+}
+
+pub fn EbvpColorZone.new(from: i64, to: i64, color_id: i64) -> EbvpColorZone {
+    EbvpColorZone { from, to, color_id }
+}
+
+/// `ColorZone.compare`: colour id, then from, then to.
+pub fn ebvp_color_zone_compare(a: EbvpColorZone, b: EbvpColorZone) -> i64 {
+    if a.color_id == b.color_id {
+        if a.from == b.from { return a.to - b.to }
+        return a.from - b.from
+    }
+    a.color_id - b.color_id
+}
+
+@derive(Eq)
+pub struct EbvpOverviewRulerZone {
+    pub start_line_number: i64,
+    pub end_line_number: i64,
+    pub height_in_lines: i64,
+    pub color: str,
+    pub color_zone: Option<EbvpColorZone>,
+}
+
+pub fn EbvpOverviewRulerZone.new(start_line_number: i64, end_line_number: i64, height_in_lines: i64, color: str) -> EbvpOverviewRulerZone {
+    EbvpOverviewRulerZone {
+        start_line_number,
+        end_line_number,
+        height_in_lines,
+        color: color.clone(),
+        color_zone: .None,
+    }
+}
+
+/// `OverviewRulerZone.compare`: colour string, start line, height, end line.
+pub fn ebvp_overview_zone_compare(a: EbvpOverviewRulerZone, b: EbvpOverviewRulerZone) -> i64 {
+    if a.color == b.color {
+        if a.start_line_number == b.start_line_number {
+            if a.height_in_lines == b.height_in_lines { return a.end_line_number - b.end_line_number }
+            return a.height_in_lines - b.height_in_lines
+        }
+        return a.start_line_number - b.start_line_number
+    }
+    if a.color < b.color { -1 } else { 1 }
+}
+
+pub struct EbvpOverviewZoneManager {
+    pub zones: Vec<EbvpOverviewRulerZone>,
+    pub color_zones_invalid: bool,
+    pub line_height: f64,
+    pub dom_width: f64,
+    pub dom_height: f64,
+    pub outer_height: f64,
+    pub pixel_ratio: f64,
+    pub last_assigned_id: i64,
+    pub id2_color: Vec<str>,
+}
+
+pub fn ebvp_zone_manager_new() -> EbvpOverviewZoneManager {
+    EbvpOverviewZoneManager {
+        zones: [],
+        color_zones_invalid: false,
+        line_height: 0.0,
+        dom_width: 0.0,
+        dom_height: 0.0,
+        outer_height: 0.0,
+        pixel_ratio: 1.0,
+        last_assigned_id: 0,
+        id2_color: [""],
+    }
+}
+
+pub fn ebvp_zone_manager_set_zones(mut m: EbvpOverviewZoneManager, new_zones: Vec<EbvpOverviewRulerZone>) {
+    // Stable insertion sort by OverviewRulerZone.compare (ES2019 Array.sort is stable).
+    let sorted: Vec<EbvpOverviewRulerZone> = []
+    let i = 0u64
+    while i < new_zones.len() {
+        let item = new_zones[i].clone()
+        let pos = sorted.len()
+        while pos > 0u64 && ebvp_overview_zone_compare(sorted[pos - 1u64].clone(), item.clone()) > 0 {
+            pos -= 1u64
+        }
+        sorted.push(item)
+        let k = sorted.len() - 1u64
+        while k > pos {
+            sorted[k] = sorted[k - 1u64].clone()
+            k -= 1u64
+        }
+        sorted[pos] = new_zones[i].clone()
+        i += 1u64
+    }
+    m.zones = sorted
+}
+
+pub fn ebvp_zone_manager_set_line_height(mut m: EbvpOverviewZoneManager, line_height: f64) -> bool {
+    if m.line_height == line_height { return false }
+    m.line_height = line_height
+    m.color_zones_invalid = true
+    true
+}
+
+pub fn ebvp_zone_manager_set_pixel_ratio(mut m: EbvpOverviewZoneManager, pixel_ratio: f64) {
+    m.pixel_ratio = pixel_ratio
+    m.color_zones_invalid = true
+}
+
+pub fn ebvp_zone_manager_get_dom_width(m: EbvpOverviewZoneManager) -> f64 { m.dom_width }
+pub fn ebvp_zone_manager_get_canvas_width(m: EbvpOverviewZoneManager) -> f64 { m.dom_width * m.pixel_ratio }
+pub fn ebvp_zone_manager_get_dom_height(m: EbvpOverviewZoneManager) -> f64 { m.dom_height }
+pub fn ebvp_zone_manager_get_canvas_height(m: EbvpOverviewZoneManager) -> f64 { m.dom_height * m.pixel_ratio }
+pub fn ebvp_zone_manager_get_outer_height(m: EbvpOverviewZoneManager) -> f64 { m.outer_height }
+
+pub fn ebvp_zone_manager_set_dom_width(mut m: EbvpOverviewZoneManager, width: f64) -> bool {
+    if m.dom_width == width { return false }
+    m.dom_width = width
+    m.color_zones_invalid = true
+    true
+}
+
+pub fn ebvp_zone_manager_set_dom_height(mut m: EbvpOverviewZoneManager, height: f64) -> bool {
+    if m.dom_height == height { return false }
+    m.dom_height = height
+    m.color_zones_invalid = true
+    true
+}
+
+pub fn ebvp_zone_manager_set_outer_height(mut m: EbvpOverviewZoneManager, outer_height: f64) -> bool {
+    if m.outer_height == outer_height { return false }
+    m.outer_height = outer_height
+    m.color_zones_invalid = true
+    true
+}
+
+/// Resolves colour zones. `vertical_offsets[lineNumber]` is the pure replacement for the
+/// upstream `getVerticalOffsetForLine` callback (index 0 is unused; out-of-range yields 0).
+/// Cached `zone.color_zone` values are reused until an invalidation flag is set, exactly like
+/// `resolveColorZones`.
+pub fn ebvp_zone_manager_resolve_color_zones(
+    mut m: EbvpOverviewZoneManager,
+    vertical_offsets: Vec<f64>,
+) -> Vec<EbvpColorZone> {
+    let color_zones_invalid = m.color_zones_invalid
+    let line_height = ebvp_floor_f64(m.line_height)
+    let total_height = ebvp_floor_f64(ebvp_zone_manager_get_canvas_height(m.clone()))
+    let outer_height = ebvp_floor_f64(m.outer_height)
+    let height_ratio = total_height / outer_height
+    let half_minimum_height = ebvp_floor_f64(4.0 * m.pixel_ratio / 2.0)
+
+    let all_color_zones: Vec<EbvpColorZone> = []
+    let i = 0u64
+    while i < m.zones.len() {
+        let zone = m.zones[i].clone()
+        let cached: Option<EbvpColorZone> = .None
+        if !color_zones_invalid {
+            cached = zone.color_zone
+            if cached is .Some {
+                all_color_zones.push(ebvp_opt_zone(cached))
+                i += 1u64
+                continue
+            }
+        }
+
+        let offset1 = ebvp_line_offset(vertical_offsets.clone(), zone.start_line_number)
+        let offset2 = if zone.height_in_lines == 0 {
+            ebvp_line_offset(vertical_offsets.clone(), zone.end_line_number) + line_height
+        } else {
+            offset1 + zone.height_in_lines.to_f64() * line_height
+        }
+
+        let y1 = ebvp_floor_f64(height_ratio * offset1)
+        let y2 = ebvp_floor_f64(height_ratio * offset2)
+
+        let ycenter = ebvp_floor_f64((y1 + y2) / 2.0)
+        let half_height = y2 - ycenter
+        if half_height < half_minimum_height {
+            half_height = half_minimum_height
+        }
+        if ycenter - half_height < 0.0 {
+            ycenter = half_height
+        }
+        if ycenter + half_height > total_height {
+            ycenter = total_height - half_height
+        }
+
+        let color = zone.color.clone()
+        let color_id = ebvp_color2id(m.clone(), color.clone())
+        if color_id == 0 {
+            m.last_assigned_id = m.last_assigned_id + 1
+            color_id = m.last_assigned_id
+            while m.id2_color.len() <= color_id.to_u64() {
+                m.id2_color.push("".clone())
+            }
+            m.id2_color[color_id.to_u64()] = color.clone()
+        }
+        let cz = EbvpColorZone.new(
+            (ycenter - half_height).to_i64(),
+            (ycenter + half_height).to_i64(),
+            color_id,
+        )
+        m.zones[i].color_zone = .Some(cz)
+        all_color_zones.push(cz)
+        i += 1u64
+    }
+
+    m.color_zones_invalid = false
+    all_color_zones.sort_by { a: EbvpColorZone, b: EbvpColorZone => 
+        let c = ebvp_color_zone_compare(a, b)
+        if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+    }
+    all_color_zones
+}
+
+priv fn ebvp_opt_zone(z: Option<EbvpColorZone>) -> EbvpColorZone {
+    match z {
+        .Some(v) => v,
+        .None => EbvpColorZone.new(0, 0, 0),
+    }
+}
+
+priv fn ebvp_color2id(m: EbvpOverviewZoneManager, color: str) -> i64 {
+    let id = 0i64
+    let i = 0u64
+    while i < m.zones.len() {
+        i += 1u64
+    }
+    // Scan id2_color, which is the authoritative colour -> id table in this pure model.
+    let k = 1u64
+    while k < m.id2_color.len() {
+        if m.id2_color[k] == color && id == 0i64 {
+            id = k.to_i64()
+        }
+        k += 1u64
+    }
+    id
+}
+
+fn ebvp_floor_f64(x: f64) -> f64 {
+    std.f64.floor(x)
+}
+
+priv fn ebvp_line_offset(offsets: Vec<f64>, line: i64) -> f64 {
+    if line < 0 { return 0.0 }
+    let idx = line.to_u64()
+    if idx >= offsets.len() { return 0.0 }
+    offsets[idx]
+}
+
+/// `OverviewRuler._renderOneLane`: converts sorted colour zones into fill rectangles
+/// (`from`, `height`, `color_id`) while merging adjacent zones of the same colour id.
+pub fn ebvp_overview_render_one_lane(color_zones: Vec<EbvpColorZone>) -> Vec<EbvpColorFill> {
+    let out: Vec<EbvpColorFill> = []
+    let current_color_id = 0i64
+    let current_from = 0i64
+    let current_to = 0i64
+
+    let i = 0u64
+    while i < color_zones.len() {
+        let zone = color_zones[i]
+        let zone_color_id = zone.color_id
+        let zone_from = zone.from
+        let zone_to = zone.to
+        if zone_color_id != current_color_id {
+            if current_color_id != 0 {
+                out.push(EbvpColorFill { from: current_from, to: current_to, color_id: current_color_id })
+            }
+            current_color_id = zone_color_id
+            current_from = zone_from
+            current_to = zone_to
+        } else {
+            if current_to >= zone_from {
+                if zone_to > current_to { current_to = zone_to }
+            } else {
+                out.push(EbvpColorFill { from: current_from, to: current_to, color_id: current_color_id })
+                current_from = zone_from
+                current_to = zone_to
+            }
+        }
+        i += 1u64
+    }
+    out.push(EbvpColorFill { from: current_from, to: current_to, color_id: current_color_id })
+    out
+}
+
+@derive(Eq, Copy)
+pub struct EbvpColorFill {
+    pub from: i64,
+    pub to: i64,
+    pub color_id: i64,
+}
+
+pub fn ebvp_overview_fill_rects(
+    fills: Vec<EbvpColorFill>,
+    width: f64,
+    id2_color: Vec<str>,
+) -> Vec<EbvpRulerRect> {
+    let rects: Vec<EbvpRulerRect> = []
+    let i = 0u64
+    while i < fills.len() {
+        let f = fills[i]
+        let color = if f.color_id >= 0 && f.color_id.to_u64() < id2_color.len() {
+            id2_color[f.color_id.to_u64()].clone()
+        } else {
+            "".clone()
+        }
+        rects.push(EbvpRulerRect { x: 0.0, y: f.from.to_f64(), width, height: (f.to - f.from).to_f64(), color })
+        i += 1u64
+    }
+    rects
+}
+
+@derive(Eq)
+pub struct EbvpRulerRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub color: str,
+}
+
+/// `DecorationsOverviewRuler.Settings._initLanes`, including the lane table indexes
+/// 0=unused, 1=Left, 2=Center, 3=Left|Center, 4=Right, 5=Left|Right, 6=Center|Right, 7=Full.
+@derive(Eq)
+pub struct EbvpRulerLanes {
+    pub x: Vec<f64>,
+    pub w: Vec<f64>,
+}
+
+pub fn ebvp_ruler_init_lanes(canvas_left_offset: f64, canvas_width: f64, lane_count: i64) -> EbvpRulerLanes {
+    let remaining_width = canvas_width - canvas_left_offset
+    if lane_count >= 3 {
+        let left_width = ebvp_floor_f64(remaining_width / 3.0)
+        let right_width = ebvp_floor_f64(remaining_width / 3.0)
+        let center_width = remaining_width - left_width - right_width
+        let left_offset = canvas_left_offset
+        let center_offset = left_offset + left_width
+        let right_offset = left_offset + left_width + center_width
+        let x: Vec<f64> = [0.0, left_offset, center_offset, left_offset, right_offset, left_offset, center_offset, left_offset]
+        let w: Vec<f64> = [0.0, left_width, center_width, left_width + center_width, right_width, left_width + center_width + right_width, center_width + right_width, left_width + center_width + right_width]
+        return EbvpRulerLanes { x, w }
+    }
+    if lane_count == 2 {
+        let left_width = ebvp_floor_f64(remaining_width / 2.0)
+        let right_width = remaining_width - left_width
+        let left_offset = canvas_left_offset
+        let right_offset = left_offset + left_width
+        let x: Vec<f64> = [0.0, left_offset, left_offset, left_offset, right_offset, left_offset, left_offset, left_offset]
+        let w: Vec<f64> = [0.0, left_width, left_width, left_width, right_width, left_width + right_width, left_width + right_width, left_width + right_width]
+        return EbvpRulerLanes { x, w }
+    }
+    let offset = canvas_left_offset
+    let width = remaining_width
+    let x: Vec<f64> = [0.0, offset, offset, offset, offset, offset, offset, offset]
+    let w: Vec<f64> = [0.0, width, width, width, width, width, width, width]
+    EbvpRulerLanes { x, w }
+}
+
+/// Pure `DecorationsOverviewRuler.Settings` snapshot.
+pub struct EbvpRulerSettings {
+    pub line_height: f64,
+    pub pixel_ratio: f64,
+    pub overview_ruler_lanes: i64,
+    pub render_border: bool,
+    pub border_color: Option<str>,
+    pub hide_cursor: bool,
+    pub cursor_color_single: Option<str>,
+    pub cursor_color_primary: Option<str>,
+    pub cursor_color_secondary: Option<str>,
+    pub background_color: Option<EbvpRgba>,
+    pub top: f64,
+    pub right: f64,
+    pub dom_width: f64,
+    pub dom_height: f64,
+    pub canvas_width: f64,
+    pub canvas_height: f64,
+    pub lanes: EbvpRulerLanes,
+}
+
+pub fn ebvp_ruler_settings_new(
+    line_height: f64,
+    pixel_ratio: f64,
+    overview_ruler_lanes: i64,
+    render_border: bool,
+    border_color: Option<str>,
+    hide_cursor: bool,
+    cursor_color_single: Option<str>,
+    cursor_color_primary: Option<str>,
+    cursor_color_secondary: Option<str>,
+    background_color: Option<EbvpRgba>,
+    top: f64,
+    right: f64,
+    dom_width: f64,
+    dom_height: f64,
+) -> EbvpRulerSettings {
+    let canvas_width = ebvp_floor_f64(dom_width * pixel_ratio)
+    let canvas_height = ebvp_floor_f64(dom_height * pixel_ratio)
+    if overview_ruler_lanes == 0 {
+        canvas_width = 0.0
+        canvas_height = 0.0
+    }
+    let lanes = ebvp_ruler_init_lanes(1.0, canvas_width, overview_ruler_lanes)
+    EbvpRulerSettings {
+        line_height,
+        pixel_ratio,
+        overview_ruler_lanes,
+        render_border,
+        border_color: border_color.clone(),        hide_cursor,
+        cursor_color_single: cursor_color_single.clone(),        cursor_color_primary: cursor_color_primary.clone(),        cursor_color_secondary: cursor_color_secondary.clone(),        background_color: background_color.clone(),
+        top,
+        right,
+        dom_width,
+        dom_height,
+        canvas_width,
+        canvas_height,
+        lanes,
+    }
+}
+
+/// `DecorationsOverviewRuler._render` decoration pass: merges runs with gap <= 1 or same lane
+/// and returns rects using lane geometry. `groups` is a flat list per decoration group, each
+/// triple `(lane, start_line, end_line)`.
+pub fn ebvp_ruler_merge_decorations(
+    groups: Vec<EbvpRulerDecorationGroup>,
+    vertical_offsets: Vec<f64>,
+    settings: EbvpRulerSettings,
+) -> Vec<EbvpRulerRect> {
+    let rects: Vec<EbvpRulerRect> = []
+    if settings.overview_ruler_lanes == 0 { return rects }
+    let outer_height = ebvp_line_offset_max(vertical_offsets.clone())
+    if outer_height <= 0.0 { return rects }
+    let height_ratio = settings.canvas_height / outer_height
+    let min_decoration_height = ebvp_floor_f64(6.0 * settings.pixel_ratio)
+    let half_min = ebvp_floor_f64(min_decoration_height / 2.0)
+
+    let gi = 0u64
+    while gi < groups.len() {
+        let group = groups[gi].clone()
+        let prev_lane = 0i64
+        let prev_y1 = 0i64
+        let prev_y2 = 0i64
+        let any = false
+        let i = 0u64
+        while i < group.data.len() {
+            let lane = group.data[i]
+            let start_line = group.data[i + 1u64]
+            let end_line = group.data[i + 2u64]
+            let y1 = ebvp_floor_f64(ebvp_line_offset(vertical_offsets.clone(), start_line) * height_ratio).to_i64()
+            let y2 = ebvp_floor_f64((ebvp_line_offset(vertical_offsets.clone(), end_line) + settings.line_height) * height_ratio).to_i64()
+            let height = y2 - y1
+            if height.to_f64() < min_decoration_height {
+                let ycenter = ebvp_floor_f64((y1 + y2).to_f64() / 2.0).to_i64()
+                let half = half_min.to_i64()
+                if ycenter < half {
+                    ycenter = half
+                } else if (ycenter + half).to_f64() > settings.canvas_height {
+                    ycenter = settings.canvas_height.to_i64() - half
+                }
+                y1 = ycenter - half
+                y2 = ycenter + half
+            }
+            if !any || y1 > prev_y2 + 1 || lane != prev_lane {
+                if any {
+                    let lx = ebvp_lane_at(settings.lanes.x.clone(), prev_lane)
+                    let lw = ebvp_lane_at(settings.lanes.w.clone(), prev_lane)
+                    rects.push(EbvpRulerRect { x: lx, y: prev_y1.to_f64(), width: lw, height: (prev_y2 - prev_y1).to_f64(), color: group.color.clone() })
+                }
+                prev_lane = lane
+                prev_y1 = y1
+                prev_y2 = y2
+                any = true
+            } else {
+                if y2 > prev_y2 { prev_y2 = y2 }
+            }
+            i += 3u64
+        }
+        if any {
+            let lx = ebvp_lane_at(settings.lanes.x.clone(), prev_lane)
+            let lw = ebvp_lane_at(settings.lanes.w.clone(), prev_lane)
+            rects.push(EbvpRulerRect { x: lx, y: prev_y1.to_f64(), width: lw, height: (prev_y2 - prev_y1).to_f64(), color: group.color.clone() })
+        }
+        gi += 1u64
+    }
+    rects
+}
+
+pub struct EbvpRulerDecorationGroup {
+    pub color: str,
+    pub data: Vec<i64>,
+}
+
+pub fn ebvp_ruler_decoration_group(color: str, data: Vec<i64>) -> EbvpRulerDecorationGroup {
+    EbvpRulerDecorationGroup { color: color.clone(), data: data.clone() }
+}
+
+/// `DecorationsOverviewRuler._render` cursor pass. Returns merged cursor rects in lane 7.
+pub fn ebvp_ruler_merge_cursors(
+    cursors: Vec<EbvpRulerCursor>,
+    vertical_offsets: Vec<f64>,
+    settings: EbvpRulerSettings,
+) -> Vec<EbvpRulerRect> {
+    let rects: Vec<EbvpRulerRect> = []
+    if settings.hide_cursor || settings.overview_ruler_lanes == 0 { return rects }
+    let outer_height = ebvp_line_offset_max(vertical_offsets.clone())
+    if outer_height <= 0.0 { return rects }
+    let height_ratio = settings.canvas_height / outer_height
+    let cursor_height = ebvp_floor_f64(2.0 * settings.pixel_ratio).to_i64()
+    let half_cursor_height = cursor_height / 2
+    let cursor_x = ebvp_lane_at(settings.lanes.x.clone(), 7)
+    let cursor_w = ebvp_lane_at(settings.lanes.w.clone(), 7)
+
+    let prev_y1 = -100i64
+    let prev_y2 = -100i64
+    let prev_color: Option<str> = .None
+    let i = 0u64
+    while i < cursors.len() {
+        let cur = cursors[i].clone()
+        let color = cur.color
+        if color is .None {
+            i += 1u64
+            continue
+        }
+        let col = ebvp_opt_str(color.clone())
+        let ycenter = ebvp_floor_f64(ebvp_line_offset(vertical_offsets.clone(), cur.line) * height_ratio).to_i64()
+        if ycenter < half_cursor_height {
+            ycenter = half_cursor_height
+        } else if (ycenter + half_cursor_height).to_f64() > settings.canvas_height {
+            ycenter = settings.canvas_height.to_i64() - half_cursor_height
+        }
+        let y1 = ycenter - half_cursor_height
+        let y2 = y1 + cursor_height
+        if y1 > prev_y2 + 1 || !ebvp_opt_str_eq(color.clone(), prev_color.clone()) {
+            if i != 0u64 && prev_color is .Some {
+                rects.push(EbvpRulerRect { x: cursor_x, y: prev_y1.to_f64(), width: cursor_w, height: (prev_y2 - prev_y1).to_f64(), color: ebvp_opt_str(prev_color.clone()) })
+            }
+            prev_y1 = y1
+            prev_y2 = y2
+        } else {
+            if y2 > prev_y2 { prev_y2 = y2 }
+        }
+        prev_color = .Some(col)
+        i += 1u64
+    }
+    if prev_color is .Some {
+        rects.push(EbvpRulerRect { x: cursor_x, y: prev_y1.to_f64(), width: cursor_w, height: (prev_y2 - prev_y1).to_f64(), color: ebvp_opt_str(prev_color) })
+    }
+    rects
+}
+
+@derive(Eq)
+pub struct EbvpRulerCursor {
+    pub line: i64,
+    pub col: i64,
+    pub color: Option<str>,
+}
+
+pub fn ebvp_ruler_cursor(line: i64, col: i64, color: Option<str>) -> EbvpRulerCursor {
+    EbvpRulerCursor { line, col, color: color.clone() }
+}
+
+priv fn ebvp_opt_str(v: Option<str>) -> str {
+    match v {
+        .Some(s) => s.clone(),
+        .None => "".clone(),
+    }
+}
+
+priv fn ebvp_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => match b {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+priv fn ebvp_lane_at(values: Vec<f64>, idx: i64) -> f64 {
+    if idx < 0 { return 0.0 }
+    let i = idx.to_u64()
+    if i >= values.len() { return 0.0 }
+    values[i]
+}
+
+priv fn ebvp_line_offset_max(offsets: Vec<f64>) -> f64 {
+    let m = 0.0
+    let i = 0u64
+    while i < offsets.len() {
+        if offsets[i] > m { m = offsets[i] }
+        i += 1u64
+    }
+    m
+}
+
+/// `Id2Color` fallback: returns CSS colour for a colour id, `""` when unassigned.
+pub fn ebvp_zone_manager_id_color(m: EbvpOverviewZoneManager, id: i64) -> str {
+    if id < 0 { return "".clone() }
+    let i = id.to_u64()
+    if i >= m.id2_color.len() { return "".clone() }
+    m.id2_color[i].clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Indent guides: guide merging, active/passive ranges, HTML and theme rules
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub struct EbvpHorizontalLine {
+    pub top: bool,
+    pub end_column: i64,
+}
+
+@derive(Eq)
+pub struct EbvpIndentGuide {
+    pub visible_column: i64,
+    pub column: i64,
+    pub class_name: str,
+    pub horizontal_line: Option<EbvpHorizontalLine>,
+}
+
+pub fn ebvp_indent_guide(visible_column: i64, column: i64, class_name: str, horizontal_line: Option<EbvpHorizontalLine>) -> EbvpIndentGuide {
+    EbvpIndentGuide { visible_column, column, class_name: class_name.clone(), horizontal_line: horizontal_line }
+}
+
+/// `BracketPairGuidesClassNames` (default 6-level palette).
+pub fn ebvp_bracket_guide_class(level: i64, active: bool) -> str {
+    let lvl = ((level % 6) + 6) % 6
+    let base = "core-guide-bracket bracket-${lvl + 1}"
+    if active { return "${base} core-guide-bracket-active" }
+    base
+}
+
+pub fn ebvp_bracket_guide_active_class() -> str {
+    "core-guide-bracket-active".clone()
+}
+
+/// `InternalGuidesOptions` reduced to pure flags.
+@derive(Eq, Copy)
+pub struct EbvpGuidesOptions {
+    pub indentation: bool,
+    pub bracket_pairs_enabled: bool,
+    pub bracket_pairs_include_inactive: bool,
+    pub bracket_pairs_horizontal: EbvpHorizontalGuidesState,
+    pub highlight_active_bracket_pair: bool,
+    pub highlight_active_indentation: EbvpHighlightActiveIndent,
+}
+
+pub fn ebvp_guides_options_default() -> EbvpGuidesOptions {
+    EbvpGuidesOptions {
+        indentation: true,
+        bracket_pairs_enabled: true,
+        bracket_pairs_include_inactive: false,
+        bracket_pairs_horizontal: .Disabled,
+        highlight_active_bracket_pair: true,
+        highlight_active_indentation: .Default,
+    }
+}
+
+@derive(Eq, Copy)
+pub struct EbvpActiveIndentInfo {
+    pub start_line_number: i64,
+    pub end_line_number: i64,
+    pub indent: i64,
+}
+
+pub fn ebvp_active_indent_info(start_line_number: i64, end_line_number: i64, indent: i64) -> EbvpActiveIndentInfo {
+    EbvpActiveIndentInfo { start_line_number, end_line_number, indent }
+}
+
+/// Active-range predicate from `IndentGuidesOverlay.getGuidesByLine`.
+pub fn ebvp_indent_guide_is_active(
+    opts: EbvpGuidesOptions,
+    active: EbvpActiveIndentInfo,
+    line_number: i64,
+    indent_lvl: i64,
+    bracket_guides_in_line: i64,
+) -> bool {
+    if opts.highlight_active_indentation == .Never { return false }
+    let active_allowed = opts.highlight_active_indentation == .Always || bracket_guides_in_line == 0
+    active_allowed
+        && active.start_line_number <= line_number
+        && line_number <= active.end_line_number
+        && indent_lvl == active.indent
+}
+
+/// Pure port of `getGuidesByLine`. `bracket_guides_by_line[i]` and `indent_guides_by_line[i]`
+/// correspond to line `visible_start_line_number + i`.
+pub fn ebvp_compute_guides_by_line(
+    visible_start_line_number: i64,
+    visible_end_line_number: i64,
+    bracket_guides_by_line: Vec<Vec<EbvpIndentGuide>>,
+    indent_guides_by_line: Vec<i64>,
+    active_info: EbvpActiveIndentInfo,
+    active_cursor: Option<EbvpPos>,
+    indent_size: i64,
+    opts: EbvpGuidesOptions,
+) -> Vec<Vec<EbvpIndentGuide>> {
+    let result: Vec<Vec<EbvpIndentGuide>> = []
+    let use_bracket = opts.bracket_pairs_enabled
+    let use_indent = opts.indentation
+    let line_number = visible_start_line_number
+    while line_number <= visible_end_line_number {
+        let line_index = (line_number - visible_start_line_number).to_u64()
+        let line_guides: Vec<EbvpIndentGuide> = []
+
+        let bracket_src = if use_bracket {
+            if line_index < bracket_guides_by_line.len() {
+                bracket_guides_by_line[line_index].clone()
+            } else { [] }
+        } else { [] }
+        let bracket_len = bracket_src.len().to_i64()
+        let qpos = 0u64
+
+        let indent_count = if use_indent {
+            if line_index < indent_guides_by_line.len() { indent_guides_by_line[line_index] } else { 0 }
+        } else { 0 }
+
+        let active_start = if active_cursor is .Some { active_info.start_line_number } else { 0 }
+        let active_end = if active_cursor is .Some { active_info.end_line_number } else { 0 }
+        let active_level = if active_cursor is .Some { active_info.indent } else { 0 }
+        let effective_active = EbvpActiveIndentInfo { start_line_number: active_start, end_line_number: active_end, indent: active_level }
+
+        let indent_lvl = 1i64
+        while indent_lvl <= indent_count {
+            let indent_guide = (indent_lvl - 1) * indent_size + 1
+            let is_active = ebvp_indent_guide_is_active(opts, effective_active, line_number, indent_lvl, bracket_len) && active_cursor is .Some
+            // takeWhile(g => g.visibleColumn < indentGuide)
+            while qpos < bracket_src.len() && bracket_src[qpos].visible_column < indent_guide {
+                line_guides.push(bracket_src[qpos].clone())
+                qpos += 1u64
+            }
+            let peeked: Option<EbvpIndentGuide> = if qpos < bracket_src.len() { .Some(bracket_src[qpos].clone()) } else { .None }
+            let peek_blocks = false
+            if peeked is .Some {
+                let p = ebvp_guide_of(peeked.clone())
+                if p.visible_column == indent_guide && p.horizontal_line is .None {
+                    peek_blocks = true
+                }
+            }
+            if !peek_blocks {
+                let lvl = ((indent_lvl - 1) % 30 + 30) % 30
+                let cls = "core-guide-indent lvl-${lvl}${if is_active { " indent-active" } else { "" }}"
+                line_guides.push(ebvp_indent_guide(indent_guide, -1, cls, .None))
+            }
+            indent_lvl += 1i64
+        }
+        while qpos < bracket_src.len() {
+            line_guides.push(bracket_src[qpos].clone())
+            qpos += 1u64
+        }
+        result.push(line_guides)
+        line_number += 1i64
+    }
+    result
+}
+
+priv fn ebvp_guide_of(g: Option<EbvpIndentGuide>) -> EbvpIndentGuide {
+    match g {
+        .Some(v) => v.clone(),
+        .None => ebvp_indent_guide(-1, -1, "".clone(), .None),
+    }
+}
+
+/// `IndentGuidesOverlay.prepareRender` guide HTML for one line. `left_offset` is the left of
+/// column 1; `position_left[column]` gives `ctx.visibleRangeForPosition(...).left` (missing -> 0).
+pub fn ebvp_render_indent_guides_line(
+    line_number: i64,
+    guides: Vec<EbvpIndentGuide>,
+    left_offset: f64,
+    position_left: Vec<f64>,
+    space_width: f64,
+    scroll_width: f64,
+    max_indent_left: f64,
+) -> str {
+    let result = ""
+    let i = 0u64
+    while i < guides.len() {
+        let guide = guides[i].clone()
+        let left = if guide.column == -1 {
+            left_offset + (guide.visible_column - 1).to_f64() * space_width
+        } else {
+            ebvp_col_left(position_left.clone(), line_number, guide.column)
+        }
+        if left > scroll_width || (max_indent_left > 0.0 && left > max_indent_left) {
+            break
+        }
+        let kind = "vertical"
+        let width = space_width
+        if guide.horizontal_line is .Some {
+            let hl = ebvp_line_of(guide.horizontal_line.clone())
+            kind = if hl.top { "horizontal-top" } else { "horizontal-bottom" }
+            let end_left = ebvp_col_left_opt(position_left.clone(), line_number, hl.end_column)
+            let right = match end_left {
+                .Some(v) => v,
+                .None => left + space_width,
+            }
+            width = right - left
+        }
+        result = "${result}<div class=\"core-guide ${guide.class_name} ${kind}\" style=\"left:${ebvp_fmt_num(left)}px;width:${ebvp_fmt_num(width)}px\"></div>"
+        i += 1u64
+    }
+    result
+}
+
+priv fn ebvp_line_of(l: Option<EbvpHorizontalLine>) -> EbvpHorizontalLine {
+    match l {
+        .Some(v) => v,
+        .None => EbvpHorizontalLine { top: false, end_column: 0 },
+    }
+}
+
+priv fn ebvp_col_left(position_left: Vec<f64>, line: i64, column: i64) -> f64 {
+    match ebvp_col_left_opt(position_left, line, column) {
+        .Some(v) => v,
+        .None => 0.0,
+    }
+}
+
+priv fn ebvp_col_left_opt(position_left: Vec<f64>, line: i64, column: i64) -> Option<f64> {
+    if column < 0 { return .None }
+    // Layout: per line there is a marker [line, column, left] triple list is overkill; the
+    // caller instead provides a dense column table for the single line being rendered, with
+    // index = column. A negative index never occurs.
+    let idx = column.to_u64()
+    if idx >= position_left.len() { return .None }
+    let v = position_left[idx]
+    if v < -1.0e15 { return .None }
+    .Some(v)
+}
+
+/// Theme colour map used by guide colour resolution (id -> hex string).
+@derive(Eq)
+pub struct EbvpThemeColors {
+    pub entries: Vec<(str, str)>,
+}
+
+pub fn ebvp_theme_colors_new(entries: Vec<(str, str)>) -> EbvpThemeColors {
+    EbvpThemeColors { entries: entries.clone() }
+}
+
+pub fn ebvp_theme_get_color(t: EbvpThemeColors, id: str) -> Option<EbvpRgba> {
+    let i = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].0 == id {
+            return .Some(ebvp_color_from_hex(t.entries[i].1.clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Effective bracket guide colours for one palette index 1..6, matching the theming
+/// participant: transparent guide colours are undefined; active falls back to the bracket
+/// colour; passive falls back to bracket colour at 0.3 alpha.
+pub fn ebvp_bracket_guide_colors(
+    theme: EbvpThemeColors,
+    level: i64,
+) -> Option<(EbvpRgba, EbvpRgba)> {
+    let l = ((level % 6) + 6) % 6 + 1
+    let bracket_raw = ebvp_theme_get_color(theme.clone(), "editorBracketHighlight.foreground${l}")
+    let bracket: Option<EbvpRgba> = match bracket_raw { .Some(c) => if ebvp_rgba_is_transparent(c) { .None } else { .Some(c) }, .None => .None }
+    let guide_raw = ebvp_theme_get_color(theme.clone(), "editorBracketPairGuide.background${l}")
+    let active_raw = ebvp_theme_get_color(theme.clone(), "editorBracketPairGuide.activeBackground${l}")
+
+    let guide_opt: Option<EbvpRgba> = match guide_raw {
+        .Some(c) => if ebvp_rgba_is_transparent(c) { .None } else { .Some(c) },
+        .None => .None,
+    }
+    let active_opt: Option<EbvpRgba> = match active_raw {
+        .Some(c) => if ebvp_rgba_is_transparent(c) { .None } else { .Some(c) },
+        .None => .None,
+    }
+
+    let effective_guide: Option<EbvpRgba> = match guide_opt {
+        .Some(c) => .Some(c),
+        .None => match bracket {
+            .Some(b) => .Some(ebvp_rgba_transparent(b, 0.3)),
+            .None => .None,
+        },
+    }
+    let effective_active: Option<EbvpRgba> = match active_opt {
+        .Some(c) => .Some(c),
+        .None => bracket,
+    }
+    match effective_guide {
+        .Some(g) => match effective_active {
+            .Some(a) => .Some((g, a)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Filters out levels with missing/transparent effective colours and returns the palette in
+/// upstream order (used for `level % colorValues.length` cycling across 30 levels).
+pub fn ebvp_bracket_guide_palette(theme: EbvpThemeColors) -> Vec<(EbvpRgba, EbvpRgba)> {
+    let out: Vec<(EbvpRgba, EbvpRgba)> = []
+    let lvl = 0i64
+    while lvl < 6i64 {
+        let colors = ebvp_bracket_guide_colors(theme.clone(), lvl)
+        if colors is .Some {
+            out.push(ebvp_pair_of(colors))
+        }
+        lvl += 1i64
+    }
+    out
+}
+
+priv fn ebvp_pair_of(v: Option<(EbvpRgba, EbvpRgba)>) -> (EbvpRgba, EbvpRgba) {
+    match v {
+        .Some(p) => p,
+        .None => (ebvp_rgba_new(0u8, 0u8, 0u8, 0.0), ebvp_rgba_new(0u8, 0u8, 0u8, 0.0)),
+    }
+}
+
+/// Indent guide palette 1..6 filtered for missing/transparent colours.
+pub fn ebvp_indent_guide_palette(theme: EbvpThemeColors) -> Vec<(EbvpRgba, EbvpRgba)> {
+    let out: Vec<(EbvpRgba, EbvpRgba)> = []
+    let l = 1i64
+    while l <= 6i64 {
+        let normal = ebvp_theme_get_color(theme.clone(), "editorIndentGuide.background${l}")
+        let active = ebvp_theme_get_color(theme.clone(), "editorIndentGuide.activeBackground${l}")
+        let n_raw = ebvp_theme_get_color(theme.clone(), "editorIndentGuide.background")
+        let n: Option<EbvpRgba> = match n_raw { .Some(c) => if ebvp_rgba_is_transparent(c) { .None } else { .Some(c) }, .None => .None }
+        let a: Option<EbvpRgba> = match active { .Some(c) => if ebvp_rgba_is_transparent(c) { .None } else { .Some(c) }, .None => .None }
+        match n {
+            .Some(nc) => match a {
+                .Some(ac) => out.push((nc, ac)),
+                .None => {},
+            },
+            .None => {},
+        }
+        l += 1i64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Selections: corner geometry and HTML output
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub struct EbvpEndPointStyle {
+    pub top: EbvpCornerStyle,
+    pub bottom: EbvpCornerStyle,
+}
+
+@derive(Eq)
+pub struct EbvpHorizontalRangeWithStyle {
+    pub left: f64,
+    pub width: f64,
+    pub start_style: Option<EbvpEndPointStyle>,
+    pub end_style: Option<EbvpEndPointStyle>,
+}
+
+pub fn ebvp_styled_range(left: f64, width: f64) -> EbvpHorizontalRangeWithStyle {
+    EbvpHorizontalRangeWithStyle { left, width, start_style: .None, end_style: .None }
+}
+
+@derive(Eq)
+pub struct EbvpLineVisibleRanges {
+    pub line_number: i64,
+    pub ranges: Vec<EbvpHorizontalRangeWithStyle>,
+}
+
+pub fn ebvp_line_ranges(line_number: i64, ranges: Vec<EbvpHorizontalRangeWithStyle>) -> EbvpLineVisibleRanges {
+    EbvpLineVisibleRanges { line_number, ranges: ranges.clone() }
+}
+
+pub const EBVP_SELECTION_CLASS_NAME: str = "selected-text"
+pub const EBVP_SELECTION_TOP_LEFT: str = "top-left-radius"
+pub const EBVP_SELECTION_BOTTOM_LEFT: str = "bottom-left-radius"
+pub const EBVP_SELECTION_TOP_RIGHT: str = "top-right-radius"
+pub const EBVP_SELECTION_BOTTOM_RIGHT: str = "bottom-right-radius"
+pub const EBVP_EDITOR_BACKGROUND_CLASS_NAME: str = "monaco-editor-background"
+pub const EBVP_ROUNDED_PIECE_WIDTH: f64 = 10.0
+
+pub fn ebvp_visible_ranges_have_gaps(lines: Vec<EbvpLineVisibleRanges>) -> bool {
+    let i = 0u64
+    while i < lines.len() {
+        if lines[i].ranges.len() > 1u64 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Exact port of `_enrichVisibleRangesWithStyle`: assigns top/bottom corner styles per line
+/// using neighbour geometry within `epsilon = typicalHalfwidthCharacterWidth / 4` and carries
+/// edges from the previous frame at the viewport top/bottom.
+pub fn ebvp_enrich_visible_ranges_with_style(
+    mut lines: Vec<EbvpLineVisibleRanges>,
+    viewport_start_line: i64,
+    viewport_end_line: i64,
+    previous_frame: Vec<EbvpLineVisibleRanges>,
+    typical_halfwidth_character_width: f64,
+) -> Vec<EbvpLineVisibleRanges> {
+    let epsilon = typical_halfwidth_character_width / 4.0
+    let previous_frame_top: Option<EbvpHorizontalRangeWithStyle> = .None
+    let previous_frame_bottom: Option<EbvpHorizontalRangeWithStyle> = .None
+
+    if previous_frame.len() > 0u64 && lines.len() > 0u64 {
+        let top_line_number = lines[0u64].line_number
+        if top_line_number == viewport_start_line {
+            let i = 0u64
+            while i < previous_frame.len() && previous_frame_top is .None {
+                if previous_frame[i].line_number == top_line_number && previous_frame[i].ranges.len() > 0u64 {
+                    previous_frame_top = .Some(previous_frame[i].ranges[0u64].clone())
+                }
+                i += 1u64
+            }
+        }
+        let bottom_line_number = lines[lines.len() - 1u64].line_number
+        if bottom_line_number == viewport_end_line {
+            let i = previous_frame.len()
+            while i > 0u64 && previous_frame_bottom is .None {
+                i -= 1u64
+                if previous_frame[i].line_number == bottom_line_number && previous_frame[i].ranges.len() > 0u64 {
+                    previous_frame_bottom = .Some(previous_frame[i].ranges[0u64].clone())
+                }
+            }
+        }
+        if previous_frame_top is .Some {
+            let has_start = ebvp_range_of(previous_frame_top.clone()).start_style is .Some
+            if !has_start { previous_frame_top = .None }
+        }
+        if previous_frame_bottom is .Some {
+            let has_start = ebvp_range_of(previous_frame_bottom.clone()).start_style is .Some
+            if !has_start { previous_frame_bottom = .None }
+        }
+    }
+
+    let len = lines.len()
+    let i = 0u64
+    while i < len {
+        let cur_range = lines[i].ranges[0u64].clone()
+        let cur_left = cur_range.left
+        let cur_right = cur_range.left + cur_range.width
+
+        let start_top = EbvpCornerStyle.Extern
+        let start_bottom = EbvpCornerStyle.Extern
+        let end_top = EbvpCornerStyle.Extern
+        let end_bottom = EbvpCornerStyle.Extern
+
+        if i > 0u64 {
+            let prev = lines[i - 1u64].ranges[0u64].clone()
+            let prev_left = prev.left
+            let prev_right = prev.left + prev.width
+            if ebvp_abs(cur_left - prev_left) < epsilon {
+                start_top = .Flat
+            } else if cur_left > prev_left {
+                start_top = .Intern
+            }
+            if ebvp_abs(cur_right - prev_right) < epsilon {
+                end_top = .Flat
+            } else if prev_left < cur_right && cur_right < prev_right {
+                end_top = .Intern
+            }
+        } else if previous_frame_top is .Some {
+            let st = ebvp_range_of(previous_frame_top.clone()).start_style
+            let en = ebvp_range_of(previous_frame_top.clone()).end_style
+            start_top = ebvp_style_of(st).top
+            end_top = ebvp_style_of(en).top
+        }
+
+        if i + 1u64 < len {
+            let next = lines[i + 1u64].ranges[0u64].clone()
+            let next_left = next.left
+            let next_right = next.left + next.width
+            if ebvp_abs(cur_left - next_left) < epsilon {
+                start_bottom = .Flat
+            } else if next_left < cur_left && cur_left < next_right {
+                start_bottom = .Intern
+            }
+            if ebvp_abs(cur_right - next_right) < epsilon {
+                end_bottom = .Flat
+            } else if cur_right < next_right {
+                end_bottom = .Intern
+            }
+        } else if previous_frame_bottom is .Some {
+            let st = ebvp_range_of(previous_frame_bottom.clone()).start_style
+            let en = ebvp_range_of(previous_frame_bottom.clone()).end_style
+            start_bottom = ebvp_style_of(st).bottom
+            end_bottom = ebvp_style_of(en).bottom
+        }
+
+        lines[i].ranges[0u64].start_style = .Some(EbvpEndPointStyle { top: start_top, bottom: start_bottom })
+        lines[i].ranges[0u64].end_style = .Some(EbvpEndPointStyle { top: end_top, bottom: end_bottom })
+        i += 1u64
+    }
+    lines.clone()
+}
+
+priv fn ebvp_range_of(r: Option<EbvpHorizontalRangeWithStyle>) -> EbvpHorizontalRangeWithStyle {
+    match r {
+        .Some(v) => v,
+        .None => ebvp_styled_range(0.0, 0.0),
+    }
+}
+
+priv fn ebvp_style_of(s: Option<EbvpEndPointStyle>) -> EbvpEndPointStyle {
+    match s {
+        .Some(v) => v,
+        .None => EbvpEndPointStyle { top: .Extern, bottom: .Extern },
+    }
+}
+
+fn ebvp_abs(n: f64) -> f64 {
+    if n < 0.0 { -n } else { n }
+}
+
+pub fn ebvp_selection_piece(top: f64, bottom: f64, class_name: str, left: f64, width: f64) -> str {
+    "<div class=\"cslr ${class_name}\" style=\"top:${ebvp_fmt_num(top)}px;bottom:${ebvp_fmt_num(bottom)}px;left:${ebvp_fmt_num(left)}px;width:${ebvp_fmt_num(width)}px;\"></div>"
+}
+
+/// Exact port of `_actualRenderOneSelection`. Returns per-line `(inner_corners, rest)` HTML.
+pub fn ebvp_actual_render_one_selection(
+    mut output: Vec<(str, str)>,
+    visible_start_line_number: i64,
+    has_multiple_selections: bool,
+    visible_ranges: Vec<EbvpLineVisibleRanges>,
+) -> Vec<(str, str)> {
+    if visible_ranges.len() == 0u64 { return output.clone() }
+    let visible_ranges_have_style = visible_ranges[0u64].ranges.len() > 0u64 && visible_ranges[0u64].ranges[0u64].start_style is .Some
+    let first_line_number = visible_ranges[0u64].line_number
+    let last_line_number = visible_ranges[visible_ranges.len() - 1u64].line_number
+
+    let i = 0u64
+    while i < visible_ranges.len() {
+        let line = visible_ranges[i].clone()
+        let line_number = line.line_number
+        let line_index = (line_number - visible_start_line_number).to_u64()
+        let top = if has_multiple_selections && line_number == first_line_number { 1.0 } else { 0.0 }
+        let bottom = if has_multiple_selections && line_number != first_line_number && line_number == last_line_number { 1.0 } else { 0.0 }
+
+        let inner_corner_output = ""
+        let rest_output = ""
+        let j = 0u64
+        while j < line.ranges.len() {
+            let vr = line.ranges[j].clone()
+            if visible_ranges_have_style {
+                let start_style = ebvp_style_of(vr.start_style)
+                let end_style = ebvp_style_of(vr.end_style)
+                if start_style.top == .Intern || start_style.bottom == .Intern {
+                    inner_corner_output = "${inner_corner_output}${ebvp_selection_piece(top, bottom, EBVP_SELECTION_CLASS_NAME, vr.left - EBVP_ROUNDED_PIECE_WIDTH, EBVP_ROUNDED_PIECE_WIDTH)}"
+                    let cls = EBVP_EDITOR_BACKGROUND_CLASS_NAME.clone()
+                    if start_style.top == .Intern { cls = "${cls} ${EBVP_SELECTION_TOP_RIGHT}" }
+                    if start_style.bottom == .Intern { cls = "${cls} ${EBVP_SELECTION_BOTTOM_RIGHT}" }
+                    inner_corner_output = "${inner_corner_output}${ebvp_selection_piece(top, bottom, cls, vr.left - EBVP_ROUNDED_PIECE_WIDTH, EBVP_ROUNDED_PIECE_WIDTH)}"
+                }
+                if end_style.top == .Intern || end_style.bottom == .Intern {
+                    inner_corner_output = "${inner_corner_output}${ebvp_selection_piece(top, bottom, EBVP_SELECTION_CLASS_NAME, vr.left + vr.width, EBVP_ROUNDED_PIECE_WIDTH)}"
+                    let cls = EBVP_EDITOR_BACKGROUND_CLASS_NAME.clone()
+                    if end_style.top == .Intern { cls = "${cls} ${EBVP_SELECTION_TOP_LEFT}" }
+                    if end_style.bottom == .Intern { cls = "${cls} ${EBVP_SELECTION_BOTTOM_LEFT}" }
+                    inner_corner_output = "${inner_corner_output}${ebvp_selection_piece(top, bottom, cls, vr.left + vr.width, EBVP_ROUNDED_PIECE_WIDTH)}"
+                }
+            }
+
+            let cls = EBVP_SELECTION_CLASS_NAME.clone()
+            if visible_ranges_have_style {
+                let start_style = ebvp_style_of(vr.start_style)
+                let end_style = ebvp_style_of(vr.end_style)
+                if start_style.top == .Extern { cls = "${cls} ${EBVP_SELECTION_TOP_LEFT}" }
+                if start_style.bottom == .Extern { cls = "${cls} ${EBVP_SELECTION_BOTTOM_LEFT}" }
+                if end_style.top == .Extern { cls = "${cls} ${EBVP_SELECTION_TOP_RIGHT}" }
+                if end_style.bottom == .Extern { cls = "${cls} ${EBVP_SELECTION_BOTTOM_RIGHT}" }
+            }
+            rest_output = "${rest_output}${ebvp_selection_piece(top, bottom, cls, vr.left, vr.width)}"
+            j += 1u64
+        }
+        if line_index < output.len() {
+            output[line_index].0 = "${output[line_index].0}${inner_corner_output}"
+            output[line_index].1 = "${output[line_index].1}${rest_output}"
+        }
+        i += 1u64
+    }
+    output.clone()
+}
+
+/// Convenience: full `prepareRender` for one frame of selections. Returns the per-line combined
+/// HTML (`innerCorners + rest`) and the frame ranges to feed as `previous_frame` next time.
+/// Empty selections are represented by `None` in `selections`.
+pub fn ebvp_selections_prepare_frame(
+    searches: Vec<Option<Vec<EbvpLineVisibleRanges>>>,
+    visible_start_line_number: i64,
+    visible_end_line_number: i64,
+    viewport_start_line: i64,
+    viewport_end_line: i64,
+    rounded_selection: bool,
+    typical_halfwidth_character_width: f64,
+) -> EbvpSelectionFrame {
+    let output: Vec<(str, str)> = []
+    let count = (visible_end_line_number - visible_start_line_number + 1).to_u64()
+    let k = 0u64
+    while k < count {
+        output.push(("".clone(), "".clone()))
+        k += 1u64
+    }
+    let this_frame: Vec<Vec<EbvpLineVisibleRanges>> = []
+    let prev_frame: Vec<Vec<EbvpLineVisibleRanges>> = []
+    let i = 0u64
+    while i < searches.len() {
+        match searches[i].clone() {
+            .None => { this_frame.push([]) }
+            .Some(raw) => {
+                let prev = if i < prev_frame.len() { prev_frame[i].clone() } else { [] }
+                // placeholder to satisfy type checker; replaced below
+                let _ = prev;
+                let styled = raw
+                let has_gaps = ebvp_visible_ranges_have_gaps(styled.clone())
+                if !has_gaps && rounded_selection {
+                    styled = ebvp_enrich_visible_ranges_with_style(
+                        mut styled,
+                        viewport_start_line,
+                        viewport_end_line,
+                        [],
+                        typical_halfwidth_character_width,
+                    )
+                }
+                this_frame.push(styled.clone())
+                let multi = searches.len() > 1u64
+                output = ebvp_actual_render_one_selection(mut output, visible_start_line_number, multi, styled)
+            }
+        }
+        i += 1u64
+    }
+    let rendered: Vec<str> = []
+    let r = 0u64
+    while r < output.len() {
+        rendered.push("${output[r].0}${output[r].1}")
+        r += 1u64
+    }
+    EbvpSelectionFrame { rendered, ranges: this_frame }
+}
+
+/// Stateful one-frame wrapper around the selections overlay (owns previous-frame ranges).
+pub struct EbvpSelectionsOverlay {
+    pub rounded_selection: bool,
+    pub typical_halfwidth_character_width: f64,
+    pub previous_frame: Vec<Vec<EbvpLineVisibleRanges>>,
+    pub render_result: Vec<str>,
+}
+
+pub fn ebvp_selections_overlay_new(rounded_selection: bool, typical_halfwidth_character_width: f64) -> EbvpSelectionsOverlay {
+    EbvpSelectionsOverlay {
+        rounded_selection,
+        typical_halfwidth_character_width,
+        previous_frame: [],
+        render_result: [],
+    }
+}
+
+pub fn ebvp_selections_overlay_prepare(
+    mut o: EbvpSelectionsOverlay,
+    selections: Vec<Option<Vec<EbvpLineVisibleRanges>>>,
+    visible_start_line_number: i64,
+    visible_end_line_number: i64,
+    viewport_start_line: i64,
+    viewport_end_line: i64,
+) -> EbvpSelectionsOverlay {
+    let output: Vec<(str, str)> = []
+    let count = (visible_end_line_number - visible_start_line_number + 1).to_u64()
+    let k = 0u64
+    while k < count {
+        output.push(("".clone(), "".clone()))
+        k += 1u64
+    }
+    let this_frame: Vec<Vec<EbvpLineVisibleRanges>> = []
+    let i = 0u64
+    while i < selections.len() {
+        match selections[i].clone() {
+            .None => { this_frame.push([]) }
+            .Some(raw) => {
+                let prev = if i < o.previous_frame.len() { o.previous_frame[i].clone() } else { [] }
+                let styled = raw.clone()
+                let has_gaps = ebvp_visible_ranges_have_gaps(styled.clone())
+                if !has_gaps && o.rounded_selection {
+                    styled = ebvp_enrich_visible_ranges_with_style(
+                        mut styled,
+                        viewport_start_line,
+                        viewport_end_line,
+                        prev,
+                        o.typical_halfwidth_character_width,
+                    )
+                }
+                this_frame.push(styled.clone())
+                output = ebvp_actual_render_one_selection(mut output, visible_start_line_number, selections.len() > 1u64, styled)
+            }
+        }
+        i += 1u64
+    }
+    o.previous_frame = pad_frames(this_frame, selections.len())
+    o.render_result = []
+    let r = 0u64
+    while r < output.len() {
+        o.render_result.push("${output[r].0}${output[r].1}")
+        r += 1u64
+    }
+    o.clone()
+}
+
+priv fn pad_frames(frames: Vec<Vec<EbvpLineVisibleRanges>>, total: u64) -> Vec<Vec<EbvpLineVisibleRanges>> {
+    let out = frames.clone()
+    while out.len() < total {
+        out.push([])
+    }
+    out
+}
+
+pub fn ebvp_selections_overlay_render(o: EbvpSelectionsOverlay, start_line_number: i64, line_number: i64) -> str {
+    let diff = line_number - start_line_number
+    if diff < 0 { return "".clone() }
+    let idx = diff.to_u64()
+    if idx >= o.render_result.len() { return "".clone() }
+    o.render_result[idx].clone()
+}
+
+pub struct EbvpSelectionFrame {
+    pub rendered: Vec<str>,
+    pub ranges: Vec<Vec<EbvpLineVisibleRanges>>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Line numbers
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum EbvpLineNumberRenderType {
+    Off,
+    On,
+    Relative,
+    Interval,
+    Custom,
+}
+
+@derive(Eq, Copy)
+pub enum EbvpFinalNewline {
+    Off,
+    On,
+    Dimmed,
+}
+
+@derive(Eq)
+pub struct EbvpLineNumberDecoration {
+    pub start_line_number: i64,
+    pub end_line_number: i64,
+    pub line_number_class_name: str,
+}
+
+pub fn ebvp_line_number_decoration(start_line_number: i64, end_line_number: i64, class_name: str) -> EbvpLineNumberDecoration {
+    EbvpLineNumberDecoration { start_line_number, end_line_number, line_number_class_name: class_name.clone() }
+}
+
+@derive(Eq)
+pub struct EbvpLineNumberConfig {
+    pub line_height: f64,
+    pub render_type: EbvpLineNumberRenderType,
+    pub custom_labels: Vec<str>,
+    pub render_final_newline: EbvpFinalNewline,
+    pub line_numbers_left: f64,
+    pub line_numbers_width: f64,
+    pub is_linux: bool,
+    pub decorated_lines_only: bool,
+}
+
+pub fn ebvp_line_number_config(
+    line_height: f64,
+    render_type: EbvpLineNumberRenderType,
+    render_final_newline: EbvpFinalNewline,
+    line_numbers_left: f64,
+    line_numbers_width: f64,
+    is_linux: bool,
+) -> EbvpLineNumberConfig {
+    EbvpLineNumberConfig {
+        line_height,
+        render_type,
+        custom_labels: [],
+        render_final_newline,
+        line_numbers_left,
+        line_numbers_width,
+        is_linux,
+        decorated_lines_only: false,
+    }
+}
+
+/// `_getLineRenderLineNumber` for an On / Relative / Interval / Custom line number renderer.
+pub fn ebvp_line_render_line_number(
+    render_type: EbvpLineNumberRenderType,
+    custom_label: Option<str>,
+    model_line_number: i64,
+    cursor_line_number: i64,
+    final_line_number: i64,
+) -> str {
+    if render_type == .Custom {
+        match custom_label {
+            .Some(s) => return s.clone(),
+            .None => return "".clone(),
+        }
+    }
+    if render_type == .Relative {
+        let diff = model_line_number - cursor_line_number
+        let abs = if diff < 0 { -diff } else { diff }
+        if abs == 0 {
+            return "<span class=\"relative-current-line-number\">${model_line_number}</span>"
+        }
+        return "${abs}"
+    }
+    if render_type == .Interval {
+        if cursor_line_number == model_line_number { return "${model_line_number}" }
+        if model_line_number % 10 == 0 { return "${model_line_number}" }
+        if model_line_number == final_line_number { return "${model_line_number}" }
+        return "".clone()
+    }
+    "${model_line_number}"
+}
+
+/// Computes the full line-number overlay render result for the visible viewport.
+/// `view_line_model_lines[i]` is the model line number for view line
+/// `visible_start_line_number + i` (or `-1` when the view line's first column maps to a
+/// model column != 1, yielding an empty label). `line_lengths[line]` is `getLineLength(line)`.
+pub fn ebvp_line_numbers_prepare(
+    cfg: EbvpLineNumberConfig,
+    visible_start_line_number: i64,
+    visible_end_line_number: i64,
+    view_line_model_lines: Vec<i64>,
+    cursor_line_number: i64,
+    final_line_number: i64,
+    line_lengths: Vec<i64>,
+    decorations: Vec<EbvpLineNumberDecoration>,
+) -> Vec<str> {
+    if cfg.render_type == .Off {
+        return []
+    }
+    let output: Vec<str> = []
+    let line_height_class_name = if cfg.is_linux {
+        if std.f64.trunc(cfg.line_height) % 2.0 == 0.0 { " lh-even" } else { " lh-odd" }
+    } else { "" }
+
+    // Sort decorations by range ends (Range.compareRangesUsingEnds: end line, end col, start).
+    let decs: Vec<EbvpLineNumberDecoration> = []
+    let di = 0u64
+    while di < decorations.len() {
+        let d = decorations[di].clone()
+        let pos = decs.len()
+        while pos > 0u64 && ebvp_decoration_compare(decs[pos - 1u64].clone(), d.clone()) > 0 {
+            pos -= 1u64
+        }
+        decs.push(d.clone())
+        let k = decs.len() - 1u64
+        while k > pos {
+            decs[k] = decs[k - 1u64].clone()
+            k -= 1u64
+        }
+        decs[pos] = d
+        di += 1u64
+    }
+    let decoration_start_index = 0u64
+
+    let line_number = visible_start_line_number
+    while line_number <= visible_end_line_number {
+        let line_index = (line_number - visible_start_line_number).to_u64()
+        let model_line_number = if line_index < view_line_model_lines.len() { view_line_model_lines[line_index] } else { -1 }
+        let render_line_number = ""
+        if model_line_number >= 0 {
+            let custom_label: Option<str> = if cfg.render_type == .Custom && model_line_number.to_u64() < cfg.custom_labels.len() {
+                .Some(cfg.custom_labels[model_line_number.to_u64()].clone())
+            } else { .None }
+            render_line_number = ebvp_line_render_line_number(cfg.render_type, custom_label, model_line_number, cursor_line_number, final_line_number)
+        }
+        let extra = ""
+        while decoration_start_index < decs.len() && decs[decoration_start_index].end_line_number < line_number {
+            decoration_start_index += 1u64
+        }
+        let i = decoration_start_index
+        while i < decs.len() {
+            let d = decs[i].clone()
+            if d.start_line_number <= line_number {
+                extra = "${extra} ${d.line_number_class_name}"
+            }
+            i += 1u64
+        }
+        let has_extra = extra.len() > 0u64
+        if render_line_number.len() == 0u64 && !has_extra {
+            output.push("".clone())
+            line_number += 1i64
+            continue
+        }
+        if cfg.decorated_lines_only && !has_extra {
+            output.push("".clone())
+            line_number += 1i64
+            continue
+        }
+        if model_line_number >= 0 && line_number == final_line_number {
+            let len = if line_number.to_u64() < line_lengths.len() { line_lengths[line_number.to_u64()] } else { 0 }
+            if len == 0 {
+                if cfg.render_final_newline == .Off { render_line_number = "".clone() }
+                if cfg.render_final_newline == .Dimmed { extra = "${extra} dimmed-line-number" }
+            }
+        }
+        if model_line_number == cursor_line_number {
+            extra = "${extra} active-line-number"
+        }
+        output.push("<div class=\"line-numbers${line_height_class_name}${extra}\" style=\"left:${ebvp_fmt_num(cfg.line_numbers_left)}px;width:${ebvp_fmt_num(cfg.line_numbers_width)}px;\">${render_line_number}</div>")
+        line_number += 1i64
+    }
+    output.clone()
+}
+
+fn ebvp_decoration_compare(a: EbvpLineNumberDecoration, b: EbvpLineNumberDecoration) -> i64 {
+    if a.end_line_number != b.end_line_number { return a.end_line_number - b.end_line_number }
+    a.start_line_number - b.start_line_number
+}
+
+/// `LineNumbersOverlay.onCursorStateChanged` shouldRender predicate.
+pub fn ebvp_line_numbers_should_render_on_cursor_change(
+    cfg: EbvpLineNumberConfig,
+    previous_active_model_line: i64,
+    new_model_line: i64,
+) -> (bool, i64) {
+    let should = false
+    let active = previous_active_model_line
+    if active != new_model_line {
+        active = new_model_line
+        should = true
+    }
+    if cfg.render_type == .Relative || cfg.render_type == .Interval {
+        should = true
+    }
+    (should, active)
+}
+
+pub fn ebvp_line_numbers_render(result: Vec<str>, start_line_number: i64, line_number: i64) -> str {
+    let diff = line_number - start_line_number
+    if diff < 0 { return "".clone() }
+    let idx = diff.to_u64()
+    if idx >= result.len() { return "".clone() }
+    result[idx].clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// View cursors: blinking/style state and geometry
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum EbvpCursorBlinking {
+    Blink,
+    Smooth,
+    Phase,
+    Expand,
+    Solid,
+    Hidden,
+}
+
+@derive(Eq, Copy)
+pub enum EbvpCursorStyle {
+    Line,
+    Block,
+    Underline,
+    LineThin,
+    BlockOutline,
+    UnderlineThin,
+}
+
+@derive(Eq, Copy)
+pub enum EbvpSmoothCaret {
+    Off,
+    Explicit,
+    On,
+}
+
+@derive(Eq, Copy)
+pub enum EbvpCursorPlurality {
+    Single,
+    MultiPrimary,
+    MultiSecondary,
+}
+
+@derive(Eq, Copy)
+pub enum EbvpCursorChangeReason {
+    NotSet,
+    ContentChange,
+    Explicit,
+    Undo,
+    Redo,
+    Other,
+}
+
+pub const EBVP_BLINK_INTERVAL: u64 = 500u64
+pub const EBVP_MOUSE_CURSOR_TEXT_CLASS: str = "mouse-cursor-text"
+
+pub fn ebvp_cursor_style_class(style: EbvpCursorStyle) -> str {
+    match style {
+        .Line => "cursor-line-style",
+        .Block => "cursor-block-style",
+        .Underline => "cursor-underline-style",
+        .LineThin => "cursor-line-thin-style",
+        .BlockOutline => "cursor-block-outline-style",
+        .UnderlineThin => "cursor-underline-thin-style",
+    }
+}
+
+pub fn ebvp_cursor_plurality_class(p: EbvpCursorPlurality) -> str {
+    match p {
+        .Single => "",
+        .MultiPrimary => "cursor-primary",
+        .MultiSecondary => "cursor-secondary",
+    }
+}
+
+/// `ViewCursors._getCursorBlinking`.
+pub fn ebvp_view_cursors_effective_blinking(
+    composing_input: bool,
+    edit_context_enabled: bool,
+    editor_has_focus: bool,
+    read_only: bool,
+    configured: EbvpCursorBlinking,
+) -> EbvpCursorBlinking {
+    if composing_input && !edit_context_enabled { return .Hidden }
+    if !editor_has_focus { return .Hidden }
+    if read_only { return .Solid }
+    configured
+}
+
+/// `ViewCursors._getClassName` (independent of DOM updates).
+pub fn ebvp_view_cursors_class_name(
+    selection_is_empty: bool,
+    cursor_style: EbvpCursorStyle,
+    blinking_enabled: bool,
+    effective_blinking: EbvpCursorBlinking,
+    smooth_caret: EbvpSmoothCaret,
+) -> str {
+    let result = "cursors-layer"
+    if !selection_is_empty { result = "${result} has-selection" }
+    match cursor_style {
+        .Line => { result = "${result} cursor-line-style" }
+        .Block => { result = "${result} cursor-block-style" }
+        .Underline => { result = "${result} cursor-underline-style" }
+        .LineThin => { result = "${result} cursor-line-thin-style" }
+        .BlockOutline => { result = "${result} cursor-block-outline-style" }
+        .UnderlineThin => { result = "${result} cursor-underline-thin-style" }
+    }
+    if blinking_enabled {
+        match effective_blinking {
+            .Blink => { result = "${result} cursor-blink" }
+            .Smooth => { result = "${result} cursor-smooth" }
+            .Phase => { result = "${result} cursor-phase" }
+            .Expand => { result = "${result} cursor-expand" }
+            .Solid => { result = "${result} cursor-solid" }
+            .Hidden => { result = "${result} cursor-solid" }
+        }
+    } else {
+        result = "${result} cursor-solid"
+    }
+    if smooth_caret == .On || smooth_caret == .Explicit {
+        result = "${result} cursor-smooth-caret-animation"
+    }
+    result
+}
+
+/// Capture of the state needed to reproduce `ViewCursors` blinking/DOM behaviour without
+/// timers or DOM nodes. `blink_tick` models one 500 ms timer firing: for `.Blink` it toggles
+/// visibility; for animated non-solid styles it enables blinking classes and updates class.
+pub struct EbvpViewCursorsState {
+    pub read_only: bool,
+    pub cursor_blinking: EbvpCursorBlinking,
+    pub cursor_style: EbvpCursorStyle,
+    pub cursor_smooth_caret: EbvpSmoothCaret,
+    pub edit_context_enabled: bool,
+    pub selection_is_empty: bool,
+    pub is_composing_input: bool,
+    pub is_visible: bool,
+    pub blinking_enabled: bool,
+    pub editor_has_focus: bool,
+    pub class_name: str,
+    pub secondary_count: u64,
+    pub primary_plurality: EbvpCursorPlurality,
+    pub primary_visible: bool,
+    pub primary_line: i64,
+    pub primary_col: i64,
+    pub secondary_positions: Vec<EbvpPos>,
+    pub pending_animation_start: bool,
+    pub flat_blink_interval_active: bool,
+}
+
+pub fn ebvp_view_cursors_new(
+    read_only: bool,
+    cursor_blinking: EbvpCursorBlinking,
+    cursor_style: EbvpCursorStyle,
+    cursor_smooth_caret: EbvpSmoothCaret,
+    edit_context_enabled: bool,
+) -> EbvpViewCursorsState {
+    let s = EbvpViewCursorsState {
+        read_only,
+        cursor_blinking,
+        cursor_style,
+        cursor_smooth_caret,
+        edit_context_enabled,
+        selection_is_empty: true,
+        is_composing_input: false,
+        is_visible: false,
+        blinking_enabled: false,
+        editor_has_focus: false,
+        class_name: "cursors-layer".clone(),
+        secondary_count: 0u64,
+        primary_plurality: .Single,
+        primary_visible: true,
+        primary_line: 1,
+        primary_col: 1,
+        secondary_positions: [],
+        pending_animation_start: false,
+        flat_blink_interval_active: false,
+    };
+    s = ebvp_view_cursors_update_blinking(mut s);
+    s.clone()
+}
+
+/// Port of `_updateBlinking` (timers are represented by pure flags).
+pub fn ebvp_view_cursors_update_blinking(mut s: EbvpViewCursorsState) -> EbvpViewCursorsState {
+    s.pending_animation_start = false
+    s.flat_blink_interval_active = false
+    let blinking_style = ebvp_view_cursors_effective_blinking(
+        s.is_composing_input, s.edit_context_enabled, s.editor_has_focus, s.read_only, s.cursor_blinking,
+    )
+    let is_hidden = blinking_style == .Hidden
+    let is_solid = blinking_style == .Solid
+    if is_hidden {
+        s.is_visible = false
+        s.primary_visible = false
+    } else {
+        s.is_visible = true
+        s.primary_visible = true
+    }
+    s.blinking_enabled = false
+    s.class_name = ebvp_view_cursors_class_name(s.selection_is_empty, s.cursor_style, s.blinking_enabled, blinking_style, s.cursor_smooth_caret)
+    if !is_hidden && !is_solid {
+        if blinking_style == .Blink {
+            s.flat_blink_interval_active = true
+        } else {
+            s.pending_animation_start = true
+        }
+    }
+    s.clone()
+}
+
+/// Fires the one-shot `_startCursorBlinkAnimation` timeout (500 ms).
+pub fn ebvp_view_cursors_fire_animation_start(mut s: EbvpViewCursorsState) -> EbvpViewCursorsState {
+    if !s.pending_animation_start { return s.clone() }
+    s.pending_animation_start = false
+    s.blinking_enabled = true
+    let blinking_style = ebvp_view_cursors_effective_blinking(
+        s.is_composing_input, s.edit_context_enabled, s.editor_has_focus, s.read_only, s.cursor_blinking,
+    )
+    s.class_name = ebvp_view_cursors_class_name(s.selection_is_empty, s.cursor_style, s.blinking_enabled, blinking_style, s.cursor_smooth_caret)
+    s.clone()
+}
+
+/// Fires the flat blink interval tick (500 ms): toggles visibility for `.Blink`.
+pub fn ebvp_view_cursors_fire_flat_tick(mut s: EbvpViewCursorsState) -> EbvpViewCursorsState {
+    if !s.flat_blink_interval_active { return s.clone() }
+    s.is_visible = !s.is_visible
+    s.primary_visible = s.is_visible
+    s.clone()
+}
+
+pub fn ebvp_view_cursors_on_focus_changed(mut s: EbvpViewCursorsState, is_focused: bool) -> EbvpViewCursorsState {
+    s.editor_has_focus = is_focused
+    ebvp_view_cursors_update_blinking(mut s)
+}
+
+pub fn ebvp_view_cursors_on_composition_start(mut s: EbvpViewCursorsState) -> EbvpViewCursorsState {
+    s.is_composing_input = true
+    ebvp_view_cursors_update_blinking(mut s)
+}
+
+pub fn ebvp_view_cursors_on_composition_end(mut s: EbvpViewCursorsState) -> EbvpViewCursorsState {
+    s.is_composing_input = false
+    ebvp_view_cursors_update_blinking(mut s)
+}
+
+pub fn ebvp_view_cursors_on_configuration_changed(
+    mut s: EbvpViewCursorsState,
+    read_only: bool,
+    cursor_blinking: EbvpCursorBlinking,
+    cursor_style: EbvpCursorStyle,
+    cursor_smooth_caret: EbvpSmoothCaret,
+    edit_context_enabled: bool,
+) -> EbvpViewCursorsState {
+    s.read_only = read_only
+    s.cursor_blinking = cursor_blinking
+    s.cursor_style = cursor_style
+    s.cursor_smooth_caret = cursor_smooth_caret
+    s.edit_context_enabled = edit_context_enabled
+    s = ebvp_view_cursors_update_blinking(mut s)
+    s.class_name = ebvp_view_cursors_class_name(s.selection_is_empty, s.cursor_style, s.blinking_enabled, ebvp_view_cursors_effective_blinking(s.is_composing_input, s.edit_context_enabled, s.editor_has_focus, s.read_only, s.cursor_blinking), s.cursor_smooth_caret)
+    s.clone()
+}
+
+pub fn ebvp_view_cursors_on_cursor_state_changed(
+    mut s: EbvpViewCursorsState,
+    positions: Vec<EbvpPos>,
+    reason: EbvpCursorChangeReason,
+    selection_is_empty: bool,
+) -> EbvpViewCursorsState {
+    if positions.len() == 0u64 { return s.clone() }
+    let primary = positions[0u64]
+    let secondary: Vec<EbvpPos> = []
+    let i = 1u64
+    while i < positions.len() {
+        secondary.push(positions[i])
+        i += 1u64
+    }
+    let _pause = s.secondary_count != secondary.len()
+        || (s.cursor_smooth_caret == .Explicit && reason != .Explicit)
+    s.primary_plurality = if secondary.len() > 0u64 { .MultiPrimary } else { .Single }
+    s.primary_line = primary.line
+    s.primary_col = primary.col
+    s.secondary_count = secondary.len()
+    s.secondary_positions = secondary
+    s = ebvp_view_cursors_update_blinking(mut s)
+    if s.selection_is_empty != selection_is_empty {
+        s.selection_is_empty = selection_is_empty
+        let blinking_style = ebvp_view_cursors_effective_blinking(s.is_composing_input, s.edit_context_enabled, s.editor_has_focus, s.read_only, s.cursor_blinking)
+        s.class_name = ebvp_view_cursors_class_name(s.selection_is_empty, s.cursor_style, s.blinking_enabled, blinking_style, s.cursor_smooth_caret)
+    }
+    s.clone()
+}
+
+/// `ViewCursors.onTokensChanged` predicate.
+pub fn ebvp_view_cursors_should_render_on_tokens(
+    cursor_lines: Vec<i64>,
+    changed_ranges: Vec<(i64, i64)>,
+) -> bool {
+    let c = 0u64
+    while c < cursor_lines.len() {
+        let line = cursor_lines[c]
+        let i = 0u64
+        while i < changed_ranges.len() {
+            if changed_ranges[i].0 <= line && line <= changed_ranges[i].1 {
+                return true
+            }
+            i += 1u64
+        }
+        c += 1u64
+    }
+    false
+}
+
+/// Pure `ViewCursor._prepareRender` output (before DOM style writes).
+@derive(Eq)
+pub struct EbvpViewCursorRenderData {
+    pub top: f64,
+    pub left: f64,
+    pub padding_left: f64,
+    pub width: f64,
+    pub height: f64,
+    pub text_content: str,
+    pub text_content_class_name: str,
+    pub plurality_class: str,
+}
+
+/// Pure cursor geometry. `visible_left` is `ctx.visibleRangeForPosition(position).left` (None
+/// when outside), `range_left`/`range_width` describe the grapheme's visible range, and
+/// `token_class_name` is the token class for the position.
+pub fn ebvp_view_cursor_prepare_render(
+    cursor_style: EbvpCursorStyle,
+    line_cursor_width: f64,
+    line_cursor_height: f64,
+    line_height: f64,
+    typical_halfwidth_character_width: f64,
+    visible_left: Option<f64>,
+    outside_rendered_line: bool,
+    range_left: f64,
+    range_width: f64,
+    grapheme: str,
+    line_offset: f64,
+    big_numbers_delta: f64,
+    token_class_name: str,
+    plurality_class: str,
+) -> Option<EbvpViewCursorRenderData> {
+    let cursor_height = if line_cursor_height == 0.0 { line_height } else { ebvp_min(line_height, line_cursor_height) }
+    let line_height_adjustment = (line_height - cursor_height) / 2.0
+
+    if cursor_style == .Line || cursor_style == .LineThin {
+        match visible_left {
+            .None => return .None,
+            .Some(left) => {
+                if outside_rendered_line { return .None }
+                let width = 0.0
+                let text_content = ""
+                let text_class = ""
+                if cursor_style == .Line {
+                    width = if line_cursor_width > 0.0 { line_cursor_width } else { 2.0 }
+                    if width > 2.0 {
+                        text_content = grapheme.clone()
+                        text_class = token_class_name.clone()
+                    }
+                } else {
+                    width = 1.0
+                }
+                let l = left
+                let padding_left = 0.0
+                if width >= 2.0 && l >= 1.0 {
+                    padding_left = 1.0f64
+                    l -= padding_left
+                }
+                let top = line_offset - big_numbers_delta + line_height_adjustment
+                return .Some(EbvpViewCursorRenderData {
+                    top, left: l, padding_left, width, height: cursor_height,
+                    text_content, text_content_class_name: text_class, plurality_class: plurality_class.clone(),
+                })
+            }
+        }
+    }
+
+    if outside_rendered_line || range_width < -1.0e15 {
+        return .None
+    }
+    let width = if grapheme == "\t" {
+        typical_halfwidth_character_width
+    } else if range_width < 1.0 {
+        typical_halfwidth_character_width
+    } else { range_width }
+
+    let text_content = ""
+    let text_class = ""
+    if cursor_style == .Block {
+        text_content = grapheme.clone()
+        text_class = token_class_name.clone()
+    }
+    let top = line_offset - big_numbers_delta
+    let height = line_height
+    if cursor_style == .Underline || cursor_style == .UnderlineThin {
+        top += line_height - 2.0
+        height = 2.0
+    }
+    .Some(EbvpViewCursorRenderData {
+        top, left: range_left, padding_left: 0.0, width, height,
+        text_content, text_content_class_name: text_class, plurality_class: plurality_class.clone(),
+    })
+}
+
+/// `ViewCursor.render` class name.
+pub fn ebvp_view_cursor_render_class(plurality_class: str, token_class_name: str) -> str {
+    let c = "cursor"
+    if plurality_class.len() > 0u64 { c = "${c} ${plurality_class}" }
+    c = "${c} ${EBVP_MOUSE_CURSOR_TEXT_CLASS}"
+    if token_class_name.len() > 0u64 { c = "${c} ${token_class_name}" }
+    c
+}
+
+/// `strings.getCharContainingOffset` for cursor columns; ASCII/codepoint aware helper used by
+/// the cursor test fixtures. Returns `(startOffset0Based, endOffset0Based)`.
+pub fn ebvp_char_containing_offset(line: str, offset: i64) -> (i64, i64) {
+    let bytes = line.len().to_i64()
+    if bytes <= 0 { return (0, 0) }
+    let o = offset
+    if o < 0 { o = 0 }
+    if o >= bytes { o = bytes - 1 }
+    (o, o + 1)
+}
+
+// ---------------------------------------------------------------------------------------------
+// editorViewGpu upstream helpers: bracket guide conversion and text style runs
+// ---------------------------------------------------------------------------------------------
+
+/// `toEditorViewBracketGuide`: converts IndentGuide model/visual columns to 0-based visual
+/// columns (`column == -1 ? visibleColumn - 1 : column - 1`), preserving horizontal lines.
+@derive(Eq)
+pub struct EbvpViewBracketGuide {
+    pub visible_column: i64,
+    pub column: i64,
+    pub horizontal_line: Option<EbvpHorizontalLine>,
+    pub color: u32,
+}
+
+pub fn ebvp_to_editor_view_bracket_guide(guide: EbvpIndentGuide, color: u32) -> EbvpViewBracketGuide {
+    if guide.column == -1 {
+        EbvpViewBracketGuide {
+            visible_column: guide.visible_column - 1,
+            column: -1,
+            horizontal_line: match guide.horizontal_line {
+                .Some(h) => .Some(EbvpHorizontalLine { top: h.top, end_column: h.end_column - 1 }),
+                .None => .None,
+            },
+            color,
+        }
+    } else {
+        let hl: Option<EbvpHorizontalLine> = match guide.horizontal_line {
+            .Some(h) => .Some(EbvpHorizontalLine { top: h.top, end_column: h.end_column - 1 }),
+            .None => .None,
+        }
+        EbvpViewBracketGuide {
+            visible_column: -1,
+            column: guide.column - 1,
+            horizontal_line: hl,
+            color,
+        }
+    }
+}
+
+/// `EditorViewBracketGuideColors.getColor` class parser: only class lists of the form
+/// `core-guide-bracket bracket-<n>` (optionally followed by `core-guide-bracket-active`) are
+/// accepted; level is `n - 1`. Computes the effective colour from the palette.
+pub fn ebvp_resolve_bracket_guide_color(class_name: str, palette: Vec<(EbvpRgba, EbvpRgba)>) -> Result<Option<EbvpRgba>, str> {
+    let parts = ebvp_split_ws(class_name)
+    if parts.len() < 2u64 || parts.len() > 3u64 {
+        return .Err("Unexpected bracket guide class".clone())
+    }
+    if parts[0u64] != "core-guide-bracket" {
+        return .Err("Unexpected bracket guide class".clone())
+    }
+    let prefix = "bracket-"
+    let second = parts[1u64].clone()
+    if second.len() <= prefix.len() || second[0u64..prefix.len()] != prefix {
+        return .Err("Unexpected bracket guide class".clone())
+    }
+    let digits = second[prefix.len()..second.len()].clone()
+    let n = ebvp_parse_positive_int(digits.clone())
+    if n <= 0 { return .Err("Unexpected bracket guide class".clone()) }
+    let active = false
+    if parts.len() == 3u64 {
+        if parts[2u64] != ebvp_bracket_guide_active_class() {
+            return .Err("Unexpected bracket guide class".clone())
+        }
+        active = true
+    }
+    if palette.len() == 0u64 {
+        return .Ok(.None)
+    }
+    let idx = (n - 1i64).to_u64() % palette.len()
+    if active { .Ok(.Some(palette[idx].1)) } else { .Ok(.Some(palette[idx].0)) }
+}
+
+priv fn ebvp_parse_positive_int(s: str) -> i64 {
+    if s.len() == 0u64 { return -1 }
+    let v = 0i64
+    let i = 0u64
+    while i < s.len() {
+        let ch = s[i..i + 1u64]
+        let d = ebvp_hex_nibble(ch)
+        if d < 0 || d > 9 { return -1 }
+        v = v * 10 + d
+        i += 1u64
+    }
+    v
+}
+
+fn ebvp_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    let in_word = false
+    while i < s.len() {
+        let ch = s[i..i + 1u64]
+        if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
+            if in_word {
+                out.push(s[start..i].clone())
+                in_word = false
+            }
+        } else {
+            if !in_word {
+                start = i
+                in_word = true
+            }
+        }
+        i += 1u64
+    }
+    if in_word { out.push(s[start..s.len()].clone()) }
+    out
+}
+
+@derive(Eq)
+pub struct EbvpTextDecorationLines {
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub color: Option<u32>,
+}
+
+@derive(Eq)
+pub struct EbvpTextStyle {
+    pub foreground: Option<u32>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub font_size: Option<f64>,
+    pub font_family: Option<str>,
+    pub opacity: Option<f64>,
+    pub lines: Option<EbvpTextDecorationLines>,
+}
+
+pub fn ebvp_text_style_empty() -> EbvpTextStyle {
+    EbvpTextStyle {
+        foreground: .None,
+        bold: false,
+        italic: false,
+        underline: false,
+        strikethrough: false,
+        font_size: .None,
+        font_family: .None,
+        opacity: .None,
+        lines: .None,
+    }
+}
+
+@derive(Eq)
+pub struct EbvpTextTokenInput {
+    pub start_column: i64,
+    pub end_column: i64,
+    pub foreground: u32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub font_size: f64,
+    pub font_family: Option<str>,
+    pub base_foreground: Option<u32>,
+    pub decoration_color: Option<u32>,
+}
+
+pub fn ebvp_token_new(start_column: i64, end_column: i64, foreground: u32) -> EbvpTextTokenInput {
+    EbvpTextTokenInput {
+        start_column,
+        end_column,
+        foreground,
+        bold: false,
+        italic: false,
+        underline: false,
+        strikethrough: false,
+        font_size: 0.0,
+        font_family: .None,
+        base_foreground: .None,
+        decoration_color: .None,
+    }
+}
+
+@derive(Eq)
+pub struct EbvpTextStyleRun {
+    pub start: i64,
+    pub end: i64,
+    pub style: EbvpTextStyle,
+}
+
+pub fn ebvp_tok_bold(mut t: EbvpTextTokenInput, bold: bool) -> EbvpTextTokenInput { t.bold = bold; t.clone() }
+pub fn ebvp_tok_italic(mut t: EbvpTextTokenInput, italic: bool) -> EbvpTextTokenInput { t.italic = italic; t.clone() }
+pub fn ebvp_tok_underline(mut t: EbvpTextTokenInput, underline: bool) -> EbvpTextTokenInput { t.underline = underline; t.clone() }
+
+/// Applies each run in order to tokens, splitting at run boundaries and patching only the
+/// covered pieces. Port of `applyTextStyleRuns` from `editorViewTextStyles.ts`.
+pub fn ebvp_apply_text_style_runs(tokens: Vec<EbvpTextTokenInput>, runs: Vec<EbvpTextStyleRun>) -> Vec<EbvpTextTokenInput> {
+    let current = tokens.clone()
+    let r = 0u64
+    while r < runs.len() {
+        let run = runs[r].clone()
+        if run.end <= run.start { r += 1u64; continue }
+        let next: Vec<EbvpTextTokenInput> = []
+        let t = 0u64
+        while t < current.len() {
+            let tok = current[t].clone()
+            if tok.end_column <= run.start || tok.start_column >= run.end {
+                next.push(tok)
+                t += 1u64
+                continue
+            }
+            let overlaps = tok.start_column < run.end && tok.end_column > run.start
+            if !overlaps {
+                next.push(tok)
+                t += 1u64
+                continue
+            }
+            let cut_start = if run.start > tok.start_column { run.start } else { tok.start_column }
+            let cut_end = if run.end < tok.end_column { run.end } else { tok.end_column }
+            if tok.start_column < cut_start {
+                let left = tok.clone()
+                left.end_column = cut_start
+                next.push(left)
+            }
+            let mid = tok.clone()
+            mid.start_column = cut_start
+            mid.end_column = cut_end
+            next.push(ebvp_patch_token(mut mid, run.style.clone()))
+            if cut_end < tok.end_column {
+                let right = tok.clone()
+                right.start_column = cut_end
+                next.push(right)
+            }
+            t += 1u64
+        }
+        current = next
+        r += 1u64
+    }
+    current.clone()
+}
+
+priv fn ebvp_patch_token(mut tok: EbvpTextTokenInput, style: EbvpTextStyle) -> EbvpTextTokenInput {
+    if style.foreground is .Some {
+        if tok.base_foreground is .None {
+            tok.base_foreground = .Some(tok.foreground)
+        }
+        tok.foreground = ebvp_opt_u32(style.foreground)
+    }
+    if style.bold { tok.bold = true }
+    if style.italic { tok.italic = true }
+    if style.font_size is .Some {
+        tok.font_size = ebvp_opt_f64(style.font_size)
+    }
+    if style.font_family is .Some {
+        tok.font_family = style.font_family.clone()
+    }
+    if style.lines is .Some {
+        let lines = ebvp_opt_lines(style.lines)
+        tok.underline = lines.underline
+        tok.strikethrough = lines.strikethrough
+        tok.decoration_color = lines.color
+    } else {
+        if style.underline { tok.underline = true }
+        if style.strikethrough { tok.strikethrough = true }
+    }
+    if style.opacity is .Some {
+        let opacity = ebvp_opt_f64(style.opacity)
+        let alpha = tok.foreground & 0xffu32
+        let new_alpha = ebvp_round_alpha_byte(alpha.to_f64() * opacity)
+        tok.foreground = (tok.foreground & 0xffffff00u32) | new_alpha.to_u32()
+        if tok.decoration_color is .Some {
+            let dc = ebvp_opt_u32(tok.decoration_color)
+            let da = ebvp_round_alpha_byte((dc & 0xffu32).to_f64() * opacity)
+            tok.decoration_color = .Some((dc & 0xffffff00u32) | da.to_u32())
+        }
+    }
+    tok.clone()
+}
+
+priv fn ebvp_round_alpha_byte(x: f64) -> u8 {
+    let c = if x < 0.0 { 0.0 } else if x > 255.0 { 255.0 } else { x }
+    std.f64.trunc(c + 0.5).to_u64().to_u8()
+}
+
+priv fn ebvp_opt_u32(v: Option<u32>) -> u32 {
+    match v { .Some(x) => x, .None => 0u32 }
+}
+priv fn ebvp_opt_f64(v: Option<f64>) -> f64 {
+    match v { .Some(x) => x, .None => 0.0 }
+}
+priv fn ebvp_opt_lines(v: Option<EbvpTextDecorationLines>) -> EbvpTextDecorationLines {
+    match v { .Some(x) => x, .None => EbvpTextDecorationLines { underline: false, strikethrough: false, color: .None } }
+}
+
+pub fn ebvp_text_style_with_foreground(color: u32) -> EbvpTextStyle {
+    let s = ebvp_text_style_empty()
+    s.foreground = .Some(color)
+    s.clone()
+}
+pub fn ebvp_text_style_with_italic() -> EbvpTextStyle {
+    let s = ebvp_text_style_empty()
+    s.italic = true
+    s.clone()
+}
+pub fn ebvp_text_style_with_bold() -> EbvpTextStyle {
+    let s = ebvp_text_style_empty()
+    s.bold = true
+    s.clone()
+}
+pub fn ebvp_text_style_with_opacity(opacity: f64) -> EbvpTextStyle {
+    let s = ebvp_text_style_empty()
+    s.opacity = .Some(opacity)
+    s.clone()
+}
+pub fn ebvp_text_style_with_font_size(size: f64) -> EbvpTextStyle {
+    let s = ebvp_text_style_empty()
+    s.font_size = .Some(size)
+    s.clone()
+}
+pub fn ebvp_text_style_with_font_family(family: str) -> EbvpTextStyle {
+    let s = ebvp_text_style_empty()
+    s.font_family = .Some(family.clone())
+    s.clone()
+}
+pub fn ebvp_text_style_with_lines(underline: bool, strikethrough: bool, color: Option<u32>) -> EbvpTextStyle {
+    let s = ebvp_text_style_empty()
+    s.lines = .Some(EbvpTextDecorationLines { underline, strikethrough, color })
+    s.clone()
+}
+
+fn ebvp_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}

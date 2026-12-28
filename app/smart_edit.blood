@@ -1,0 +1,473 @@
+/// Smart editing integrations: clipboard paste normalization, paired tag linked editing and
+/// workspace file links. All module-specific logic lives here; the other app files only call in.
+namespace aorta.app
+
+// [smart-edit:paste] Smart clipboard paste through `aorta.paste`, bounded to the pasted rows.
+priv fn paste_eol(b: Buffer) -> aorta.paste.LineEnding {
+    if b.rows() > 1 {
+        let next = b.starts[1]
+        if next >= 1 && b.byte(next - 1) == 10u8 {
+            if next >= 2 && b.byte(next - 2) == 13u8 { return .CrLf }
+            return .Lf
+        }
+        if next >= 1 && b.byte(next - 1) == 13u8 { return .Cr }
+    }
+    .Lf
+}
+
+priv fn paste_unit(b: Buffer) -> (bool, u64) {
+    let unit = b.indent_unit()
+    if unit.len() > 0 && unit.byte(0) == 9u8 { (true, 4u64) }
+    else { (false, if unit.len() > 0 { unit.len() } else { 4u64 }) }
+}
+
+/// Destination indentation prefix for a caret at `at`, read from that row only.
+priv fn paste_target(b: Buffer, at: u64) -> str {
+    let row = b.row_of(at)
+    let (lo, hi) = b.row_span(row)
+    let le = lo
+    while le < hi && (b.byte(le) == 32u8 || b.byte(le) == 9u8) { le += 1 }
+    let stop = if at < le { at } else { le }
+    if stop <= lo { return "" }
+    b.slice(lo, stop)
+}
+
+priv fn paste_replacement(b: Buffer, at: u64, clip: str) -> str {
+    let (tabs, cols) = paste_unit(b)
+    aorta.paste.paste_bounded_block(clip, paste_target(b, at), paste_eol(b), tabs, cols, 4u64, true)
+}
+
+// Prior rows copied with a paste for indent rules that look above the caret. Bounded so a
+// paste in a large document never copies or indexes the whole file.
+priv const PASTE_CONTEXT_ROWS: u64 = 256u64
+
+fn App.paste_single(mut s: App, i: u64, lo: u64, hi: u64, clip: str) {
+    let text = paste_replacement(s.bufs[i], lo, clip)
+    let lc = aorta.langconfig.load(s.bufs[i].lang)
+    if lc is .Some(cfg) {
+        let sr = s.bufs[i].row_of(lo)
+        let er = s.bufs[i].row_of(hi)
+        let reindent_first = lo == s.bufs[i].starts[sr]
+        // Only lines whose leading whitespace came from the clipboard are reindented. A final
+        // newline leaves a trailing empty row that belongs to the existing suffix, not the paste.
+        let insert_rows = vscode_text_rows(text)
+        let ends_with_eol = text.len() > 0u64 && (text.byte(text.len() - 1u64) == 10u8 || text.byte(text.len() - 1u64) == 13u8)
+        let reindent_rows = if ends_with_eol && insert_rows > 1u64 { insert_rows - 1u64 } else { insert_rows }
+        // Bounded preceding-line context plus the partial destination row and the suffix tail on
+        // that row, so rules see the same line content as the document without copying it all.
+        let ctx_rows = if sr > PASTE_CONTEXT_ROWS { PASTE_CONTEXT_ROWS } else { sr }
+        let ctx_start = s.bufs[i].starts[sr - ctx_rows]
+        let prefix = s.bufs[i].slice(ctx_start, lo)
+        let (_, er_end) = s.bufs[i].row_span(er)
+        let suffix_tail = if hi < er_end { s.bufs[i].slice(hi, er_end) } else { "" }
+        let mut_local = std.text.Builder.with_capacity(prefix.len() + text.len() + suffix_tail.len())
+        mut_local.push_str(prefix.clone())
+        mut_local.push_str(text.clone())
+        mut_local.push_str(suffix_tail.clone())
+        let local_old = mut_local.finish()
+        let start_local = ctx_rows + 1u64
+        let end_local = ctx_rows + reindent_rows
+        let style = vlang_style(s.bufs[i])
+        let local_new = vscode_paste_reindent(local_old, start_local, end_local, reindent_first, cfg, style)
+        let keep = if local_new.len() >= suffix_tail.len() { local_new.len() - suffix_tail.len() } else { 0u64 }
+        if keep >= prefix.len() {
+            let new_block = local_new[prefix.len()..keep]
+            if new_block != text {
+                let raw: Vec<u64> = [prefix.len() + text.len()]
+                let moved = vscode_adjust_reindent_carets(local_old, local_new, raw)
+                let local_caret = if moved.len() > 0u64 { moved[0] } else { prefix.len() + text.len() }
+                let rel_caret = if local_caret > prefix.len() { local_caret - prefix.len() } else { 0u64 }
+                let caret = lo + rel_caret
+                // One splice over just the pasted range and one undo step; typed runs never merge.
+                s.bufs[i].undo_merge = false
+                s.bufs[i].edit_op = 0
+                if s.bufs[i].replace(lo, hi, new_block) {
+                    let spots: Vec<u64> = [caret]
+                    s.apply_paste_carets(i, move spots)
+                }
+                return
+            }
+        }
+    }
+    // One undo group and one model splice; make sure typing runs never merge into a paste.
+    s.bufs[i].undo_merge = false
+    s.bufs[i].edit_op = 0
+    let _ = s.bufs[i].replace(lo, hi, text)
+}
+
+pub fn App.smart_paste(mut s: App, clip: str) {
+    // >>> editor-surface paste
+    if s.surface_box_paste(clip.clone()) { return }
+    // <<< editor-surface paste
+    if !s.has_file() || clip.is_empty() { return }
+    let i = s.active
+    if s.bufs[i].multi is .Some(cs) {
+        // Multi-caret paste: replace from the end so earlier offsets stay valid.
+        let spans: Vec<aorta.paste.Range> = []
+        for c in aorta.cursors.Cursors.all(cs) {
+            spans.push(aorta.paste.Range.new(c.lo(), c.hi()))
+        }
+        // Overlapping selections and duplicate/contained carets replace their union once, as in
+        // aorta.paste.paste; editing unmerged spans from the end would lose text.
+        let merged = aorta.paste.merge_ranges_ready(spans)
+        let targets: Vec<str> = []
+        for sp in merged { targets.push(paste_target(s.bufs[i], sp.start)) }
+        let (tabs, cols) = paste_unit(s.bufs[i])
+        let texts = aorta.paste.paste_bounded_blocks(clip, targets, paste_eol(s.bufs[i]), tabs, cols, 4u64, true)
+        // Where each caret ends up once every range before it has been replaced too.
+        let carets: Vec<u64> = []
+        let added: u64 = 0
+        let removed: u64 = 0
+        for k in 0..merged.len() {
+            carets.push(merged[k].start + added - removed + texts[k].len())
+            added += texts[k].len()
+            removed += merged[k].end - merged[k].start
+        }
+        let changed = false
+        let k = merged.len()
+        while k > 0 {
+            k -= 1
+            // The first splice opens one undo group; the rest join it.
+            s.bufs[i].undo_merge = changed
+            s.bufs[i].edit_op = 0
+            if s.bufs[i].replace(merged[k].start, merged[k].end, texts[k].clone()) { changed = true }
+        }
+        s.bufs[i].undo_merge = false
+        if changed { s.apply_paste_carets(i, move carets) }
+        return
+    }
+    let (lo, hi) = s.bufs[i].sel()
+    s.paste_single(i, lo, hi, clip)
+}
+
+priv fn App.apply_paste_carets(mut s: App, i: u64, move carets: Vec<u64>) {
+    if i >= s.bufs.len() || carets.is_empty() { return }
+    // Mutate the stored buffer directly: copying `s.bufs[i]` would discard the new multi-cursor
+    // state after become_text, leaving stale cursors from before the paste.
+    if carets.len() == 1 {
+        s.bufs[i].multi = .None
+        s.bufs[i].move_to(carets[0], false)
+        s.bufs[i].goal = s.bufs[i].col_of(s.bufs[i].caret)
+        return
+    }
+    let text = s.bufs[i].full_text()
+    let cs = aorta.cursors.cursors_new(text, carets[0], carets[0])
+    for k in 1..carets.len() {
+        cs = aorta.cursors.cursors_add(text, cs, carets[k], carets[k])
+    }
+    let p = cs.primary()
+    s.bufs[i].anchor = p.anchor
+    s.bufs[i].caret = p.caret
+    s.bufs[i].goal = p.goal
+    s.bufs[i].multi = .Some(move cs)
+}
+
+// [smart-edit:linked] Paired HTML/XML tag linked editing through `aorta.linkededit`.
+pub fn tag_mode(name: str, text: str) -> aorta.linkededit.Mode {
+    match aorta.kind_detect(name, text) {
+        .Html => aorta.linkededit.Mode.Html
+        .Jsx => aorta.linkededit.Mode.Html
+        .Tsx => aorta.linkededit.Mode.Html
+        .Vue => aorta.linkededit.Mode.Html
+        .Svelte => aorta.linkededit.Mode.Html
+        _ => aorta.linkededit.Mode.Xml
+    }
+}
+
+pub fn App.begin_tag_rename(mut s: App) {
+    if !s.has_file() { return }
+    let i = s.active
+    let mode = tag_mode(s.bufs[i].name, s.bufs[i].full_text())
+    let session = aorta.linkededit.begin_at(s.bufs[i].full_text(), s.bufs[i].caret, "", mode)
+    if session.active {
+        s.linked = move session
+        s.say("Renaming <${s.linked.open_name}>: type a name, Enter applies, Esc cancels", false)
+    } else {
+        let p = session.problem ?? aorta.linkededit.Problem.NoTag
+        s.linked = aorta.linkededit.idle()
+        s.say(aorta.linkededit.Problem.text(p), true)
+    }
+}
+
+pub fn App.cancel_tag_rename(mut s: App) {
+    s.linked = aorta.linkededit.idle()
+}
+
+priv fn App.refresh_linked_status(mut s: App) {
+    if !s.has_file() || !s.linked.active { return }
+    let i = s.active
+    let outcome = aorta.linkededit.preview(s.bufs[i].full_text(), s.linked)
+    match outcome {
+        .Refused(p) => s.say(aorta.linkededit.Problem.text(p), true)
+        .Renamed(r) => {
+            if r.changed {
+                s.say("Renaming <${s.linked.open_name}> to <${s.linked.new_name}> (Enter applies)", false)
+            } else {
+                s.say("Renaming <${s.linked.open_name}>: type a name, Enter applies", false)
+            }
+        }
+    }
+}
+
+/// Route typed text into the active linked-edit draft. Returns false when no rename is active.
+pub fn App.linked_type(mut s: App, text: str) -> bool {
+    if !s.linked.active { return false }
+    let draft = s.linked.new_name.clone()
+    draft.push(text)
+    aorta.linkededit.set_name(mut s.linked, draft)
+    s.refresh_linked_status()
+    true
+}
+
+/// Handle Enter (apply), Backspace (edit draft) and Escape (cancel) while a rename is active.
+pub fn App.linked_key(mut s: App, key: ui.KeyIn) -> bool {
+    if !s.linked.active { return false }
+    match key {
+        .Enter => {
+            if !s.has_file() { s.cancel_tag_rename(); return true }
+            let i = s.active
+            let outcome = aorta.linkededit.apply(s.bufs[i].full_text(), s.linked)
+            match outcome {
+                .Refused(p) => {
+                    s.linked.problem = .Some(p)
+                    s.say(aorta.linkededit.Problem.text(p), true)
+                }
+                .Renamed(r) => {
+                    let new_name = s.linked.new_name.clone()
+                    let changed = r.changed
+                    let at = if r.open_hi > 0 { r.open_lo + new_name.len() } else { s.bufs[i].caret }
+                    if changed {
+                        let next = r.text.clone()
+                        let _ = s.bufs[i].become_text(next, at, at)
+                    }
+                    s.cancel_tag_rename()
+                    s.say(if changed { "Renamed tag" } else { "Tag name unchanged" }, false)
+                }
+            }
+            true
+        }
+        .Backspace => {
+            let draft = s.linked.new_name.clone()
+            if !draft.is_empty() {
+                let cut = aorta.graphemes.cursor_left(draft, draft.len())
+                aorta.linkededit.set_name(mut s.linked, draft[0..cut].clone())
+                s.refresh_linked_status()
+            }
+            true
+        }
+        .Escape => {
+            s.cancel_tag_rename()
+            s.say("Tag rename canceled", false)
+            true
+        }
+        _ => false
+    }
+}
+
+// [smart-edit:pathlinks] `Go to File Link Under Cursor` through `aorta.pathlinks`.
+pub fn App.link_root(s: App) -> str {
+    if !s.root.is_empty() { return s.root.clone() }
+    if s.has_file() {
+        if s.bufs[s.active].path is .Some(p) {
+            return std.path.parent_in(std.path.host_flavor(), p) ?? ""
+        }
+    }
+    ""
+}
+
+/// Follow the file link under the active caret and jump to its line/column.
+pub fn App.go_to_file_link(mut s: App) -> bool needs { std.sys.Fs } {
+    if !s.has_file() { s.say("No file open", true); return false }
+    let root = s.link_root()
+    if root.is_empty() { s.say("Open a folder or save this file before following links", true); return false }
+    let i = s.active
+    let at = s.bufs[i].caret
+    let _ = s.links.hover_at(s.bufs[i].full_text(), Option.Some(at))
+    let res = aorta.pathlinks.open_at(root, s.bufs[i].full_text(), at)
+    match res {
+        .Open { target } => {
+            let path = target.path.clone()
+            let line = aorta.pathlinks.Target.line0(target)
+            let column = aorta.pathlinks.Target.col0(target)
+            s.open_path(path)
+            s.goto_pos(line, column)
+            s.say("Opened link to ${aorta.pathlinks.Target.label(target)}", false)
+            s.links.clear()
+            true
+        }
+        _ => {
+            s.say(aorta.pathlinks.OpenResult.message(res), true)
+            false
+        }
+    }
+}
+
+test "smart paste reindents clipboard lines to the destination indent" {
+    let s = App {}
+    s.new_file()
+    s.bufs[0].insert("    let a = 1;\n    ")
+    s.smart_paste("x = 2;\n  if y {\n    z();\n  }\n")
+    assert s.bufs[0].full_text() == "    let a = 1;\n    x = 2;\n      if y {\n        z();\n      }\n"
+    assert s.bufs[0].caret == s.bufs[0].len()
+    s.bufs[0].step_history(false)
+    assert s.bufs[0].full_text() == "    let a = 1;\n    "
+}
+
+test "multi-cursor paste keeps every caret after the edit" {
+    let s = App {}
+    let text = "alpha\nbeta\ngamma"
+    s.bufs.push(Buffer.new(1, .None, "m.txt", text.clone()))
+    let cs = aorta.cursors.cursors_new(text, 0, 0)
+    let cs = aorta.cursors.cursors_add(text, cs, 6, 6)
+    let cs = aorta.cursors.cursors_add(text, cs, 11, 11)
+    s.bufs[0].multi = .Some(cs)
+    s.active = 0
+    s.smart_paste("X")
+    assert s.bufs[0].full_text() == "Xalpha\nXbeta\nXgamma"
+    assert s.bufs[0].undo_len() == 1u64
+    assert s.bufs[0].caret == 14u64 && s.bufs[0].anchor == 14u64
+    let after = s.bufs[0].multi ?? aorta.cursors.cursors_new(s.bufs[0].full_text(), 0, 0)
+    assert s.bufs[0].multi is .Some(_) && after.len() == 3u64
+    let seats = aorta.cursors.Cursors.all(after)
+    assert seats[0].caret == 1u64
+    assert seats[1].caret == 8u64
+    assert seats[2].caret == 14u64
+    assert after.primary().caret == 14u64
+}
+
+test "multi-cursor paste over overlapping selections merges them without losing text" {
+    let s = App {}
+    s.bufs.push(Buffer.new(1, .None, "m.txt", "abcdef"))
+    let cs = aorta.cursors.cursors_new("abcdef", 1, 4)
+    let cs = aorta.cursors.cursors_add("abcdef", cs, 2, 5)
+    s.bufs[0].multi = .Some(cs)
+    s.active = 0
+    s.smart_paste("X")
+    assert s.bufs[0].full_text() == "aXf"
+    assert s.bufs[0].undo_len() == 1u64
+    assert s.bufs[0].multi is .None
+    assert s.bufs[0].caret == 2u64 && s.bufs[0].anchor == 2u64
+    s.bufs[0].step_history(false)
+    assert s.bufs[0].full_text() == "abcdef"
+
+    // Overlap merges one group while the separate selection keeps its own replacement and caret.
+    let s2 = App {}
+    let doc = "abcdefghij"
+    s2.bufs.push(Buffer.new(2, .None, "n.txt", doc.clone()))
+    let cs2 = aorta.cursors.cursors_new(doc, 1, 4)
+    let cs2 = aorta.cursors.cursors_add(doc, cs2, 3, 6)
+    let cs2 = aorta.cursors.cursors_add(doc, cs2, 8, 9)
+    s2.bufs[0].multi = .Some(cs2)
+    s2.active = 0
+    s2.smart_paste("X\nY")
+    assert s2.bufs[0].full_text() == "aXghYj"
+    assert s2.bufs[0].undo_len() == 1u64
+    let after = s2.bufs[0].multi ?? aorta.cursors.cursors_new(s2.bufs[0].full_text(), 0, 0)
+    assert s2.bufs[0].multi is .Some(_) && after.len() == 2u64
+    let seats = aorta.cursors.Cursors.all(after)
+    assert seats[0].caret == 2u64 && seats[1].caret == 5u64
+    assert s2.bufs[0].caret == 5u64 && s2.bufs[0].anchor == 5u64
+}
+
+test "duplicate and overlapping carets paste as one undo step with restored cursors" {
+    let s = App {}
+    s.bufs.push(Buffer.new(3, .None, "d.txt", "abc"))
+    let cs = aorta.cursors.cursors_new("abc", 1, 1)
+    let cs = aorta.cursors.cursors_add("abc", cs, 1, 1)
+    let cs = aorta.cursors.cursors_add("abc", cs, 3, 3)
+    s.bufs[0].multi = .Some(cs)
+    s.active = 0
+    s.smart_paste("X")
+    assert s.bufs[0].full_text() == "aXbcX"
+    assert s.bufs[0].undo_len() == 1u64
+    let after = s.bufs[0].multi ?? aorta.cursors.cursors_new(s.bufs[0].full_text(), 0, 0)
+    assert s.bufs[0].multi is .Some(_) && after.len() == 2u64
+    let seats = aorta.cursors.Cursors.all(after)
+    assert seats[0].caret == 2u64 && seats[1].caret == 5u64
+    assert s.bufs[0].caret == 5u64 && s.bufs[0].anchor == 5u64
+    s.bufs[0].step_history(false)
+    assert s.bufs[0].full_text() == "abc"
+    assert s.bufs[0].multi is .None
+    assert s.bufs[0].caret == 3u64 && s.bufs[0].anchor == 3u64
+    s.bufs[0].step_history(true)
+    assert s.bufs[0].full_text() == "aXbcX"
+    assert s.bufs[0].multi is .None
+    assert s.bufs[0].caret == 5u64 && s.bufs[0].anchor == 5u64
+}
+
+test "smart paste of 1000 lines is one bounded splice and one undo step" {
+    let s = App {}
+    s.new_file()
+    let clip = ""
+    for i in 0..1000u64 { clip.push("line ${i}\n") }
+    let before_rows = s.bufs[0].rows()
+    let before_undo = s.bufs[0].undo_len()
+    let before_len = s.bufs[0].len()
+    s.smart_paste(clip)
+    assert s.bufs[0].undo_len() == before_undo + 1
+    assert s.bufs[0].rows() == before_rows + 1000
+    assert s.bufs[0].len() == before_len + clip.len()
+    assert s.bufs[0].full_text().contains("line 999")
+    s.bufs[0].step_history(false)
+    assert s.bufs[0].len() == before_len && s.bufs[0].rows() == before_rows
+}
+
+test "linked edit renames paired HTML and XML tags together" {
+    let s = App {}
+    let b = Buffer.new(1, .None, "page.html", "<Div class=\"a\"><span>x</span></Div>")
+    b.move_to(2, false)
+    s.bufs.push(move b)
+    s.active = 0
+    s.begin_tag_rename()
+    assert s.linked.active && s.linked.paired
+    assert s.linked_type("section")
+    assert s.linked_key(.Enter)
+    assert s.bufs[0].full_text() == "<section class=\"a\"><span>x</span></section>"
+    assert !s.linked.active
+
+    let x = Buffer.new(2, .None, "doc.xml", "<root><Item>a</Item></root>")
+    x.move_to(7, false)
+    s.bufs.push(move x)
+    s.active = 1
+    s.begin_tag_rename()
+    assert s.linked.active && s.linked.paired
+    assert s.linked_type("Entry")
+    assert s.linked_key(.Enter)
+    assert s.bufs[1].full_text() == "<root><Entry>a</Entry></root>"
+}
+
+test "go to file link under cursor resolves workspace links and jumps" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-smart")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), "src"))?
+        std.sys.write_text(std.path.join(dir.path(), "src/main.blood"), "first\nsecond\n")?
+        std.sys.write_text(std.path.join(dir.path(), "notes.txt"), "see src/main.blood:2\nand missing.txt\n")?
+        let s = App {}
+        s.open_folder(dir.path())
+        s.open_path(std.path.join(dir.path(), "notes.txt"))
+        assert s.active == 0 && s.bufs[s.active].name == "notes.txt"
+        s.bufs[s.active].move_to(8, false)
+        assert s.go_to_file_link()
+        assert s.active == 1 && s.bufs[s.active].name == "main.blood"
+        assert s.bufs[s.active].row_of(s.bufs[s.active].caret) == 1
+        s.active = 0
+        let missing_at = s.bufs[0].full_text().find("missing.txt") ?? 0
+        s.bufs[0].move_to(missing_at + 2, false)
+        assert !s.go_to_file_link()
+        assert s.notice == "File not found" && s.bad
+    }
+}
+
+test "smart paste spreads clipboard lines over several cursors, one undo step" {
+    let s = App {}
+    s.new_file()
+    s.bufs[0].insert("a\nb\n")
+    let cs = aorta.cursors.cursors_new(s.bufs[0].full_text(), 1, 1)
+    s.bufs[0].multi = .Some(aorta.cursors.cursors_add(s.bufs[0].full_text(), cs, 3, 3))
+    s.smart_paste("P\nQ")
+    assert s.bufs[0].full_text() == "aP\nbQ\n"
+    assert s.bufs[0].multi is .Some(_)
+    s.bufs[0].step_history(false)
+    assert s.bufs[0].full_text() == "a\nb\n"
+}

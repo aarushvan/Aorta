@@ -1,0 +1,98 @@
+# aorta.encoding
+
+Detection, strict decoding and lossless re-encoding of text files. Pure functions over bytes and
+UTF-8 text; no UI, file IO, processes or views.
+
+Supported encodings:
+
+- `.Utf8`: UTF-8 with no byte order mark (also the fallback when no BOM is present).
+- `.Utf8Bom`: UTF-8 with leading `EF BB BF`.
+- `.Utf16Le`: UTF-16 little endian with leading `FF FE`.
+- `.Utf16Be`: UTF-16 big endian with leading `FE FF`.
+
+`decode` strips the BOM, validates the whole input and returns UTF-8 text plus the encoding.
+`encode` writes the BOM for the chosen encoding and returns the exact bytes. Therefore
+`encode(decoded.text, decoded.encoding)` reproduces the original bytes byte for byte, including
+line endings, interior U+FEFF and non-BMP characters.
+
+## Public calls
+
+Types:
+
+- `Encoding { Utf8, Utf8Bom, Utf16Le, Utf16Be }` (`Copy, Eq, Show`)
+- `Error { UnsupportedBom, Malformed, Binary, AmbiguousBom }` (`Copy, Eq, Show`)
+- `Decoded { encoding: Encoding, text: str }` (`Eq`)
+
+Calls (all `fails { Error }` except `detect`):
+
+- `detect(bytes: [u8]) -> Encoding` — BOM sniff of the leading bytes only; defaults to `.Utf8`.
+- `decode(bytes: [u8]) -> Decoded` — full validation and BOM removal.
+- `encode(text: str, encoding: Encoding) -> Vec<u8>` — UTF-8 text to bytes with BOM.
+
+Refusal rules:
+
+- `Malformed`: overlong UTF-8, UTF-8-encoded surrogates, code points above U+10FFFF, stray or
+  truncated sequences, odd UTF-16 byte count, unpaired UTF-16 surrogates.
+- `UnsupportedBom`: UTF-32 BOMs (`FF FE 00 00` and `00 00 FE FF`). Checked before 2-byte UTF-16
+  BOMs (longest-match precedence), so genuine UTF-32 files are not misreported as `Binary`.
+- `Binary`: any U+0000..U+001F control other than tab, LF and CR, or DEL/C1 (`U+007F..U+009F`),
+  in either encoding. `encode` applies the same check to the text before checking `AmbiguousBom`,
+  because forbidden controls are invalid in every encoding (switching to `.Utf8Bom` would still
+  fail `Binary`).
+- `AmbiguousBom`: `encode(text, .Utf8)` where `text` starts with U+FEFF (and contains no forbidden
+  controls), because those bytes would be read back as `.Utf8Bom`. Use `.Utf8Bom` (the BOM plus
+  content U+FEFF round trips).
+
+Note on near-BOM sequences: `EF BB BE` is complete, valid UTF-8 for U+FEFE (not a truncated
+UTF-8 BOM) and round trips losslessly as `.Utf8`.
+
+## State in the app
+
+`Decoded` is plain owned data (an enum and a `str`), so it fits in the app state `S` of
+`ui.app.Runner.next` (`std.Storable`). There are no linear handles, caches, tasks or resources.
+The app should keep one `Option<Decoded>` (or encoding + text) per open file.
+
+## Integration calls
+
+- **On opening a file**: read the bytes with `std.sys.Fs.read(path)` and call
+  `decode(bytes)` once. On failure keep the file unopened/read-only and show a message from the
+  `Error`: malformed/unsupported encoding or binary file. On success keep `d.encoding` with the
+  file and show `d.text` in the normal editor buffer.
+- **Each frame**: nothing to call; the module has no views or per-frame work.
+- **On input affecting encoding**: there are no key bindings in this module. When a user changes
+  the encoding explicitly, save with `encode(text, chosen_encoding)`; otherwise keep the
+  original `d.encoding`.
+- **On saving**: call `encode(current_text, d.encoding)` and write the returned bytes. If it
+  fails with `Binary`, the edited text gained a forbidden control character; if it fails with
+  `AmbiguousBom`, the text now starts with U+FEFF under plain `.Utf8`, so either choose
+  `.Utf8Bom` or tell the user.
+- **On exit**: nothing to release.
+
+## Test command and output
+
+```
+Aorta\tools\hb.ps1 -Lane encoding check mods/encoding
+ok: check
+
+Aorta\tools\hb.ps1 -Lane encoding test mods/encoding --engine native
+ok listed=0 picked=41 executed=41 passed=41 failed=0 skipped=0 refused=0
+```
+
+Tests cover BOM detection and default, plain UTF-8/BOM/UTF-16 LE/BE exact round trips (including
+non-BMP, highest code point and interior BOM), BOM-only and empty input, malformed UTF-8 and
+UTF-16 (overlong, surrogate, out-of-range, truncated, odd length, unpaired), UTF-32 BOM refusal,
+binary controls in every encoding, encode-side refusal, CRLF/LF/CR preservation, and every BMP
+scalar except forbidden controls through both UTF-16 encodings.
+
+## Known gaps
+
+- UTF-16 without a BOM is not detected. It is treated as UTF-8 and normally refused as `Binary`
+  (ASCII-heavy) or `Malformed`. UTF-32 is not supported.
+- Detection is BOM-only, not a statistical guess between legacy code pages.
+- Binary detection is the control-character rule above; it does not estimate entropy or reject
+  arbitrary printable-byte binary formats that happen to be valid UTF-8.
+- Conversion between encodings is `encode(decoded.text, other_encoding)`; there is no separate
+  convert call.
+- A file of exactly `FF FE 00 00` is treated as a UTF-32 LE BOM (`UnsupportedBom`), not as an
+  empty UTF-16 LE file followed by U+0000.
+- No UI, file reading/writing or app wiring lives here; this module is the codec only.

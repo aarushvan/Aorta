@@ -1,0 +1,485 @@
+// Conflict display model: translated from VS Code 1.151.0 extensions/merge-conflict
+//   src/codelensProvider.ts (Accept Current Change / Accept Incoming Change / Accept Both
+//   Changes / Compare Changes), src/commandHandler.ts (compare document, navigation notices)
+//   and RSCode v1.151.0.5 native/crates/app/src/merge_editor.rs (State, unhandled count).
+// Copyright (c) Microsoft Corporation (MIT) and (c) 2026 Artur Rok (RSCode, Apache-2.0). Modified.
+//
+// The marker scan itself is aorta.merge (mods/merge): `parse` gives the conflicts, labels,
+// byte range of every block and accept / undo / next / prev. This file turns that model into
+// display lines (actions row above each conflict, current / base / incoming blocks) and actions.
+namespace aorta.diffview
+
+/// What one display line of the conflict view shows.
+@derive(Copy, Eq, Show)
+pub enum ConflictLane {
+    /// The CodeLens row above an unresolved conflict (links are drawn by the view).
+    Action
+    /// A line outside any conflict.
+    Context
+    /// A line of the current (ours) side of an unresolved conflict.
+    Current
+    /// A line of the common ancestor (diff3 `|||||||`), only when `show_base`.
+    Base
+    /// A line of the incoming (theirs) side of an unresolved conflict.
+    Incoming
+    /// A line of an accepted side; plain text, as it appears in the buffer after accepting.
+    Resolved
+}
+
+@derive(Eq, Show)
+pub struct ConflictLine {
+    pub lane: ConflictLane
+    /// Conflict id for Action / Current / Base / Incoming / Resolved lines; `u64.MAX` for Context.
+    pub block: u64
+    pub text: str
+    /// One-based line in the raw buffer this line comes from, 0 for the actions row.
+    pub source_line: u64
+}
+
+/// One conflict as the view shows it.
+@derive(Eq, Show)
+pub struct ConflictBlock {
+    pub id: u64
+    /// One-based line of `<<<<<<<` and of the closing `>>>>>>>` in the raw buffer.
+    pub line: u64
+    pub end_line: u64
+    pub start_byte: u64
+    pub end_byte: u64
+    pub current_label: str
+    pub base_label: str
+    pub incoming_label: str
+    pub current_lines: Vec<str> = []
+    pub base_lines: Vec<str> = []
+    pub incoming_lines: Vec<str> = []
+    /// Raw payloads with their own line endings (for Compare Changes).
+    pub current_raw: str = ""
+    pub incoming_raw: str = ""
+    pub choice: Option<aorta.merge.Choice> = .None
+    /// Display line index of this block's actions row (or first resolved line when resolved).
+    pub item_index: u64 = 0
+}
+
+/// CodeLens titles of `codelensProvider.ts`, in order.
+pub const LINK_CURRENT: str = "Accept Current Change"
+pub const LINK_INCOMING: str = "Accept Incoming Change"
+pub const LINK_BOTH: str = "Accept Both Changes"
+pub const LINK_COMPARE: str = "Compare Changes"
+/// Separator VS Code draws between CodeLenses.
+pub const LINK_SEP: str = " | "
+/// Notice when Next/Previous finds no conflict at all (`commandHandler.ts`).
+pub const NO_CONFLICTS: str = "No merge conflicts found in this file"
+/// Notice when the only conflict is the one being navigated from.
+pub const NO_OTHER_CONFLICTS: str = "No other merge conflicts within this file"
+
+/// State of the inline conflict view. Plain data: fits in the app's `S` (`std.Storable`).
+pub struct ConflictView {
+    /// The raw buffer text the merge model was parsed from (with its markers).
+    pub text: str = ""
+    pub info: FileInfo = FileInfo {}
+    pub ok: bool = true
+    /// First malformed-marker problem, worded like the merge-conflict warning.
+    pub problem: str = ""
+    pub merge: Option<aorta.merge.Merge> = .None
+    pub blocks: Vec<ConflictBlock> = []
+    pub lines: Vec<ConflictLine> = []
+    pub total_conflicts: u64 = 0
+    pub resolved: u64 = 0
+    pub unresolved: u64 = 0
+    /// `merge-conflict.codeLens.enabled` (default true).
+    pub show_actions: bool = true
+    /// `merge-conflict.decorators.enabled` common-ancestor block (the ancestor is kept from
+    /// diff3 blocks; hidden by default in this compact view).
+    pub show_base: bool = false
+    /// Show the Compare Changes link as VS Code's CodeLens does.
+    pub show_compare: bool = true
+    pub top: u64 = 0
+    pub active_conflict: Option<u64> = .None
+}
+
+/// Request produced by the Compare Changes link: the whole document with every conflict's
+/// current side (left) or incoming side (right), as `commandHandler.compare` builds its two
+/// virtual documents, and the title `{0}: Current Changes ↔ Incoming Changes`.
+pub struct CompareRequest {
+    pub title: str
+    pub left: str
+    pub right: str
+    pub original_name: str
+    pub modified_name: str
+    /// One-based line of the active conflict's block start in `left`.
+    pub line: u64
+}
+
+/// Body lines of a marker payload: `"A\nB\n"` → `["A", "B"]`, `""` → `[]`.
+fn payload_lines(payload: str) -> Vec<str> {
+    if payload.is_empty() { return [] }
+    let all = split_js_lines(payload)
+    if has_final_newline(payload) && !all.is_empty() {
+        let _ = try { all.pop()? } catch { std.NotFound { .. } => "" }
+        return all
+    }
+    all
+}
+
+/// Number of lines a byte range of the raw text covers (each line counts once, including the
+/// line holding the closing marker).
+fn block_line_count(text: str, start: u64, end: u64) -> u64 {
+    let count: u64 = 0
+    let i = start
+    let at_line_start = true
+    while i < end {
+        if at_line_start {
+            count += 1u64
+            at_line_start = false
+        }
+        if text.byte(i) == 10u8 { at_line_start = true }
+        i += 1u64
+    }
+    if count == 0u64 && end > start { count = 1u64 }
+    count
+}
+
+fn problem_text(problems: Vec<aorta.merge.Problem>) -> str {
+    if problems.is_empty() { return "Conflict marker error".clone() }
+    let pr = problems[0]
+    "Conflict marker error at line ${pr.line}: ${aorta.merge.Fault.message(pr.fault)}."
+}
+
+/// Build the display lines from `cv.blocks` and `cv.text`.
+fn layout_conflict_lines(mut cv: ConflictView) {
+    let raw_lines = split_js_lines(cv.text)
+    let lines: Vec<ConflictLine> = []
+    let li: u64 = 0
+    let bi: u64 = 0
+    while li < raw_lines.len() {
+        if bi < cv.blocks.len() && cv.blocks[bi].line == li + 1u64 {
+            let id = cv.blocks[bi].id
+            let choice = cv.blocks[bi].choice
+            cv.blocks[bi].item_index = lines.len()
+            let cur: Vec<str> = cv.blocks[bi].current_lines.clone()
+            let base: Vec<str> = cv.blocks[bi].base_lines.clone()
+            let inc: Vec<str> = cv.blocks[bi].incoming_lines.clone()
+            if choice is .None {
+                if cv.show_actions {
+                    lines.push(ConflictLine { lane: .Action, block: id, text: "", source_line: 0u64 })
+                }
+                let k: u64 = 0
+                while k < cur.len() {
+                    lines.push(ConflictLine { lane: .Current, block: id, text: cur[k].clone(), source_line: 0u64 })
+                    k += 1u64
+                }
+                if cv.show_base {
+                    let k2: u64 = 0
+                    while k2 < base.len() {
+                        lines.push(ConflictLine { lane: .Base, block: id, text: base[k2].clone(), source_line: 0u64 })
+                        k2 += 1u64
+                    }
+                }
+                let k3: u64 = 0
+                while k3 < inc.len() {
+                    lines.push(ConflictLine { lane: .Incoming, block: id, text: inc[k3].clone(), source_line: 0u64 })
+                    k3 += 1u64
+                }
+            } else {
+                let ch: aorta.merge.Choice = match choice { .Some(c) => c, .None => .Current }
+                if ch is .Current || ch is .Both {
+                    let k: u64 = 0
+                    while k < cur.len() {
+                        lines.push(ConflictLine { lane: .Resolved, block: id, text: cur[k].clone(), source_line: 0u64 })
+                        k += 1u64
+                    }
+                }
+                if ch is .Incoming || ch is .Both {
+                    let k2: u64 = 0
+                    while k2 < inc.len() {
+                        lines.push(ConflictLine { lane: .Resolved, block: id, text: inc[k2].clone(), source_line: 0u64 })
+                        k2 += 1u64
+                    }
+                }
+            }
+            li = cv.blocks[bi].end_line
+            bi += 1u64
+            continue
+        }
+        lines.push(ConflictLine { lane: .Context, block: u64.MAX, text: raw_lines[li].clone(), source_line: li + 1u64 })
+        li += 1u64
+    }
+    cv.lines = lines
+}
+
+/// Rebuild blocks, counters and display lines from `cv.merge` and the raw `cv.text`.
+fn rebuild_from_merge(mut cv: ConflictView) {
+    cv.blocks = []
+    cv.total_conflicts = 0u64
+    cv.resolved = 0u64
+    cv.unresolved = 0u64
+    if cv.merge is .Some(m) {
+        cv.total_conflicts = aorta.merge.Merge.total(m)
+        cv.resolved = aorta.merge.Merge.resolved(m)
+        cv.unresolved = aorta.merge.Merge.unresolved(m)
+        let n = cv.total_conflicts
+        let id: u64 = 0
+        while id < n {
+            if aorta.merge.Merge.conflict(m, id) is .Some(c) {
+                let base_raw = match c.base.clone() { .Some(bs) => bs, .None => "" }
+                let b = ConflictBlock {
+                    id: c.id
+                    line: c.line
+                    end_line: c.line + block_line_count(cv.text, c.start, c.end) - 1u64
+                    start_byte: c.start
+                    end_byte: c.end
+                    current_label: c.current_label.clone()
+                    base_label: c.base_label.clone()
+                    incoming_label: c.incoming_label.clone()
+                    current_lines: payload_lines(c.current.clone())
+                    base_lines: payload_lines(base_raw)
+                    incoming_lines: payload_lines(c.incoming.clone())
+                    current_raw: c.current.clone()
+                    incoming_raw: c.incoming.clone()
+                    choice: c.choice
+                    item_index: 0u64
+                }
+                cv.blocks.push(move b)
+            }
+            id += 1u64
+        }
+    }
+    layout_conflict_lines(mut cv)
+}
+
+/// Parse `text` with `aorta.merge.parse` and build the conflict display. Malformed marker
+/// layout keeps the buffer untouched: `ok` is false, `problem` names the first fault, and the
+/// raw lines are shown as plain context.
+pub fn ConflictView.load(mut cv: ConflictView, move info: FileInfo, text: str) {
+    let parsed = aorta.merge.parse(text.clone())
+    let ok = parsed.ok
+    let problems = parsed.problems
+    let merge = parsed.merge
+    cv.info = info
+    cv.text = text.clone()
+    cv.top = 0u64
+    cv.active_conflict = .None
+    cv.ok = ok
+    if ok {
+        cv.problem = ""
+        cv.merge = .Some(merge)
+    } else {
+        cv.problem = problem_text(problems)
+        cv.merge = .None
+    }
+    rebuild_from_merge(mut cv)
+}
+
+/// The buffer text the view currently resolves to: markers of resolved conflicts are replaced
+/// by the accepted sides (`aorta.merge.Merge.text`).
+pub fn ConflictView.text_now(cv: ConflictView) -> str {
+    if cv.merge is .Some(m) { return aorta.merge.Merge.text(m) }
+    cv.text.clone()
+}
+
+fn conflict_line_count(text: str) -> u64 {
+    let c: u64 = 1u64
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 10u8 { c += 1u64 }
+        i += 1u64
+    }
+    c
+}
+
+/// What Compare Changes opens (`commandHandler.compare`): left is the document with every
+/// conflict block replaced by its current content, right with its incoming content; the title
+/// is `{0}: Current Changes ↔ Incoming Changes` and `line` is where the chosen conflict sits in
+/// the left text.
+pub fn compare_request(cv: ConflictView, block: u64) -> Option<CompareRequest> {
+    if block >= cv.blocks.len() { return .None }
+    let text = cv.text
+    let left = ""
+    let right = ""
+    let pos: u64 = 0
+    let line: u64 = 1u64
+    let idx: u64 = 0
+    while idx < cv.blocks.len() {
+        let blk = cv.blocks[idx]
+        if blk.start_byte > pos {
+            left.push(text[pos..blk.start_byte])
+            right.push(text[pos..blk.start_byte])
+        }
+        if idx == block {
+            line = conflict_line_count(left)
+        }
+        left.push(blk.current_raw)
+        right.push(blk.incoming_raw)
+        pos = blk.end_byte
+        idx += 1u64
+    }
+    if pos < text.len() {
+        left.push(text[pos..text.len()])
+        right.push(text[pos..text.len()])
+    }
+    let name = if !cv.info.modified_name.is_empty() { cv.info.modified_name.clone() } else { cv.info.original_name.clone() }
+    .Some(CompareRequest {
+        title: "${name}: Current Changes \u{2194} Incoming Changes"
+        left: left
+        right: right
+        original_name: if !cv.info.original_name.is_empty() { cv.info.original_name.clone() } else { name.clone() }
+        modified_name: if !name.is_empty() { name.clone() } else { "Incoming".clone() }
+        line: line
+    })
+}
+
+/// Everything the conflict view can ask for.
+@derive(Copy, Eq)
+pub enum ConflictAction {
+    /// One of the three accept links above a conflict.
+    Accept { block: u64, choice: aorta.merge.Choice }
+    /// Compare Changes link.
+    Compare { block: u64 }
+    NextConflict
+    PreviousConflict
+    Undo
+    ToggleBase
+    ScrollBy { lines: i64, page: u64 }
+    ScrollTo { item: u64, page: u64 }
+}
+
+pub struct ConflictEffect {
+    /// New buffer text: the merged document with resolved blocks applied (one undoable edit).
+    pub text: Option<str> = .None
+    /// Filled by Compare: open a diff view with these two texts and title.
+    pub compare: Option<CompareRequest> = .None
+    pub notice: str = ""
+    pub moved: bool = false
+    pub rebuilt: bool = false
+}
+
+fn scroll_to_block(mut cv: ConflictView, block: u64, page: u64) {
+    if block >= cv.blocks.len() { return }
+    let item = cv.blocks[block].item_index
+    let lead = page / 3u64
+    let want = if item > lead { item - lead } else { 0u64 }
+    let max_top = if cv.lines.is_empty() { 0u64 } else { cv.lines.len() - 1u64 }
+    cv.top = std.num.min<u64>(want, max_top)
+}
+
+/// Apply a conflict action. `page` is the number of visible body lines. Returns the new text /
+/// compare request / notice for the app to carry out. The view updates its own model so the
+/// app must not reload it from the old buffer text after applying `Effect.text`; reload only
+/// when the buffer changes in another way.
+pub fn conflict_act(mut cv: ConflictView, move act: ConflictAction, page: u64) -> ConflictEffect {
+    match move act {
+        .Accept { block, choice } => {
+            let held = std.mem.replace(mut cv.merge, .None)
+            let m = match held { .Some(v) => v, .None => return ConflictEffect { notice: cv.problem.clone() } }
+            let ok = aorta.merge.Merge.accept(mut m, block, choice)
+            if !ok {
+                cv.merge = .Some(m)
+                return ConflictEffect { notice: "Could not resolve conflict ${block + 1}.".clone() }
+            }
+            let text = aorta.merge.Merge.text(m)
+            let resolved = aorta.merge.Merge.resolved(m)
+            let total = aorta.merge.Merge.total(m)
+            let unresolved = aorta.merge.Merge.unresolved(m)
+            cv.merge = .Some(m)
+            rebuild_from_merge(mut cv)
+            cv.active_conflict = .Some(block)
+            scroll_to_block(mut cv, block, page)
+            let notice = if unresolved == 0u64 {
+                "All conflicts resolved (${resolved} of ${total}).".clone()
+            } else {
+                "Resolved ${resolved} of ${total} conflicts; ${unresolved} left.".clone()
+            }
+            ConflictEffect { text: .Some(text), rebuilt: true, notice, moved: true }
+        }
+        .Compare { block } => {
+            let req = match compare_request(cv, block) { .Some(r) => r, .None => return ConflictEffect {} }
+            ConflictEffect { compare: .Some(req) }
+        }
+        .NextConflict => {
+            let held = std.mem.replace(mut cv.merge, .None)
+            let m = match held { .Some(v) => v, .None => return ConflictEffect { notice: NO_CONFLICTS.clone() } }
+            let total = aorta.merge.Merge.total(m)
+            let unresolved = aorta.merge.Merge.unresolved(m)
+            let hit = aorta.merge.Merge.next(mut m)
+            cv.merge = .Some(m)
+            match hit {
+                .Some(id) => {
+                    cv.active_conflict = .Some(id)
+                    scroll_to_block(mut cv, id, page)
+                    ConflictEffect { notice: "Conflict ${id + 1} of ${total}", moved: true }
+                }
+                .None => {
+                    let notice = if total == 0u64 { NO_CONFLICTS.clone() }
+                        else if unresolved == 0u64 { "All conflicts resolved (${total} of ${total}).".clone() }
+                        else { NO_OTHER_CONFLICTS.clone() }
+                    ConflictEffect { notice: notice }
+                }
+            }
+        }
+        .PreviousConflict => {
+            let held = std.mem.replace(mut cv.merge, .None)
+            let m = match held { .Some(v) => v, .None => return ConflictEffect { notice: NO_CONFLICTS.clone() } }
+            let total = aorta.merge.Merge.total(m)
+            let unresolved = aorta.merge.Merge.unresolved(m)
+            let hit = aorta.merge.Merge.prev(mut m)
+            cv.merge = .Some(m)
+            match hit {
+                .Some(id) => {
+                    cv.active_conflict = .Some(id)
+                    scroll_to_block(mut cv, id, page)
+                    ConflictEffect { notice: "Conflict ${id + 1} of ${total}", moved: true }
+                }
+                .None => {
+                    let notice = if total == 0u64 { NO_CONFLICTS.clone() }
+                        else if unresolved == 0u64 { "All conflicts resolved (${total} of ${total}).".clone() }
+                        else { NO_OTHER_CONFLICTS.clone() }
+                    ConflictEffect { notice: notice }
+                }
+            }
+        }
+        .Undo => {
+            let held = std.mem.replace(mut cv.merge, .None)
+            let m = match held { .Some(v) => v, .None => return ConflictEffect { notice: "Nothing to undo." } }
+            let ok = aorta.merge.Merge.undo(mut m)
+            let cursor = m.cursor
+            let text = aorta.merge.Merge.text(m)
+            cv.merge = .Some(m)
+            if !ok { return ConflictEffect { notice: "Nothing to undo." } }
+            rebuild_from_merge(mut cv)
+            match cursor {
+                .Some(id) => {
+                    cv.active_conflict = .Some(id)
+                    scroll_to_block(mut cv, id, page)
+                }
+                .None => {}
+            }
+            ConflictEffect { text: .Some(text), rebuilt: true, notice: "Undid the last resolution.".clone(), moved: true }
+        }
+        .ToggleBase => {
+            cv.show_base = !cv.show_base
+            layout_conflict_lines(mut cv)
+            let max_top = if cv.lines.is_empty() { 0u64 } else { cv.lines.len() - 1u64 }
+            cv.top = std.num.min<u64>(cv.top, max_top)
+            ConflictEffect { rebuilt: true }
+        }
+        .ScrollBy { lines, page: page_from_view } => {
+            let _ = page_from_view
+            let next = cv.top.to_i64() + lines
+            if next < 0i64 { next = 0i64 }
+            let max_top = if cv.lines.is_empty() { 0i64 } else { (cv.lines.len() - 1u64).to_i64() }
+            if next > max_top { next = max_top }
+            let moved = next.to_u64() != cv.top
+            cv.top = next.to_u64()
+            let _ = page
+            ConflictEffect { moved: moved }
+        }
+        .ScrollTo { item, page: _ } => {
+            let max_top = if cv.lines.is_empty() { 0i64 } else { (cv.lines.len() - 1u64).to_i64() }
+            let next = item.to_i64()
+            if next > max_top { next = max_top }
+            if next < 0i64 { next = 0i64 }
+            let moved = next.to_u64() != cv.top
+            cv.top = next.to_u64()
+            ConflictEffect { moved: moved }
+        }
+    }
+}

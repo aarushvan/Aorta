@@ -1,0 +1,593 @@
+/// VS Code 1.151.0 `workbench/contrib/share` ported to pure Blood:
+///   - `common/share.ts` (`IShareableItem`, `IShareProvider`, `IShareService`)
+///   - `browser/shareService.ts` (`ShareService`, `ShareProviderCountContext`,
+///     provider registration/disposal, selector filtering, priority sorting,
+///     quick-pick selection, `provideShare` dispatch, telemetry)
+///   - the headless parts of `browser/share.contribution.ts` (`ShareService` singleton,
+///     `getShareActions`, share-enabled setting / provider-count context key behavior)
+///
+/// The port is deliberately free of DOM/editor dependencies: the active language id is set
+/// through [[ShareService.set_active_language]], quick input is scripted through
+/// [[ShareService.next_pick]] / [[ShareService.cancel_on_pick]], and provider `provideShare`
+/// results are recorded on [[ShareProvider]]. Cancellation follows VS Code's cooperative
+/// `CancellationToken` contract.
+/// Copyright (c) Microsoft Corporation. MIT License.
+namespace aorta.git
+
+// ---- Constants (browser/shareService.ts, browser/share.contribution.ts) ----
+
+pub const SHARE_PROVIDER_COUNT_KEY: str = "shareProviderCount"
+pub const SHARE_ENABLED_SETTING: str = "workbench.experimental.share.enabled"
+pub const SHARE_ACTION_ID: str = "workbench.action.share"
+pub const SHARE_TELEMETRY_EVENT: str = "shareService.share"
+
+// ---- Language selector scoring (editor/common/languageSelector.ts) ----
+
+@derive(Eq, Show)
+pub struct ShareSelectorFilter {
+    language: Option<str> = .None
+    scheme: Option<str> = .None
+    pattern: Option<str> = .None
+    exclusive: bool = false
+    is_builtin: bool = false
+}
+
+@derive(Eq, Show)
+pub enum ShareSelector {
+    Language(str)
+    Filter(ShareSelectorFilter)
+    Composite(Vec<ShareSelector>)
+}
+
+pub fn share_filter_selector(
+    language: Option<str> = .None,
+    scheme: Option<str> = .None,
+    pattern: Option<str> = .None,
+    exclusive: bool = false,
+    is_builtin: bool = false
+) -> ShareSelector {
+    ShareSelector.Filter(ShareSelectorFilter {
+        language: language.clone()
+        scheme: scheme.clone()
+        pattern: pattern.clone()
+        exclusive
+        is_builtin
+    })
+}
+
+pub fn share_language_selector(language: str) -> ShareSelector {
+    ShareSelector.Language(language.clone())
+}
+
+pub fn share_any_selector() -> ShareSelector {
+    ShareSelector.Language("*")
+}
+
+priv fn share_find_substr(s: str, needle: str) -> Option<u64> {
+    try { Option.Some(s.find_from(needle, 0u64)?) } catch { _ => Option.None }
+}
+
+priv fn share_uri_scheme(uri: str) -> str {
+    if share_find_substr(uri, "://") is .Some(idx) {
+        return std.text.ascii_lower_str(uri[0..idx].clone())
+    }
+    "file"
+}
+
+/// Approximates `URI.fsPath` for selector pattern matching: strips the scheme and authority
+/// of remote URIs, keeping a leading `/` for absolute paths.
+pub fn share_uri_path(uri: str) -> str {
+    let rest = if share_find_substr(uri, "://") is .Some(idx) {
+        uri[idx + 3u64..uri.len()].clone()
+    } else {
+        uri.clone()
+    }
+    if rest.starts_with("/") { return rest }
+    if share_find_substr(rest, "/") is .Some(slash) {
+        return rest[slash..rest.len()].clone()
+    }
+    "/${rest}"
+}
+
+/// Port of `matchGlobPattern` as used by `languageSelector.score`: `**` crosses path
+/// separators, `*` and `?` stay within one segment.
+pub fn share_match_glob(pattern: str, path: str) -> bool {
+    share_glob_at(pattern, 0u64, path, 0u64)
+}
+
+priv fn share_glob_at(pat: str, pi: u64, txt: str, ti: u64) -> bool {
+    if pi >= pat.len() { return ti >= txt.len() }
+    let c = pat.byte(pi)
+    if c == 42u8 {
+        if pi + 1u64 < pat.len() && pat.byte(pi + 1u64) == 42u8 {
+            let k = ti
+            loop {
+                if share_glob_at(pat, pi + 2u64, txt, k) { return true }
+                if k >= txt.len() { break }
+                k += 1u64
+            }
+            return false
+        }
+        let k = ti
+        loop {
+            if share_glob_at(pat, pi + 1u64, txt, k) { return true }
+            if k >= txt.len() || txt.byte(k) == 47u8 { break }
+            k += 1u64
+        }
+        return false
+    }
+    if ti >= txt.len() { return false }
+    if c == 63u8 {
+        return txt.byte(ti) != 47u8 && share_glob_at(pat, pi + 1u64, txt, ti + 1u64)
+    }
+    if c == txt.byte(ti) {
+        return share_glob_at(pat, pi + 1u64, txt, ti + 1u64)
+    }
+    false
+}
+
+/// Port of `score(selector, resourceUri, language, true, undefined, undefined)` from
+/// `editor/common/languageSelector.ts`. Exact language/scheme/pattern score 10, `*` scores 5,
+/// no match scores 0. Composite selectors take the maximum and stop at 10.
+pub fn share_selector_score(selector: ShareSelector, resource_uri: str, language: str) -> u64 {
+    match selector {
+        .Language(lang) => {
+            if lang == "*" { return 5u64 }
+            if lang == language { return 10u64 }
+            0u64
+        }
+        .Composite(items) => {
+            let best = 0u64
+            for item in items {
+                let value = share_selector_score(item, resource_uri.clone(), language.clone())
+                if value == 10u64 { return 10u64 }
+                if value > best { best = value }
+            }
+            best
+        }
+        .Filter(f) => {
+            let ret = 0u64
+            if f.scheme is .Some(scheme) {
+                let uri_scheme = share_uri_scheme(resource_uri.clone())
+                if scheme == uri_scheme {
+                    ret = 10u64
+                } else if scheme == "*" {
+                    ret = 5u64
+                } else {
+                    return 0u64
+                }
+            }
+            if f.language is .Some(lang) {
+                if lang == language {
+                    ret = 10u64
+                } else if lang == "*" {
+                    if ret < 5u64 { ret = 5u64 }
+                } else {
+                    return 0u64
+                }
+            }
+            if f.pattern is .Some(pattern) {
+                let path = share_uri_path(resource_uri.clone())
+                if pattern == path || share_match_glob(pattern, path) {
+                    ret = 10u64
+                } else {
+                    return 0u64
+                }
+            }
+            ret
+        }
+    }
+}
+
+// ---- Share item & provider types (common/share.ts) ----
+
+@derive(Eq, Show)
+pub struct ShareSelection {
+    start_line_number: u64 = 0
+    start_column: u64 = 0
+    end_line_number: u64 = 0
+    end_column: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ShareableItem {
+    resource_uri: str = ""
+    selection: Option<ShareSelection> = .None
+}
+
+/// Result of `provideShare`: a URI (link), a string (text) or `undefined`.
+@derive(Eq, Show)
+pub enum ShareValue {
+    Uri(str)
+    Text(str)
+}
+
+/// Simulated thenable result for a provider's `provideShare`.
+@derive(Eq, Show)
+pub enum ShareProviderResult {
+    Uri(str)
+    Text(str)
+    None
+}
+
+/// Registration record: `prepareShare?(item, token): Thenable<boolean | undefined>`.
+/// `prepare_result = .None` models an absent optional method. Upstream `ShareService` never
+/// calls `prepareShare`; `ShareService.prepare_share` exposes it for callers that do.
+@derive(Eq, Show)
+pub struct ShareProvider {
+    id: str = ""
+    label: str = ""
+    priority: i64 = 0
+    selector: ShareSelector = ShareSelector.Language("*")
+    result: ShareProviderResult = .None
+    prepare_result: Option<bool> = .None
+}
+
+pub fn ShareProvider.new(id: str, label: str, priority: i64, selector: ShareSelector, result: ShareProviderResult) -> ShareProvider {
+    ShareProvider {
+        id: id.clone()
+        label: label.clone()
+        priority
+        selector: selector.clone()
+        result: result.clone()
+    }
+}
+
+/// Disposable returned by [[ShareService.register_share_provider]]. Pass it to
+/// [[ShareService.dispose_registration]] (the pure-Blood equivalent of `disposable.dispose()`).
+@derive(Eq, Show)
+pub struct ShareRegistration {
+    provider_id: str = ""
+    active: bool = true
+}
+
+// ---- Cancellation (base/common/cancellation.ts) ----
+
+/// Cooperative cancellation token. Once cancelled it stays cancelled; listeners registered
+/// with [[ShareCancellationToken.on_cancel_requested]] fire immediately if already cancelled,
+/// otherwise on the next (single) cancellation.
+pub struct ShareCancellationToken {
+    cancelled: bool = false
+    cancel_count: u64 = 0
+    listeners: Vec<u64> = []
+    fired_listeners: Vec<u64> = []
+}
+
+pub fn ShareCancellationToken.new() -> ShareCancellationToken {
+    ShareCancellationToken {}
+}
+
+/// A token that can never be cancelled (`CancellationToken.None`).
+pub fn ShareCancellationToken.none() -> ShareCancellationToken {
+    ShareCancellationToken {}
+}
+
+pub fn ShareCancellationToken.is_cancellation_requested(t: ShareCancellationToken) -> bool {
+    t.cancelled
+}
+
+pub fn ShareCancellationToken.cancel(mut t: ShareCancellationToken) {
+    if t.cancelled { return }
+    t.cancelled = true
+    t.cancel_count += 1u64
+    for l in t.listeners { t.fired_listeners.push(l.clone()) }
+    t.listeners.clear()
+}
+
+/// Register a listener id; returns `true` if it was stored for later cancellation, `false`
+/// if the token was already cancelled (in which case it fires immediately).
+pub fn ShareCancellationToken.on_cancel_requested(mut t: ShareCancellationToken, listener_id: u64) -> bool {
+    if t.cancelled {
+        t.fired_listeners.push(listener_id.clone())
+        return false
+    }
+    t.listeners.push(listener_id.clone())
+    true
+}
+
+// ---- Quick input & telemetry contracts ----
+
+@derive(Eq, Show)
+pub struct ShareQuickPickItem {
+    label: str = ""
+    provider_id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SharePickRequest {
+    items: Vec<ShareQuickPickItem> = []
+    can_pick_many: bool = false
+    place_holder: str = ""
+    token_cancelled: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ShareTelemetryEvent {
+    event_name: str = ""
+    provider_id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ShareDispatchRecord {
+    provider_id: str = ""
+    resource_uri: str = ""
+    selection: Option<ShareSelection> = .None
+    token_cancelled: bool = false
+    prepare_called: bool = false
+}
+
+/// `getUriLabel(resourceUri)` approximation used in the quick-pick placeholder.
+pub fn share_uri_label(uri: str) -> str {
+    if share_find_substr(uri, "://") is .None { return uri.clone() }
+    share_uri_path(uri)
+}
+
+/// `localize('type to filter', 'Choose how to share {0}', label)`.
+pub fn share_pick_placeholder(uri: str) -> str {
+    "Choose how to share ${share_uri_label(uri)}"
+}
+
+// ---- ShareService (browser/shareService.ts) ----
+
+pub struct ShareService {
+    providers: Vec<ShareProvider> = []
+    provider_count: u64 = 0
+    provider_count_events: Vec<u64> = []
+    active_language: str = ""
+    /// Scripted quick-pick choice: provider id to select, or `.None` for dismiss.
+    next_pick: Option<str> = .None
+    /// When true, the next quick pick cancels its token before returning `undefined`.
+    cancel_on_pick: bool = false
+    pick_requests: Vec<SharePickRequest> = []
+    telemetry_events: Vec<ShareTelemetryEvent> = []
+    dispatched: Vec<ShareDispatchRecord> = []
+    share_actions: Vec<str> = []
+}
+
+pub fn ShareService.new() -> ShareService {
+    ShareService {}
+}
+
+/// Models `getActiveCodeEditor()?.getModel()?.getLanguageId() ?? ''`.
+pub fn ShareService.set_active_language(mut s: ShareService, language: str) {
+    s.active_language = language.clone()
+}
+
+pub fn ShareService.clear_active_language(mut s: ShareService, ) {
+    s.active_language = ""
+}
+
+pub fn ShareService.provider_count(s: ShareService) -> u64 {
+    s.provider_count
+}
+
+pub fn ShareService.provider_ids(s: ShareService) -> Vec<str> {
+    let ids: Vec<str> = []
+    for p in s.providers { ids.push(p.id.clone()) }
+    ids
+}
+
+pub fn ShareService.find_provider_index(s: ShareService, id: str) -> Option<u64> {
+    for i in 0..s.providers.len() {
+        if s.providers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// `registerShareProvider`: adds to the provider set and updates the
+/// `shareProviderCount` context key. Returns a disposable handle; disposing it removes the
+/// provider and sets the context key to the new size. Providers are identified by `id`.
+pub fn ShareService.register_share_provider(mut s: ShareService, provider: ShareProvider) -> ShareRegistration {
+    if s.find_provider_index(provider.id.clone()) is .None {
+        s.providers.push(provider.clone())
+    }
+    s.provider_count = s.providers.len()
+    s.provider_count_events.push(s.provider_count)
+    ShareRegistration { provider_id: provider.id.clone(), active: true }
+}
+
+/// `shareRegistration.dispose()`: removes the provider once and updates the context key.
+/// Disposing an already disposed handle is a no-op (matching `Set.delete` idempotence).
+pub fn ShareService.dispose_registration(mut s: ShareService, mut reg: ShareRegistration) -> bool {
+    if !reg.active { return false }
+    reg.active = false
+    if s.find_provider_index(reg.provider_id.clone()) is .Some(idx) {
+        let _ = try { s.providers.remove(idx)?; () } catch { _ => () }
+    }
+    s.provider_count = s.providers.len()
+    s.provider_count_events.push(s.provider_count)
+    true
+}
+
+/// `getShareActions()` (upstream currently returns `[]`; no submenu items are registered).
+pub fn ShareService.get_share_actions(s: ShareService) -> Vec<str> {
+    s.share_actions.clone()
+}
+
+/// Optional `prepareShare` invocation; returns `.None` when the provider has no such method.
+pub fn ShareService.prepare_share(
+    mut s: ShareService,
+    provider_id: str,
+    item: ShareableItem,
+    token: ShareCancellationToken
+) -> Option<bool> {
+    if s.find_provider_index(provider_id.clone()) is .Some(idx) {
+        s.dispatched.push(ShareDispatchRecord {
+            provider_id: provider_id.clone()
+            resource_uri: item.resource_uri.clone()
+            selection: item.selection.clone()
+            token_cancelled: token.is_cancellation_requested()
+            prepare_called: true
+        })
+        if token.is_cancellation_requested() { return .None }
+        return s.providers[idx].prepare_result.clone()
+    }
+    .None
+}
+
+/// Filter + stable priority sort, returning providers in the order they would be offered.
+pub fn ShareService.pickable_providers(s: ShareService, item: ShareableItem) -> Vec<ShareProvider> {
+    let filtered: Vec<ShareProvider> = []
+    for p in s.providers {
+        if share_selector_score(p.selector.clone(), item.resource_uri.clone(), s.active_language.clone()) > 0u64 {
+            filtered.push(p.clone())
+        }
+    }
+    // Stable insertion sort by ascending priority (`a.priority - b.priority`).
+    let i = 1u64
+    while i < filtered.len() {
+        let j = i
+        while j > 0u64 && filtered[j - 1u64].priority > filtered[j].priority {
+            let tmp = filtered[j - 1u64].clone()
+            filtered[j - 1u64] = filtered[j].clone()
+            filtered[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    filtered
+}
+
+priv fn ShareService.record_telemetry(mut s: ShareService, provider_id: str) {
+    s.telemetry_events.push(ShareTelemetryEvent {
+        event_name: SHARE_TELEMETRY_EVENT.clone()
+        provider_id: provider_id.clone()
+    })
+}
+
+priv fn ShareService.dispatch(
+    mut s: ShareService,
+    provider: ShareProvider,
+    item: ShareableItem,
+    token: ShareCancellationToken
+) -> Option<ShareValue> {
+    let cancelled = token.is_cancellation_requested()
+    s.dispatched.push(ShareDispatchRecord {
+        provider_id: provider.id.clone()
+        resource_uri: item.resource_uri.clone()
+        selection: item.selection.clone()
+        token_cancelled: cancelled
+        prepare_called: false
+    })
+    if cancelled { return .None }
+    match provider.result {
+        .Uri(uri) => .Some(ShareValue.Uri(uri.clone()))
+        .Text(text) => .Some(ShareValue.Text(text.clone()))
+        .None => .None
+    }
+}
+
+/// Port of `ShareService.provideShare(item, token)`.
+/// - No matching provider -> `None`.
+/// - Exactly one matching provider -> telemetry + direct `provideShare`.
+/// - Multiple matching providers -> quick pick (label/provider items, placeholder with the
+///   URI label, single select). Cancelled or dismissed pick -> `None`, no telemetry.
+pub fn ShareService.provide_share(
+    mut s: ShareService,
+    item: ShareableItem,
+    mut token: ShareCancellationToken
+) -> Option<ShareValue> {
+    let providers = s.pickable_providers(item.clone())
+    if providers.is_empty() {
+        return .None
+    }
+    if providers.len() == 1u64 {
+        let provider = providers[0].clone()
+        s.record_telemetry(provider.id.clone())
+        return s.dispatch(provider, item, token)
+    }
+
+    let items: Vec<ShareQuickPickItem> = []
+    for p in providers {
+        items.push(ShareQuickPickItem { label: p.label.clone(), provider_id: p.id.clone() })
+    }
+    let placeholder = share_pick_placeholder(item.resource_uri.clone())
+    s.pick_requests.push(SharePickRequest {
+        items: items.clone()
+        can_pick_many: false
+        place_holder: placeholder.clone()
+        token_cancelled: token.is_cancellation_requested()
+    })
+
+    if token.is_cancellation_requested() {
+        return .None
+    }
+    if s.cancel_on_pick {
+        s.cancel_on_pick = false
+        token.cancel()
+        return .None
+    }
+
+    let selected_id = match s.next_pick.clone() {
+        .Some(id) => id
+        .None => return .None
+    }
+    let selected: Option<ShareProvider> = .None
+    for p in providers {
+        if p.id == selected_id {
+            selected = .Some(p.clone())
+            break
+        }
+    }
+    match selected {
+        .Some(provider) => {
+            s.record_telemetry(provider.id.clone())
+            s.dispatch(provider, item, token)
+        }
+        .None => .None
+    }
+}
+
+// ---- Share contribution helpers (browser/share.contribution.ts) ----
+
+/// `ShareWorkbenchContribution`: the Share action is enabled only while
+/// `workbench.experimental.share.enabled` is true. Models the configuration change handler
+/// which registers actions once on enable and clears them on disable.
+pub struct ShareContribution {
+    enabled: bool = false
+    actions_registered: bool = false
+    register_count: u64 = 0
+    clear_count: u64 = 0
+}
+
+pub fn ShareContribution.new(enabled: bool = false) -> ShareContribution {
+    let c = ShareContribution { enabled: enabled.clone() }
+    if enabled { c.register_actions() }
+    c
+}
+
+priv fn ShareContribution.register_actions(mut c: ShareContribution) {
+    if !c.actions_registered {
+        c.actions_registered = true
+        c.register_count += 1u64
+    }
+}
+
+pub fn ShareContribution.on_did_change_configuration(mut c: ShareContribution, share_enabled: bool, affects_setting: bool = true) -> bool {
+    if !affects_setting { return false }
+    let changed = c.enabled != share_enabled
+    c.enabled = share_enabled
+    if share_enabled && !c.actions_registered {
+        c.register_actions()
+        return true
+    }
+    if !share_enabled && c.actions_registered {
+        c.actions_registered = false
+        c.clear_count += 1u64
+        return true
+    }
+    changed
+}
+
+pub fn ShareContribution.dispose(mut c: ShareContribution) {
+    if c.actions_registered {
+        c.actions_registered = false
+        c.clear_count += 1u64
+    }
+}
+
+/// `precondition` expression of the Share action / title-bar toggle:
+/// `ShareProviderCountContext.notEqualsTo(0) && WorkspaceFolderCountContext.notEqualsTo(0)`.
+pub fn share_action_enabled(provider_count: u64, workspace_folder_count: u64) -> bool {
+    provider_count != 0u64 && workspace_folder_count != 0u64
+}

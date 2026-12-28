@@ -1,0 +1,262 @@
+namespace aorta.fileindex
+
+priv fn storable<T: std.Storable>() {}
+
+priv fn put(dir: std.r#test.TempDir, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = dir.join(rel)?
+    let par = std.path.parent_in(std.path.host_flavor(), path) ?? dir.path().clone()
+    std.sys.Fs.make_dir_all(par)?
+    std.sys.write_text(path, text)?
+}
+
+priv fn sorted(paths: Vec<str>) -> Vec<str> {
+    let out = paths.clone()
+    out.sort()
+    out
+}
+
+priv fn drain(mut idx: Index, budget: u64) -> Step needs { std.sys.Fs } {
+    let last = Step {}
+    let guard: u64 = 0
+    while idx.state is .Scanning && guard < 100_000 {
+        last = idx.step(budget)
+        if last.finished { return last }
+        guard += 1
+    }
+    last
+}
+
+test "new index is idle, storable and empty" {
+    provide { std.sys.Host } {
+        storable<Index>()
+        let idx = Index.new()
+        assert idx.state is .Idle
+        assert idx.is_idle() && !idx.is_scanning() && !idx.is_ready() && !idx.is_cancelled()
+        assert idx.root.is_empty() && idx.len() == 0 && idx.scanned == 0 && idx.errors == 0
+        assert !idx.full && idx.rev == 0 && idx.max_files == DEFAULT_MAX
+        let step = idx.step(8)
+        assert step.visited == 0 && step.added == 0 && !step.finished && step.state is .Idle
+    }
+}
+
+test "first scan grows incrementally and honors ignore rules" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-fileindex")?
+        defer dir.close_quiet()
+        put(dir, ".gitignore", "build/\n*.log\n")?
+        put(dir, "src/a.blood", "a\n")?
+        put(dir, "src/deep/b.blood", "b\n")?
+        put(dir, "docs/c.md", "c\n")?
+        put(dir, ".github/ci.yml", "ci\n")?
+        put(dir, "build/out.blood", "ignored\n")?
+        put(dir, "trace.log", "ignored\n")?
+        put(dir, ".git/config", "ignored\n")?
+        let root = dir.path().clone()
+        let idx = Index.new()
+        idx.start(root)
+        assert idx.is_scanning() && idx.root == root && idx.len() == 0
+        let saw_partial = false
+        let added_total: u64 = 0
+        let calls: u64 = 0
+        let last = Step {}
+        while idx.is_scanning() && calls < 200 {
+            let step = idx.step(1)
+            calls += 1
+            assert step.visited <= 1
+            added_total += step.added
+            if idx.is_scanning() && idx.len() > 0 && idx.len() < 5 { saw_partial = true }
+            last = step
+        }
+        assert last.finished && last.state is .Ready
+        assert idx.is_ready() && !idx.is_scanning()
+        assert saw_partial && calls > 4
+        assert idx.len() == 5 && idx.scanned == 5 && added_total == 5
+        assert !idx.full && idx.errors == 0
+        assert sorted(idx.paths.clone()) == [".github/ci.yml", ".gitignore", "docs/c.md", "src/a.blood", "src/deep/b.blood"]
+        for p in idx.paths { assert !p.contains("\\") && !p.starts_with("/") && !p.contains(":") }
+        let again = idx.step(10)
+        assert again.visited == 0 && !again.finished && again.state is .Ready
+    }
+}
+
+test "cancel keeps partial first scan and stops further work" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-fileindex")?
+        defer dir.close_quiet()
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] { put(dir, name, "x\n")? }
+        let root = dir.path().clone()
+        let idx = Index.new()
+        idx.start(root)
+        let first = idx.step(1)
+        assert first.visited == 1 && idx.is_scanning()
+        idx.cancel()
+        assert idx.is_cancelled() && !idx.is_scanning()
+        let held_len = idx.len()
+        let held_rev = idx.rev
+        let after = idx.step(10)
+        assert after.visited == 0 && after.added == 0 && !after.finished && after.state is .Cancelled
+        assert idx.len() == held_len && idx.rev == held_rev
+        idx.cancel()
+
+        // Starting the same root after a cancel preserves the partial list while refreshing,
+        // then swaps in the full list.
+        idx.start(root)
+        assert idx.is_scanning() && idx.len() == held_len && idx.rev == held_rev
+        let done = drain(mut idx, 64)
+        assert done.finished && idx.is_ready() && idx.len() == 4 && !idx.full
+    }
+}
+
+test "refresh sees added and removed files without exposing a half list" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-fileindex")?
+        defer dir.close_quiet()
+        put(dir, "a.txt", "a\n")?
+        put(dir, "b.txt", "b\n")?
+        put(dir, "sub/c.txt", "c\n")?
+        let root = dir.path().clone()
+        let idx = Index.new()
+        idx.start(root)
+        drain(mut idx, 64)
+        assert idx.is_ready() && sorted(idx.paths.clone()) == ["a.txt", "b.txt", "sub/c.txt"]
+        let old = sorted(idx.paths.clone())
+        let old_rev = idx.rev
+
+        std.sys.Fs.remove(dir.join("b.txt")?)?
+        put(dir, "new.txt", "n\n")?
+        idx.start(root)
+        assert idx.is_scanning() && idx.len() == 3 && idx.rev == old_rev
+        let first = idx.step(1)
+        assert first.visited == 1 && idx.rev == old_rev
+        assert sorted(idx.paths.clone()) == old
+        idx.cancel()
+        assert idx.is_cancelled() && sorted(idx.paths.clone()) == old && idx.rev == old_rev
+
+        idx.start(root)
+        let done = drain(mut idx, 64)
+        assert done.finished && idx.is_ready()
+        assert sorted(idx.paths.clone()) == ["a.txt", "new.txt", "sub/c.txt"]
+        assert idx.rev > old_rev && idx.scanned == 3 && !idx.full
+    }
+}
+
+test "max_files caps a pass and reports full" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-fileindex")?
+        defer dir.close_quiet()
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] { put(dir, name, "x\n")? }
+        let root = dir.path().clone()
+        let idx = Index.new()
+        idx.set_max_files(2)
+        assert idx.max_files == 2
+        idx.start(root)
+        idx.set_max_files(0)
+        let done = drain(mut idx, 1)
+        assert done.finished && idx.is_ready() && idx.full
+        assert idx.len() == 2 && idx.scanned == 2
+        for p in idx.paths { assert p.ends_with(".txt") }
+
+        idx.start(root)
+        let all = drain(mut idx, 64)
+        assert all.finished && idx.is_ready() && !idx.full && idx.len() == 5 && idx.scanned == 5
+    }
+}
+
+test "empty root clears the list and missing root finishes empty with an error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-fileindex")?
+        defer dir.close_quiet()
+        put(dir, "a.txt", "a\n")?
+        let root = dir.path().clone()
+        let idx = Index.new()
+        idx.start(root)
+        drain(mut idx, 64)
+        assert idx.len() == 1 && idx.rev > 0
+        let before = idx.rev
+        idx.start("")
+        assert idx.is_idle() && idx.root.is_empty() && idx.len() == 0 && idx.rev > before
+        idx.start("")
+        assert idx.is_idle() && idx.len() == 0
+
+        let missing = std.path.join(root, "does-not-exist")
+        idx.start(missing)
+        let done = drain(mut idx, 4)
+        assert done.finished && idx.is_ready() && idx.len() == 0 && idx.errors > 0 && !idx.full
+    }
+}
+
+test "default cap holds 100,000 files and step_for advances within a time budget" {
+    provide { std.sys.Host } {
+        let fresh = Index.new()
+        assert DEFAULT_MAX == 100_000 && fresh.max_files == 100_000 && !fresh.full
+        let dir = std.r#test.TempDir.with_prefix("aorta-fileindex")?
+        defer dir.close_quiet()
+        for i in 0..80 { put(dir, "f${i}.txt", "x\n")? }
+        let root = dir.path().clone()
+        let idx = Index.new()
+        idx.start(root)
+        // The first call walks at least one slice of at most SLICE_ENTRIES entries.
+        let a = idx.step_for(1)
+        assert a.visited >= 1 && a.visited <= SLICE_ENTRIES
+        // A generous budget finishes the small tree in this call (or reports it was already done).
+        let b = idx.step_for(5_000_000_000)
+        assert (b.finished || a.finished) && idx.is_ready() && idx.len() == 80 && !idx.full
+        assert a.visited + b.visited >= 80
+        let idle = idx.step_for(1_000)
+        assert idle.visited == 0 && !idle.finished && idle.state is .Ready
+    }
+}
+
+test "step_for with zero budget walks exactly one slice" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-fileindex-zero")?
+        defer dir.close_quiet()
+        for i in 0..80u64 { put(dir, "f${i}.txt", "x\n")? }
+        let idx = Index.new()
+        idx.start(dir.path().clone())
+        let one = idx.step_for(0u64)
+        assert one.visited == SLICE_ENTRIES && one.added == SLICE_ENTRIES && !one.finished && idx.is_scanning()
+        let done = drain(mut idx, 64)
+        assert done.finished && idx.is_ready() && idx.len() == 80u64
+    }
+}
+
+test "switching roots clears the old list at once and reset cancels" {
+    provide { std.sys.Host } {
+        let one = std.r#test.TempDir.with_prefix("aorta-fileindex")?
+        defer one.close_quiet()
+        let two = std.r#test.TempDir.with_prefix("aorta-fileindex")?
+        defer two.close_quiet()
+        put(one, "one.txt", "1\n")?
+        put(two, "two.txt", "2\n")?
+        let idx = Index.new()
+        idx.start(one.path())
+        drain(mut idx, 64)
+        assert idx.is_ready() && idx.paths == ["one.txt"]
+        let rev = idx.rev
+        idx.start(two.path())
+        assert idx.is_scanning() && idx.root == two.path() && idx.len() == 0 && idx.rev > rev
+        drain(mut idx, 64)
+        assert idx.is_ready() && idx.paths == ["two.txt"]
+
+        idx.start(one.path())
+        let _ = idx.step(1)
+        idx.reset()
+        assert idx.is_idle() && idx.root.is_empty() && idx.len() == 0 && idx.scanned == 0 && idx.errors == 0 && !idx.full
+        let step = idx.step(8)
+        assert step.visited == 0 && step.state is .Idle
+    }
+}
+
+test "file index rejects a file as the workspace root, so Quick Open never gets an empty path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-fileindex-root")?
+        defer dir.close_quiet()
+        put(dir, "file.txt", "text")?
+        let idx = Index.new()
+        idx.start(dir.join("file.txt")?)
+        let done = drain(mut idx, 1)
+        assert done.finished && idx.is_ready()
+        assert idx.paths.is_empty() && idx.scanned == 0 && idx.errors == 1
+    }
+}

@@ -1,0 +1,390 @@
+/// Download service ported from VS Code 1.151.0
+/// (`../upstream/vscode/src/vs/platform/download/common/download.ts` and
+/// `../upstream/vscode/src/vs/platform/download/common/downloadService.ts`).
+///
+/// `DownloadService.download` mirrors `IDownloadService.download(uri, to, callSite, token)`:
+/// - `file` and `vscode-remote` resources are copied directly from the local filesystem.
+/// - `http` and `https` resources go through a pure, mockable transport hook.
+/// - A response is accepted only when its status is `200`; otherwise the error carries the
+///   upstream `Expected 200, got back <status> instead.\n\n<body>` message.
+/// - Cancellation is observed before copying and before/after the HTTP request.
+/// - The target's parent directories are created, and the payload is published atomically
+///   through a sibling temporary file (`std.sys.Fs.write_atomic`).
+namespace aorta.store
+
+/// A request handed to the mockable HTTP transport hook.
+@derive(Eq)
+pub struct DownloadHttpRequest {
+    pub method: str = "GET"
+    pub url: str = ""
+    pub call_site: str = ""
+}
+
+/// A response returned by the mockable HTTP transport hook.
+pub struct DownloadHttpResponse {
+    pub status_code: u16 = 200
+    pub body: Vec<u8> = []
+}
+
+/// Pure data transport hook. Tests enqueue scripted responses and inspect recorded requests.
+/// Exhausting the queue fails the download instead of touching the network.
+pub struct DownloadHttpTransport {
+    responses: Vec<DownloadHttpResponse> = []
+    requests: Vec<DownloadHttpRequest> = []
+}
+
+/// Failures produced by `DownloadService.download`.
+@derive(Eq, Show)
+pub enum DownloadError {
+    Cancelled,
+    InvalidUri { uri: str, reason: str },
+    UnsupportedScheme { scheme: str },
+    MissingSource { path: str },
+    Io { message: str },
+    TransportUnavailable { message: str },
+    UnexpectedStatus { status_code: u16, body: str },
+}
+
+/// The parsed pieces of a resource URI relevant to download dispatch.
+@derive(Eq)
+pub struct DownloadUri {
+    pub raw: str = ""
+    pub scheme: str = ""
+    pub authority: str = ""
+    pub path: str = ""
+    pub query: str = ""
+    pub fragment: str = ""
+}
+
+/// Mirrors `DownloadService`: direct local copy for `file`/`vscode-remote`, HTTP(S) otherwise.
+pub struct DownloadService {
+    priv transport: DownloadHttpTransport = DownloadHttpTransport {}
+}
+
+/// Creates a service whose HTTP transport has no scripted responses (and never opens a socket).
+pub fn DownloadService.new() -> DownloadService {
+    DownloadService {}
+}
+
+/// Creates a service with scripted HTTP responses queued in order.
+pub fn DownloadService.with_responses(responses: Vec<DownloadHttpResponse>) -> DownloadService {
+    DownloadService { transport: DownloadHttpTransport { responses: responses.clone(), requests: [] } }
+}
+
+/// Requests recorded by the mockable transport, in call order.
+pub fn DownloadService.requests(s: DownloadService) -> Vec<DownloadHttpRequest> {
+    s.transport.requests.clone()
+}
+
+/// Responses still waiting in the mock transport queue.
+pub fn DownloadService.pending_responses(s: DownloadService) -> u64 {
+    s.transport.responses.len()
+}
+
+priv fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+/// Decodes `%XX` escapes in a URI path (leaving malformed escapes untouched, like `decodeURIComponent` fallbacks).
+pub fn download_percent_decode(raw: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        if raw.byte(i) == 37u8 && i + 2u64 < n {
+            let hi = hex_value(raw.byte(i + 1u64))
+            let lo = hex_value(raw.byte(i + 2u64))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push((h << 4u8) | l)
+                i += 3u64
+                continue
+            }
+        }
+        out.push(raw.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Splits `raw` into scheme, authority, path, query and fragment.
+pub fn parse_download_uri(raw: str) -> Result<DownloadUri, DownloadError> {
+    let sep: Option<u64> = .None
+    let limit = raw.len()
+    let i: u64 = 0
+    while i + 2u64 < limit {
+        if raw.byte(i) == 58u8 && raw.byte(i + 1u64) == 47u8 && raw.byte(i + 2u64) == 47u8 {
+            sep = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let colon = match sep {
+        .Some(at) => at,
+        .None => return Result.Err(DownloadError.InvalidUri { uri: raw.clone(), reason: "missing scheme://" })
+    }
+    if colon == 0u64 {
+        return Result.Err(DownloadError.InvalidUri { uri: raw.clone(), reason: "empty scheme" })
+    }
+    let scheme = ascii_lower(raw[0..colon].clone())
+    let start = colon + 3u64
+    let after_authority = start
+
+    // Authority ends at the first '/', '?' or '#'.
+    while start < limit {
+        let b = raw.byte(start)
+        if b == 47u8 || b == 63u8 || b == 35u8 { break }
+        start += 1u64
+    }
+    let authority = raw[after_authority..start].clone()
+
+    let path_start = start
+    let path_end = start
+    while path_end < limit {
+        let b = raw.byte(path_end)
+        if b == 63u8 || b == 35u8 { break }
+        path_end += 1u64
+    }
+    let path = raw[path_start..path_end].clone()
+
+    let query = ""
+    let fragment = ""
+    let pos = path_end
+    if pos < limit && raw.byte(pos) == 63u8 {
+        let q_start = pos + 1u64
+        pos += 1u64
+        while pos < limit && raw.byte(pos) != 35u8 { pos += 1u64 }
+        query = raw[q_start..pos].clone()
+    }
+    if pos < limit && raw.byte(pos) == 35u8 {
+        fragment = raw[pos + 1u64..limit].clone()
+    }
+
+    Result.Ok(DownloadUri {
+        raw: raw.clone(),
+        scheme,
+        authority,
+        path,
+        query,
+        fragment,
+    })
+}
+
+priv fn is_drive_path(path: str) -> bool {
+    if path.len() < 3u64 { return false }
+    if path.byte(0) != 47u8 && path.byte(0) != 92u8 { return false }
+    let c = path.byte(1u64)
+    let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+    alpha && path.byte(2u64) == 58u8
+}
+
+/// Converts a parsed `file`/`vscode-remote` URI into a local path for `std.sys.Fs`.
+pub fn download_uri_to_local_path(uri: DownloadUri) -> Result<str, DownloadError> {
+    let decoded = download_percent_decode(uri.path.clone())
+    let windows = std.os.target() is .Windows
+    if windows {
+        let a = ascii_lower(uri.authority.clone())
+        if !uri.authority.is_empty() && a != "localhost" {
+            // UNC share: file://server/share/rest -> \\server\share\rest
+            let rest = decoded.replace("/", "\\")
+            let trimmed = if rest.starts_with("\\") { rest[1u64..rest.len()].clone() } else { rest.clone() }
+            return Result.Ok("\\\\${uri.authority}\\${trimmed}".clone())
+        }
+        let p = decoded
+        if is_drive_path(p.clone()) {
+            p = p[1u64..p.len()].clone()
+        }
+        Result.Ok(p.replace("/", "\\"))
+    } else {
+        if decoded.is_empty() {
+            return Result.Err(DownloadError.InvalidUri { uri: uri.raw.clone(), reason: "empty path" })
+        }
+        Result.Ok(decoded)
+    }
+}
+
+priv fn cancelled(token: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    match token {
+        .None => false,
+        .Some(t) => std.tasks.CancelToken.is_cancelled(t),
+    }
+}
+
+/// Ensures the parent directory of `target` exists, like `fileService.writeFile`.
+pub fn download_ensure_parent(target: str) -> Result<(), DownloadError> needs { std.sys.Fs } {
+    let parent = std.path.parent_in(std.path.host_flavor(), target.clone()) ?? ""
+    if parent.is_empty() || parent == "." || parent == "/" || parent == "\\" {
+        return Result.Ok(())
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        Result.Ok(())
+    } catch { e => Result.Err(DownloadError.Io { message: e.kind.message() }) }
+}
+
+/// Atomically places `bytes` at `target` through a sibling temporary file.
+pub fn download_place_atomic(target: str, bytes: [u8]) -> Result<(), DownloadError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(target, bytes)?
+        Result.Ok(())
+    } catch { e => Result.Err(DownloadError.Io { message: e.kind.message() }) }
+}
+
+/// Copies a local source file to the target, checking cancellation around the copy.
+pub fn download_copy_file(source: str, target: str, token: Option<std.tasks.CancelToken>) -> Result<(), DownloadError> needs { std.sys.Fs, std.tasks.Tasks } {
+    if cancelled(token) { return Result.Err(DownloadError.Cancelled) }
+    let bytes = try {
+        std.sys.Fs.read(source.clone())?
+    } catch { e => {
+        if e.kind is .NotFound {
+            return Result.Err(DownloadError.MissingSource { path: source.clone() })
+        }
+        return Result.Err(DownloadError.Io { message: e.kind.message() })
+    } }
+    if cancelled(token) { return Result.Err(DownloadError.Cancelled) }
+    match download_ensure_parent(target.clone()) {
+        .Ok(_) => ()
+        .Err(e) => return Result.Err(e)
+    }
+    if cancelled(token) { return Result.Err(DownloadError.Cancelled) }
+    download_place_atomic(target, bytes.view_of())
+}
+
+/// Performs one HTTP(S) GET through the mock transport hook.
+pub fn download_http(mut d: DownloadService, resource: str, call_site: str, token: Option<std.tasks.CancelToken>) -> Result<Vec<u8>, DownloadError> needs { std.tasks.Tasks } {
+    let req = DownloadHttpRequest { method: "GET".clone(), url: resource.clone(), call_site: call_site.clone() }
+    d.transport.requests.push(req)
+    if cancelled(token) { return Result.Err(DownloadError.Cancelled) }
+    let response = d.transport.responses.remove(0u64) ?? return Result.Err(DownloadError.TransportUnavailable {
+        message: "no mock HTTP response queued (network access is disabled)".clone()
+    })
+    if cancelled(token) { return Result.Err(DownloadError.Cancelled) }
+    if response.status_code == 200u16 {
+        return Result.Ok(response.body.clone())
+    }
+    let body = std.text.from_utf8_lossy(response.body.view_of())
+    Result.Err(DownloadError.UnexpectedStatus { status_code: response.status_code, body })
+}
+
+/// Port of `DownloadService.download(resource, target, callSite, cancellationToken)`.
+///
+/// `resource` and `target` are full URI strings (`file:///...`, `http://...`). Local targets are
+/// accepted as plain paths too when `target` has no scheme, matching test fixtures.
+pub fn DownloadService.download(mut d: DownloadService, resource: str, target: str, call_site: str, cancellation: Option<std.tasks.CancelToken>) -> Result<(), DownloadError> needs { std.sys.Fs, std.tasks.Tasks } {
+    if cancelled(cancellation) { return Result.Err(DownloadError.Cancelled) }
+
+    let source_uri = match parse_download_uri(resource.clone()) {
+        .Ok(u) => u,
+        .Err(e) => return Result.Err(e),
+    }
+    let target_path = if target.contains("://") {
+        let to_uri = match parse_download_uri(target.clone()) {
+            .Ok(u) => u,
+            .Err(e) => return Result.Err(e),
+        }
+        if to_uri.scheme != "file" {
+            return Result.Err(DownloadError.UnsupportedScheme { scheme: to_uri.scheme.clone() })
+        }
+        match download_uri_to_local_path(to_uri) {
+            .Ok(p) => p,
+            .Err(e) => return Result.Err(e),
+        }
+    } else {
+        target.clone()
+    }
+
+    // Intentionally only direct-copy file/remote resources, as upstream does.
+    if source_uri.scheme == "file" || source_uri.scheme == "vscode-remote" {
+        // Remote authority names a workspace host, not a UNC share; the path is still local.
+        let local_uri = if source_uri.scheme == "vscode-remote" {
+            DownloadUri { raw: source_uri.raw.clone(), scheme: source_uri.scheme.clone(), authority: "".clone(), path: source_uri.path.clone(), query: source_uri.query.clone(), fragment: source_uri.fragment.clone() }
+        } else { source_uri.clone() }
+        let source_path = match download_uri_to_local_path(local_uri) {
+            .Ok(p) => p,
+            .Err(e) => return Result.Err(e),
+        }
+        return download_copy_file(source_path, target_path, cancellation)
+    }
+
+    if source_uri.scheme != "http" && source_uri.scheme != "https" {
+        return Result.Err(DownloadError.UnsupportedScheme { scheme: source_uri.scheme.clone() })
+    }
+
+    let body = match download_http(mut d, resource.clone(), call_site.clone(), cancellation) {
+        .Ok(bytes) => bytes,
+        .Err(.UnexpectedStatus { status_code, body }) => {
+            return Result.Err(DownloadError.UnexpectedStatus {
+                status_code,
+                body: "Expected 200, got back ${status_code} instead.\n\n${body}".clone(),
+            })
+        }
+        .Err(e) => return Result.Err(e),
+    }
+    if cancelled(cancellation) { return Result.Err(DownloadError.Cancelled) }
+    match download_ensure_parent(target_path.clone()) {
+        .Ok(_) => ()
+        .Err(e) => return Result.Err(e)
+    }
+    if cancelled(cancellation) { return Result.Err(DownloadError.Cancelled) }
+    download_place_atomic(target_path, body.view_of())
+}
+
+/// Convenience wrapper for callers that do not need cancellation.
+pub fn DownloadService.download_uncancellable(mut d: DownloadService, resource: str, target: str, call_site: str) -> Result<(), DownloadError> needs { std.sys.Fs } {
+    // Inline the token-less path without a Tasks service dependency. Using `.None` still needs
+    // `Tasks` in the generic signature above, so callers with `Tasks` should use `download`.
+    if resource.contains("://") {
+        // Reuse `download` only when the service is provided; this fallback supports pure file jobs.
+        let uri = match parse_download_uri(resource.clone()) {
+            .Ok(u) => u,
+            .Err(e) => return Result.Err(e),
+        }
+        if uri.scheme == "file" || uri.scheme == "vscode-remote" {
+            let source_path = match download_uri_to_local_path(uri) {
+                .Ok(p) => p,
+                .Err(e) => return Result.Err(e),
+            }
+            let target_path = if target.contains("://") {
+                let to_uri = match parse_download_uri(target.clone()) {
+                    .Ok(u) => u,
+                    .Err(e) => return Result.Err(e),
+                }
+                match download_uri_to_local_path(to_uri) {
+                    .Ok(p) => p,
+                    .Err(e) => return Result.Err(e),
+                }
+            } else { target.clone() }
+            let bytes = try {
+                std.sys.Fs.read(source_path.clone())?
+            } catch { e => {
+                if e.kind is .NotFound { return Result.Err(DownloadError.MissingSource { path: source_path.clone() }) }
+                return Result.Err(DownloadError.Io { message: e.kind.message() })
+            } }
+            match download_ensure_parent(target_path.clone()) {
+                .Ok(_) => ()
+                .Err(e) => return Result.Err(e)
+            }
+            return download_place_atomic(target_path, bytes.view_of())
+        }
+    }
+    Result.Err(DownloadError.TransportUnavailable { message: "HTTP downloads require DownloadService.download with a Tasks provider".clone() })
+}
+
+/// Formats a `DownloadError` the way upstream surfaces it to callers.
+pub fn download_error_message(e: DownloadError) -> str {
+    match e {
+        .Cancelled => "Download cancelled".clone(),
+        .InvalidUri { uri, reason } => "Invalid download URI '${uri}': ${reason}".clone(),
+        .UnsupportedScheme { scheme } => "Unsupported download scheme '${scheme}'".clone(),
+        .MissingSource { path } => "Download source does not exist: ${path}".clone(),
+        .Io { message } => message.clone(),
+        .TransportUnavailable { message } => message.clone(),
+        .UnexpectedStatus { status_code: _, body } => body.clone(),
+    }
+}

@@ -1,0 +1,1433 @@
+/// Autocomplete without a language server: buffer word/symbol index, snippets, ranked
+/// candidates, a slot for LSP items, commit results for the editor, and a caret-anchored popup.
+///
+/// The module owns plain data only (no channels, processes or handles): a `Completion` fits in
+/// the app's `S` type of `ui.app.Runner.next`. Snippet mode after a snippet commit is the
+/// separate `SnippetSession` value in `snippets.blood`, also plain data.
+namespace aorta.complete
+
+/// Where a candidate came from. Used for ranking weight and the right-hand detail label.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Keyword
+    Local
+    Symbol
+    Snippet
+    Lsp
+}
+
+/// Declaration kind guessed by [[analyze]].
+@derive(Copy, Eq, Show)
+pub enum SymbolKind {
+    Function
+    Type
+    Constant
+    Variable
+    Local
+}
+
+/// One identifier in the buffer. `declared` is true when it appeared after a declaring keyword.
+pub struct Word {
+    pub text: str
+    pub kind: SymbolKind = .Local
+    pub declared: bool = false
+    pub count: u64 = 1
+    pub at: u64 = 0
+    pub line: u64 = 0
+}
+
+/// Buffer index: every non-keyword identifier with its declaration guess, frequency and first
+/// declaration offset. All offsets are UTF-8 byte offsets into the analyzed text.
+pub struct Index {
+    pub words: Vec<Word> = []
+    pub text_len: u64 = 0
+}
+
+/// One snippet: `prefix` is what the user types, `body` is LSP snippet syntax (expanded by
+/// [[expand]]). `description` is shown at the right of the popup row.
+pub struct Snippet {
+    pub prefix: str
+    pub body: str
+    pub description: str = ""
+}
+
+/// One completion item supplied by an LSP server through the module's LSP slot.
+pub struct LspItem {
+    pub label: str
+    pub insert: str = ""
+    pub detail: str = ""
+    /// Server preference, added straight to the score (for example from `sortText`).
+    pub sort: i64 = 0
+    /// True when `insert` is snippet syntax to expand on commit.
+    pub snippet: bool = false
+    /// Commit characters supplied by the server; empty means "use the policy defaults".
+    pub commit_chars: Vec<str> = []
+}
+
+/// A ranked or rankable completion candidate.
+pub struct Candidate {
+    pub label: str
+    pub insert: str = ""
+    /// Right-hand annotation: "fn", "local", "snippet", "keyword", a signature, ...
+    pub detail: str = ""
+    pub kind: Kind = .Symbol
+    /// Extra score from the caller or an LSP server.
+    pub priority: i64 = 0
+    /// Occurrences in the buffer; adds a small frequency bonus.
+    pub count: u64 = 1
+    /// Filled in by [[rank]].
+    pub score: i64 = 0
+    /// True when `insert` is snippet syntax and should be expanded on commit.
+    pub snippet: bool = false
+    /// Commit characters carried from an LSP item; empty means "use the policy defaults".
+    pub commit_chars: Vec<str> = []
+}
+
+/// Result of [[place]]: view rectangle, visible row count and whether it flipped above.
+@derive(Copy)
+pub struct Placement {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub rows: u64
+    pub above: bool
+}
+
+/// Identifier range before the caret: `text[start..end]` is the completion prefix. `end` is the
+/// caret clamped to a UTF-8 scalar boundary.
+@derive(Copy, Eq, Show)
+pub struct Context {
+    pub start: u64
+    pub end: u64
+}
+
+/// Caret position in view coordinates. `x` is the caret's left edge, `y` its line top, `line_h`
+/// the line height. The app computes these from buffer row/column and scroll offsets.
+@derive(Copy)
+pub struct Anchor {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub line_h: f32 = 20.0
+}
+
+/// Colors of the popup. Defaults are the values of `app/theme.blood` (raised surface, warm edge,
+/// bone text, muted details, blood red accent); the app may pass its own `Look`.
+@derive(Copy)
+pub struct Look {
+    pub panel: ui.Color = ui.Color.from_rgb(0x211A18, 1.0)
+    pub edge: ui.Color = ui.Color.from_rgb(0x382C28, 1.0)
+    pub select: ui.Color = ui.Color.from_rgb(0x5A2622, 1.0)
+    pub text: ui.Color = ui.Color.from_rgb(0xE8DFD8, 1.0)
+    pub muted: ui.Color = ui.Color.from_rgb(0xA89C95, 1.0)
+    pub faint: ui.Color = ui.Color.from_rgb(0x76695F, 1.0)
+    pub accent: ui.Color = ui.Color.from_rgb(0xD9584C, 1.0)
+}
+
+/// The result of accepting a candidate. Replace document `[start, end)` with `text`. When
+/// `snippet` is true, `expansion` holds the expanded tab stops relative to `start`; start a
+/// [[SnippetSession]] with `SnippetSession.start(expansion, start)` after the edit.
+pub struct Commit {
+    pub start: u64
+    pub end: u64
+    pub text: str
+    pub snippet: bool = false
+    pub expansion: Option<Expansion> = .None
+}
+
+/// Messages sent by the popup view or by the app's own key map.
+pub enum Msg {
+    Move { delta: i64 }
+    Page { delta: i64, rows: u64 }
+    Wheel { dy: f32, rows: u64 }
+    Pick { index: u64 }
+    Accept
+    Close
+}
+
+/// Autocomplete state: popup state, query, buffer index, snippets and the LSP slot.
+/// Plain owned data, so it fits in the app's `S: std.Storable`.
+pub struct Completion {
+    pub open: bool = false
+    pub items: Vec<Candidate> = []
+    pub sel: u64 = 0
+    /// First visible row hint; the view keeps the selection visible on top of this.
+    pub top: u64 = 0
+    /// The prefix that produced `items`.
+    pub query: str = ""
+    /// Document byte range of the prefix being replaced on commit.
+    pub start: u64 = 0
+    pub end: u64 = 0
+    /// True when opened explicitly (Ctrl+Space), which allows an empty prefix.
+    pub explicit: bool = false
+    pub max_items: u64 = 50
+    pub index: Index = Index {}
+    pub snippets: Vec<Snippet> = []
+    /// Language-scoped snippets, filtered and merged for `language` on every refresh.
+    pub scoped: Vec<ScopedSnippet> = []
+    /// Current language ID used by [[merge_scoped_snippets]].
+    pub language: str = ""
+    /// Where snippet candidates sit in the list (default keeps the normal ranking).
+    pub placement: SnippetPlacement = .Inline
+    /// Policy used by [[Completion.on_commit_char]].
+    pub commit_policy: CommitCharPolicy = CommitCharPolicy {}
+    lsp: Vec<LspItem> = []
+}
+
+pub const POPUP_W: f32 = 320.0
+pub const ROW_H: f32 = 24.0
+pub const PAD_X: f32 = 4.0
+pub const PAD_Y: f32 = 4.0
+pub const MAX_ROWS: u64 = 8
+pub const MARGIN: f32 = 8.0
+pub const GAP: f32 = 4.0
+
+// ---- Text helpers ----
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    b >= 128u8 || b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 95u8
+}
+
+priv fn is_word_start(b: u8) -> bool {
+    b >= 128u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 95u8
+}
+
+/// End of the UTF-8 scalar starting at `i` (clamped).
+priv fn next_scalar_end(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i >= n { return n }
+    let j = i + 1u64
+    while j < n && !s.is_char_boundary(j) { j += 1u64 }
+    j
+}
+
+/// Start of the UTF-8 scalar ending just before `i` (`i > 0`).
+priv fn scalar_start(s: str, i: u64) -> u64 {
+    let p = i - 1u64
+    while p > 0 && (s.byte(p) & 192u8) == 128u8 { p -= 1u64 }
+    p
+}
+
+/// End of the identifier starting at `i`.
+priv fn ident_end(s: str, i: u64) -> u64 {
+    let n = s.len()
+    let k = i
+    while k < n {
+        let b = s.byte(k)
+        if b < 128u8 {
+            if is_ident_byte(b) { k += 1u64 } else { break }
+        } else {
+            k = next_scalar_end(s, k)
+        }
+    }
+    k
+}
+
+// ---- Keywords and snippets ----
+
+/// Language words offered as keyword candidates.
+pub fn keywords() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("fn".clone()); out.push("let".clone()); out.push("mut".clone()); out.push("pub".clone())
+    out.push("const".clone()); out.push("static".clone()); out.push("struct".clone()); out.push("enum".clone())
+    out.push("trait".clone()); out.push("type".clone()); out.push("impl".clone()); out.push("match".clone())
+    out.push("if".clone()); out.push("else".clone()); out.push("for".clone()); out.push("in".clone())
+    out.push("while".clone()); out.push("loop".clone()); out.push("break".clone()); out.push("continue".clone())
+    out.push("return".clone()); out.push("test".clone()); out.push("assert".clone()); out.push("true".clone())
+    out.push("false".clone()); out.push("None".clone()); out.push("Some".clone()); out.push("Ok".clone())
+    out.push("Err".clone()); out.push("needs".clone()); out.push("fails".clone()); out.push("move".clone())
+    out.push("clone".clone()); out.push("use".clone()); out.push("defer".clone())
+    out
+}
+
+priv fn is_keyword(w: str) -> bool {
+    match w {
+        "fn" | "let" | "mut" | "pub" | "const" | "static" | "struct" | "enum"
+        | "trait" | "type" | "impl" | "match" | "if" | "else" | "for" | "in"
+        | "while" | "loop" | "break" | "continue" | "return" | "test" | "assert"
+        | "true" | "false" | "None" | "Some" | "Ok" | "Err" | "needs" | "fails"
+        | "move" | "clone" | "use" | "defer" => true
+        _ => false
+    }
+}
+
+/// Starter snippets shipped with the module. The app may replace them with
+/// [[Completion.set_snippets]].
+pub fn builtin_snippets() -> Vec<Snippet> {
+    let d = "$"
+    [
+        Snippet { prefix: "fn", body: "fn ${d}{1:name}(${d}{2:args}) {\n\t${d}0\n}", description: "function" }
+        Snippet { prefix: "for", body: "for ${d}{1:i} in ${d}{2:0..n} {\n\t${d}0\n}", description: "for loop" }
+        Snippet { prefix: "if", body: "if ${d}{1:condition} {\n\t${d}0\n}", description: "if block" }
+        Snippet { prefix: "ifelse", body: "if ${d}{1:condition} {\n\t${d}{2}\n} else {\n\t${d}0\n}", description: "if / else" }
+        Snippet { prefix: "while", body: "while ${d}{1:condition} {\n\t${d}0\n}", description: "while loop" }
+        Snippet { prefix: "match", body: "match ${d}{1:value} {\n\t${d}{2:pattern} => ${d}{3:result}\n\t_ => ${d}0\n}", description: "match expression" }
+        Snippet { prefix: "struct", body: "struct ${d}{1:Name} {\n\tpub ${d}{2:field}: ${d}{3:Type}\n}\n${d}0", description: "struct" }
+        Snippet { prefix: "enum", body: "enum ${d}{1:Name} {\n\t${d}{2:Variant}\n}\n${d}0", description: "enum" }
+        Snippet { prefix: "test", body: "test \"${d}{1:name}\" {\n\t${d}0\n}", description: "test block" }
+        Snippet { prefix: "let", body: "let ${d}{1:name} = ${d}{2:value}", description: "let binding" }
+        Snippet { prefix: "log", body: "${d}{1:value}", description: "placeholder" }
+    ]
+}
+
+/// Right-hand detail text for a buffer word kind.
+pub fn kind_detail(k: SymbolKind) -> str {
+    match k {
+        SymbolKind.Function => "fn"
+        SymbolKind.Type => "type"
+        SymbolKind.Constant => "const"
+        SymbolKind.Variable => "var"
+        SymbolKind.Local => "local"
+    }
+}
+
+// ---- Buffer index ----
+
+priv fn decl_kind(prev: str) -> SymbolKind {
+    match prev {
+        "fn" | "func" | "function" => SymbolKind.Function
+        "struct" | "enum" | "trait" | "type" | "class" | "interface" | "union" => SymbolKind.Type
+        "const" | "static" => SymbolKind.Constant
+        "let" | "var" | "mut" => SymbolKind.Variable
+        _ => SymbolKind.Local
+    }
+}
+
+priv fn is_decl_keyword(prev: str) -> bool {
+    prev == "fn" || prev == "func" || prev == "function" || prev == "struct" || prev == "enum"
+        || prev == "trait" || prev == "type" || prev == "class" || prev == "interface"
+        || prev == "union" || prev == "const" || prev == "static" || prev == "let"
+        || prev == "var" || prev == "mut"
+}
+
+/// Scans `text` once and returns its identifiers with declaration guesses, frequencies and
+/// byte offsets. Keywords are skipped. Non-ASCII scalars count as identifier characters.
+pub fn analyze(text: str) -> Index {
+    let words: Vec<Word> = []
+    let lookup: Map<str, u64> = Map.new<str, u64>()
+    let n = text.len()
+    let i = 0u64
+    let line = 0u64
+    let prev = ""
+    while i < n {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 {
+            line += 1u64
+            i += 1u64
+            if b == 13u8 && i < n && text.byte(i) == 10u8 { i += 1 }
+            continue
+        }
+        if is_word_start(b) {
+            let e = ident_end(text, i)
+            let raw = text[i..e].clone()
+            let low = std.text.ascii_lower_str(raw)
+            if is_keyword(low) {
+                prev = move low
+                i = e
+                continue
+            }
+            let decl = is_decl_keyword(prev)
+            let kind = decl_kind(prev)
+            prev = ""
+            let hit = lookup.lookup_str(low)
+            if hit is .Some(ix) {
+                words[ix].count += 1u64
+                if decl && !words[ix].declared {
+                    words[ix].declared = true
+                    words[ix].kind = kind
+                    words[ix].at = i
+                    words[ix].line = line
+                }
+            } else {
+                words.push(Word {
+                    text: move raw, kind: if decl { kind } else { SymbolKind.Local }, declared: decl,
+                    count: 1u64, at: i, line
+                })
+                lookup.insert(low, words.len() - 1u64)
+            }
+            i = e
+        } else if b >= 48u8 && b <= 57u8 {
+            // Skip numeric literals (including suffixes) so digits never become candidates.
+            let k = i
+            while k < n && is_ident_byte(text.byte(k)) && text.byte(k) < 128u8 { k += 1u64 }
+            prev = ""
+            i = k
+        } else {
+            if b != 32u8 && b != 9u8 && b != 13u8 { prev = "" }
+            i += 1u64
+        }
+    }
+    Index { words, text_len: n }
+}
+
+// ---- Prefix context ----
+
+/// The identifier prefix directly before `caret` in `text`. Works on UTF-8 byte offsets and
+/// never splits a scalar: a caret inside a multi-byte scalar snaps back to that scalar's start.
+pub fn context(text: str, caret: u64) -> Context {
+    let n = text.len()
+    let end = if caret > n { n } else { caret }
+    end = text.floor_char_boundary(end)
+    let start = end
+    while start > 0u64 {
+        let p = scalar_start(text, start)
+        let b = text.byte(p)
+        if !is_ident_byte(b) { break }
+        start = p
+    }
+    Context { start, end }
+}
+
+// ---- Matching and ranking ----
+
+priv fn find_opt(hay: str, needle: str) -> Option<u64> {
+    try { .Some(hay.find(needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn match_score_lower(query: str, q: str, label: str) -> i64 {
+    if query.is_empty() { return 0 }
+    if label == query { return 1200 }
+    if label.len() == q.len() && cmp_ascii_lower(label, q) == 0 { return 1150 }
+    if label.starts_with(query) { return 1000 }
+    let l = std.text.ascii_lower_str(label)
+    if l.starts_with(q) { return 950 }
+    if find_opt(l, q) is .Some(pos) {
+        let boundary = pos > 0u64 && !is_ident_byte(l.byte(pos - 1u64))
+        let base: i64 = if boundary { 720i64 } else { 640i64 }
+        let pen = if pos > 50u64 { 50u64 } else { pos }
+        return base - pen.to_i64()
+    }
+    // Subsequence: every scalar of q appears in order in l.
+    let qi = 0u64
+    let li = 0u64
+    let score = 250i64
+    let first = true
+    let last_end = 0u64
+    while qi < q.len() {
+        let qe = next_scalar_end(q, qi)
+        let want = q[qi..qe]
+        let scan = li
+        let found = l.len()
+        let found_end = l.len()
+        while scan < l.len() {
+            let se = next_scalar_end(l, scan)
+            if l[scan..se] == want {
+                found = scan
+                found_end = se
+                break
+            }
+            scan = se
+        }
+        if found == l.len() { return -1i64 }
+        if !first {
+            if found == last_end {
+                score += 12i64
+            } else if found > last_end {
+                let gap = found - last_end
+                score -= if gap > 8u64 { 8i64 } else { gap.to_i64() }
+            }
+        }
+        if found == 0u64 || !is_ident_byte(l.byte(found - 1u64)) { score += 15i64 }
+        first = false
+        last_end = found_end
+        li = found_end
+        qi = qe
+    }
+    let capped = if score > 540i64 { 540i64 } else if score < 50i64 { 50i64 } else { score }
+    capped
+}
+
+/// Case-insensitive (ASCII folding) match quality. Returns -1 when `query` does not match,
+/// otherwise a score where exact > prefix > substring > subsequence. An empty query matches
+/// everything with score 0.
+pub fn match_score(query: str, label: str) -> i64 {
+    if query.is_empty() { return 0 }
+    if label == query { return 1200 }
+    let q = std.text.ascii_lower_str(query)
+    match_score_lower(query, q, label)
+}
+
+/// Bytes of `label` matched by `query`, for highlighting in the popup. Substring matches return
+/// one span; subsequence matches return one span per matched scalar.
+pub fn match_spans(query: str, label: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    if query.is_empty() { return out }
+    let q = std.text.ascii_lower_str(query)
+    let l = std.text.ascii_lower_str(label)
+    if find_opt(l, q) is .Some(pos) {
+        if pos < l.len() { out.push(Span { start: pos, end: pos + q.len() }) }
+        return out
+    }
+    let qi = 0u64
+    let li = 0u64
+    while qi < q.len() {
+        let qe = next_scalar_end(q, qi)
+        let want = q[qi..qe]
+        let scan = li
+        let hit = false
+        while scan < l.len() {
+            let se = next_scalar_end(l, scan)
+            if l[scan..se] == want {
+                out.push(Span { start: scan, end: se })
+                li = se
+                hit = true
+                break
+            }
+            scan = se
+        }
+        if !hit { break }
+        qi = qe
+    }
+    out
+}
+
+priv fn kind_bonus(k: Kind) -> i64 {
+    match k {
+        Kind.Keyword => 5i64
+        Kind.Local => 35i64
+        Kind.Symbol => 30i64
+        Kind.Snippet => 20i64
+        Kind.Lsp => 28i64
+    }
+}
+
+priv fn kind_order(k: Kind) -> u64 {
+    match k {
+        Kind.Keyword => 0u64
+        Kind.Snippet => 1u64
+        Kind.Local => 2u64
+        Kind.Symbol => 3u64
+        Kind.Lsp => 4u64
+    }
+}
+
+/// Compare two strings in ASCII-lowercase byte order without allocating.
+priv fn cmp_ascii_lower(a: str, b: str) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    let i: u64 = 0
+    while i < n {
+        let ca = ascii_lower_byte(a.byte(i))
+        let cb = ascii_lower_byte(b.byte(i))
+        if ca < cb { return -1i64 }
+        if ca > cb { return 1i64 }
+        i += 1u64
+    }
+    if na < nb { -1i64 } else if na > nb { 1i64 } else { 0i64 }
+}
+
+/// Filters `items` to those matching `query` and returns them best first. Scoring adds a small
+/// kind preference, occurrence frequency and caller/LSP `priority`; ties break by label, kind
+/// and insert text so results are deterministic.
+pub fn rank(query: str, items: Vec<Candidate>) -> Vec<Candidate> {
+    let q = if query.is_empty() { "".clone() } else { std.text.ascii_lower_str(query) }
+    let scored: Vec<Candidate> = []
+    for item in items {
+        let base = match_score_lower(query, q, item.label)
+        if base < 0i64 { continue }
+        let c = item.clone()
+        let freq = if c.count > 5u64 { 5u64 } else { c.count }
+        let len_pen = (c.label.len() / 8u64).to_i64()
+        c.score = base + kind_bonus(c.kind) + c.priority + (freq * 3u64).to_i64() - len_pen
+        scored.push(move c)
+    }
+    scored.sort_by { a: Candidate, b: Candidate =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater }
+        else {
+            let cmp = cmp_ascii_lower(a.label, b.label)
+            if cmp < 0i64 { .Less } else if cmp > 0i64 { .Greater }
+            else {
+                let ka = kind_order(a.kind)
+                let kb = kind_order(b.kind)
+                if ka < kb { .Less } else if ka > kb { .Greater }
+                else if a.insert < b.insert { .Less } else if a.insert > b.insert { .Greater }
+                else { .Equal }
+            }
+        }
+    }
+    scored
+}
+
+// ---- Completion state ----
+
+pub fn Completion.new() -> Completion {
+    Completion { snippets: builtin_snippets() }
+}
+
+/// Replaces the buffer index from `text` (calls [[analyze]]). Call after the buffer text
+/// changes, before [[Completion.refresh]].
+pub fn Completion.index_text(mut c: Completion, text: str) {
+    c.index = analyze(text)
+}
+
+/// Replaces the snippet list. Built-in snippets are installed by [[Completion.new]].
+pub fn Completion.set_snippets(mut c: Completion, move snippets: Vec<Snippet>) {
+    c.snippets = move snippets
+    if c.open { c.rescore() }
+}
+
+/// Puts items from an LSP server in the LSP slot. They stay until replaced or cleared, and are
+/// merged with buffer candidates, snippets and keywords on every refresh.
+pub fn Completion.set_lsp(mut c: Completion, move items: Vec<LspItem>) {
+    c.lsp = move items
+    if c.open { c.rescore() }
+}
+
+/// Reads the LSP slot without refreshing the popup (used by the suggest source glue).
+pub fn Completion.lsp_items(c: Completion) -> Vec<LspItem> { c.lsp.clone() }
+
+/// Empties the LSP slot.
+pub fn Completion.clear_lsp(mut c: Completion) {
+    c.lsp = []
+    if c.open { c.rescore() }
+}
+
+/// Sets the language ID used to filter and merge [[ScopedSnippet]] entries.
+pub fn Completion.set_language(mut c: Completion, language: str) {
+    c.language = language.clone()
+    if c.open { c.rescore() }
+}
+
+/// Replaces the language-scoped snippet list. On every refresh the entries are
+/// filtered for `c.language` and merged over global ones with
+/// [[merge_scoped_snippets]]; a matching scoped snippet wins the same prefix
+/// over [[Completion.set_snippets]] entries and over other scoped snippets.
+pub fn Completion.set_scoped_snippets(mut c: Completion, move items: Vec<ScopedSnippet>) {
+    c.scoped = move items
+    if c.open { c.rescore() }
+}
+
+/// Sets where snippet candidates sit in the popup: `.Inline` (default ranking),
+/// `.Top`, `.Bottom` or `.None` (snippets dropped).
+pub fn Completion.set_placement(mut c: Completion, placement: SnippetPlacement) {
+    c.placement = placement
+    if c.open { c.rescore() }
+}
+
+/// Sets the commit-character policy used by [[Completion.on_commit_char]].
+pub fn Completion.set_commit_policy(mut c: Completion, policy: CommitCharPolicy) {
+    c.commit_policy = policy.clone()
+}
+
+priv fn add_candidate(mut items: Vec<Candidate>, mut seen: Map<str, bool>, move c: Candidate) {
+    let key = std.text.ascii_lower_str(c.label)
+    if seen.contains(key.clone()) { return }
+    seen.insert(key, true)
+    items.push(move c)
+}
+
+priv fn Completion.gather(c: Completion) -> Vec<Candidate> {
+    let items: Vec<Candidate> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    // LSP items win duplicate labels.
+    for it in c.lsp {
+        let ins = if it.insert.is_empty() { it.label.clone() } else { it.insert.clone() }
+        let detail = if it.detail.is_empty() { "lsp".clone() } else { it.detail.clone() }
+        add_candidate(mut items, mut seen, Candidate {
+            label: it.label.clone(), insert: ins, detail, kind: .Lsp, priority: it.sort,
+            snippet: it.snippet, commit_chars: it.commit_chars.clone()
+        })
+    }
+    for w in c.index.words {
+        add_candidate(mut items, mut seen, Candidate {
+            label: w.text.clone(), insert: w.text.clone(), detail: kind_detail(w.kind)
+            kind: if w.declared { .Symbol } else { .Local }, count: w.count
+        })
+    }
+    // Language-scoped snippets (filtered and merged for c.language) come before the
+    // plain snippet list, so a matching scoped snippet wins a duplicate prefix.
+    let scoped = merge_scoped_snippets(c.scoped.clone(), c.language.clone())
+    for s in scoped {
+        let detail = if s.description.is_empty() { "snippet".clone() } else { s.description.clone() }
+        add_candidate(mut items, mut seen, Candidate {
+            label: s.prefix.clone(), insert: s.body.clone(), detail, kind: .Snippet, snippet: true
+        })
+    }
+    for s in c.snippets {
+        let detail = if s.description.is_empty() { "snippet".clone() } else { s.description.clone() }
+        add_candidate(mut items, mut seen, Candidate {
+            label: s.prefix.clone(), insert: s.body.clone(), detail, kind: .Snippet, snippet: true
+        })
+    }
+    for k in keywords() {
+        add_candidate(mut items, mut seen, Candidate {
+            label: k.clone(), insert: k.clone(), detail: "keyword", kind: .Keyword
+        })
+    }
+    items
+}
+
+/// Applies [[SnippetPlacement]] to an already ranked list: `Inline` keeps it as is,
+/// `None` drops snippets, `Top` moves snippets first and `Bottom` moves them last.
+priv fn apply_placement(move ranked: Vec<Candidate>, placement: SnippetPlacement) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    match placement {
+        SnippetPlacement.Inline => { return move ranked }
+        SnippetPlacement.None => {
+            for c in move ranked { if c.kind != .Snippet { out.push(move c) } }
+        }
+        SnippetPlacement.Top => {
+            for c in ranked { if c.kind == .Snippet { out.push(c.clone()) } }
+            for c in ranked { if c.kind != .Snippet { out.push(c.clone()) } }
+        }
+        SnippetPlacement.Bottom => {
+            for c in ranked { if c.kind != .Snippet { out.push(c.clone()) } }
+            for c in ranked { if c.kind == .Snippet { out.push(c.clone()) } }
+        }
+    }
+    out
+}
+
+/// Recomputes the popup from `text` and `caret`. Call after every edit or caret move while the
+/// popup is open, and on every typed character. With `explicit` false an empty prefix closes the
+/// popup; with true (Ctrl+Space) an empty prefix lists everything. Returns whether it is open.
+pub fn Completion.refresh(mut c: Completion, text: str, caret: u64, explicit: bool) -> bool {
+    let ctx = context(text, caret)
+    let prefix = text[ctx.start..ctx.end].clone()
+    if prefix.is_empty() && !explicit {
+        c.close()
+        return false
+    }
+    c.query = prefix
+    c.start = ctx.start
+    c.end = ctx.end
+    c.explicit = explicit
+    c.sel = 0u64
+    c.top = 0u64
+    let ranked = apply_placement(rank(c.query.clone(), c.gather()), c.placement)
+    let limit = if c.max_items == 0u64 { 1u64 } else { c.max_items }
+    if ranked.len() > limit { ranked.truncate(limit) }
+    if ranked.is_empty() {
+        c.items = []
+        c.open = false
+        return false
+    }
+    c.items = move ranked
+    c.open = true
+    true
+}
+
+/// Explicit trigger (Ctrl+Space): allows an empty prefix.
+pub fn Completion.trigger(mut c: Completion, text: str, caret: u64) -> bool {
+    c.refresh(text, caret, true)
+}
+
+/// Auto trigger: opens only when the caret follows an identifier character.
+pub fn Completion.on_type(mut c: Completion, text: str, caret: u64) -> bool {
+    c.refresh(text, caret, false)
+}
+
+priv fn Completion.rescore(mut c: Completion) {
+    let ranked = apply_placement(rank(c.query.clone(), c.gather()), c.placement)
+    let limit = if c.max_items == 0u64 { 1u64 } else { c.max_items }
+    if ranked.len() > limit { ranked.truncate(limit) }
+    c.items = move ranked
+    if c.items.is_empty() {
+        c.close()
+    } else {
+        if c.sel >= c.items.len() { c.sel = c.items.len() - 1u64 }
+        if c.top >= c.items.len() { c.top = 0u64 }
+    }
+}
+
+/// Closes the popup and forgets the candidate list. The buffer index, snippets and LSP slot stay.
+pub fn Completion.close(mut c: Completion) {
+    c.open = false
+    c.items = []
+    c.sel = 0u64
+    c.top = 0u64
+    c.query = ""
+    c.start = 0u64
+    c.end = 0u64
+    c.explicit = false
+}
+
+pub fn Completion.is_open(c: Completion) -> bool { c.open }
+pub fn Completion.len(c: Completion) -> u64 { c.items.len() }
+
+/// Selects a row by index, clamped to the available rows.
+pub fn Completion.select(mut c: Completion, index: u64) {
+    if c.items.is_empty() { return }
+    c.sel = if index >= c.items.len() { c.items.len() - 1u64 } else { index }
+}
+
+/// Moves the selection by `delta` rows, clamped at both ends.
+pub fn Completion.move_by(mut c: Completion, delta: i64) {
+    if c.items.is_empty() { return }
+    let n = c.items.len().to_i64()
+    let next = c.sel.to_i64() + delta
+    if next < 0i64 { next = 0i64 }
+    if next >= n { next = n - 1i64 }
+    c.sel = next.to_u64()
+}
+
+/// Moves the selection by `delta` pages of `rows` rows, clamped.
+pub fn Completion.page(mut c: Completion, delta: i64, rows: u64) {
+    let step = if rows == 0u64 { 1u64 } else { rows }
+    c.move_by(delta * step.to_i64())
+}
+
+/// Scrolls the visible window hint by a wheel delta in points.
+pub fn Completion.wheel(mut c: Completion, dy: f32, rows: u64) {
+    if c.items.is_empty() { return }
+    let step = if rows == 0u64 { 1u64 } else { rows }
+    let max_top = if c.items.len() > step { c.items.len() - step } else { 0u64 }
+    let delta = (dy / ROW_H).to_i64()
+    let next = c.top.to_i64() + delta
+    if next < 0i64 { next = 0i64 }
+    if next > max_top.to_i64() { next = max_top.to_i64() }
+    c.top = next.to_u64()
+}
+
+/// Accepts the selected candidate.
+pub fn Completion.accept(mut c: Completion) -> Option<Commit> {
+    c.commit(c.sel)
+}
+
+/// Accepts candidate `index`, closes the popup and returns what the editor should insert.
+/// Snippet bodies are expanded here with [[expand]]; plain candidates insert as-is.
+pub fn Completion.commit(mut c: Completion, index: u64) -> Option<Commit> {
+    if !c.open || index >= c.items.len() { return .None }
+    let cand = c.items[index].clone()
+    let start = c.start
+    let end = c.end
+    c.close()
+    let raw = if cand.insert.is_empty() { cand.label.clone() } else { cand.insert.clone() }
+    if cand.snippet || cand.kind == .Snippet {
+        let ex = expand(raw)
+        let text = ex.text.clone()
+        .Some(Commit { start, end, text, snippet: true, expansion: .Some(ex) })
+    } else {
+        .Some(Commit { start, end, text: raw, snippet: false, expansion: .None })
+    }
+}
+
+/// Accepts the selected candidate when typing `ch` should commit it under
+/// `c.commit_policy`, using the selected item's own `commit_chars` (from an
+/// LSP item) when it has any. Returns the commit and the typed character to
+/// insert after it, or `.None` with the popup left open.
+pub fn Completion.on_commit_char(mut c: Completion, ch: str) -> Option<CommitCharResult> {
+    if !c.open || c.items.is_empty() || c.sel >= c.items.len() { return .None }
+    let item = c.items[c.sel].clone()
+    let policy = c.commit_policy.clone()
+    commit_on_char(mut c, ch, item.commit_chars, policy)
+}
+
+/// Applies a popup message to the state. Returns a [[Commit]] when the message accepted an item.
+pub fn Completion.apply(mut c: Completion, move m: Msg) -> Option<Commit> {
+    match move m {
+        Msg.Move { delta } => { c.move_by(delta); .None }
+        Msg.Page { delta, rows } => { c.page(delta, rows); .None }
+        Msg.Wheel { dy, rows } => { c.wheel(dy, rows); .None }
+        Msg.Pick { index } => c.commit(index)
+        Msg.Accept => c.accept()
+        Msg.Close => { c.close(); .None }
+    }
+}
+
+/// Starts snippet mode for a snippet commit at the document offset where it was inserted.
+pub fn Commit.session(c: Commit) -> Option<SnippetSession> {
+    let at = c.start
+    let ex = c.expansion.clone()
+    match ex {
+        .Some(e) => .Some(SnippetSession.start(move e, at))
+        .None => .None
+    }
+}
+
+// ---- Popup placement and view ----
+
+/// Places a popup of up to `MAX_ROWS` rows next to `anchor` inside a `view_w` by `view_h` view.
+/// Prefers below the caret, flips above when below does not fit and above does, keeps at least
+/// one row when the window is tiny, and clamps horizontally within `MARGIN`. Pure and testable.
+pub fn place(anchor: Anchor, count: u64, view_w: f32, view_h: f32) -> Placement {
+    let avail_w = view_w - 2.0 * MARGIN
+    let w = if avail_w < 40.0 { if view_w > 0.0 { view_w } else { 0.0 } }
+        else if avail_w < POPUP_W { avail_w } else { POPUP_W }
+    let max_x = view_w - MARGIN - w
+    let x = anchor.x
+    if view_w < w + 2.0 * MARGIN { x = 0.0 } else {
+        if x < MARGIN { x = MARGIN }
+        if x > max_x { x = max_x }
+    }
+    let want = if count == 0u64 { 0u64 } else if count > MAX_ROWS { MAX_ROWS } else { count }
+    if want == 0u64 {
+        return Placement { x, y: 0.0, w, h: 0.0, rows: 0u64, above: false }
+    }
+    let desired = want.to_f32() * ROW_H + 2.0 * PAD_Y
+    let below_y = anchor.y + anchor.line_h + GAP
+    let below_room = view_h - MARGIN - below_y
+    let above_y = anchor.y - GAP
+    let above_room = above_y - MARGIN
+    let above = false
+    let rows = want
+    let y = below_y
+    if desired <= below_room {
+        // fits below
+    } else if desired <= above_room {
+        above = true
+        rows = want
+    } else {
+        let cap_below = if below_room > 2.0 * PAD_Y { ((below_room - 2.0 * PAD_Y) / ROW_H).to_u64() } else { 0u64 }
+        let cap_above = if above_room > 2.0 * PAD_Y { ((above_room - 2.0 * PAD_Y) / ROW_H).to_u64() } else { 0u64 }
+        above = cap_above > cap_below
+        let cap = if above { cap_above } else { cap_below }
+        rows = if cap < 1u64 { 1u64 } else if cap > want { want } else { cap }
+    }
+    let h = rows.to_f32() * ROW_H + 2.0 * PAD_Y
+    if above {
+        y = above_y - h
+        if y < MARGIN { y = MARGIN }
+        if y < 0.0 { y = 0.0 }
+    } else {
+        if y + h > view_h - MARGIN { y = view_h - MARGIN - h }
+        if y < 0.0 { y = 0.0 }
+        if y + h > view_h && view_h > h { y = view_h - h }
+    }
+    Placement { x, y, w, h, rows: rows, above }
+}
+
+/// First row drawn for a viewport of `rows` rows, keeping `sel` visible regardless of `top`.
+pub fn visible_start(top: u64, sel: u64, count: u64, rows: u64) -> u64 {
+    if count == 0u64 || rows == 0u64 { return 0u64 }
+    let max_top = if count > rows { count - rows } else { 0u64 }
+    let t = if top > max_top { max_top } else { top }
+    if sel < t { t = sel }
+    if sel >= t + rows { t = sel + 1u64 - rows }
+    if t > max_top { t = max_top }
+    t
+}
+
+/// Id of the row's pick button inside a container with id `parent` (usually `ui.key("root")`).
+pub fn row_id(parent: ui.Id, row: u64) -> ui.Id {
+    parent.child("complete").child("center").child("line").child("panel").child("list").index(row).child("pick")
+}
+
+priv fn put_text<M>(mut v: ui.View<M>, text: str, x: f32, font: ui.Font, ink: ui.Color) -> f32 {
+    if text.is_empty() { return x }
+    let w = v.measure_text(text, font)
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, 0.0, w + 2.0, 20.0), color: ink, font, pin_y: .Center })
+    x + w
+}
+
+/// Bytes of `text` that fit in `max` points from its start, on a scalar boundary.
+priv fn fit_start<M>(mut v: ui.View<M>, text: str, font: ui.Font, max: f32) -> u64 {
+    let w = v.measure_text(text, font)
+    if w <= max { return text.len() }
+    let room = max - v.measure_text("\u{2026}", font)
+    if !(room > 0.0) { return 0u64 }
+    let guess = (text.len().to_f32() * room / w * 0.94).to_u64()
+    let cut = text.floor_char_boundary(guess)
+    // Trim until it really fits (wide glyphs near the cut can overshoot the estimate).
+    let n = cut
+    while n > 0u64 && v.measure_text(text[0..n], font) > room { n = scalar_start(text, n) }
+    n
+}
+
+/// Paints `text[0..hi]` with matched `spans` in the mark color, then an ellipsis if cut.
+priv fn put_marked<M>(mut v: ui.View<M>, text: str, spans: Vec<Span>, hi: u64, x: f32, pt: f32,
+    ink: ui.Color, mark: ui.Color) -> f32 {
+    let plain = ui.Font.sized(pt, ui.FACE_REGULAR)
+    let strong = ui.Font.sized(pt, ui.FACE_SEMIBOLD)
+    let at = 0u64
+    let pen = x
+    for s in spans {
+        let a = if s.start > at { s.start } else { at }
+        let b = if s.end < hi { s.end } else { hi }
+        if a >= b || a >= hi { continue }
+        if at < a { pen = put_text(mut v, text[at..a], pen, plain, ink) }
+        pen = put_text(mut v, text[a..b], pen, strong, mark)
+        at = b
+    }
+    if at < hi { pen = put_text(mut v, text[at..hi], pen, plain, ink) }
+    if hi < text.len() { pen = put_text(mut v, "\u{2026}", pen, plain, ink) }
+    pen
+}
+
+priv fn hit_row<M>(mut v: ui.View<M>, c: Completion, r: u64, w: f32, look: Look, move msg: M) {
+    let cand = c.items[r]
+    let selected = r == c.sel
+    let row = v.style(ui.Style {
+        radius: 4.0, bg: .Some(if selected { look.select } else { ui.Color.clear() }), clip_children: true
+    })
+    let g = v.open_stack_ix(r, ui.Box { style: row, h: .Fixed { pt: ROW_H } })
+    let x = 8.0
+    let right = w - 8.0
+    let small = ui.Font.sized(11.5, ui.FACE_REGULAR)
+    let stop = right
+    if !cand.detail.is_empty() {
+        let detail_room = (w * 0.42).max(48.0)
+        let dh = fit_start(mut v, cand.detail, small, detail_room)
+        let shown = if dh < cand.detail.len() { "${cand.detail[0..dh]}\u{2026}".clone() } else { cand.detail.clone() }
+        let dw = v.measure_text(shown, small)
+        let at = right - dw
+        let _ = put_text(mut v, shown, at, small, look.muted)
+        stop = at - 10.0
+    }
+    let label_w = if stop > x { stop - x } else { 0.0 }
+    let base = ui.Font.sized(12.5, ui.FACE_REGULAR)
+    let hi = fit_start(mut v, cand.label, base, label_w)
+    let spans = match_spans(c.query, cand.label)
+    let mark = if selected { look.text } else { look.accent }
+    let _ = put_marked(mut v, cand.label, spans, hi, x, 12.5, look.text, mark)
+    let over = v.style(ui.Style {
+        radius: 4.0, color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear())
+        hover_bg: .Some(look.text.with_alpha(0.05)), pressed_bg: .Some(look.text.with_alpha(0.08))
+        pad: ui.Insets.zero()
+    })
+    let name = if cand.detail.is_empty() { cand.label.clone() } else { "${cand.label}, ${cand.detail}" }
+    v.button_box("pick", name, .Fill, .Fill, over, move msg)
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    v.end(move g)
+}
+
+/// Draws the caret-anchored completion popup when `c` is open. Call it last inside the stack that
+/// fills the window, after the editor, so the popup paints on top. The overlay does not block
+/// the editor: unbound keys and clicks outside the panel still reach it. `send` wraps [[Msg]] in
+/// the app's own message type; feed it back through [[Completion.apply]].
+pub fn popup_view<M: std.Clone>(mut v: ui.View<M>, c: Completion, anchor: Anchor, look: Look,
+    send: |move Msg| -> M) {
+    if !c.open || c.items.is_empty() { return }
+    let vw = v.width()
+    let vh = v.height()
+    let p = place(anchor, c.items.len(), vw, vh)
+    if p.rows == 0u64 { return }
+    let over = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
+    let cover = v.open_stack("complete", ui.Box { w: .Fill, h: .Fill, style: over })
+    let center = v.open_col("center", ui.Box.fill())
+    v.spacer("top", .Fill, .Fixed { pt: p.y })
+    let line = v.open_row("line", ui.Box { w: .Fill, h: .Fixed { pt: p.h } })
+    v.spacer("left", .Fixed { pt: p.x }, .Fixed { pt: p.h })
+    let panel_st = v.style(ui.Style {
+        overlay: true, blocks_input: true, clip_children: true
+        bg: .Some(look.panel), border_w: 1.0, border: .Some(look.edge), radius: 6.0
+        shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.30
+    })
+    let panel = v.open_col("panel", ui.Box { style: panel_st, w: .Fixed { pt: p.w }, h: .Fixed { pt: p.h } })
+    v.describe(ui.SELECTABLE, "Completions")
+    v.key(.Down, ui.Mods {}, send(.Move { delta: 1 }))
+    v.key(.Up, ui.Mods {}, send(.Move { delta: -1 }))
+    v.key(.PageDown, ui.Mods {}, send(.Page { delta: 1, rows: p.rows }))
+    v.key(.PageUp, ui.Mods {}, send(.Page { delta: -1, rows: p.rows }))
+    v.key(.Enter, ui.Mods {}, send(.Accept))
+    v.key(.Tab, ui.Mods {}, send(.Accept))
+    v.key(.Escape, ui.Mods {}, send(.Close))
+    let list_st = v.style(ui.Style {
+        pad: ui.Insets { left: PAD_X, top: PAD_Y, right: PAD_X, bottom: PAD_Y }
+    })
+    let list = v.open_col("list", ui.Box { style: list_st, w: .Fill, h: .Fixed { pt: p.h } })
+    let count = c.items.len()
+    let first = visible_start(c.top, c.sel, count, p.rows)
+    let stop = if first + p.rows < count { first + p.rows } else { count }
+    let row_w = p.w - 2.0 * PAD_X
+    for r in first..stop {
+        hit_row(mut v, c, r, row_w, look, send(.Pick { index: r }))
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(send(.Wheel { dy, rows: p.rows }))
+        _ => .Pass
+    } }
+    v.end(move list)
+    v.end(move panel)
+    v.spacer("right", .Fill, .Fixed { pt: p.h })
+    v.end(move line)
+    v.spacer("bottom", .Fill, .Fixed { pt: 0.0 })
+    v.end(move center)
+    v.end(move cover)
+}
+
+// ---- Tests ----
+
+test "rank: exact beats prefix beats substring beats subsequence, non-matches drop" {
+    let items: Vec<Candidate> = [
+        Candidate { label: "a_b_c", insert: "a_b_c", kind: .Local }
+        Candidate { label: "xabc", insert: "xabc", kind: .Local }
+        Candidate { label: "abcd", insert: "abcd", kind: .Local }
+        Candidate { label: "abc", insert: "abc", kind: .Local }
+        Candidate { label: "xyz", insert: "xyz", kind: .Local }
+    ]
+    let got = rank("abc", items.clone())
+    assert got.len() == 4u64
+    assert got[0].label == "abc" && got[1].label == "abcd" && got[2].label == "xabc" && got[3].label == "a_b_c"
+    assert got[0].score > got[1].score && got[1].score > got[2].score && got[2].score > got[3].score
+    // Case-insensitive ASCII matching keeps the original label.
+    let upper = rank("ABC", [Candidate { label: "abc", insert: "abc", kind: .Local }])
+    assert upper.len() == 1u64 && upper[0].label == "abc"
+    assert match_score("zz", "abc") == -1i64
+    assert match_score("", "anything") == 0i64
+}
+
+test "rank: kind, frequency and priority adjust the order; ties are deterministic" {
+    let items: Vec<Candidate> = [
+        Candidate { label: "item", insert: "item", kind: .Keyword, count: 1u64 }
+        Candidate { label: "item", insert: "item", kind: .Local, count: 1u64 }
+        Candidate { label: "items", insert: "items", kind: .Local, count: 1u64 }
+        Candidate { label: "item", insert: "item", kind: .Lsp, priority: 90i64 }
+    ]
+    let got = rank("it", items.clone())
+    // LSP priority puts its item first; locals beat the keyword duplicate, and "item" sorts
+    // before "items" on the label tie-break.
+    assert got[0].kind == .Lsp
+    assert got[1].label == "item" && got[1].kind == .Local
+    assert got[2].label == "items" && got[2].kind == .Local
+    assert got[3].label == "item" && got[3].kind == .Keyword
+    // A more frequent local word rises above a less frequent one with the same label prefix.
+    let freq = rank("va", [
+        Candidate { label: "value", insert: "value", kind: .Local, count: 1u64 }
+        Candidate { label: "var", insert: "var", kind: .Local, count: 5u64 }
+    ])
+    assert freq[0].label == "var"
+    // Calling twice yields the same order.
+    let again = rank("it", items)
+    assert again[0].label == got[0].label && again[1].label == got[1].label && again[2].kind == got[2].kind
+}
+
+test "match_spans: substring gives one span, subsequence gives one per scalar" {
+    let sub = match_spans("fi", "config")
+    assert sub.len() == 1u64 && sub[0].start == 3u64 && sub[0].end == 5u64
+    let fuzzy = match_spans("cfg", "config")
+    assert fuzzy.len() == 3u64
+    assert fuzzy[0].start == 0u64 && fuzzy[1].start == 3u64 && fuzzy[2].start == 5u64
+    assert match_spans("", "config").len() == 0u64
+    assert match_spans("zz", "config").len() == 0u64
+}
+
+test "analyze: declarations, locals, frequencies, Unicode and keywords" {
+    let text = "fn greet(name) {\n\tlet count = 0\n\tlet café = name + count\n}\nstruct Point { x: u64 }\n"
+    let ix = analyze(text)
+    // Keywords are not indexed.
+    for w in ix.words { assert w.text != "fn" && w.text != "let" && w.text != "mut" && w.text != "struct" }
+    // Find helper through a small linear scan.
+    let greet: Option<Word> = .None
+    let name: Option<Word> = .None
+    let count: Option<Word> = .None
+    let cafe: Option<Word> = .None
+    let point: Option<Word> = .None
+    for w in ix.words {
+        if w.text == "greet" { greet = .Some(w.clone()) }
+        if w.text == "name" { name = .Some(w.clone()) }
+        if w.text == "count" { count = .Some(w.clone()) }
+        if w.text == "café" { cafe = .Some(w.clone()) }
+        if w.text == "Point" { point = .Some(w.clone()) }
+    }
+    if greet is .Some(g) { assert g.kind == .Function && g.declared && g.line == 0u64 && g.at == 3u64 } else { assert false }
+    if name is .Some(n) { assert n.kind == .Local && !n.declared && n.count == 2u64 } else { assert false }
+    if count is .Some(c) { assert c.kind == .Variable && c.declared && c.count == 2u64 } else { assert false }
+    if cafe is .Some(cf) { assert cf.kind == .Variable && cf.declared } else { assert false }
+    if point is .Some(pt) { assert pt.kind == .Type && pt.declared } else { assert false }
+}
+
+test "context: Unicode identifiers and caret boundaries" {
+    let text = "let café = 42"
+    // "let " is 4 bytes and "café" is 5 bytes (é is two), so the identifier spans 4..9.
+    let whole = context(text, 9u64)
+    assert whole.start == 4u64 && whole.end == 9u64
+    assert text[whole.start..whole.end] == "café"
+    // Caret in the middle of the two-byte é snaps back to the scalar start, never splitting it.
+    let mid = context(text, 8u64)
+    assert mid.end == 7u64 && mid.start == 4u64 && text[mid.start..mid.end] == "caf"
+    // Caret after a space has an empty prefix.
+    let blank = context(text, 4u64)
+    assert blank.start == 4u64 && blank.end == 4u64
+    // Past the end clamps to the text length; the trailing number is its own prefix.
+    let past = context(text, 999u64)
+    assert past.end == text.len() && past.start == 12u64 && text[past.start..past.end] == "42"
+    let cjk = "值 = 变量"
+    let at = context(cjk, cjk.len())
+    assert at.start == 6u64 && at.end == 12u64 && cjk[at.start..at.end] == "变量"
+}
+
+test "completion: refresh filters buffer, snippets and LSP; accept returns a commit" {
+    let c = Completion.new()
+    let text = "fn greet() {}\nlet greeting = 1\nfn grep() {}\n"
+    c.index_text(text)
+    // Auto trigger after "gre" at the end of the buffer.
+    let src = "gre"
+    assert c.on_type(src, src.len())
+    assert c.is_open() && c.query == "gre" && c.start == 0u64 && c.end == 3u64
+    let saw_greet = false
+    let saw_greeting = false
+    let saw_grep = false
+    for it in c.items {
+        if it.label == "greet" { saw_greet = it.kind == .Symbol && it.detail == "fn" }
+        if it.label == "greeting" { saw_greeting = it.kind == .Symbol && it.detail == "var" }
+        if it.label == "grep" { saw_grep = true }
+    }
+    assert saw_greet && saw_greeting && saw_grep
+    // No matches closes the popup.
+    assert !c.on_type("zzz", 3u64)
+    assert !c.is_open() && c.len() == 0u64
+    // Empty auto prefix does not open; explicit trigger does.
+    assert !c.on_type("   ", 3u64)
+    assert c.trigger("   ", 3u64)
+    assert c.is_open() && c.len() > 0u64
+    // Move and select clamp.
+    c.select(0u64)
+    c.move_by(-5i64)
+    assert c.sel == 0u64
+    c.move_by(999i64)
+    assert c.sel == c.len() - 1u64
+    // Commit through accept.
+    let free = "let greeting = 1\n"
+    c.index_text(free)
+    c.close()
+    assert c.on_type("gre", 3u64)
+    // "greeting" is the only buffer candidate for "gre".
+    assert c.items[0].label == "greeting"
+    let commit_opt = c.accept()
+    assert commit_opt is .Some(_)
+    if commit_opt is .Some(cm) {
+        assert cm.start == 0u64 && cm.end == 3u64 && cm.text == "greeting" && !cm.snippet
+        assert cm.expansion is .None && Commit.session(cm) is .None
+    }
+    assert !c.is_open()
+    // A second accept without an open popup does nothing.
+    assert c.accept() is .None
+}
+
+test "completion: LSP slot merges items and wins duplicate labels" {
+    let c = Completion.new()
+    c.index_text("fn alpha() {}\n")
+    c.set_snippets([])
+    c.set_lsp([
+        LspItem { label: "alpha", insert: "alpha_lsp", detail: "fn alpha()", sort: 10i64 }
+        LspItem { label: "alphabet", insert: "alphabet", detail: "var alphabet", sort: 0i64 }
+    ])
+    let src = "alp"
+    assert c.on_type(src, 3u64)
+    assert c.items[0].label == "alpha" && c.items[0].kind == .Lsp && c.items[0].detail == "fn alpha()"
+    let alpha_count = 0u64
+    for it in c.items { if it.label == "alpha" { alpha_count += 1u64 } }
+    assert alpha_count == 1u64
+    // Accepting the LSP item inserts its own insert text.
+    assert c.sel == 0u64
+    let cm = c.accept()
+    if cm is .Some(v) { assert v.text == "alpha_lsp" && v.start == 0u64 && v.end == 3u64 }
+    else { assert false }
+    // Clearing the slot removes the server item; buffer symbol remains.
+    c.clear_lsp()
+    assert c.on_type(src, 3u64)
+    assert c.items[0].label == "alpha" && c.items[0].kind == .Symbol
+}
+
+test "completion: snippet candidate expands on commit and starts a tab stop session" {
+    let c = Completion.new()
+    c.index_text("")
+    let src = "for"
+    assert c.on_type(src, 3u64)
+    // The "for" snippet shadows the keyword duplicate and ranks first as an exact match.
+    assert c.items[0].label == "for" && c.items[0].kind == .Snippet
+    let cm = c.accept()
+    assert cm is .Some(_)
+    if cm is .Some(v) {
+        assert v.start == 0u64 && v.end == 3u64 && v.snippet
+        assert v.text == "for i in 0..n {\n\t\n}"
+        assert v.expansion is .Some(_)
+        let s = Commit.session(v)
+        assert s is .Some(_)
+        if s is .Some(ses) {
+            // First stop is the default "i" at bytes 4..5 relative to the insert start.
+            assert ses.is_open() && ses.current() == .Some(Span { start: 4u64, end: 5u64 })
+        }
+    }
+    assert !c.is_open()
+    // Snippet snippet flag on an LSP item also expands.
+    c.set_snippets([])
+    let d = "$"
+    c.set_lsp([LspItem { label: "say", insert: "say ${d}{1:hi}${d}0", snippet: true }])
+    let t = "sa"
+    assert c.on_type(t, 2u64)
+    let lsp_commit = c.accept()
+    if lsp_commit is .Some(v) { assert v.snippet && v.text == "say hi" && v.expansion is .Some(_) }
+    else { assert false }
+}
+
+test "completion: custom snippets replace built-ins and filtering closes on no match" {
+    let d = "$"
+    let c = Completion.new()
+    c.index_text("")
+    c.set_snippets([Snippet { prefix: "clog", body: "log ${d}{1:msg}${d}0", description: "log line" }])
+    assert c.on_type("cl", 2u64)
+    assert c.items[0].label == "clog" && c.items[0].detail == "log line"
+    let cm = c.accept()
+    if cm is .Some(v) { assert v.text == "log msg" } else { assert false }
+    // Built-in snippet "for" is gone after replacement.
+    assert c.on_type("for", 3u64)
+    if c.is_open() { assert c.items[0].kind == .Keyword } else { assert false }
+}
+
+test "completion: scoped snippets filter by language, merge over globals and override same prefixes" {
+    let c = Completion.new()
+    c.index_text("")
+    c.set_snippets([])
+    c.set_scoped_snippets([
+        ScopedSnippet { snippet: Snippet { prefix: "sw", body: "global", description: "g" }, scope: "" }
+        ScopedSnippet { snippet: Snippet { prefix: "sw", body: "typed", description: "t" }, scope: "typescript" }
+        ScopedSnippet { snippet: Snippet { prefix: "bl", body: "blood body", description: "b" }, scope: "blood" }
+    ])
+    c.set_language("typescript")
+    assert c.on_type("sw", 2u64)
+    assert c.items.len() == 1u64 && c.items[0].label == "sw" && c.items[0].insert == "typed"
+    // Changing the language while open refreshes the candidates in place.
+    c.set_language("blood")
+    assert c.is_open() && c.items[0].insert == "global"
+    assert c.on_type("bl", 2u64)
+    assert c.is_open() && c.items[0].label == "bl"
+    let cm = c.accept()
+    if cm is .Some(v) { assert v.text == "blood body" && v.snippet } else { assert false }
+    // A language with no matching scoped snippet gets only global entries.
+    c.set_language("rust")
+    assert !c.on_type("bl", 2u64)
+    assert c.on_type("sw", 2u64)
+    assert c.is_open() && c.items.len() == 1u64 && c.items[0].insert == "global"
+}
+
+test "completion: snippet placement orders snippets top, bottom, inline or drops them" {
+    let c = Completion.new()
+    c.set_snippets([Snippet { prefix: "abc", body: "SNIP", description: "s" }])
+    c.index_text("let abd = 1\n")
+    assert c.on_type("ab", 2u64)
+    assert c.items.len() == 2u64
+    // Inline (default) keeps the normal score order: the local symbol outranks the snippet.
+    assert c.items[0].label == "abd" && c.items[1].label == "abc"
+    c.set_placement(.Top)
+    assert c.is_open() && c.items[0].label == "abc" && c.items[1].label == "abd"
+    c.set_placement(.Bottom)
+    assert c.is_open() && c.items[0].label == "abd" && c.items[1].label == "abc"
+    c.set_placement(.None)
+    assert c.is_open() && c.items.len() == 1u64 && c.items[0].label == "abd"
+    c.set_placement(.Inline)
+    assert c.is_open() && c.items.len() == 2u64 && c.items[0].label == "abd"
+    // With no snippets left, None closes an otherwise empty popup.
+    c.set_snippets([])
+    c.set_placement(.None)
+    assert c.on_type("abc", 3u64) == false && !c.is_open()
+}
+
+test "completion: on_commit_char accepts on item or policy commit characters" {
+    let d = "$"
+    let c = Completion.new()
+    c.set_snippets([])
+    c.index_text("let value = 1\n")
+    c.set_lsp([LspItem { label: "val", insert: "val", sort: 100i64, commit_chars: ["("] }])
+    assert c.on_type("val", 3u64)
+    // The LSP item wins the exact match and carries its own commit characters.
+    assert c.items[0].label == "val" && c.items[0].kind == .Lsp
+    assert c.items[0].commit_chars.len() == 1u64
+    // With no policy defaults, the item's "(" commits and "." does not.
+    assert c.on_commit_char(".") is .None
+    assert c.is_open()
+    let res = c.on_commit_char("(")
+    assert res is .Some(_)
+    if res is .Some(r) {
+        assert r.commit.text == "val" && r.commit.start == 0u64 && r.commit.end == 3u64
+        assert r.trailing == "("
+    }
+    assert !c.is_open()
+    // Policy defaults apply to items without their own commit characters.
+    c.set_lsp([])
+    c.set_commit_policy(CommitCharPolicy { default_chars: default_commit_chars_for_kind(.Symbol) })
+    assert c.on_type("val", 3u64)
+    assert c.items[0].label == "value" && c.items[0].kind == .Symbol
+    assert c.on_commit_char(" ") is .None
+    let res2 = c.on_commit_char(".")
+    if res2 is .Some(r) { assert r.commit.text == "value" && r.trailing == "." } else { assert false }
+    assert !c.is_open()
+    // Snippets are skipped unless the policy allows committing on them.
+    c.set_snippets([Snippet { prefix: "snip", body: "snip ${d}{1:x}", description: "s" }])
+    assert c.on_type("sni", 3u64)
+    assert c.items[0].label == "snip" && c.items[0].kind == .Snippet
+    assert c.on_commit_char(".") is .None
+    c.set_commit_policy(CommitCharPolicy { allow_on_snippet: true, default_chars: default_commit_chars_for_kind(.Symbol) })
+    let res3 = c.on_commit_char(".")
+    if res3 is .Some(r) { assert r.commit.text == "snip x" && r.commit.snippet && r.trailing == "." } else { assert false }
+    assert !c.is_open()
+    // Closed popup never commits.
+    assert c.on_commit_char(".") is .None
+}
+
+test "popup: placement favors below, flips above, clamps to window edges" {
+    // Plenty of room below: sits under the caret, left aligned with it.
+    let below = place(Anchor { x: 120.0, y: 50.0, line_h: 20.0 }, 5u64, 900.0, 560.0)
+    assert !below.above && below.x == 120.0 && below.y == 74.0
+    assert below.rows == 5u64 && below.w == POPUP_W
+    assert below.h == 5.0 * ROW_H + 2.0 * PAD_Y
+    // Near the bottom: flips above with the same rows.
+    let above = place(Anchor { x: 120.0, y: 520.0, line_h: 20.0 }, 5u64, 900.0, 560.0)
+    assert above.above && above.rows == 5u64
+    assert above.y + above.h <= 520.0 - GAP + 0.001
+    // Near the right edge: x pulls in so the panel stays inside the margin.
+    let right = place(Anchor { x: 850.0, y: 50.0, line_h: 20.0 }, 3u64, 900.0, 560.0)
+    assert right.x + right.w <= 900.0 - MARGIN + 0.001
+    // A caret far outside on the left clamps to the margin.
+    let left = place(Anchor { x: -20.0, y: 50.0, line_h: 20.0 }, 3u64, 900.0, 560.0)
+    assert left.x == MARGIN
+    // More candidates than MAX_ROWS caps the visible rows.
+    let many = place(Anchor { x: 10.0, y: 50.0, line_h: 20.0 }, 40u64, 900.0, 560.0)
+    assert many.rows == MAX_ROWS
+    // Tiny window: at least one row, height stays as close to the window as clamping allows.
+    let tiny = place(Anchor { x: 10.0, y: 40.0, line_h: 18.0 }, 20u64, 260.0, 90.0)
+    assert tiny.rows >= 1u64 && tiny.rows <= MAX_ROWS
+    assert tiny.y >= 0.0 && tiny.x >= 0.0 && tiny.x + tiny.w <= 260.0 + 0.001
+    // Narrower than the preferred width: the panel shrinks to the window.
+    let narrow = place(Anchor { x: 10.0, y: 10.0, line_h: 18.0 }, 3u64, 200.0, 400.0)
+    assert narrow.w == 200.0 - 2.0 * MARGIN
+}
+
+test "popup: visible_start keeps the selection in the viewport" {
+    assert visible_start(0u64, 0u64, 20u64, 5u64) == 0u64
+    assert visible_start(0u64, 6u64, 20u64, 5u64) == 2u64
+    assert visible_start(10u64, 0u64, 20u64, 5u64) == 0u64
+    assert visible_start(99u64, 19u64, 20u64, 5u64) == 15u64
+    assert visible_start(0u64, 0u64, 3u64, 5u64) == 0u64
+    // Page and wheel update selection and top within bounds.
+    let c = Completion.new()
+    c.index_text("")
+    c.set_snippets([])
+    assert c.trigger("", 0u64)
+    let n = c.len()
+    assert n > 8u64
+    c.page(1i64, 4u64)
+    assert c.sel == 4u64
+    c.wheel(ROW_H * 3.0, 4u64)
+    assert c.top == 3u64
+    c.page(1i64, 100u64)
+    assert c.sel == n - 1u64
+    let none = c.apply(.Close)
+    assert none is .None && !c.is_open()
+}
+
+test "complete: analyze and rank deterministic large-batch regression" {
+    let b = std.text.Builder.with_capacity(8192)
+    for i in 0..200 {
+        b.push_str("fn item_${i}(arg_${i}: u64) { let val_${i} = arg_${i} + 1; return val_${i} }\n")
+    }
+    let text = b.finish()
+    let ix = analyze(text)
+    // 200 each of item_i, arg_i, val_i plus the type identifier u64.
+    assert ix.words.len() == 601u64
+    let items: Vec<Candidate> = []
+    for w in ix.words {
+        items.push(Candidate { label: w.text.clone(), insert: w.text.clone(), kind: .Symbol, count: w.count })
+    }
+    let ranked = rank("Val_19", items)
+    // Exact val_19, prefixes val_190..val_199 (10), plus 9 subsequence matches val_109..val_189.
+    assert ranked.len() == 20u64
+    assert ranked[0].label == "val_19"
+    assert ranked[1].label == "val_190"
+}
+
+
+test "completion index counts CRLF once and records declarations after lone CR" {
+    let index = analyze("alpha\rfn Beta()\r\nconst gamma")
+    assert index.words.len() == 3
+    assert index.words[1].text == "Beta" && index.words[1].line == 1 && index.words[1].kind == .Function
+    assert index.words[2].text == "gamma" && index.words[2].line == 2 && index.words[2].kind == .Constant
+    assert match_score("bet", "beta") == 1000
+    assert match_score("beta", "Beta") == 1150
+}

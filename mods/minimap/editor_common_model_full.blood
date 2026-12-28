@@ -1,0 +1,1807 @@
+/// Ported from VS Code 1.151.0 editor/common/model (MIT, Copyright (c) Microsoft Corporation):
+///   - mirrorTextModel.ts (MirrorTextModel / model content change events)
+///   - model/textModelSearch.ts (SearchParams, isMultilineRegexSource, literal/regex finding)
+///   - model/intervalTree.ts (nodeAcceptEdit / collapseOnReplaceEdit / range tracking)
+///   - model/textModelTokens.ts (RangePriorityQueueImpl, token line edit adjustment,
+///     TrackingTokenizationStateStore acceptChange / invalidate range queue)
+///   - model/textModel.ts (EOL detection/normalisation, versionId / alternativeVersionId,
+///     undo/redo snapshots, setValue/setEOL/edit rules)
+///
+/// Pure, headless Blood in namespace aorta.minimap. Owned values only (std.Storable):
+/// Vec/str/u64/bool/enums, no globals, no handles, no GUI windows, no clipboard.
+/// Columns are byte columns, matching the rest of this package; newlines are LF/CRLF bytes.
+namespace aorta.minimap
+
+// ============================================================================
+// 1. EOL, versionId, alternativeVersionId and edit/undo model
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EcmEol { LF, CRLF }
+
+@derive(Copy, Eq, Show)
+pub struct EcmPosition {
+    pub line: u64
+    pub col: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct EcmRange {
+    pub start_line: u64
+    pub start_col: u64
+    pub end_line: u64
+    pub end_col: u64
+}
+
+@derive(Eq, Show)
+pub struct EcmContentChange {
+    pub range: EcmRange
+    pub text_len: u64
+    pub new_text: str
+}
+
+/// EOL marker string for an EcmEol.
+pub fn ecm_eol_text(eol: EcmEol) -> str {
+    match eol {
+        .LF => "\n"
+        .CRLF => "\r\n"
+    }
+}
+
+/// Counts CRLF, lone CR and lone LF exactly as pieceTreeTextBufferBuilder does.
+pub fn ecm_count_eols(text: str) -> (u64, u64, u64) {
+    let crlf: u64 = 0
+    let cr: u64 = 0
+    let lf: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == 13u8 {
+            if i + 1 < n && text.byte(i + 1) == 10u8 {
+                crlf += 1
+                i += 1
+            } else {
+                cr += 1
+            }
+        } else if b == 10u8 {
+            lf += 1
+        }
+        i += 1
+    }
+    (crlf, cr, lf)
+}
+
+/// Upstream EOL choice: CRLF when CR+CRLF is the strict majority of all line endings,
+/// otherwise LF; no line ending falls back to default_crlf.
+pub fn ecm_detect_eol(text: str, default_crlf: bool) -> EcmEol {
+    let (crlf, cr, lf) = ecm_count_eols(text)
+    if crlf + cr + lf == 0 {
+        if default_crlf { return .CRLF } else { return .LF }
+    }
+    if (cr + crlf) * 2 > crlf + cr + lf { .CRLF } else { .LF }
+}
+
+/// Rewrite every CRLF, CR and LF as `eol`, as TextModel does when a buffer is loaded/edited.
+pub fn ecm_normalize_eol(text: str, eol: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == 13u8 || b == 10u8 {
+            out.push(text[from..i])
+            out.push(eol)
+            if b == 13u8 && i + 1 < n && text.byte(i + 1) == 10u8 { i += 1 }
+            from = i + 1
+        }
+        i += 1
+    }
+    out.push(text[from..n])
+    out
+}
+
+/// splitLines: splits on CRLF, lone CR and lone LF; always returns at least one line.
+pub fn ecm_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == 13u8 || b == 10u8 {
+            out.push(text[start..i].clone())
+            if b == 13u8 && i + 1 < n && text.byte(i + 1) == 10u8 { i += 1 }
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(text[start..n].clone())
+    out
+}
+
+pub fn ecm_join_lines(lines: Vec<str>, eol: str) -> str {
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push(eol) }
+        out.push(lines[i])
+    }
+    out
+}
+
+priv fn ecm_join2(a: str, b: str) -> str {
+    let s = a.clone()
+    s.push(b)
+    s
+}
+
+priv fn ecm_join3(a: str, b: str, c: str) -> str {
+    let s = a.clone()
+    s.push(b)
+    s.push(c)
+    s
+}
+
+/// Basic ASCII check (all bytes < 128), the same predicate pieceTreeTextBuffer exposes.
+pub fn ecm_is_basic_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 128u8 { return false }
+    }
+    true
+}
+
+/// Decode one UTF-8 scalar at byte `at`; returns (codepoint, width), width 1 on malformed input.
+priv fn utf8_scalar(text: str, at: u64) -> (u32, u64) {
+    let n = text.len()
+    let b = text.byte(at)
+    if b < 128u8 { return (b.to_u32(), 1) }
+    if b >= 192u8 && b < 224u8 && at + 1 < n {
+        let b1 = text.byte(at + 1)
+        return (((b - 192u8).to_u32() << 6) | (b1 - 128u8).to_u32(), 2)
+    }
+    if b >= 224u8 && b < 240u8 && at + 2 < n {
+        let b1 = text.byte(at + 1)
+        let b2 = text.byte(at + 2)
+        return (((b - 224u8).to_u32() << 12) | ((b1 - 128u8).to_u32() << 6) | (b2 - 128u8).to_u32(), 3)
+    }
+    if b >= 240u8 && at + 3 < n {
+        let b1 = text.byte(at + 1)
+        let b2 = text.byte(at + 2)
+        let b3 = text.byte(at + 3)
+        return (((b - 240u8).to_u32() << 18) | ((b1 - 128u8).to_u32() << 12) | ((b2 - 128u8).to_u32() << 6) | (b3 - 128u8).to_u32(), 4)
+    }
+    (b.to_u32(), 1)
+}
+
+/// mightContainRTL: true when the text contains an RTL script block scalar.
+pub fn ecm_might_contain_rtl(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let (cp, w) = utf8_scalar(text, i)
+        if (cp >= 0x590 && cp <= 0x8FF) || (cp >= 0xFB1D && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF) {
+            return true
+        }
+        i += w
+    }
+    false
+}
+
+pub fn ecm_position(line: u64, col: u64) -> EcmPosition { EcmPosition { line, col } }
+pub fn ecm_range(sl: u64, sc: u64, el: u64, ec: u64) -> EcmRange {
+    EcmRange { start_line: sl, start_col: sc, end_line: el, end_col: ec }
+}
+
+/// Model snapshot for undo/redo: lines are cloned, version metadata is copied.
+priv struct EcmUndoState {
+    lines: Vec<str>
+    eol: EcmEol
+    alt_version: u64
+}
+
+/// A headless TextModel: lines stored individually with one model EOL, monotone versionId,
+/// alternativeVersionId restored by undo/redo, and an edit stack.
+pub struct EcmTextModel {
+    lines: Vec<str>
+    eol: EcmEol
+    version: u64
+    alt_version: u64
+    undo: Vec<EcmUndoState>
+    redo: Vec<EcmUndoState>
+}
+
+/// TextModel constructor: BOM stripped, EOL detected then all line endings normalised.
+pub fn EcmTextModel.new(text: str) -> EcmTextModel {
+    let body = text.clone()
+    if text.len() >= 3 && text.byte(0) == 239u8 && text.byte(1) == 187u8 && text.byte(2) == 191u8 {
+        body = text[3..text.len()].clone()
+    }
+    let eol = ecm_detect_eol(body, false)
+    let raw = ecm_split_lines(body)
+    let lines: Vec<str> = []
+    // split_lines removes the original EOLs; joining them with the detected EOL inside the
+    // stored model is implicit. Preserve every content line, including a trailing empty one.
+    for i in 0..raw.len() { lines.push(raw[i].clone()) }
+    EcmTextModel { lines: lines, eol: eol, version: 1, alt_version: 1, undo: [], redo: [] }
+}
+
+pub fn EcmTextModel.version_id(m: EcmTextModel) -> u64 { m.version }
+pub fn EcmTextModel.alternative_version_id(m: EcmTextModel) -> u64 { m.alt_version }
+pub fn EcmTextModel.eol(m: EcmTextModel) -> str { ecm_eol_text(m.eol) }
+pub fn EcmTextModel.eol_kind(m: EcmTextModel) -> EcmEol { m.eol }
+pub fn EcmTextModel.line_count(m: EcmTextModel) -> u64 { m.lines.len() }
+pub fn EcmTextModel.line_content(m: EcmTextModel, line: u64) -> str {
+    if line < 1 || line > m.lines.len() { return "" }
+    m.lines[line - 1].clone()
+}
+pub fn EcmTextModel.lines_content(m: EcmTextModel) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..m.lines.len() { out.push(m.lines[i].clone()) }
+    out
+}
+pub fn EcmTextModel.line_max_column(m: EcmTextModel, line: u64) -> u64 {
+    if line < 1 || line > m.lines.len() { return 1 }
+    m.lines[line - 1].len() + 1
+}
+pub fn EcmTextModel.get_value(m: EcmTextModel) -> str {
+    ecm_join_lines(m.lines, ecm_eol_text(m.eol))
+}
+/// getValue(eol preference): TextDefined keeps model EOL; explicit LF/CRLF overrides it.
+pub fn EcmTextModel.get_value_with_eol(m: EcmTextModel, eol: str) -> str {
+    ecm_join_lines(m.lines, eol)
+}
+pub fn EcmTextModel.offset_at(m: EcmTextModel, line: u64, col: u64) -> u64 {
+    let ln: u64 = if line < 1 { 1 } else if line > m.lines.len() { m.lines.len() } else { line }
+    let eol_len = ecm_eol_text(m.eol).len()
+    let mut_offset: u64 = 0
+    for i in 0..ln - 1 { mut_offset += m.lines[i].len() + eol_len }
+    let maxc = m.lines[ln - 1].len() + 1
+    let c: u64 = if col < 1 { 1 } else if col > maxc { maxc } else { col }
+    mut_offset + c - 1
+}
+pub fn EcmTextModel.position_at(m: EcmTextModel, offset: u64) -> EcmPosition {
+    let eol_len = ecm_eol_text(m.eol).len()
+    let total: u64 = 0
+    for i in 0..m.lines.len() {
+        total += m.lines[i].len()
+        if i + 1 < m.lines.len() { total += eol_len }
+    }
+    let at = if offset > total { total } else { offset }
+    let acc: u64 = 0
+    for i in 0..m.lines.len() {
+        let len = m.lines[i].len()
+        if at <= acc + len {
+            return EcmPosition { line: i + 1, col: at - acc + 1 }
+        }
+        if at < acc + len + eol_len {
+            // Inside a CRLF terminator: clamp to the end of this line like the piece tree.
+            return EcmPosition { line: i + 1, col: len + 1 }
+        }
+        acc += len + eol_len
+    }
+    let last = m.lines.len() - 1
+    EcmPosition { line: m.lines.len(), col: m.lines[last].len() + 1 }
+}
+
+/// getValueLengthInRange with an EOL preference: range columns are byte columns,
+/// multi-line ranges count the chosen EOL length between lines.
+pub fn EcmTextModel.get_value_length_in_range(m: EcmTextModel, r: EcmRange, eol: str) -> u64 {
+    let sl = if r.start_line < 1 { 1 } else if r.start_line > m.lines.len() { m.lines.len() } else { r.start_line }
+    let el = if r.end_line < 1 { 1 } else if r.end_line > m.lines.len() { m.lines.len() } else { r.end_line }
+    let sc = if r.start_col < 1 { 1 } else if r.start_col > m.lines[sl - 1].len() + 1 { m.lines[sl - 1].len() + 1 } else { r.start_col }
+    let ec = if r.end_col < 1 { 1 } else if r.end_col > m.lines[el - 1].len() + 1 { m.lines[el - 1].len() + 1 } else { r.end_col }
+    if sl == el {
+        if ec <= sc { return 0 }
+        return ec - sc
+    }
+    let nl = eol.len()
+    let total: u64 = m.lines[sl - 1].len() + 1 - sc + nl
+    for i in sl..el - 1 { total += m.lines[i].len() + nl }
+    total += ec - 1
+    total
+}
+
+/// setValue: replace the whole value, drop undo/redo, bump version and alternativeVersionId.
+pub fn EcmTextModel.set_value(mut m: EcmTextModel, text: str) {
+    let body = text.clone()
+    if text.len() >= 3 && text.byte(0) == 239u8 && text.byte(1) == 187u8 && text.byte(2) == 191u8 {
+        body = text[3..text.len()].clone()
+    }
+    let eol = ecm_detect_eol(body, m.eol == .CRLF)
+    m.lines = ecm_split_lines(body)
+    m.eol = eol
+    m.undo = []
+    m.redo = []
+    m.version += 1
+    m.alt_version = m.version
+}
+
+/// setEOL: same-EOL is a no-op; otherwise an edit-like version step recorded for undo.
+pub fn EcmTextModel.set_eol(mut m: EcmTextModel, eol: EcmEol) -> bool {
+    if m.eol == eol { return false }
+    m.undo.push(EcmUndoState { lines: m.lines.clone(), eol: m.eol, alt_version: m.alt_version })
+    m.redo = []
+    m.eol = eol
+    m.version += 1
+    m.alt_version = m.version
+    true
+}
+
+priv fn EcmTextModel.snapshot(m: EcmTextModel) -> EcmUndoState {
+    EcmUndoState { lines: m.lines.clone(), eol: m.eol, alt_version: m.alt_version }
+}
+
+/// Replace a range with text (line/col 1-based, inclusive start, exclusive end), normalising
+/// every line ending in the inserted text to the model EOL. Returns the content change.
+/// Empty deletions and no-op replacements still follow TextModel: only a real content delta
+/// increments versionId; range validation clamps out-of-range positions.
+pub fn EcmTextModel.apply_replace(mut m: EcmTextModel, r: EcmRange, text: str) -> EcmContentChange {
+    let sl = if r.start_line < 1 { 1 } else if r.start_line > m.lines.len() { m.lines.len() } else { r.start_line }
+    let el = if r.end_line < 1 { 1 } else if r.end_line > m.lines.len() { m.lines.len() } else { r.end_line }
+    // Normalise an inverted range.
+    let sl2 = sl
+    let el2 = el
+    let sc = r.start_col
+    let ec = r.end_col
+    if sl2 > el2 { let t = sl2; sl2 = el2; el2 = t }
+    if sl2 == el2 && sc > ec { let t = sc; sc = ec; ec = t }
+    let maxs = m.lines[sl2 - 1].len() + 1
+    let maxe = m.lines[el2 - 1].len() + 1
+    sc = if sc < 1 { 1 } else if sc > maxs { maxs } else { sc }
+    ec = if ec < 1 { 1 } else if ec > maxe { maxe } else { ec }
+    let range = ecm_range(sl2, sc, el2, ec)
+    let off = m.offset_at(sl2, sc)
+    let old_len = m.get_value_length_in_range(range, ecm_eol_text(m.eol))
+    // CRLF edit normalization (editableTextModel.test.ts): an inserted text ending in a lone
+    // \r immediately before an existing line break loses that \r so it does not double the EOL.
+    let mut_text = text.clone()
+    if m.eol == .CRLF && mut_text.len() > 0 && mut_text.byte(mut_text.len() - 1) == 13u8
+        && !(mut_text.len() >= 2 && mut_text.byte(mut_text.len() - 2) == 10u8)
+        && ec == m.lines[el2 - 1].len() + 1 && el2 < m.lines.len() {
+        mut_text = mut_text[0..mut_text.len() - 1].clone()
+    }
+    let norm = ecm_normalize_eol(mut_text, ecm_eol_text(m.eol))
+    if old_len == 0 && norm.len() == 0 {
+        return EcmContentChange { range: range, text_len: 0, new_text: norm }
+    }
+    m.undo.push(m.snapshot())
+    m.redo = []
+    let ins = ecm_split_lines(norm)
+    let prefix = m.lines[sl2 - 1][0..sc - 1].clone()
+    let suffix = m.lines[el2 - 1][ec - 1..m.lines[el2 - 1].len()].clone()
+    if ins.len() == 1 {
+        let merged = ecm_join3(prefix, ins[0].clone(), suffix)
+        if sl2 == el2 {
+            m.lines[sl2 - 1] = merged
+        } else {
+            let rebuilt: Vec<str> = []
+            for i in 0..sl2 - 1 { rebuilt.push(m.lines[i].clone()) }
+            rebuilt.push(merged)
+            for i in el2..m.lines.len() { rebuilt.push(m.lines[i].clone()) }
+            m.lines = rebuilt
+        }
+    } else {
+        let first = ecm_join2(prefix, ins[0].clone())
+        let last = ecm_join2(ins[ins.len() - 1].clone(), suffix)
+        // Replace the range lines with the inserted lines.
+        let tail_count = m.lines.len() - el2
+        let rebuilt: Vec<str> = []
+        for i in 0..sl2 - 1 { rebuilt.push(m.lines[i].clone()) }
+        rebuilt.push(first)
+        for i in 1..ins.len() - 1 { rebuilt.push(ins[i].clone()) }
+        rebuilt.push(last)
+        for i in 0..tail_count { rebuilt.push(m.lines[el2 + i].clone()) }
+        m.lines = rebuilt
+    }
+    m.version += 1
+    m.alt_version = m.version
+    EcmContentChange { range: range, text_len: old_len, new_text: norm }
+}
+
+/// Undo one stack entry: versionId always increases, alternativeVersionId goes back to the
+/// restored state's id. Returns false when there is nothing to undo.
+pub fn EcmTextModel.undo(mut m: EcmTextModel) -> bool {
+    if m.undo.is_empty() { return false }
+    let idx = m.undo.len() - 1
+    let prev_lines = m.undo[idx].lines.clone()
+    let prev_eol = m.undo[idx].eol
+    let prev_alt = m.undo[idx].alt_version
+    m.undo.truncate(idx)
+    m.redo.push(EcmUndoState { lines: m.lines.clone(), eol: m.eol, alt_version: m.alt_version })
+    m.lines = prev_lines
+    m.eol = prev_eol
+    m.alt_version = prev_alt
+    m.version += 1
+    true
+}
+
+/// Redo one stack entry: versionId increases again, alternativeVersionId returns to the
+/// post-edit id it had when the edit was originally applied.
+pub fn EcmTextModel.redo(mut m: EcmTextModel) -> bool {
+    if m.redo.is_empty() { return false }
+    let idx = m.redo.len() - 1
+    let next_lines = m.redo[idx].lines.clone()
+    let next_eol = m.redo[idx].eol
+    let next_alt = m.redo[idx].alt_version
+    m.redo.truncate(idx)
+    m.undo.push(EcmUndoState { lines: m.lines.clone(), eol: m.eol, alt_version: m.alt_version })
+    m.lines = next_lines
+    m.eol = next_eol
+    m.alt_version = next_alt
+    m.version += 1
+    true
+}
+
+pub fn EcmTextModel.can_undo(m: EcmTextModel) -> bool { !m.undo.is_empty() }
+pub fn EcmTextModel.can_redo(m: EcmTextModel) -> bool { !m.redo.is_empty() }
+
+// ============================================================================
+// 2. MirrorTextModel
+// ============================================================================
+
+/// Upstream MirrorTextModel: a line array mirror kept in sync through IModelContentChange
+/// events. The model itself never needs to be queried again.
+pub struct EcmMirrorModel {
+    lines: Vec<str>
+    eol: str
+    version: u64
+}
+
+pub fn EcmMirrorModel.new(lines: Vec<str>, eol: str, version: u64) -> EcmMirrorModel {
+    let copy: Vec<str> = []
+    for i in 0..lines.len() { copy.push(lines[i].clone()) }
+    EcmMirrorModel { lines: copy, eol: eol.clone(), version: version }
+}
+
+pub fn EcmMirrorModel.version(m: EcmMirrorModel) -> u64 { m.version }
+pub fn EcmMirrorModel.get_text(m: EcmMirrorModel) -> str { ecm_join_lines(m.lines, m.eol) }
+pub fn EcmMirrorModel.line_count(m: EcmMirrorModel) -> u64 { m.lines.len() }
+pub fn EcmMirrorModel.line_content(m: EcmMirrorModel, line: u64) -> str {
+    if line < 1 || line > m.lines.len() { return "" }
+    m.lines[line - 1].clone()
+}
+pub fn EcmMirrorModel.eol(m: EcmMirrorModel) -> str { m.eol.clone() }
+
+priv fn EcmMirrorModel.set_line(mut m: EcmMirrorModel, index: u64, value: str) {
+    m.lines[index] = value.clone()
+}
+
+priv fn EcmMirrorModel.accept_delete_range(mut m: EcmMirrorModel, r: EcmRange) {
+    if r.start_line == r.end_line {
+        if r.start_col == r.end_col { return }
+        let line = m.lines[r.start_line - 1]
+        m.set_line(r.start_line - 1, ecm_join2(line[0..r.start_col - 1].clone(), line[r.end_col - 1..line.len()].clone()))
+        return
+    }
+    let first = m.lines[r.start_line - 1]
+    let last = m.lines[r.end_line - 1]
+    m.set_line(r.start_line - 1, ecm_join2(first[0..r.start_col - 1].clone(), last[r.end_col - 1..last.len()].clone()))
+    // Delete middle lines by rebuilding the vector without Vec::remove's failure channel.
+    let rebuilt: Vec<str> = []
+    for i in 0..m.lines.len() {
+        if i < r.start_line || i >= r.end_line { rebuilt.push(m.lines[i].clone()) }
+    }
+    m.lines = rebuilt
+}
+
+priv fn EcmMirrorModel.accept_insert_text(mut m: EcmMirrorModel, pos: EcmPosition, text: str) {
+    if text.len() == 0 { return }
+    let ins = ecm_split_lines(text)
+    if ins.len() == 1 {
+        let line = m.lines[pos.line - 1]
+        m.set_line(pos.line - 1, ecm_join3(line[0..pos.col - 1].clone(), ins[0].clone(), line[pos.col - 1..line.len()].clone()))
+        return
+    }
+    let line = m.lines[pos.line - 1]
+    let first = ecm_join2(line[0..pos.col - 1].clone(), ins[0].clone())
+    let last = ecm_join2(ins[ins.len() - 1].clone(), line[pos.col - 1..line.len()].clone())
+    m.set_line(pos.line - 1, first)
+    // Insert new lines at pos.line using a rebuilt vector.
+    let rebuilt: Vec<str> = []
+    for i in 0..m.lines.len() {
+        rebuilt.push(m.lines[i].clone())
+        if i + 1 == pos.line {
+            for j in 1..ins.len() - 1 { rebuilt.push(ins[j].clone()) }
+            rebuilt.push(last.clone())
+        }
+    }
+    m.lines = rebuilt
+}
+
+/// onEvents(e): update EOL if changed, then apply each change's delete+insert, then version.
+pub fn EcmMirrorModel.on_events(mut m: EcmMirrorModel, changes: Vec<EcmContentChange>, eol: str, version: u64) {
+    if eol.len() > 0 && eol != m.eol { m.eol = eol.clone() }
+    for i in 0..changes.len() {
+        let c = changes[i]
+        m.accept_delete_range(c.range)
+        m.accept_insert_text(ecm_position(c.range.start_line, c.range.start_col), c.new_text.clone())
+    }
+    m.version = version
+}
+
+/// Convenience single-change event.
+pub fn EcmMirrorModel.on_change(mut m: EcmMirrorModel, move change: EcmContentChange, eol: str, version: u64) {
+    let list: Vec<EcmContentChange> = []
+    list.push(move change)
+    m.on_events(list, eol, version)
+}
+
+/// Apply the same replacement to a model and mirror using the emitted change event.
+pub fn ecm_apply_and_mirror(mut model: EcmTextModel, mut mirror: EcmMirrorModel, r: EcmRange, text: str) -> EcmContentChange {
+    let change = model.apply_replace(r, text)
+    let ev = EcmContentChange { range: change.range, text_len: change.text_len, new_text: change.new_text.clone() }
+    mirror.on_change(move ev, model.eol(), model.version_id())
+    change
+}
+
+// ============================================================================
+// 3. textModelSearch: SearchParams, isMultilineRegexSource, literal and regex matches
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct EcmSearchParams {
+    pub search: str
+    pub is_regex: bool
+    pub match_case: bool
+    pub whole_word: bool
+}
+
+@derive(Eq, Show)
+pub struct EcmSearchData {
+    pub multiline: bool
+    pub simple_search: bool
+    pub whole_word: bool
+}
+
+pub struct EcmFindMatch {
+    pub range: EcmRange
+    pub matches: Vec<str>
+}
+
+/// Upstream isMultilineRegexSource, byte for byte in spirit: a raw LF, a backslash-n,
+/// backslash-r or backslash-W (when not itself escaped) triggers multiline mode.
+pub fn ecm_is_multiline_regex_source(search: str) -> bool {
+    if search.len() == 0 { return false }
+    let i: u64 = 0
+    let n = search.len()
+    while i < n {
+        let b = search.byte(i)
+        if b == 10u8 { return true }
+        if b == 92u8 {
+            i += 1
+            if i >= n { break }
+            let c = search.byte(i)
+            if c == 110u8 || c == 114u8 || c == 87u8 { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Upstream parseSearchRequest shape: empty or invalid regex returns None; non-regex
+/// plain single-line text is eligible for simple search only when case cannot matter or
+/// the caller asked for case-sensitive it.
+pub fn ecm_parse_search_request(p: EcmSearchParams) -> Option<EcmSearchData> {
+    if p.search.len() == 0 { return .None }
+    if p.is_regex {
+        // Reject malformed request shapes used by the upstream invalid test: unbalanced '('
+        // or '[' is refused just as a failed RegExp construction is.
+        let open_p: i64 = 0
+        let open_b: i64 = 0
+        for i in 0..p.search.len() {
+            let b = p.search.byte(i)
+            if b == 92u8 { continue }
+            if b == 40u8 { open_p += 1 }
+            if b == 41u8 { open_p -= 1; if open_p < 0 { return .None } }
+            if b == 91u8 { open_b += 1 }
+            if b == 93u8 { open_b -= 1; if open_b < 0 { return .None } }
+        }
+        if open_p != 0 || open_b != 0 { return .None }
+    }
+    let multiline = if p.is_regex { ecm_is_multiline_regex_source(p.search) } else { p.search.contains("\n") }
+    let simple = !p.is_regex && !multiline
+    if simple && ecm_has_case(p.search) { simple = p.match_case }
+    .Some(EcmSearchData { multiline: multiline, simple_search: simple, whole_word: p.whole_word })
+}
+
+priv fn ecm_has_case(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8 { return true }
+    }
+    false
+}
+
+priv fn ecm_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ecm_is_word_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b >= 128u8
+}
+
+priv fn ecm_char_at(text: str, i: u64) -> u8 {
+    if i < text.len() { text.byte(i) } else { 0u8 }
+}
+
+/// Upstream word boundary check: adjacent bytes must be line boundaries or separators, or
+/// the matched text itself must start/end with a separator.
+priv fn ecm_valid_word_match(text: str, start: u64, len: u64) -> bool {
+    if start > 0 && ecm_is_word_byte(text.byte(start - 1)) && len > 0 && ecm_is_word_byte(text.byte(start)) {
+        return false
+    }
+    let end = start + len
+    if end < text.len() && ecm_is_word_byte(text.byte(end)) && len > 0 && ecm_is_word_byte(text.byte(end - 1)) {
+        return false
+    }
+    true
+}
+
+priv fn ecm_sub_eq_ci(text: str, at: u64, needle: str, match_case: bool) -> bool {
+    if at + needle.len() > text.len() { return false }
+    for j in 0..needle.len() {
+        let a = text.byte(at + j)
+        let b = needle.byte(j)
+        if match_case {
+            if a != b { return false }
+        } else if ecm_ascii_lower(a) != ecm_ascii_lower(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ecm_line_col(text: str, offset: u64) -> EcmPosition {
+    let line: u64 = 1
+    let last: u64 = 0
+    for i in 0..offset {
+        if i < text.len() && text.byte(i) == 10u8 {
+            line += 1
+            last = i + 1
+        }
+    }
+    EcmPosition { line: line, col: offset - last + 1 }
+}
+
+priv fn ecm_make_match(text: str, start: u64, end: u64, captures: bool, groups: Vec<str>) -> EcmFindMatch {
+    let a = ecm_line_col(text, start)
+    let b = ecm_line_col(text, end)
+    let out: Vec<str> = []
+    if captures {
+        out.push(text[start..end].clone())
+        for i in 0..groups.len() { out.push(groups[i].clone()) }
+    }
+    EcmFindMatch { range: ecm_range(a.line, a.col, b.line, b.col), matches: out }
+}
+
+// ----- regex subset engine (anchors, '.', escapes, character classes, groups, quantifiers) -----
+
+priv struct EcmCaps { entries: Vec<(u64, u64, u64)> }
+priv struct EcmRxRes { end: u64, caps: EcmCaps }
+
+priv fn ecm_copy_caps(c: EcmCaps) -> EcmCaps {
+    let v: Vec<(u64, u64, u64)> = []
+    for i in 0..c.entries.len() { v.push(c.entries[i]) }
+    EcmCaps { entries: v }
+}
+
+priv fn ecm_caps_add(mut c: EcmCaps, id: u64, start: u64, end: u64) {
+    c.entries.push((id, start, end))
+}
+
+priv fn ecm_group_count_before(pat: str, at: u64) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < at {
+        if pat.byte(i) == 92u8 { i += 2; continue }
+        if pat.byte(i) == 40u8 && !(i + 1 < pat.len() && pat.byte(i + 1) == 63u8) { count += 1 }
+        i += 1
+    }
+    count
+}
+
+priv fn ecm_find_close_paren(pat: str, open: u64, pend: u64) -> u64 {
+    let depth: u64 = 0
+    let i = open
+    while i < pend {
+        let b = pat.byte(i)
+        if b == 92u8 { i += 2; continue }
+        if b == 91u8 {
+            i += 1
+            while i < pend && pat.byte(i) != 93u8 {
+                if pat.byte(i) == 92u8 { i += 1 }
+                i += 1
+            }
+        } else if b == 40u8 {
+            depth += 1
+        } else if b == 41u8 {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    pend
+}
+
+/// End offset of the single atom starting at `at` (not including its quantifier).
+priv fn ecm_atom_end(pat: str, at: u64, pend: u64) -> u64 {
+    let b = pat.byte(at)
+    if b == 92u8 {
+        if at + 1 >= pend { return pend }
+        let c = pat.byte(at + 1)
+        if c == 117u8 && at + 2 < pend && pat.byte(at + 2) == 123u8 {
+            let j = at + 3
+            while j < pend && pat.byte(j) != 125u8 { j += 1 }
+            if j < pend { return j + 1 }
+            return pend
+        }
+        if c == 117u8 && at + 5 < pend { return at + 6 }
+        return at + 2
+    }
+    if b == 91u8 {
+        let j = at + 1
+        if j < pend && pat.byte(j) == 94u8 { j += 1 }
+        while j < pend && pat.byte(j) != 93u8 {
+            if pat.byte(j) == 92u8 { j += 1 }
+            j += 1
+        }
+        if j < pend { return j + 1 }
+        return pend
+    }
+    at + 1
+}
+
+priv fn ecm_parse_u_escape(pat: str, at: u64, pend: u64) -> (u32, u64) {
+    // at points at backslash, at+1 == 'u'
+    if at + 2 < pend && pat.byte(at + 2) == 123u8 {
+        let j: u64 = at + 3
+        let cp: u32 = 0
+        while j < pend && pat.byte(j) != 125u8 {
+            let b = pat.byte(j)
+            let d: u32 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+                else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+                else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() } else { 0 }
+            cp = cp * 16 + d
+            j += 1
+        }
+        return (cp, j + 1)
+    }
+    if at + 5 < pend {
+        let cp: u32 = 0
+        for j in at + 2..at + 6 {
+            let b = pat.byte(j)
+            let d: u32 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+                else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+                else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() } else { 0 }
+            cp = cp * 16 + d
+        }
+        return (cp, at + 6)
+    }
+    (117, at + 2)
+}
+
+priv fn ecm_utf8_width(cp: u32) -> u64 {
+    if cp < 128 { 1 } else if cp < 2048 { 2 } else if cp < 65536 { 3 } else { 4 }
+}
+
+priv fn ecm_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn ecm_is_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8 }
+
+/// Match one atom (non-anchor, non-group) at text[ti..]; returns the next text offset.
+priv fn ecm_rx_match_atom(pat: str, at: u64, aend: u64, text: str, ti: u64, match_case: bool) -> Option<u64> {
+    let b = pat.byte(at)
+    if b == 46u8 {
+        if ti < text.len() && text.byte(ti) != 10u8 { return .Some(ti + 1) }
+        return .None
+    }
+    if b == 92u8 {
+        if at + 1 >= aend { return .None }
+        let c = pat.byte(at + 1)
+        if c == 110u8 && ti < text.len() && text.byte(ti) == 10u8 { return .Some(ti + 1) }
+        if c == 114u8 && ti < text.len() && text.byte(ti) == 13u8 { return .Some(ti + 1) }
+        if c == 116u8 && ti < text.len() && text.byte(ti) == 9u8 { return .Some(ti + 1) }
+        if c == 100u8 && ti < text.len() && ecm_is_digit(text.byte(ti)) { return .Some(ti + 1) }
+        if c == 68u8 && ti < text.len() && !ecm_is_digit(text.byte(ti)) { return .Some(ti + 1) }
+        if c == 119u8 && ti < text.len() && ecm_is_word_byte(text.byte(ti)) { return .Some(ti + 1) }
+        if c == 87u8 && ti < text.len() && !ecm_is_word_byte(text.byte(ti)) { return .Some(ti + 1) }
+        if c == 115u8 && ti < text.len() && ecm_is_space(text.byte(ti)) { return .Some(ti + 1) }
+        if c == 83u8 && ti < text.len() && !ecm_is_space(text.byte(ti)) { return .Some(ti + 1) }
+        if c == 117u8 {
+            let (cp, _) = ecm_parse_u_escape(pat, at, aend)
+            let w = ecm_utf8_width(cp)
+            if ti + w > text.len() { return .None }
+            let (got, _) = utf8_scalar(text, ti)
+            if match_case { if got == cp { return .Some(ti + w) } }
+            else if ecm_ascii_lower(got.to_u8()) == ecm_ascii_lower(cp.to_u8()) { return .Some(ti + w) }
+            return .None
+        }
+        if ti >= text.len() { return .None }
+        let tc = text.byte(ti)
+        if match_case { if tc == c { return .Some(ti + 1) } }
+        else if ecm_ascii_lower(tc) == ecm_ascii_lower(c) { return .Some(ti + 1) }
+        return .None
+    }
+    if b == 91u8 {
+        if ti >= text.len() { return .None }
+        let tc = text.byte(ti)
+        let j = at + 1
+        let neg = if j < aend - 1 && pat.byte(j) == 94u8 { j += 1; true } else { false }
+        let hit = false
+        let first = true
+        while j < aend - 1 {
+            let p = pat.byte(j)
+            if p == 92u8 && j + 1 < aend - 1 {
+                let e = pat.byte(j + 1)
+                if e == 100u8 && ecm_is_digit(tc) { hit = true }
+                if e == 119u8 && ecm_is_word_byte(tc) { hit = true }
+                if e == 115u8 && ecm_is_space(tc) { hit = true }
+                if e == 87u8 && !ecm_is_word_byte(tc) { hit = true }
+                if e == 68u8 && !ecm_is_digit(tc) { hit = true }
+                j += 2
+                first = false
+                continue
+            }
+            if j + 2 < aend - 1 && pat.byte(j + 1) == 45u8 {
+                let lo = p
+                let hi = pat.byte(j + 2)
+                if (tc >= lo && tc <= hi) || (!match_case && ecm_ascii_lower(tc) >= ecm_ascii_lower(lo) && ecm_ascii_lower(tc) <= ecm_ascii_lower(hi)) { hit = true }
+                j += 3
+                first = false
+                continue
+            }
+            if match_case { if tc == p { hit = true } }
+            else if ecm_ascii_lower(tc) == ecm_ascii_lower(p) { hit = true }
+            j += 1
+            first = false
+        }
+        if first { hit = false }
+        if neg { hit = !hit }
+        if hit { return .Some(ti + 1) }
+        return .None
+    }
+    if b == 94u8 || b == 36u8 { return .None }
+    if ti >= text.len() { return .None }
+    let tc = text.byte(ti)
+    if match_case { if tc == b { return .Some(ti + 1) } }
+    else if ecm_ascii_lower(tc) == ecm_ascii_lower(b) { return .Some(ti + 1) }
+    .None
+}
+
+/// Parse a quantifier starting at `at`; returns (after_quantifier, min, max). max 1e9 = unbounded.
+priv fn ecm_quant(pat: str, at: u64, pend: u64) -> (u64, u64, u64) {
+    if at >= pend { return (at, 1, 1) }
+    let b = pat.byte(at)
+    if b == 42u8 { return (at + 1, 0, 1000000000) }
+    if b == 43u8 { return (at + 1, 1, 1000000000) }
+    if b == 63u8 { return (at + 1, 0, 1) }
+    if b == 123u8 {
+        let j = at + 1
+        let min: u64 = 0
+        let got = false
+        while j < pend && pat.byte(j) >= 48u8 && pat.byte(j) <= 57u8 {
+            min = min * 10 + (pat.byte(j) - 48u8).to_u64()
+            got = true
+            j += 1
+        }
+        if !got { return (at, 1, 1) }
+        let max = min
+        if j < pend && pat.byte(j) == 44u8 {
+            j += 1
+            if j < pend && pat.byte(j) == 125u8 {
+                max = 1000000000
+            } else {
+                max = 0
+                while j < pend && pat.byte(j) >= 48u8 && pat.byte(j) <= 57u8 {
+                    max = max * 10 + (pat.byte(j) - 48u8).to_u64()
+                    j += 1
+                }
+            }
+        }
+        if j < pend && pat.byte(j) == 125u8 { return (j + 1, min, max) }
+        return (at, 1, 1)
+    }
+    (at, 1, 1)
+}
+
+priv fn ecm_rx_match_seq(pat: str, pi: u64, pend: u64, text: str, ti: u64, tlen: u64, match_case: bool, caps: EcmCaps) -> Option<EcmRxRes> {
+    let i = pi
+    let t = ti
+    let c = ecm_copy_caps(caps)
+    while i < pend {
+        let b = pat.byte(i)
+        if b == 94u8 {
+            if !(t == 0 || (t > 0 && t <= tlen && text.byte(t - 1) == 10u8)) { return .None }
+            i += 1
+            continue
+        }
+        if b == 36u8 {
+            if !(t == tlen || (t < tlen && text.byte(t) == 10u8)) { return .None }
+            i += 1
+            continue
+        }
+        if b == 40u8 {
+            let close = ecm_find_close_paren(pat, i, pend)
+            let gid = ecm_group_count_before(pat, i) + 1
+            let sub = ecm_rx_match_seq(pat, i + 1, close, text, t, tlen, match_case, c)
+            let .Some(r) = sub else { return .None }
+            let nc = r.caps
+            ecm_caps_add(mut nc, gid, t, r.end)
+            c = nc
+            t = r.end
+            i = close + 1
+            continue
+        }
+        let aend = ecm_atom_end(pat, i, pend)
+        let (qend, min, max) = ecm_quant(pat, aend, pend)
+        // Collect greedy repetition positions and their capture snapshots.
+        let positions: Vec<u64> = []
+        let snapshots: Vec<EcmCaps> = []
+        positions.push(t)
+        snapshots.push(ecm_copy_caps(c))
+        let cur = t
+        let curc = ecm_copy_caps(c)
+        let count: u64 = 0
+        while count < max {
+            let next = ecm_rx_match_atom(pat, i, aend, text, cur, match_case)
+            let .Some(nt) = next else { break }
+            // A zero-width repetition cannot make progress.
+            if nt == cur { break }
+            count += 1
+            positions.push(nt)
+            snapshots.push(ecm_copy_caps(curc))
+            cur = nt
+            if cur > tlen { break }
+        }
+        if count < min { return .None }
+        let k = count
+        while k >= min {
+            let res = ecm_rx_match_seq(pat, qend, pend, text, positions[k], tlen, match_case, ecm_copy_caps(snapshots[k]))
+            if res is .Some(r) { return .Some(r) }
+            if k == min { break }
+            k -= 1
+        }
+        return .None
+    }
+    .Some(EcmRxRes { end: t, caps: c })
+}
+
+/// Find the next regex match at or after `from` in `text` (single line, or LF-joined text for
+/// multiline patterns). `prev_*` implements Searcher's duplicate/end-of-line termination.
+priv fn ecm_rx_find_from(pat: str, text: str, from: u64, match_case: bool, has_prev: bool, prev_start: u64, prev_end: u64) -> Option<EcmRxRes> {
+    let n = text.len()
+    if has_prev && prev_end == n { return .None }
+    let at = from
+    while at <= n {
+        let res = ecm_rx_match_seq(pat, 0, pat.len(), text, at, n, match_case, EcmCaps { entries: [] })
+        if res is .Some(r) {
+            if has_prev && at == prev_start && r.end == prev_end {
+                if r.end == at {
+                    // Step over one scalar and keep looking for a distinct empty match.
+                    if at >= n { return .None }
+                    let (_, w) = utf8_scalar(text, at)
+                    at += w
+                    continue
+                }
+                return .None
+            }
+            return .Some(r)
+        }
+        if at >= n { break }
+        let (_, w) = utf8_scalar(text, at)
+        at += w
+    }
+    .None
+}
+
+/// Collect regex matches in one line or in LF-joined multiline text, applying searcher rules.
+priv fn ecm_regex_collect(pat: str, text: str, match_case: bool, whole_word: bool, captures: bool, limit: u64, line_base: u64) -> Vec<EcmFindMatch> {
+    let out: Vec<EcmFindMatch> = []
+    let n = text.len()
+    let from: u64 = 0
+    let has_prev = false
+    let prev_start: u64 = 0
+    let prev_end: u64 = 0
+    while out.len() < limit {
+        let next = ecm_rx_find_from(pat, text, from, match_case, has_prev, prev_start, prev_end)
+        let .Some(r) = next else { break }
+        let start = r.end
+        // Recover the actual start: search again anchored from `from` position? Instead track
+        // by scanning for the first position that produces this exact end; cheaper: our
+        // matcher is leftmost because we try positions ascending, so find `at` recorded below.
+        // We re-run the leftmost search to get start as well by a tiny helper.
+        let start_and_end = ecm_rx_leftmost(pat, text, from, match_case, has_prev, prev_start, prev_end)
+        let .Some(se) = start_and_end else { break }
+        let s = se.0
+        let e = se.1
+        let valid = if whole_word { ecm_valid_word_match(text, s, e - s) } else { true }
+        has_prev = true
+        prev_start = s
+        prev_end = e
+        if e > s { from = e } else {
+            if e >= n { from = e } else {
+                let (_, w) = utf8_scalar(text, e)
+                from = e + w
+            }
+        }
+        // Searcher: after a match that reached line end on a non-empty match it stops.
+        if e == n && e > s { has_prev = true } else if e == n && s == e && s == n { has_prev = true }
+        if !valid { continue }
+        let grps: Vec<str> = []
+        if captures {
+            // Order captures by group id, skipping ids absent from the (rare) optional path.
+            let entries = r.caps.entries
+            // Simple insertion sort by id.
+            for a in 0..entries.len() {
+                let k = a
+                while k > 0 && entries[k].0 < entries[k - 1].0 {
+                    let tmp = entries[k]
+                    entries[k] = entries[k - 1]
+                    entries[k - 1] = tmp
+                    k -= 1
+                }
+            }
+            for j in 0..entries.len() {
+                let (id, cs, ce) = entries[j]
+                if id >= 1 {
+                    let s2 = if cs <= text.len() { cs } else { text.len() }
+                    let e2 = if ce <= text.len() { ce } else { text.len() }
+                    if ce >= cs { grps.push(text[s2..e2].clone()) }
+                }
+            }
+        }
+        let m = ecm_make_match(text, s, e, captures, grps)
+        if line_base > 0 {
+            let pos = ecm_line_col(text, s)
+            let pos2 = ecm_line_col(text, e)
+            out.push(EcmFindMatch { range: ecm_range(pos.line + line_base - 1, pos.col, pos2.line + line_base - 1, pos2.col), matches: m.matches })
+        } else {
+            out.push(m)
+        }
+        if e == n && s == e { break }
+    }
+    out
+}
+
+/// Leftmost match: returns (start, end) plus caps is handled separately in collect; this helper
+/// duplicates matching to expose `start` alongside `end`.
+priv fn ecm_rx_leftmost(pat: str, text: str, from: u64, match_case: bool, has_prev: bool, prev_start: u64, prev_end: u64) -> Option<(u64, u64)> {
+    let n = text.len()
+    if has_prev && prev_end == n { return .None }
+    let at = from
+    while at <= n {
+        let res = ecm_rx_match_seq(pat, 0, pat.len(), text, at, n, match_case, EcmCaps { entries: [] })
+        if res is .Some(r) {
+            if has_prev && at == prev_start && r.end == prev_end {
+                if r.end == at {
+                    if at >= n { return .None }
+                    let (_, w) = utf8_scalar(text, at)
+                    at += w
+                    continue
+                }
+                return .None
+            }
+            return .Some((at, r.end))
+        }
+        if at >= n { break }
+        let (_, w) = utf8_scalar(text, at)
+        at += w
+    }
+    .None
+}
+
+priv fn ecm_literal_matches_in_text(text: str, needle: str, match_case: bool, whole_word: bool, limit: u64, line_base: u64) -> Vec<EcmFindMatch> {
+    let out: Vec<EcmFindMatch> = []
+    let width = needle.len()
+    if width == 0 { return out }
+    let from: u64 = 0
+    while out.len() < limit && from + width <= text.len() {
+        let found: Option<u64> = .None
+        let at = from
+        while at + width <= text.len() {
+            if ecm_sub_eq_ci(text, at, needle, match_case) {
+                found = .Some(at)
+                break
+            }
+            at += 1
+        }
+        let .Some(pos) = found else { break }
+        let ok = if whole_word { ecm_valid_word_match(text, pos, width) } else { true }
+        if ok {
+            let m = ecm_make_match(text, pos, pos + width, false, [])
+            if line_base > 0 {
+                let pos1 = ecm_line_col(text, pos)
+                let pos2 = ecm_line_col(text, pos + width)
+                out.push(EcmFindMatch { range: ecm_range(pos1.line + line_base - 1, pos1.col, pos2.line + line_base - 1, pos2.col), matches: m.matches })
+            } else {
+                out.push(m)
+            }
+        }
+        from = pos + width
+    }
+    out
+}
+
+priv fn ecm_clone_match(m: EcmFindMatch) -> EcmFindMatch {
+    let v: Vec<str> = []
+    for i in 0..m.matches.len() { v.push(m.matches[i].clone()) }
+    EcmFindMatch { range: m.range, matches: v }
+}
+
+/// Owned copy of a FindMatch result (used by callers that store matches in their own lists).
+pub fn ecm_find_match_copy(m: EcmFindMatch) -> EcmFindMatch { ecm_clone_match(m) }
+
+/// findMatches over a model text (CRLF/LF/CR input all accepted; search runs over LF-joined
+/// lines, matching upstream's multiline model normalisation). Empty lines and trailing newline
+/// behave like a TextModel line array.
+pub fn ecm_find_matches(text: str, p: EcmSearchParams, captures: bool, limit: u64) -> Vec<EcmFindMatch> {
+    if ecm_parse_search_request(p) is .None { return [] }
+    let lines = ecm_split_lines(text)
+    let multiline = if p.is_regex { ecm_is_multiline_regex_source(p.search) } else { p.search.contains("\n") }
+    let out: Vec<EcmFindMatch> = []
+    if multiline {
+        let joined = ecm_join_lines(lines, "\n")
+        if p.is_regex {
+            // multiline regex collects over LF-joined text; anchors already line-aware.
+            let ms = ecm_regex_collect(p.search, joined, p.match_case, p.whole_word, captures, limit, 0)
+            for i in 0..ms.len() { out.push(ecm_clone_match(ms[i])) }
+        } else {
+            let needle = ecm_normalize_eol(p.search, "\n")
+            let ms = ecm_literal_matches_in_text(joined, needle, p.match_case, p.whole_word, limit, 0)
+            // literal multiline: columns are line/col of LF-joined text via ecm_make_match (line_base 0)
+            for i in 0..ms.len() { out.push(ecm_clone_match(ms[i])) }
+        }
+        return out
+    }
+    // Single-line search runs line by line so ^/$ and .* match each line independently.
+    for li in 0..lines.len() {
+        if out.len() >= limit { break }
+        let line = lines[li]
+        let base = li + 1
+        if p.is_regex {
+            let ms = ecm_regex_collect(p.search, line, p.match_case, p.whole_word, captures, limit - out.len(), base)
+            for i in 0..ms.len() { out.push(ecm_clone_match(ms[i])) }
+        } else {
+            let ms = ecm_literal_matches_in_text(line, p.search, p.match_case, p.whole_word, limit - out.len(), base)
+            for i in 0..ms.len() { out.push(ecm_clone_match(ms[i])) }
+        }
+    }
+    out
+}
+
+priv fn ecm_pos_ge(a_line: u64, a_col: u64, b_line: u64, b_col: u64) -> bool {
+    a_line > b_line || (a_line == b_line && a_col >= b_col)
+}
+
+priv fn ecm_pos_le(a_line: u64, a_col: u64, b_line: u64, b_col: u64) -> bool {
+    a_line < b_line || (a_line == b_line && a_col <= b_col)
+}
+
+priv fn ecm_groups_from_caps(c: EcmCaps, text: str) -> Vec<str> {
+    let entries: Vec<(u64, u64, u64)> = []
+    for i in 0..c.entries.len() { entries.push(c.entries[i]) }
+    for a in 0..entries.len() {
+        let k = a
+        while k > 0 && entries[k].0 < entries[k - 1].0 {
+            let tmp = entries[k]
+            entries[k] = entries[k - 1]
+            entries[k - 1] = tmp
+            k -= 1
+        }
+    }
+    let out: Vec<str> = []
+    for j in 0..entries.len() {
+        let (id, cs, ce) = entries[j]
+        if id >= 1 && ce >= cs {
+            let s2 = if cs <= text.len() { cs } else { text.len() }
+            let e2 = if ce <= text.len() { ce } else { text.len() }
+            out.push(text[s2..e2].clone())
+        }
+    }
+    out
+}
+
+/// First match in `text` whose start is at or after byte offset `offset` (used by the
+/// multiline findNextMatch suffix search).
+priv fn ecm_first_match_from(text: str, p: EcmSearchParams, offset: u64, captures: bool) -> Option<EcmFindMatch> {
+    let n = text.len()
+    let from = if offset > n { n } else { offset }
+    if p.is_regex {
+        let at = from
+        while at <= n {
+            let res = ecm_rx_match_seq(p.search, 0, p.search.len(), text, at, n, p.match_case, EcmCaps { entries: [] })
+            if res is .Some(r) {
+                let s = at
+                let e = r.end
+                let valid = if p.whole_word { ecm_valid_word_match(text, s, e - s) } else { true }
+                if valid {
+                    let grps = if captures { ecm_groups_from_caps(r.caps, text) } else { [] }
+                    return .Some(ecm_make_match(text, s, e, captures, grps))
+                }
+                if e > s {
+                    at = e
+                } else if at < n {
+                    let (_, w) = utf8_scalar(text, at)
+                    at += w
+                } else {
+                    break
+                }
+            } else {
+                if at >= n { break }
+                let (_, w) = utf8_scalar(text, at)
+                at += w
+            }
+        }
+        return .None
+    }
+    let needle = ecm_normalize_eol(p.search, "\n")
+    let width = needle.len()
+    if width == 0 { return .None }
+    let at = from
+    while at + width <= n {
+        if ecm_sub_eq_ci(text, at, needle, p.match_case) {
+            let ok = if p.whole_word { ecm_valid_word_match(text, at, width) } else { true }
+            if ok { return .Some(ecm_make_match(text, at, at + width, captures, [])) }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// findNextMatch: first match whose start is at or after `start`; wraps to the first match
+/// unless `start` is (1,1) (upstream behaviour).
+pub fn ecm_find_next_match(text: str, p: EcmSearchParams, start_line: u64, start_col: u64, captures: bool) -> Option<EcmFindMatch> {
+    let multiline = if p.is_regex { ecm_is_multiline_regex_source(p.search) } else { p.search.contains("\n") }
+    if multiline {
+        // _doFindNextMatchMultiline searches a suffix that starts at the beginning of start_line
+        // with the searcher reset to start_col - 1, so a match may overlap a previous global match.
+        let lines = ecm_split_lines(text)
+        if start_line >= 1 && start_line <= lines.len() {
+            let suffix_lines: Vec<str> = []
+            for i in start_line - 1..lines.len() { suffix_lines.push(lines[i].clone()) }
+            let suffix = ecm_join_lines(suffix_lines, "\n")
+            let offset = if start_col > 1 { start_col - 1 } else { 0 }
+            let first = ecm_first_match_from(suffix, p, offset, captures)
+            if first is .Some(m) {
+                let r = m.range
+                let sl = r.start_line + start_line - 1
+                let el = r.end_line + start_line - 1
+                return .Some(EcmFindMatch { range: ecm_range(sl, r.start_col, el, r.end_col), matches: m.matches })
+            }
+        }
+        if start_line == 1 && start_col == 1 { return .None }
+        let all = ecm_find_matches(text, p, captures, 1000)
+        if all.is_empty() { return .None }
+        return .Some(ecm_clone_match(all[0]))
+    }
+    let all = ecm_find_matches(text, p, captures, 1000)
+    if all.is_empty() { return .None }
+    for i in 0..all.len() {
+        let r = all[i].range
+        if ecm_pos_ge(r.start_line, r.start_col, start_line, start_col) {
+            return .Some(ecm_clone_match(all[i]))
+        }
+    }
+    if start_line == 1 && start_col == 1 { return .None }
+    .Some(ecm_clone_match(all[0]))
+}
+
+/// findPreviousMatch: last match whose end is at or before `start`; wraps to the last match
+/// unless `start` is at the model end.
+pub fn ecm_find_previous_match(text: str, p: EcmSearchParams, start_line: u64, start_col: u64, captures: bool) -> Option<EcmFindMatch> {
+    let all = ecm_find_matches(text, p, captures, 1000)
+    if all.is_empty() { return .None }
+    let lines = ecm_split_lines(text)
+    let last_line = lines.len()
+    let last_col = lines[lines.len() - 1].len() + 1
+    for k in 0..all.len() {
+        let i = all.len() - 1 - k
+        let r = all[i].range
+        if ecm_pos_le(r.end_line, r.end_col, start_line, start_col) {
+            return .Some(ecm_clone_match(all[i]))
+        }
+    }
+    if start_line == last_line && start_col == last_col { return .None }
+    .Some(ecm_clone_match(all[all.len() - 1]))
+}
+
+// ============================================================================
+// 4. intervalTree / decorations range tracking
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EcmStickiness {
+    AlwaysGrowsWhenTypingAtEdges,
+    NeverGrowsWhenTypingAtEdges,
+    GrowsOnlyWhenTypingBefore,
+    GrowsOnlyWhenTypingAfter,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EcmDecoration {
+    pub id: u64
+    pub owner: u64
+    pub start: u64
+    pub end: u64
+    pub stickiness: EcmStickiness
+    pub collapse_on_replace_edit: bool
+}
+
+priv enum EcmMoveSemantics { MarkerDefined, ForceMove, ForceStay }
+
+priv fn ecm_stays_before(marker: u64, sticks: bool, check: u64, semantics: EcmMoveSemantics) -> bool {
+    if marker < check { return true }
+    if marker > check { return false }
+    match semantics {
+        .ForceMove => false
+        .ForceStay => true
+        .MarkerDefined => sticks
+    }
+}
+
+/// nodeAcceptEdit / accept_edit_interval: where [node_start, node_end] lands after
+/// [start, end) became `text_len` bytes, honoring stickiness and collapseOnReplaceEdit.
+pub fn ecm_accept_edit_interval(node_start: u64, node_end: u64, stickiness: EcmStickiness, collapse: bool, start: u64, end: u64, text_len: u64, force_move: bool) -> (u64, u64) {
+    let start_sticks = stickiness == .AlwaysGrowsWhenTypingAtEdges || stickiness == .GrowsOnlyWhenTypingBefore
+    let end_sticks = stickiness == .NeverGrowsWhenTypingAtEdges || stickiness == .GrowsOnlyWhenTypingBefore
+    let deleting = end - start
+    let inserting = text_len
+    let common = if deleting < inserting { deleting } else { inserting }
+    let new_start = node_start
+    let new_end = node_end
+    let start_done = false
+    let end_done = false
+    if start <= node_start && node_end <= end && collapse {
+        new_start = start
+        start_done = true
+        new_end = start
+        end_done = true
+    }
+    let first: EcmMoveSemantics = if force_move { .ForceMove } else if deleting > 0 { .ForceStay } else { .MarkerDefined }
+    if !start_done && ecm_stays_before(node_start, start_sticks, start, first) { start_done = true }
+    if !end_done && ecm_stays_before(node_end, end_sticks, start, first) { end_done = true }
+    if common > 0 && !force_move {
+        let second: EcmMoveSemantics = if deleting > inserting { .ForceStay } else { .MarkerDefined }
+        if !start_done && ecm_stays_before(node_start, start_sticks, start + common, second) { start_done = true }
+        if !end_done && ecm_stays_before(node_end, end_sticks, start + common, second) { end_done = true }
+    }
+    let third: EcmMoveSemantics = if force_move { .ForceMove } else { .MarkerDefined }
+    if !start_done && ecm_stays_before(node_start, start_sticks, end, third) {
+        new_start = start + inserting
+        start_done = true
+    }
+    if !end_done && ecm_stays_before(node_end, end_sticks, end, third) {
+        new_end = start + inserting
+        end_done = true
+    }
+    if !start_done { new_start = if node_start + inserting > deleting { node_start + inserting - deleting } else { 0 } }
+    if !end_done { new_end = if node_end + inserting > deleting { node_end + inserting - deleting } else { 0 } }
+    if new_start > new_end { new_end = new_start }
+    (new_start, new_end)
+}
+
+/// Decoration/id range index with upstream edit semantics. Backed by a dense owned vector,
+/// so it is small, Storable, and deterministic; the observable range-tracking contract matches
+/// the red-black IntervalTree used by TextModel decorations.
+pub struct EcmDecorationStore {
+    items: Vec<EcmDecoration>
+    next_id: u64
+}
+
+pub fn EcmDecorationStore.new() -> EcmDecorationStore {
+    EcmDecorationStore { items: [], next_id: 1 }
+}
+
+pub fn EcmDecorationStore.add(mut s: EcmDecorationStore, owner: u64, start: u64, end: u64, stickiness: EcmStickiness, collapse: bool) -> u64 {
+    let id = s.next_id
+    s.next_id += 1
+    s.items.push(EcmDecoration {
+        id: id, owner: owner, start: start, end: end,
+        stickiness: stickiness, collapse_on_replace_edit: collapse
+    })
+    id
+}
+
+pub fn EcmDecorationStore.len(s: EcmDecorationStore) -> u64 { s.items.len() }
+
+pub fn EcmDecorationStore.range(s: EcmDecorationStore, id: u64) -> Option<(u64, u64)> {
+    for i in 0..s.items.len() {
+        if s.items[i].id == id { return .Some((s.items[i].start, s.items[i].end)) }
+    }
+    .None
+}
+
+pub fn EcmDecorationStore.remove(mut s: EcmDecorationStore, id: u64) -> bool {
+    let kept: Vec<EcmDecoration> = []
+    let found = false
+    for i in 0..s.items.len() {
+        if s.items[i].id == id { found = true } else { kept.push(s.items[i]) }
+    }
+    if found { s.items = kept }
+    found
+}
+
+pub fn EcmDecorationStore.remove_owner(mut s: EcmDecorationStore, owner: u64) -> u64 {
+    let kept: Vec<EcmDecoration> = []
+    let removed: u64 = 0
+    for i in 0..s.items.len() {
+        if s.items[i].owner == owner { removed += 1 } else { kept.push(s.items[i]) }
+    }
+    s.items = kept
+    removed
+}
+
+pub fn EcmDecorationStore.set_range(mut s: EcmDecorationStore, id: u64, start: u64, end: u64) {
+    for i in 0..s.items.len() {
+        if s.items[i].id == id {
+            s.items[i].start = start
+            s.items[i].end = end
+        }
+    }
+}
+
+/// A single edit [offset, offset+length) -> text_len bytes updates every decoration.
+pub fn EcmDecorationStore.accept_replace(mut s: EcmDecorationStore, offset: u64, length: u64, text_len: u64, force_move: bool) {
+    let end = offset + length
+    for i in 0..s.items.len() {
+        if s.items[i].end < offset { continue }
+        let (a, b) = ecm_accept_edit_interval(s.items[i].start, s.items[i].end, s.items[i].stickiness,
+            s.items[i].collapse_on_replace_edit, offset, end, text_len, force_move)
+        s.items[i].start = a
+        s.items[i].end = b
+    }
+}
+
+/// All decorations intersecting [from, to] inclusive, sorted by start/end/id.
+pub fn EcmDecorationStore.touching(s: EcmDecorationStore, from: u64, to: u64) -> Vec<EcmDecoration> {
+    let out: Vec<EcmDecoration> = []
+    for i in 0..s.items.len() {
+        let d = s.items[i]
+        if d.end >= from && d.start <= to { out.push(d) }
+    }
+    for i in 1..out.len() {
+        let k = i
+        while k > 0 {
+            let a = out[k - 1]
+            let b = out[k]
+            if a.start > b.start || (a.start == b.start && (a.end > b.end || (a.end == b.end && a.id > b.id))) {
+                out[k - 1] = b
+                out[k] = a
+                k -= 1
+            } else { break }
+        }
+    }
+    out
+}
+
+/// All tracked decorations in id order.
+pub fn EcmDecorationStore.all(s: EcmDecorationStore) -> Vec<EcmDecoration> {
+    let out: Vec<EcmDecoration> = []
+    for i in 0..s.items.len() { out.push(s.items[i]) }
+    out
+}
+
+// ============================================================================
+// 5. tokens: RangePriorityQueueImpl and token change adjustment
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct EcmOffsetRange {
+    pub start: i64
+    pub end: i64
+}
+
+pub fn ecm_offset_range(start: i64, end: i64) -> EcmOffsetRange {
+    EcmOffsetRange { start: start, end: end }
+}
+
+pub fn EcmOffsetRange.length(r: EcmOffsetRange) -> i64 { r.end - r.start }
+pub fn EcmOffsetRange.delta(r: EcmOffsetRange, d: i64) -> EcmOffsetRange {
+    EcmOffsetRange { start: r.start + d, end: r.end + d }
+}
+pub fn EcmOffsetRange.contains(r: EcmOffsetRange, v: i64) -> bool { v >= r.start && v < r.end }
+pub fn EcmOffsetRange.is_empty(r: EcmOffsetRange) -> bool { r.start >= r.end }
+
+/// RangePriorityQueueImpl (textModelTokens.ts), including OffsetRange.addRange merging.
+pub struct EcmRangeQueue {
+    ranges: Vec<EcmOffsetRange>
+}
+
+pub fn EcmRangeQueue.new() -> EcmRangeQueue { EcmRangeQueue { ranges: [] } }
+pub fn EcmRangeQueue.get_ranges(q: EcmRangeQueue) -> [EcmOffsetRange] { q.ranges.view_of() }
+pub fn EcmRangeQueue.is_empty(q: EcmRangeQueue) -> bool { q.ranges.is_empty() }
+
+pub fn EcmRangeQueue.min(q: EcmRangeQueue) -> Option<i64> {
+    if q.ranges.is_empty() { .None } else { .Some(q.ranges[0].start) }
+}
+
+pub fn EcmRangeQueue.add_range(mut q: EcmRangeQueue, range: EcmOffsetRange) {
+    if range.is_empty() { return }
+    let out: Vec<EcmOffsetRange> = []
+    let inserted = false
+    let r = range
+    for i in 0..q.ranges.len() {
+        let cur = q.ranges[i]
+        if cur.end < r.start {
+            out.push(cur)
+        } else if cur.start > r.end {
+            if !inserted {
+                out.push(r)
+                inserted = true
+            }
+            out.push(cur)
+        } else {
+            if cur.start < r.start { r.start = cur.start }
+            if cur.end > r.end { r.end = cur.end }
+        }
+    }
+    if !inserted { out.push(r) }
+    // Rebuild in case a simpler and inserted-at-end path ran; insertion order is maintained
+    // by the loop for the non-overlapping case, and merges may leave a duplicate trailing r.
+    let clean: Vec<EcmOffsetRange> = []
+    for i in 0..out.len() {
+        let cur = out[i]
+        if clean.is_empty() {
+            clean.push(cur)
+        } else {
+            let last = clean[clean.len() - 1]
+            if cur.start <= last.end {
+                if cur.end > last.end {
+                    clean[clean.len() - 1] = EcmOffsetRange { start: last.start, end: cur.end }
+                }
+            } else {
+                clean.push(cur)
+            }
+        }
+    }
+    q.ranges = clean
+}
+
+pub fn EcmRangeQueue.remove_min(mut q: EcmRangeQueue) -> Option<i64> {
+    if q.ranges.is_empty() { return .None }
+    let r = q.ranges[0]
+    let kept: Vec<EcmOffsetRange> = []
+    if r.start + 1 == r.end {
+        for i in 1..q.ranges.len() { kept.push(q.ranges[i]) }
+        q.ranges = kept
+    } else {
+        q.ranges[0] = EcmOffsetRange { start: r.start + 1, end: r.end }
+    }
+    .Some(r.start)
+}
+
+pub fn EcmRangeQueue.delete(mut q: EcmRangeQueue, value: i64) {
+    let kept: Vec<EcmOffsetRange> = []
+    for idx in 0..q.ranges.len() {
+        let r = q.ranges[idx]
+        if r.contains(value) {
+            if r.start == value {
+                if r.end != value + 1 { kept.push(EcmOffsetRange { start: value + 1, end: r.end }) }
+            } else if r.end == value + 1 {
+                kept.push(EcmOffsetRange { start: r.start, end: value })
+            } else {
+                kept.push(EcmOffsetRange { start: r.start, end: value })
+                kept.push(EcmOffsetRange { start: value + 1, end: r.end })
+            }
+        } else {
+            kept.push(r)
+        }
+    }
+    q.ranges = kept
+}
+
+pub fn EcmRangeQueue.add_range_and_resize(mut q: EcmRangeQueue, range: EcmOffsetRange, new_length: i64) {
+    let idx_first_might: u64 = 0
+    while !(idx_first_might >= q.ranges.len() || range.start <= q.ranges[idx_first_might].end) {
+        idx_first_might += 1
+    }
+    let idx_first_after = idx_first_might
+    while !(idx_first_after >= q.ranges.len() || range.end < q.ranges[idx_first_after].start) {
+        idx_first_after += 1
+    }
+    let delta = new_length - range.length()
+    for i in idx_first_after..q.ranges.len() {
+        q.ranges[i] = q.ranges[i].delta(delta)
+    }
+    let replacement: Vec<EcmOffsetRange> = []
+    if idx_first_might == idx_first_after {
+        let nr = EcmOffsetRange { start: range.start, end: range.start + new_length }
+        if !nr.is_empty() { replacement.push(nr) }
+    } else {
+        let start = range.start
+        if q.ranges[idx_first_might].start < start { start = q.ranges[idx_first_might].start }
+        let end_ex = range.end
+        if q.ranges[idx_first_after - 1].end > end_ex { end_ex = q.ranges[idx_first_after - 1].end }
+        let nr = EcmOffsetRange { start: start, end: end_ex + delta }
+        if !nr.is_empty() { replacement.push(nr) }
+    }
+    let rebuilt: Vec<EcmOffsetRange> = []
+    for i in 0..idx_first_might { rebuilt.push(q.ranges[i]) }
+    for i in 0..replacement.len() { rebuilt.push(replacement[i]) }
+    for i in idx_first_after..q.ranges.len() { rebuilt.push(q.ranges[i]) }
+    q.ranges = rebuilt
+}
+
+// ----- per-line token adjustment -----
+
+@derive(Copy, Eq, Show)
+pub struct EcmToken {
+    pub end: u64
+    pub metadata: u64
+}
+
+pub fn ecm_token(end: u64, metadata: u64) -> EcmToken { EcmToken { end: end, metadata: metadata } }
+
+pub fn ecm_token_index(tokens: [EcmToken], offset: u64) -> u64 {
+    if tokens.len() <= 1 { return 0 }
+    let low: u64 = 0
+    let high = tokens.len() - 1
+    while low < high {
+        let mid = low + (high - low) / 2
+        let end = tokens[mid].end
+        if end == offset { return mid + 1 }
+        if end < offset { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+
+/// Per-line token list with the same end-offset/metadata contract as LineTokens.
+pub struct EcmLineTokens {
+    pub tokens: Vec<EcmToken>
+}
+
+pub fn EcmLineTokens.new(move tokens: Vec<EcmToken>) -> EcmLineTokens { EcmLineTokens { tokens: tokens } }
+pub fn EcmLineTokens.count(t: EcmLineTokens) -> u64 { t.tokens.len() }
+pub fn EcmLineTokens.end_offset(t: EcmLineTokens, index: u64) -> u64 { t.tokens[index].end }
+pub fn EcmLineTokens.metadata(t: EcmLineTokens, index: u64) -> u64 { t.tokens[index].metadata }
+pub fn EcmLineTokens.start_offset(t: EcmLineTokens, index: u64) -> u64 {
+    if index > 0 { t.tokens[index - 1].end } else { 0 }
+}
+pub fn EcmLineTokens.index_at(t: EcmLineTokens, offset: u64) -> u64 {
+    ecm_token_index(t.tokens.view_of(), offset)
+}
+
+priv fn ecm_tokens_copy(tokens: [EcmToken]) -> Vec<EcmToken> {
+    let out: Vec<EcmToken> = []
+    for i in 0..tokens.len() { out.push(tokens[i]) }
+    out
+}
+
+/// line_delete (contiguousTokensEditing.ts): shrink/remove tokens covered by [from, to).
+priv fn ecm_tokens_delete(move tokens: Vec<EcmToken>, from: u64, to: u64) -> Vec<EcmToken> {
+    if tokens.is_empty() || from == to { return tokens }
+    let count = tokens.len()
+    if from == 0 && tokens[count - 1].end == to {
+        tokens.truncate(0)
+        return tokens
+    }
+    let first = ecm_token_index(tokens.view_of(), from)
+    let first_start: u64 = if first > 0 { tokens[first - 1].end } else { 0 }
+    let delta = to - from
+    if to < tokens[first].end {
+        for i in first..count { tokens[i] = ecm_token(tokens[i].end - delta, tokens[i].metadata) }
+        return tokens
+    }
+    let dest: u64 = first
+    let last_end = first_start
+    if first_start != from {
+        tokens[first] = ecm_token(from, tokens[first].metadata)
+        dest = first + 1
+        last_end = from
+    }
+    for i in first + 1..count {
+        let end: u64 = if tokens[i].end > delta { tokens[i].end - delta } else { 0 }
+        if end > last_end {
+            tokens[dest] = ecm_token(end, tokens[i].metadata)
+            dest += 1
+            last_end = end
+        }
+    }
+    tokens.truncate(dest)
+    tokens
+}
+
+/// line_insert: grow token ends at/after `at` by `length` bytes.
+priv fn ecm_tokens_insert(move tokens: Vec<EcmToken>, at: u64, length: u64) -> Vec<EcmToken> {
+    if tokens.is_empty() { return tokens }
+    let first0 = ecm_token_index(tokens.view_of(), at)
+    let first = if first0 > 0 && tokens[first0 - 1].end == at { first0 - 1 } else { first0 }
+    for i in first..tokens.len() { tokens[i] = ecm_token(tokens[i].end + length, tokens[i].metadata) }
+    tokens
+}
+
+/// Apply a single-line replacement [start, end) -> insert_len bytes to the token ends,
+/// mirroring ContiguousTokensStore's line_delete + line_insert sequence.
+pub fn ecm_adjust_tokens_for_edit(move tokens: Vec<EcmToken>, start: u64, end: u64, insert_len: u64) -> Vec<EcmToken> {
+    let after_delete = ecm_tokens_delete(move tokens, start, end)
+    ecm_tokens_insert(move after_delete, start, insert_len)
+}
+
+/// Item in a RangePriorityQueue addRangeAndResize operation, kept as a typed helper.
+pub fn ecm_queue_add_and_resize(mut q: EcmRangeQueue, start: i64, end: i64, new_length: i64) -> EcmRangeQueue {
+    q.add_range_and_resize(EcmOffsetRange { start: start, end: end }, new_length)
+    let out = q.clone()
+    out
+}
+
+/// TrackingTokenizationStateStore<TState>: end state per line plus invalid end-state line
+/// ranges. State is represented by an opaque u64 in this pure port.
+pub struct EcmTokenStateStore {
+    pub line_count: u64
+    states: Vec<u64>
+    invalid: EcmRangeQueue
+}
+
+pub fn EcmTokenStateStore.new(line_count: u64) -> EcmTokenStateStore {
+    let states: Vec<u64> = []
+    for _ in 0..line_count { states.push(0u64) }
+    let invalid = EcmRangeQueue.new()
+    invalid.add_range(EcmOffsetRange { start: 1, end: line_count.to_i64() + 1 })
+    EcmTokenStateStore { line_count: line_count, states: states, invalid: invalid }
+}
+
+pub fn EcmTokenStateStore.end_state(s: EcmTokenStateStore, line: u64) -> u64 {
+    if line < 1 || line > s.states.len() { return 0 }
+    s.states[line - 1]
+}
+
+/// setEndState: clear invalidation for the line, store it, and invalidate line+1 when the
+/// end state actually changed.
+pub fn EcmTokenStateStore.set_end_state(mut s: EcmTokenStateStore, line: u64, state: u64) -> bool {
+    if line < 1 || line > s.states.len() { return false }
+    s.invalid.delete(line.to_i64())
+    let old = s.states[line - 1]
+    let changed = old != state
+    s.states[line - 1] = state
+    if changed && line < s.line_count {
+        s.invalid.add_range(EcmOffsetRange { start: (line + 1).to_i64(), end: (line + 2).to_i64() })
+    }
+    changed
+}
+
+/// acceptChange(LineRange(start..start+length), new_line_count): keep the last old end
+/// state when both sides are non-empty, replace the range states, resize invalid ranges.
+pub fn EcmTokenStateStore.accept_change(mut s: EcmTokenStateStore, start_line: u64, length: u64, new_line_count: u64) {
+    s.line_count = s.line_count - length + new_line_count
+    let keep = length
+    let insert = new_line_count
+    if insert > 0 && keep > 0 {
+        keep -= 1
+        insert -= 1
+    }
+    let start_idx = if start_line < 1 { 0 } else { start_line - 1 }
+    let remove_count = if start_idx + keep <= s.states.len() { keep } else { s.states.len() - start_idx }
+    let rebuilt: Vec<u64> = []
+    for i in 0..start_idx { rebuilt.push(s.states[i]) }
+    // The adjusted new count goes before the kept last old end state.
+    for _ in 0..insert { rebuilt.push(0u64) }
+    for i in start_idx + remove_count..s.states.len() { rebuilt.push(s.states[i]) }
+    s.states = rebuilt
+    s.invalid.add_range_and_resize(EcmOffsetRange { start: start_line.to_i64(), end: (start_line + length).to_i64() }, new_line_count.to_i64())
+}
+
+/// acceptChanges(contentChanges): line range is startLine..endLine+1, new lines = eolCount+1.
+pub fn EcmTokenStateStore.accept_changes(mut s: EcmTokenStateStore, changes: Vec<EcmContentChange>) {
+    for i in 0..changes.len() {
+        let c = changes[i]
+        let (crlf, cr, lf) = ecm_count_eols(c.new_text)
+        let eol_count = crlf + cr + lf
+        let length = c.range.end_line - c.range.start_line + 1
+        s.accept_change(c.range.start_line, length, eol_count + 1)
+    }
+}
+
+pub fn EcmTokenStateStore.invalidate_end_state_range(mut s: EcmTokenStateStore, start_line: u64, end_line_exclusive: u64) {
+    s.invalid.add_range(EcmOffsetRange { start: start_line.to_i64(), end: end_line_exclusive.to_i64() })
+}
+
+pub fn EcmTokenStateStore.first_invalid_line(s: EcmTokenStateStore) -> Option<u64> {
+    match s.invalid.min() {
+        .Some(v) => .Some(v.to_u64())
+        .None => .None
+    }
+}
+
+pub fn EcmTokenStateStore.all_states_valid(s: EcmTokenStateStore) -> bool {
+    s.invalid.min() is .None
+}

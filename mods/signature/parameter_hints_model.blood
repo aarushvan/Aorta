@@ -1,0 +1,527 @@
+/// Ported from VS Code 1.151.0 `src/vs/editor/contrib/parameterHints/browser/parameterHintsModel.ts`.
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// Event-driven parameter-hints controller: trigger/retrigger characters, throttled request
+/// merging, provider ordering, cancellation, active-signature cycling and cursor dismiss. Blood
+/// has no timers in this module, so time is explicit (`elapse`) and provider calls are resolved
+/// through [[ParameterHintsModel.resolve]] (or [[ParameterHintsModel.elapse_reply]] when a
+/// provider itself cancels or retriggers while being invoked).
+namespace aorta.signature
+
+/// `languages.SignatureHelpTriggerKind`.
+@derive(Copy, Eq, Show)
+pub enum TriggerKind {
+    Invoke
+    TriggerCharacter
+    ContentChange
+}
+
+/// `TriggerContext` / provider trigger context. `is_retrigger` and `active_signature_help`
+/// are filled in when a pending request is started.
+@derive(Eq)
+pub struct TriggerContext {
+    pub kind: TriggerKind = .Invoke
+    pub character: str = ""
+    pub is_retrigger: bool = false
+    pub active_signature_help: Option<SignatureHelp> = .None
+}
+
+/// One signature-help provider in the language-feature registry. Providers are ordered by
+/// ascending `priority`, then registration order (VS Code's registry score order).
+@derive(Eq)
+pub struct SignatureHelpProvider {
+    pub id: str = ""
+    pub trigger_chars: Vec<str> = []
+    pub retrigger_chars: Vec<str> = []
+    pub priority: u64 = 0
+}
+
+/// The signature-help payload (`languages.SignatureHelp`), reusing the parsed model's
+/// [[Signature]] so providers can return either declarations from the buffer or raw labels.
+@derive(Eq)
+pub struct SignatureHelp {
+    pub signatures: Vec<Signature> = []
+    pub active_signature: u64 = 0
+    pub active_parameter: u64 = 0
+}
+
+/// A provider call started by the model. The host calls the provider named by `provider_id`
+/// with `context` and passes its result to [[ParameterHintsModel.resolve]]. `provider_index`
+/// lets the model move to the next provider when a provider returns no result.
+@derive(Eq)
+pub struct ProviderRequest {
+    pub trigger_id: u64 = 0
+    pub provider_index: u64 = 0
+    pub provider_id: str = ""
+    pub context: TriggerContext = TriggerContext {}
+}
+
+/// What a provider did while producing its result. Normally `.None`; a provider may call
+/// `cancel()` (`.Cancel`) or trigger another request (`.Trigger`) before returning, as the
+/// upstream tests do.
+@derive(Eq)
+pub enum ProviderAction {
+    None
+    Cancel
+    Trigger { kind: TriggerKind, character: str, delay: u64 }
+}
+
+@derive(Eq)
+pub struct ProviderReply {
+    pub result: Option<SignatureHelp> = .None
+    pub action: ProviderAction = .None
+}
+
+/// `ParameterHintState` (Default / Pending / Active).
+pub enum HintsState {
+    Default
+    Active { hints: SignatureHelp }
+    Pending { request: u64, previously_active_hints: Option<SignatureHelp> }
+}
+
+/// `ParameterHintsModel`. Plain owned data; no handles, processes or closures.
+pub struct ParameterHintsModel {
+    pub delay: u64 = 120
+    pub trigger_on_type: bool = true
+    pub cycle: bool = false
+    pub state: HintsState = .Default
+    pub providers: Vec<SignatureHelpProvider> = []
+    pub pending_triggers: Vec<TriggerContext> = []
+    pub trigger_chars: Vec<str> = []
+    pub retrigger_chars: Vec<str> = []
+    pub trigger_id: u64 = 0
+    pub now: u64 = 0
+    pub throttled: bool = false
+    pub due: u64 = 0
+    pub current_request: Option<ProviderRequest> = .None
+    pub last_result: Option<SignatureHelp> = .None
+    pub cancellations: Vec<u64> = []
+    pub notifications: u64 = 0
+    pub last_notified: Option<SignatureHelp> = .None
+}
+
+pub fn ParameterHintsModel.new() -> ParameterHintsModel {
+    ParameterHintsModel {}
+}
+
+pub fn ParameterHintsModel.set_delay(mut m: ParameterHintsModel, delay: u64) {
+    m.delay = delay
+}
+
+/// `EditorOption.parameterHints.enabled`; disabling cancels any active or pending request.
+pub fn ParameterHintsModel.set_enabled(mut m: ParameterHintsModel, enabled: bool) {
+    m.trigger_on_type = enabled
+    if !enabled { m.cancel() }
+}
+
+/// `EditorOption.parameterHints.cycle`; false by default (VS Code default).
+pub fn ParameterHintsModel.set_cycle(mut m: ParameterHintsModel, cycle: bool) {
+    m.cycle = cycle
+}
+
+priv fn vec_has(xs: Vec<str>, s: str) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == s { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn vec_add(mut xs: Vec<str>, s: str) {
+    if !vec_has(xs.clone(), s) { xs.push(s.clone()) }
+}
+
+priv fn rebuild_chars(mut m: ParameterHintsModel) {
+    m.trigger_chars.clear()
+    m.retrigger_chars.clear()
+    let i = 0u64
+    while i < m.providers.len() {
+        let p = m.providers[i].clone()
+        let j = 0u64
+        while j < p.trigger_chars.len() {
+            let ch = p.trigger_chars[j].clone()
+            if !ch.is_empty() {
+                vec_add(mut m.trigger_chars, ch.clone())
+                // All trigger characters are also retrigger characters.
+                vec_add(mut m.retrigger_chars, ch)
+            }
+            j += 1u64
+        }
+        j = 0u64
+        while j < p.retrigger_chars.len() {
+            let ch = p.retrigger_chars[j].clone()
+            if !ch.is_empty() { vec_add(mut m.retrigger_chars, ch) }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Register a provider and rebuild trigger/retrigger sets (ordered by priority, stable).
+pub fn ParameterHintsModel.add_provider(mut m: ParameterHintsModel, p: SignatureHelpProvider) {
+    let out: Vec<SignatureHelpProvider> = []
+    let inserted = false
+    let i = 0u64
+    while i < m.providers.len() {
+        if !inserted && m.providers[i].priority > p.priority {
+            out.push(p.clone())
+            inserted = true
+        }
+        out.push(m.providers[i].clone())
+        i += 1u64
+    }
+    if !inserted { out.push(p.clone()) }
+    m.providers = out
+    m.on_providers_changed()
+}
+
+/// `onModelChanged` / registry change: cancel and rebuild trigger character sets.
+pub fn ParameterHintsModel.on_providers_changed(mut m: ParameterHintsModel) {
+    m.cancel()
+    rebuild_chars(mut m)
+}
+
+/// `onBlurEditorWidget` / explicit cancel.
+pub fn ParameterHintsModel.cancel(mut m: ParameterHintsModel) {
+    m.cancel_inner(false)
+}
+
+/// `cancel(true)` used before starting a new request: no change notification fires.
+pub fn ParameterHintsModel.cancel_silent(mut m: ParameterHintsModel) {
+    m.cancel_inner(true)
+}
+
+priv fn ParameterHintsModel.cancel_inner(mut m: ParameterHintsModel, silent: bool) {
+    let st = m.state.clone()
+    match st {
+        .Pending { request, .. } => {
+            m.cancellations.push(request)
+        }
+        _ => ()
+    }
+    m.state = .Default
+    m.throttled = false
+    m.current_request = .None
+    if !silent { m.fire(.None) }
+}
+
+priv fn ParameterHintsModel.fire(mut m: ParameterHintsModel, hints: Option<SignatureHelp>) {
+    m.notifications += 1u64
+    m.last_notified = hints.clone()
+}
+
+priv fn merge_trigger_contexts(previous: TriggerContext, current: TriggerContext) -> TriggerContext {
+    match current.kind {
+        // Invoke overrides previous triggers.
+        .Invoke => current.clone()
+        // Ignore content changes triggers.
+        .ContentChange => previous.clone()
+        .TriggerCharacter => current.clone()
+    }
+}
+
+/// Queue a trigger with the default delay (120 ms unless changed). Requests queued during the
+/// throttle window merge and only the last trigger character is kept.
+pub fn ParameterHintsModel.trigger(mut m: ParameterHintsModel, context: TriggerContext) {
+    m.trigger_after(context, m.delay)
+}
+
+pub fn ParameterHintsModel.trigger_after(mut m: ParameterHintsModel, context: TriggerContext, delay: u64) {
+    m.trigger_id += 1u64
+    m.pending_triggers.push(context.clone())
+    m.throttled = true
+    m.due = m.now + delay
+}
+
+pub fn ParameterHintsModel.trigger_invoke(mut m: ParameterHintsModel) {
+    m.trigger(TriggerContext { kind: .Invoke })
+}
+
+pub fn ParameterHintsModel.trigger_character(mut m: ParameterHintsModel, ch: str) {
+    m.trigger(TriggerContext { kind: .TriggerCharacter, character: ch.clone() })
+}
+
+/// `onDidType`: a trigger character starts help when enabled; a retrigger character only
+/// retriggers help that is already active, pending or throttled.
+pub fn ParameterHintsModel.on_did_type(mut m: ParameterHintsModel, text: str) {
+    if !m.trigger_on_type || text.is_empty() { return }
+    let ch = last_scalar(text)
+    let is_trigger = vec_has(m.trigger_chars.clone(), ch.clone())
+    let is_retrigger = m.is_triggered() && vec_has(m.retrigger_chars.clone(), ch.clone())
+    if is_trigger || is_retrigger {
+        m.trigger(TriggerContext { kind: .TriggerCharacter, character: ch.clone() })
+    }
+}
+
+priv fn last_scalar(text: str) -> str {
+    let n = text.len()
+    if n == 0u64 { return "".clone() }
+    let i = n - 1u64
+    while i > 0u64 && (text.byte(i) & 192u8) == 128u8 { i -= 1u64 }
+    text[i..n].clone()
+}
+
+/// `onCursorChange`: mouse cursor moves cancel; keyboard cursor moves retrigger an active,
+/// pending or throttled request as a content change.
+pub fn ParameterHintsModel.on_cursor_change(mut m: ParameterHintsModel, mouse: bool) {
+    if mouse {
+        m.cancel()
+    } else if m.is_triggered() {
+        m.trigger(TriggerContext { kind: .ContentChange })
+    }
+}
+
+/// `onModelContentChange`: retrigger only when already triggered.
+pub fn ParameterHintsModel.on_model_content_change(mut m: ParameterHintsModel) {
+    if m.is_triggered() {
+        m.trigger(TriggerContext { kind: .ContentChange })
+    }
+}
+
+pub fn ParameterHintsModel.is_active(m: ParameterHintsModel) -> bool {
+    match m.state { .Active { .. } => true, _ => false }
+}
+
+pub fn ParameterHintsModel.is_pending(m: ParameterHintsModel) -> bool {
+    match m.state { .Pending { .. } => true, _ => false }
+}
+
+pub fn ParameterHintsModel.is_triggered(m: ParameterHintsModel) -> bool {
+    m.is_active() || m.is_pending() || m.throttled
+}
+
+/// Current hints when active (`ParameterHintState.Active.hints`).
+pub fn ParameterHintsModel.hints(m: ParameterHintsModel) -> Option<SignatureHelp> {
+    match m.state {
+        .Active { hints } => .Some(hints.clone()),
+        _ => .None
+    }
+}
+
+/// Last active hints, including the hints preserved while a retrigger request is pending.
+pub fn ParameterHintsModel.last_active_hints(m: ParameterHintsModel) -> Option<SignatureHelp> {
+    match m.state {
+        .Active { hints } => .Some(hints.clone()),
+        .Pending { previously_active_hints, .. } => previously_active_hints.clone(),
+        .Default => .None
+    }
+}
+
+pub fn ParameterHintsModel.active_signature(m: ParameterHintsModel) -> u64 {
+    match m.state {
+        .Active { hints } => hints.active_signature,
+        _ => 0u64
+    }
+}
+
+pub fn ParameterHintsModel.active_parameter(m: ParameterHintsModel) -> u64 {
+    match m.state {
+        .Active { hints } => hints.active_parameter,
+        _ => 0u64
+    }
+}
+
+/// `providerRequest`: the provider call the host should execute next, if any.
+pub fn ParameterHintsModel.provider_request(m: ParameterHintsModel) -> Option<ProviderRequest> {
+    m.current_request.clone()
+}
+
+/// `next()`: advance the active signature. With cycling disabled, next on the last (or only)
+/// signature cancels; with cycling enabled it wraps to 0.
+pub fn ParameterHintsModel.next(mut m: ParameterHintsModel) {
+    let st = m.state.clone()
+    let hints = match st { .Active { hints } => hints, _ => return }
+    let length = hints.signatures.len()
+    if length == 0u64 { m.cancel(); return }
+    let active = hints.active_signature
+    let last = (active % length) == (length - 1u64)
+    if (length < 2u64 || last) && !m.cycle {
+        m.cancel()
+        return
+    }
+    let next = if last && m.cycle { 0u64 } else { active + 1u64 }
+    m.update_active_signature(next)
+}
+
+/// `previous()`: move the active signature back. With cycling disabled, previous on the first
+/// (or only) signature cancels; with cycling enabled it wraps to the last.
+pub fn ParameterHintsModel.previous(mut m: ParameterHintsModel) {
+    let st = m.state.clone()
+    let hints = match st { .Active { hints } => hints, _ => return }
+    let length = hints.signatures.len()
+    if length == 0u64 { m.cancel(); return }
+    let active = hints.active_signature
+    let first = active == 0u64
+    if (length < 2u64 || first) && !m.cycle {
+        m.cancel()
+        return
+    }
+    let previous = if first && m.cycle { length - 1u64 } else if active > 0u64 { active - 1u64 } else { 0u64 }
+    m.update_active_signature(previous)
+}
+
+priv fn ParameterHintsModel.update_active_signature(mut m: ParameterHintsModel, active: u64) {
+    let st = m.state.clone()
+    let hints = match st { .Active { hints } => hints, _ => return }
+    let new_hints = hints.clone()
+    new_hints.active_signature = active
+    m.state = .Active { hints: new_hints.clone() }
+    m.fire(.Some(new_hints))
+}
+
+/// Advance the model clock. If a throttled trigger becomes due, start a provider request and
+/// return `true`; the host reads [[ParameterHintsModel.provider_request]] and resolves it.
+pub fn ParameterHintsModel.elapse(mut m: ParameterHintsModel, ms: u64) -> bool {
+    m.now += ms
+    if !m.throttled || m.now < m.due { return false }
+    m.throttled = false
+    m.do_trigger_start()
+}
+
+priv fn ParameterHintsModel.begin_trigger(mut m: ParameterHintsModel) -> Option<TriggerContext> {
+    let st = m.state.clone()
+    let is_retrigger = match st {
+        .Active { .. } => true,
+        .Pending { .. } => true,
+        .Default => false
+    }
+    let active = m.last_active_hints()
+    m.cancel_silent()
+    if m.pending_triggers.is_empty() { return .None }
+    let merged = m.pending_triggers[0].clone()
+    let i = 1u64
+    while i < m.pending_triggers.len() {
+        merged = merge_trigger_contexts(merged, m.pending_triggers[i].clone())
+        i += 1u64
+    }
+    m.pending_triggers.clear()
+    .Some(TriggerContext {
+        kind: merged.kind
+        character: merged.character
+        is_retrigger: is_retrigger
+        active_signature_help: active
+    })
+}
+
+priv fn ParameterHintsModel.do_trigger_start(mut m: ParameterHintsModel) -> bool {
+    let ctx = match m.begin_trigger() {
+        .Some(c) => c
+        .None => return false
+    }
+    let id = m.trigger_id
+    let prev = ctx.active_signature_help.clone()
+    m.state = .Pending { request: id, previously_active_hints: prev }
+    if m.providers.is_empty() {
+        m.cancel()
+        return false
+    }
+    let p = m.providers[0].clone()
+    m.current_request = .Some(ProviderRequest {
+        trigger_id: id
+        provider_index: 0u64
+        provider_id: p.id
+        context: ctx
+    })
+    true
+}
+
+/// Advance the clock and run a request whose provider immediately returned `reply` (and may
+/// have called cancel/trigger while running). Mirrors the upstream synchronous provider order:
+/// provider actions happen before the Pending state is installed.
+pub fn ParameterHintsModel.elapse_reply(mut m: ParameterHintsModel, ms: u64, reply: ProviderReply) -> bool {
+    m.now += ms
+    if !m.throttled || m.now < m.due { return false }
+    m.throttled = false
+    m.do_trigger_reply(reply)
+}
+
+priv fn ParameterHintsModel.do_trigger_reply(mut m: ParameterHintsModel, reply: ProviderReply) -> bool {
+    let ctx = match m.begin_trigger() {
+        .Some(c) => c
+        .None => return false
+    }
+    let firing_id = m.trigger_id
+    let prev = ctx.active_signature_help.clone()
+    // The provider runs while doTrigger is starting, before `this.state = Pending` is assigned.
+    match reply.action {
+        .None => ()
+        .Cancel => m.cancel()
+        .Trigger { kind, character, delay } => {
+            m.trigger_after(TriggerContext { kind: kind, character: character.clone() }, delay)
+        }
+    }
+    m.state = .Pending { request: firing_id, previously_active_hints: prev }
+    m.current_request = .None
+    if firing_id != m.trigger_id {
+        // A trigger arrived while resolving: discard this result, leaving Pending as upstream.
+        return false
+    }
+    match reply.result {
+        .Some(hints) => {
+            if hints.signatures.is_empty() {
+                m.last_result = .None
+                m.cancel()
+                return false
+            }
+            m.state = .Active { hints: hints.clone() }
+            m.last_result = .Some(hints.clone())
+            m.fire(.Some(hints.clone()))
+            true
+        }
+        .None => {
+            // No result from the only provider: clear and cancel.
+            m.last_result = .None
+            m.cancel()
+            false
+        }
+    }
+}
+
+/// Resolve the current provider request. `None` means the provider returned no result, so the
+/// model advances to the next ordered provider (leaving `current_request` set) or cancels when
+/// none are left. `Some(help)` with signatures makes help active; `Some` with no signatures
+/// cancels. A result whose trigger was superseded by another trigger is discarded.
+pub fn ParameterHintsModel.resolve(mut m: ParameterHintsModel, result: Option<SignatureHelp>) -> bool {
+    let req = match m.current_request.clone() {
+        .Some(r) => r
+        .None => return false
+    }
+    let st = m.state.clone()
+    let .Pending { request, .. } = st else { return false }
+    if request != req.trigger_id { return false }
+    if req.trigger_id != m.trigger_id {
+        // Superseded while the provider was running.
+        return false
+    }
+    match result {
+        .None => {
+            let next = req.provider_index + 1u64
+            if next < m.providers.len() {
+                let p = m.providers[next].clone()
+                let nr = req.clone()
+                nr.provider_index = next
+                nr.provider_id = p.id
+                m.current_request = .Some(nr)
+            } else {
+                m.current_request = .None
+                m.last_result = .None
+                m.cancel()
+            }
+            false
+        }
+        .Some(hints) => {
+            if hints.signatures.is_empty() {
+                m.current_request = .None
+                m.last_result = .None
+                m.cancel()
+                return false
+            }
+            m.current_request = .None
+            m.state = .Active { hints: hints.clone() }
+            m.last_result = .Some(hints.clone())
+            m.fire(.Some(hints.clone()))
+            true
+        }
+    }
+}

@@ -1,0 +1,282 @@
+/// Where a query matched, for highlighting, and the letter masks that skip hopeless paths.
+namespace aorta.palette
+
+/// A matched byte range `[lo, hi)`.
+@derive(Copy, Eq, Show)
+pub struct Span { pub lo: u64, pub hi: u64 }
+
+priv const NEVER: i64 = -1_000_000_000
+priv const NO_PREV: u32 = 0xffff_ffffu32
+/// Largest query length times text length that gets the exact alignment.
+priv const MAX_CELLS: u64 = 65_536
+
+/// Lowercase ASCII and treat `\` as `/`, as `aorta.file_score` does.
+@inline
+priv fn fold(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b + 32u8 }
+    if b == 92u8 { return 47u8 }
+    b
+}
+
+priv fn is_space(b: u8) -> bool { b == 32u8 || (b >= 9u8 && b <= 13u8) }
+
+/// A word starts at `at`: the text's start, after a separator, or a lower to upper case step.
+priv fn word_start(s: [u8], at: u64) -> bool {
+    if at == 0 { return true }
+    let p = s[at - 1]
+    let c = s[at]
+    let lower = p >= 97u8 && p <= 122u8
+    if lower { return c >= 65u8 && c <= 90u8 }
+    p < 128u8 && !(p >= 65u8 && p <= 90u8) && !(p >= 48u8 && p <= 57u8)
+}
+
+@inline
+priv fn mask_bit(c: u8) -> u64 {
+    let bit: u8 = if c >= 97u8 && c <= 122u8 { c - 97u8 }
+        else if c >= 48u8 && c <= 57u8 { c - 48u8 + 26u8 }
+        else if c == 46u8 { 36u8 }
+        else if c == 47u8 { 37u8 }
+        else if c == 95u8 { 38u8 }
+        else if c == 45u8 { 39u8 }
+        else { 40u8 + (c & 15u8) }
+    1u64 << bit.to_u64()
+}
+
+/// True when `c` (after `fold`) maps to a unique bit in [[letter_mask]] (`a-z`, `0-9`, `.`, `/`, `\`, `_`, `-`).
+@inline
+pub fn is_unique_mask_byte(c: u8) -> bool {
+    let f = fold(c)
+    (f >= 97u8 && f <= 122u8) || (f >= 48u8 && f <= 57u8)
+        || f == 46u8 || f == 47u8 || f == 95u8 || f == 45u8
+}
+
+/// One bit per kind of byte in `s`. A path can match only if it has every bit of the query.
+/// Bit 63 stays free for the caller.
+pub fn letter_mask(s: str) -> u64 {
+    let b: [u8] = s
+    let m: u64 = 0
+    for i in 0u64..b.len() {
+        m |= mask_bit(fold(b[i]))
+    }
+    m
+}
+
+/// Single-pass full-path mask, basename mask, and basename byte offset (`0xffff_ffff` if >4 GB).
+pub fn path_masks_and_base(path: str) -> (u64, u64, u32) {
+    let b: [u8] = path
+    let n = b.len()
+    let fm: u64 = 0
+    let lm: u64 = 0
+    let base: u64 = 0
+    for i in 0u64..n {
+        let c = fold(b[i])
+        let bit = mask_bit(c)
+        fm |= bit
+        if c == 47u8 {
+            lm = 0u64
+            base = i + 1u64
+        } else {
+            lm |= bit
+        }
+    }
+    let base_u32 = if base <= 0xffff_fffeu64 { base.to_u32() } else { 0xffff_ffffu32 }
+    (fm, lm, base_u32)
+}
+
+/// Byte offset of the first character after the last path separator.
+pub fn base_at(path: str) -> u64 {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 && b[i - 1] != 47u8 && b[i - 1] != 92u8 { i -= 1 }
+    i
+}
+
+/// First place at or after `from` where `query` appears whole, ignoring ASCII case.
+/// A place where a word starts wins over an earlier one inside a word.
+pub fn find_run(text: str, query: str, from: u64) -> Option<u64> {
+    let t: [u8] = text
+    let q: [u8] = query
+    let n = q.len()
+    if n == 0 || t.len() < n || from > t.len() - n { return .None }
+    let first = fold(q[0])
+    let best: Option<u64> = .None
+    for i in from..t.len() - n + 1 {
+        if fold(t[i]) != first { continue }
+        let k: u64 = 1
+        while k < n && fold(t[i + k]) == fold(q[k]) { k += 1 }
+        if k < n { continue }
+        if i == from || word_start(t, i) { return .Some(i) }
+        if best is .None { best = .Some(i) }
+    }
+    best
+}
+
+priv fn push_span(mut out: Vec<Span>, lo: u64, hi: u64) {
+    let n = out.len()
+    if n > 0 && out[n - 1].hi == lo { out[n - 1].hi = hi } else { out.push(Span { lo, hi }) }
+}
+
+/// Matched ranges of `query` in `text[from..]`, best alignment first in quality, in text order.
+///
+/// Uses the weights of `aorta.palette_score`: word starts, adjacent letters and equal case win.
+/// Every query character is covered, or the result is empty.
+pub fn match_spans(text: str, query: str, from: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    if query.is_empty() || from >= text.len() { return out }
+    let qa: Vec<u64> = ends_of(query, 0)
+    let ta: Vec<u64> = ends_of(text, from)
+    let qn = qa.len() - 1
+    let tn = ta.len() - 1
+    if qn > tn { return out }
+    if qn > MAX_CELLS / tn { return greedy_spans(text, query, from) }
+    let t: [u8] = text
+    let q: [u8] = query
+    let prev: Vec<u32> = Vec.filled(qn * tn, NO_PREV)
+    let last: Vec<i64> = Vec.filled(tn, NEVER)
+    let here: Vec<i64> = Vec.filled(tn, NEVER)
+    for j in 0u64..qn {
+        let best = NEVER
+        let best_at = NO_PREV
+        for i in 0u64..tn {
+            let score = NEVER
+            let (a, b) = (ta[i], ta[i + 1])
+            let (c, d) = (qa[j], qa[j + 1])
+            let hit = b - a == d - c && if b - a == 1 { fold(t[a]) == fold(q[c]) } else { text[a..b] == query[c..d] }
+            if hit {
+                let head: i64 = 10
+                if word_start(t, a) { head += 20 }
+                if a == from { head += 5 }
+                if t[a] == q[c] { head += 1 }
+                if j == 0 {
+                    score = head
+                } else if best > NEVER {
+                    score = best - 3 + head
+                    prev[j * tn + i] = best_at
+                    if last[i - 1] > NEVER && last[i - 1] + 15 + head >= score {
+                        score = last[i - 1] + 15 + head
+                        prev[j * tn + i] = (i - 1).to_u32()
+                    }
+                }
+            }
+            here[i] = score
+            // `best` covers row `j - 1` strictly before the next column.
+            if last[i] > best {
+                best = last[i]
+                best_at = i.to_u32()
+            }
+        }
+        for i in 0u64..tn { last[i] = here[i] }
+    }
+    let at: u64 = 0
+    for i in 0u64..tn { if last[i] > last[at] { at = i } }
+    if last[at] == NEVER { return out }
+    let picks: Vec<u64> = Vec.filled(qn, 0u64)
+    let j = qn
+    while j > 0 {
+        j -= 1
+        picks[j] = at
+        if j > 0 { at = prev[j * tn + at].to_u64() }
+    }
+    for p in picks { push_span(mut out, ta[p], ta[p + 1]) }
+    out
+}
+
+/// Start of every character from `from`, then the text's length.
+priv fn ends_of(s: str, from: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in from..s.len() { if s.is_char_boundary(i) { out.push(i) } }
+    out.push(s.len())
+    out
+}
+
+priv fn greedy_spans(text: str, query: str, from: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let t: [u8] = text
+    let q: [u8] = query
+    let j: u64 = 0
+    for i in from..t.len() {
+        if j < q.len() && fold(t[i]) == fold(q[j]) {
+            push_span(mut out, i, i + 1)
+            j += 1
+        }
+    }
+    // Byte steps are safe to show only when both sides are ASCII.
+    if j < q.len() || !ascii(t) || !ascii(q) { return [] }
+    out
+}
+
+priv fn ascii(b: [u8]) -> bool {
+    for i in 0u64..b.len() { if b[i] >= 128u8 { return false } }
+    true
+}
+
+/// Matched ranges for a path: inside the file name when the whole query fits there.
+pub fn path_spans(path: str, query: str) -> Vec<Span> {
+    let base = base_at(path)
+    let name = match_spans(path, query, base)
+    if !name.is_empty() || base == 0 { return name }
+    match_spans(path, query, 0)
+}
+
+priv fn marked(text: str, spans: Vec<Span>) -> str {
+    let out = ""
+    let at: u64 = 0
+    for s in spans {
+        out.push("${text[at..s.lo]}[${text[s.lo..s.hi]}]")
+        at = s.hi
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+test "spans follow the alignment a reader expects" {
+    assert marked("Toggle Sidebar", match_spans("Toggle Sidebar", "ts", 0)) == "[T]oggle [S]idebar"
+    assert marked("Open File", match_spans("Open File", "open f", 0)) == "[Open F]ile"
+    assert marked("the_test.rs", match_spans("the_test.rs", "test", 0)) == "the_[test].rs"
+    assert marked("toggleSidebar", match_spans("toggleSidebar", "side", 0)) == "toggle[Side]bar"
+    assert match_spans("Open", "zz", 0).is_empty()
+    assert match_spans("Open", "opens", 0).is_empty()
+    assert match_spans("", "a", 0).is_empty()
+}
+
+test "path spans prefer the file name and fold separators" {
+    assert marked("main/domain.blood", path_spans("main/domain.blood", "main")) == "main/do[main].blood"
+    assert marked("src/app/view.rs", path_spans("src/app/view.rs", "app/v")) == "src/[app/v]iew.rs"
+    assert marked("src\\app\\view.rs", path_spans("src\\app\\view.rs", "app/v")) == "src\\[app\\v]iew.rs"
+    assert marked("docs/\u{e9}t\u{e9}.md", path_spans("docs/\u{e9}t\u{e9}.md", "\u{e9}\u{e9}")) == "docs/[\u{e9}]t[\u{e9}].md"
+}
+
+test "spans agree with core about what matches" {
+    let texts: [str] = ["Open File", "Reopen Closed Tab", "toggleSidebar", "caf\u{e9} \u{1f332}", "a", "Go to Line"]
+    let queries: [str] = ["open", "of", "ts", "\u{1f332}", "a", "gtl", "zz", "e\u{e9}", "OPEN f"]
+    for t in texts {
+        for q in queries {
+            assert match_spans(t, q, 0).is_empty() == (aorta.palette_score(t, q) == 0)
+        }
+    }
+}
+
+test "very long input falls back without dropping the highlight" {
+    let long = ""
+    for _ in 0..400 { long.push("abcdefgh/") }
+    assert !match_spans(long, long[0..300], 0).is_empty()
+}
+
+test "masks never reject a path core would match" {
+    let paths: [str] = ["src/Main.blood", "C:\\A-b_c\\9.txt", "docs/\u{e9}t\u{e9} (1).md"]
+    let queries: [str] = ["main", "a/9", "\u{e9}", "(1)", "sb", "-_", "zz", "MAIN"]
+    for p in paths {
+        for q in queries {
+            let need = letter_mask(q)
+            if aorta.file_score(p, q) > 0 { assert letter_mask(p) & need == need }
+        }
+    }
+    assert letter_mask("abc") & letter_mask("z") == 0
+}
+
+test "whole runs are found at word starts first" {
+    assert find_run("domain/main", "main", 0) == .Some(7)
+    assert find_run("xmain", "MAIN", 0) == .Some(1)
+    assert find_run("ma", "main", 0) is .None
+    assert find_run("main", "main", 1) is .None
+}

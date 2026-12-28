@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Shared staging for the Linux package builders. Source from Bash.
+
+LINUX_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(dirname "$LINUX_DIR")"
+APP_ID=io.github.aarushvan.Aorta
+
+die() { printf '%s: %s\n' "${0##*/}" "$*" >&2; exit 1; }
+
+require_tool() {
+    command -v "$1" >/dev/null || die "required tool '$1' was not found"
+}
+
+linux_package_defaults() {
+    export LC_ALL=C TZ=UTC
+    umask 022
+    version="$(awk -F '"' '/^[[:space:]]*version:[[:space:]]*"/ {print $2; exit}' "$REPO_ROOT/package.blood")"
+    arch="$(uname -m)"
+    if [[ "$arch" == arm64 ]]; then arch=aarch64; fi
+    dist_dir="${AORTA_DIST_ROOT:-$REPO_ROOT/dist}"
+    binary=""
+    export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
+}
+
+validate_target() {
+    case "$arch" in
+        x86_64) deb_arch=amd64; elf_machine='Advanced Micro Devices X86-64' ;;
+        aarch64) deb_arch=arm64; elf_machine=AArch64 ;;
+        *) die "unsupported target '$arch'; set --arch x86_64 or --arch aarch64" ;;
+    esac
+    [[ "$version" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] || die "invalid version '$version'"
+    [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || die "SOURCE_DATE_EPOCH must be a nonnegative Unix timestamp"
+}
+
+check_elf() {
+    local file="$1" header
+    [[ -f "$file" && -s "$file" && -x "$file" ]] || die "expected a nonempty executable at '$file'"
+    header="$(LC_ALL=C readelf -h -- "$file")" || die "'$file' is not an ELF executable"
+    [[ "$header" == *'Class:'*'ELF64'* && "$header" == *"Machine:"*"$elf_machine"* ]] ||
+        die "'$file' does not match target $arch"
+}
+
+stage_runtime() {
+    local dest="$1" font_dir="$REPO_ROOT/mods/icons/assets"
+    install -d -m 755 "$dest" "$dest/licenses"
+    install -m 755 "$binary" "$dest/aorta"
+    install -m 644 "$font_dir"/{codicon,seti}.ttf "$dest/"
+    install -m 644 "$font_dir"/licenses/*.txt "$dest/licenses/"
+    install -m 644 "$REPO_ROOT"/{LICENSE-MIT,LICENSE-APACHE,THIRD-PARTY-NOTICES.md,CODE-OSS-NOTICES.md} "$dest/licenses/"
+}
+
+stage_desktop() {
+    local share="$1" size
+    install -d -m 755 "$share/applications" "$share/metainfo" "$share/icons/hicolor/scalable/apps"
+    install -m 644 "$LINUX_DIR/aorta.desktop" "$share/applications/$APP_ID.desktop"
+    install -m 644 "$LINUX_DIR/$APP_ID.metainfo.xml" "$share/metainfo/"
+    install -m 644 "$REPO_ROOT/brand/aorta.svg" "$share/icons/hicolor/scalable/apps/aorta.svg"
+    for size in 16 32 64 256 1024; do
+        install -d -m 755 "$share/icons/hicolor/${size}x${size}/apps"
+        install -m 644 "$REPO_ROOT/brand/aorta-$size.png" "$share/icons/hicolor/${size}x${size}/apps/aorta.png"
+    done
+}
+
+write_artifact() {
+    local name="$1"
+    (cd -- "$stage" && sha256sum -- "$name" > "$name.sha256")
+    mv -fT -- "$stage/$name" "$out_dir/$name"
+    mv -fT -- "$stage/$name.sha256" "$out_dir/$name.sha256"
+    cat -- "$out_dir/$name.sha256"
+}

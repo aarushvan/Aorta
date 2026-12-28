@@ -1,0 +1,366 @@
+/// Gutter marks: how a buffer's current text differs from the last commit, row by row.
+namespace aorta.git
+
+@derive(Copy, Eq, Show)
+pub enum MarkKind { Added, Changed, Removed }
+
+@derive(Copy, Eq, Show)
+pub struct LineMark {
+    /// Zero-based buffer row.
+    row: u64
+    kind: MarkKind
+    /// For `Removed`: the missing lines were after this row rather than before it.
+    below: bool = false
+}
+
+/// A file's content in the last commit.
+@derive(Eq, Show)
+pub enum Base {
+    /// Not in the last commit, or there are no commits yet.
+    Absent
+    Text { text: str }
+    /// Not UTF-8, or too large to compare; no marks are drawn.
+    Binary
+}
+
+/// Edits further apart than this are drawn as one changed block, which bounds time and memory.
+priv const MAX_EDITS: u64 = 600
+priv const MAX_BASE: u64 = 33_554_432
+
+/// The committed content of a file. `orig` is its name in that commit if it was renamed since.
+pub fn Repo.base(r: Repo, path: str, orig: Option<str>) -> Base needs { std.sys.Process } fails { Problem } {
+    let name = if orig is .Some(o) { o.clone() } else { path.clone() }
+    // ls-tree names the object type without needing its contents: a superproject usually has
+    // no copy of a submodule's commit object, so it is a gitlink (Binary), not a missing file.
+    let tree = r.git.run(r.root, .Read, ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", name])?
+    if tree.code != 0u8 || tree.out.is_empty() { return .Absent }
+    let rec = std.text.from_utf8_lossy(tree.out)
+    let tab = rec.find("\t") ?? rec.len()
+    let fields = rec[0..tab].trim().split(" ")
+    if fields.len() < 3 { return .Absent }
+    if fields[0] == "160000" || fields[1] == "commit" { return .Binary }
+    let hash = fields[2].clone()
+    let size = r.git.ok(r.root, .Read, ["cat-file", "-s", hash.clone()])?.text()?
+    if (std.num.parse_u64(size.trim()) ?? 0) > MAX_BASE { return .Binary }
+    let blob = r.git.run(r.root, .Read, ["cat-file", "blob", hash])?
+    if blob.code != 0u8 { return .Binary }
+    for b in blob.out { if b == 0u8 { return .Binary } }
+    let strict = try std.text.from_utf8_slice(blob.out)
+    match strict {
+        .Ok(text) => .Text(text)
+        .Err(_) => .Binary
+    }
+}
+
+/// One line without its ending. `ended` is false only for a last line with no newline.
+@derive(Copy)
+priv struct Line { lo: u64, hi: u64, ended: bool }
+
+priv fn split_lines(s: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    // A byte order mark is encoding, not content.
+    let lo: u64 = if s.starts_with("\u{feff}") { 3 } else { 0 }
+    for i in lo..s.len() {
+        if s.byte(i) == 10u8 {
+            let hi = if i > lo && s.byte(i - 1) == 13u8 { i - 1 } else { i }
+            out.push(Line { lo, hi, ended: true })
+            lo = i + 1
+        }
+    }
+    if lo < s.len() { out.push(Line { lo, hi: s.len(), ended: false }) }
+    out
+}
+
+priv fn same_line(a: str, x: Line, b: str, y: Line) -> bool {
+    if x.ended != y.ended || x.hi - x.lo != y.hi - y.lo { return false }
+    for i in 0..x.hi - x.lo { if a.byte(x.lo + i) != b.byte(y.lo + i) { return false } }
+    true
+}
+
+priv struct Edits { old: Vec<bool>, new: Vec<bool> }
+
+/// Marks for `text` against `base`. Windows line endings alone count as no change, because Git may
+/// convert them on checkout.
+pub fn marks(base: Base, text: str) -> Vec<LineMark> {
+    let fresh = split_lines(text)
+    let out: Vec<LineMark> = []
+    if base is .Binary { return out }
+    let old = if base is .Text { text: t } { t.clone() } else { "" }
+    let was = split_lines(old)
+    let (n, m) = (was.len(), fresh.len())
+    let head: u64 = 0
+    while head < n && head < m && same_line(old, was[head], text, fresh[head]) { head += 1 }
+    let tail: u64 = 0
+    while tail < n - head && tail < m - head && same_line(old, was[n - 1 - tail], text, fresh[m - 1 - tail]) { tail += 1 }
+    let ids: Map<str, u64> = Map.new()
+    let a = number(mut ids, old, was, head, n - tail)
+    let b = number(mut ids, text, fresh, head, m - tail)
+    let e = compare(a, b, ids.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if (i >= a.len() || !e.old[i]) && (j >= b.len() || !e.new[j]) {
+            i += 1
+            j += 1
+            continue
+        }
+        let gone: u64 = 0
+        let from = j
+        while (i < a.len() && e.old[i]) || (j < b.len() && e.new[j]) {
+            if i < a.len() && e.old[i] { i += 1; gone += 1 } else { j += 1 }
+        }
+        for row in from..j { out.push(LineMark { row: head + row, kind: if gone > 0 { .Changed } else { .Added } }) }
+        if j == from {
+            let row = head + j
+            if row < m || m == 0 { out.push(LineMark { row, kind: .Removed }) }
+            else { out.push(LineMark { row: m - 1, kind: .Removed, below: true }) }
+        }
+    }
+    out
+}
+
+/// One run of differing lines between the committed text and the buffer text. `old_at` and `new_at`
+/// are zero-based line indices; a pure deletion has `new_len == 0`, a pure addition `old_len == 0`.
+@derive(Copy, Eq, Show)
+pub struct Block {
+    old_at: u64
+    old_len: u64
+    new_at: u64
+    new_len: u64
+}
+
+/// The changed line runs between `base` and `text`, in order. Uses the same comparison as [[marks]].
+pub fn line_blocks(base: Base, text: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    if base is .Binary { return out }
+    let old = if base is .Text { text: t } { t.clone() } else { "" }
+    let was = split_lines(old)
+    let fresh = split_lines(text)
+    let (n, m) = (was.len(), fresh.len())
+    let head: u64 = 0
+    while head < n && head < m && same_line(old, was[head], text, fresh[head]) { head += 1 }
+    let tail: u64 = 0
+    while tail < n - head && tail < m - head && same_line(old, was[n - 1 - tail], text, fresh[m - 1 - tail]) { tail += 1 }
+    let ids: Map<str, u64> = Map.new()
+    let a = number(mut ids, old, was, head, n - tail)
+    let b = number(mut ids, text, fresh, head, m - tail)
+    let e = compare(a, b, ids.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if (i >= a.len() || !e.old[i]) && (j >= b.len() || !e.new[j]) {
+            i += 1
+            j += 1
+            continue
+        }
+        let from_i = i
+        let from_j = j
+        while (i < a.len() && e.old[i]) || (j < b.len() && e.new[j]) {
+            if i < a.len() && e.old[i] { i += 1 } else { j += 1 }
+        }
+        out.push(Block { old_at: head + from_i, old_len: i - from_i, new_at: head + from_j, new_len: j - from_j })
+    }
+    out
+}
+
+/// Raw text of one line as it appears in the file: a trailing carriage return is kept so patches
+/// match CRLF files.
+pub fn raw_line(s: str, l: Line) -> str {
+    if l.ended && l.hi < s.len() && s.byte(l.hi) == 13u8 { s[l.lo..l.hi + 1].clone() } else { s[l.lo..l.hi].clone() }
+}
+
+/// Text of one line for showing, without its line ending.
+pub fn plain_line(s: str, l: Line) -> str {
+    s[l.lo..l.hi].clone()
+}
+
+/// Give equal lines equal numbers.
+priv fn number(mut ids: Map<str, u64>, s: str, lines: Vec<Line>, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(to - from)
+    for i in from..to {
+        let key = s[lines[i].lo..lines[i].hi].clone()
+        if !lines[i].ended { key.push("\n") }
+        if ids.lookup_str(key) is .Some(id) { out.push(id) }
+        else {
+            let id = ids.len()
+            ids.insert(move key, id)
+            out.push(id)
+        }
+    }
+    out
+}
+
+/// Split at lines that occur once on each side, then find the shortest edit between those points.
+priv fn compare(a: Vec<u64>, b: Vec<u64>, kinds: u64) -> Edits {
+    let e = Edits { old: Vec.filled<bool>(a.len(), false), new: Vec.filled<bool>(b.len(), false) }
+    let in_a: Vec<u64> = Vec.filled<u64>(kinds, 0)
+    let in_b: Vec<u64> = Vec.filled<u64>(kinds, 0)
+    let at_b: Vec<u64> = Vec.filled<u64>(kinds, 0)
+    for x in a { in_a[x] += 1 }
+    for j in 0..b.len() { in_b[b[j]] += 1; at_b[b[j]] = j }
+    // Longest run of such lines whose order agrees on both sides.
+    let olds: Vec<u64> = []
+    let news: Vec<u64> = []
+    let prev: Vec<u64> = []
+    let piles: Vec<u64> = []
+    for i in 0..a.len() {
+        if in_a[a[i]] != 1 || in_b[a[i]] != 1 { continue }
+        let j = at_b[a[i]]
+        let lo: u64 = 0
+        let hi = piles.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if news[piles[mid]] < j { lo = mid + 1 } else { hi = mid }
+        }
+        let me = olds.len()
+        olds.push(i)
+        news.push(j)
+        prev.push(if lo > 0 { piles[lo - 1] } else { me })
+        if lo == piles.len() { piles.push(me) } else { piles[lo] = me }
+    }
+    let chain: Vec<u64> = []
+    if !piles.is_empty() {
+        let k = piles[piles.len() - 1]
+        loop {
+            chain.push(k)
+            if prev[k] == k { break }
+            k = prev[k]
+        }
+        chain.reverse()
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    for k in chain {
+        shortest(a, i, olds[k], b, j, news[k], mut e)
+        i = olds[k] + 1
+        j = news[k] + 1
+    }
+    shortest(a, i, a.len(), b, j, b.len(), mut e)
+    e
+}
+
+/// Myers' shortest edit over `a[a0..a1]` and `b[b0..b1]`. Row `d` of the trace starts at `d * d` and
+/// holds the furthest point on diagonals `-d..=d`.
+priv fn shortest(a: Vec<u64>, a_lo: u64, a_hi: u64, b: Vec<u64>, b_lo: u64, b_hi: u64, mut e: Edits) {
+    let (a0, a1, b0, b1) = (a_lo, a_hi, b_lo, b_hi)
+    while a0 < a1 && b0 < b1 && a[a0] == b[b0] { a0 += 1; b0 += 1 }
+    while a0 < a1 && b0 < b1 && a[a1 - 1] == b[b1 - 1] { a1 -= 1; b1 -= 1 }
+    if a0 < a1 && b0 < b1 {
+        let n = (a1 - a0).to_i64()
+        let m = (b1 - b0).to_i64()
+        let trace: Vec<i64> = []
+        for step in 0..MAX_EDITS {
+            let d = step.to_i64()
+            for slot in 0..2 * step + 1 {
+                let k = slot.to_i64() - d
+                // Diagonals of the other parity are never read.
+                if slot % 2 == 1 { trace.push(-1); continue }
+                let x: i64 = if d == 0 { 0 } else {
+                    let (_, px, down) = came_from(trace, d, k)
+                    if down { px } else { px + 1 }
+                }
+                while x < n && x - k < m && x - k >= 0 && a[a0 + x.to_u64()] == b[b0 + (x - k).to_u64()] { x += 1 }
+                trace.push(x)
+                if x >= n && x - k >= m {
+                    walk_back(trace, d, k, a0, b0, mut e)
+                    return
+                }
+            }
+        }
+    }
+    for i in a0..a1 { e.old[i] = true }
+    for j in b0..b1 { e.new[j] = true }
+}
+
+/// The diagonal and x that step `d` reached `k` from, and whether that step was an insertion.
+priv fn came_from(trace: Vec<i64>, d: i64, k: i64) -> (i64, i64, bool) {
+    let row = (d - 1) * (d - 1) + d - 1
+    if k == -d { return (k + 1, trace[(row + k + 1).to_u64()], true) }
+    if k == d { return (k - 1, trace[(row + k - 1).to_u64()], false) }
+    let left = trace[(row + k - 1).to_u64()]
+    let right = trace[(row + k + 1).to_u64()]
+    if left < right { (k + 1, right, true) } else { (k - 1, left, false) }
+}
+
+priv fn walk_back(trace: Vec<i64>, steps: i64, diagonal: i64, a0: u64, b0: u64, mut e: Edits) {
+    let d = steps
+    let k = diagonal
+    while d > 0 {
+        let (pk, px, down) = came_from(trace, d, k)
+        if down { e.new[b0 + (px - pk).to_u64()] = true } else { e.old[a0 + px.to_u64()] = true }
+        k = pk
+        d -= 1
+    }
+}
+
+priv fn show_marks(base: str, text: str) -> str {
+    let s = ""
+    for m in marks(.Text { text: base.clone() }, text) {
+        s.push(match m.kind { .Added => "+", .Changed => "~", .Removed => if m.below { "_" } else { "-" } })
+        s.push_u64(m.row)
+        s.push(" ")
+    }
+    s
+}
+
+test "marks show added changed and removed rows" {
+    assert show_marks("a\nb\nc\n", "a\nb\nc\n") == ""
+    assert show_marks("a\nb\nc\n", "a\nx\nb\nc\n") == "+1 "
+    assert show_marks("a\nb\nc\n", "a\nB\nc\n") == "~1 "
+    assert show_marks("a\nb\nc\n", "a\nc\n") == "-1 "
+    assert show_marks("a\nb\nc\n", "b\nc\n") == "-0 "
+    assert show_marks("a\nb\nc\n", "a\nb\n") == "_1 "
+    assert show_marks("a\nb\n", "") == "-0 "
+    assert show_marks("", "a\nb\n") == "+0 +1 "
+    assert show_marks("a\nb\nc\nd\ne\nf\n", "a\nB\nc\nd\nnew\ne\n") == "~1 +4 _5 "
+    assert show_marks("x\nx\na\nx\nx\n", "x\na\nx\nx\nx\n") == "-1 +3 " || show_marks("x\nx\na\nx\nx\n", "x\na\nx\nx\nx\n").len() == 6
+}
+
+test "marks ignore converted line endings and notice a missing last newline" {
+    assert show_marks("a\nb\n", "a\r\nb\r\n") == ""
+    assert show_marks("\u{feff}a\n", "a\n") == ""
+    assert show_marks("a\nb\n", "a\nb") == "~1 "
+    assert marks(.Absent, "a\nb") == [LineMark { row: 0, kind: .Added }, LineMark { row: 1, kind: .Added }]
+    assert marks(.Binary, "a\n").is_empty()
+}
+
+/// Rebuild the unmarked lines from both sides; a correct diff leaves the same sequence.
+priv fn agrees(a: Vec<u64>, b: Vec<u64>, e: Edits) -> bool {
+    let x: Vec<u64> = []
+    let y: Vec<u64> = []
+    for i in 0..a.len() { if !e.old[i] { x.push(a[i]) } }
+    for j in 0..b.len() { if !e.new[j] { y.push(b[j]) } }
+    x == y
+}
+
+test "marks keep unmarked lines equal over many random edits" {
+    let seed: u64 = 7
+    for round in 0..400 {
+        let a: Vec<u64> = []
+        let b: Vec<u64> = []
+        for _ in 0..round % 37 { seed = (seed * 1103515245 + 12345) % 2147483648; a.push(seed / 65536 % (2 + round % 9)) }
+        for _ in 0..round % 31 { seed = (seed * 1103515245 + 12345) % 2147483648; b.push(seed / 65536 % (2 + round % 9)) }
+        assert agrees(a, b, compare(a, b, 16))
+    }
+    // Past the edit limit the middle becomes one changed block.
+    let far_a: Vec<u64> = []
+    let far_b: Vec<u64> = []
+    for i in 0..3000u64 { far_a.push(i % 2); far_b.push(2 + i % 2) }
+    assert agrees(far_a, far_b, compare(far_a, far_b, 4))
+}
+
+test "base treats a committed gitlink as binary even without the submodule object" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git-link")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        put(r, "a.txt", "one\n")?
+        save_all(r, "base")?
+        setup(r.git, r.root, ["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,sub"])?
+        setup(r.git, r.root, ["commit", "--quiet", "-m", "add gitlink"])?
+        assert r.base("a.txt", .None)? == .Text("one\n")
+        assert r.base("sub", .None)? == .Binary
+        assert r.base("missing.txt", .None)? == .Absent
+        assert marks(r.base("sub", .None)?, "anything\n").is_empty()
+    }
+}

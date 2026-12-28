@@ -1,0 +1,558 @@
+/// Linked edit: paired open/close tag renaming.
+///
+/// The scanner walks the text once and records real tags only. Comments (`<!-- -->`), CDATA
+/// (`<![CDATA[ ]]>`), processing instructions (`<? ?>`) and declarations (`<!...>`) are skipped,
+/// and quoted attribute values may contain `>`, `/`, `<` or tag-looking text without ending a tag.
+///
+/// Matching rules:
+/// - `Mode.Html`: tag names compare ASCII case-insensitively, and the HTML void elements (`area`,
+///   `base`, `br`, `col`, `embed`, `hr`, `img`, `input`, `link`, `meta`, `param`, `source`,
+///   `track`, `wbr`) are single tags even without `/>`.
+/// - `Mode.Xml`: tag names compare byte-exact, and only `/>` makes a single tag.
+/// - A source `/>` tag is `Kind.SelfClose`. Renaming a self-closing or void tag edits only its own
+///   name and reports `paired: false`.
+/// - Partner search counts only tags of the same name: a nested same-name open increases depth,
+///   a same-name close decreases it, and the close that reaches depth zero is the partner. A close
+///   tag searches the same way backwards. Tags of other names are ignored.
+/// - The replacement name is written verbatim to both names. If it already equals one of the two
+///   existing names byte for byte, that edit is omitted, so `edits` never contains a no-op.
+/// - New names must be non-empty and made of ASCII letters, digits, `_`, `:`, `-`, `.` and `$`,
+///   starting with a letter, `_`, `:` or `$`. Anything else is refused with `Problem.BadName`.
+///
+/// Refusals never produce edits and return the original text unchanged.
+namespace aorta.linkededit
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Html
+    Xml
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Open
+    Close
+    SelfClose
+    Void
+}
+
+/// A scanned tag. `tag_lo..tag_hi` is the whole tag including `<` and `>`; `name_lo..name_hi` is
+/// the name bytes between them. Offsets are byte offsets into the scanned text.
+@derive(Copy, Eq, Show)
+pub struct Tag {
+    pub kind: Kind,
+    pub tag_lo: u64,
+    pub tag_hi: u64,
+    pub name_lo: u64,
+    pub name_hi: u64
+}
+
+/// Replace bytes `lo..hi` with `text`. Edits are non-overlapping and sorted by `lo`.
+@derive(Eq, Show)
+pub struct Edit {
+    pub lo: u64,
+    pub hi: u64,
+    pub text: str
+}
+
+/// Why a rename was refused.
+@derive(Copy, Eq, Show)
+pub enum Problem {
+    /// The cursor is not inside or touching a tag name.
+    NoTag,
+    /// No opening tag named `old` exists at the requested occurrence.
+    NotFound,
+    /// An opening tag has no matching close before the end of the text (or the scan stopped).
+    UnmatchedOpen { at: u64 },
+    /// A closing tag has no matching open before it.
+    UnmatchedClose { at: u64 },
+    /// The text could not be scanned past `at` (unterminated tag, quote, comment or CDATA).
+    Malformed { at: u64 },
+    /// The new tag name is empty or contains characters a tag name cannot hold.
+    BadName,
+    /// The text no longer matches the spans captured when the session began.
+    Stale
+}
+
+/// A successful rename. `open_lo..open_hi` is the opening (or only) tag name span and
+/// `close_lo..close_hi` the closing tag name span (both zero when `paired` is false).
+/// `text` is the full text after `edits`; `changed` is false when `edits` is empty.
+@derive(Eq)
+pub struct Renamed {
+    pub paired: bool,
+    pub open_lo: u64,
+    pub open_hi: u64,
+    pub close_lo: u64,
+    pub close_hi: u64,
+    pub edits: Vec<Edit>,
+    pub text: str,
+    pub changed: bool
+}
+
+@derive(Eq)
+pub enum Outcome {
+    Renamed(Renamed),
+    Refused(Problem)
+}
+
+/// Linked-edit state. Plain owned data: it meets `std.Storable` and can live in the app's `S`
+/// type of `ui.app.Runner.next`; nothing linear is held.
+@derive(Eq)
+pub struct Session {
+    pub active: bool,
+    pub mode: Mode,
+    pub paired: bool,
+    pub open_lo: u64,
+    pub open_hi: u64,
+    pub close_lo: u64,
+    pub close_hi: u64,
+    pub open_name: str,
+    pub close_name: str,
+    pub new_name: str,
+    pub problem: Option<Problem>
+}
+
+priv struct Scanned {
+    tags: Vec<Tag>,
+    bad: Option<u64>
+}
+
+priv struct Found {
+    open: Tag,
+    close: Option<Tag>
+}
+
+priv fn is_name_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 58u8 || b == 36u8
+}
+
+priv fn is_name_char(b: u8) -> bool {
+    is_name_start(b) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8
+}
+
+priv fn is_ws(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+priv fn lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Byte-exact prefix check.
+priv fn starts(text: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > text.len() { return false }
+    let i: u64 = 0
+    while i < pat.len() {
+        if text.byte(at + i) != pat.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn find_seq(text: str, from: u64, pat: str) -> Option<u64> {
+    if pat.len() == 0 || from + pat.len() > text.len() { return .None }
+    let last = text.len() - pat.len()
+    let i = from
+    while i <= last {
+        if starts(text, i, pat) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Compare the name bytes of `t` with `lit` using the mode's case rule.
+priv fn name_is(text: str, t: Tag, lit: str, mode: Mode) -> bool {
+    if t.name_hi - t.name_lo != lit.len() { return false }
+    let i: u64 = 0
+    while i < lit.len() {
+        let a = text.byte(t.name_lo + i)
+        let b = lit.byte(i)
+        let ea = if mode is .Html { lower(a) } else { a }
+        let eb = if mode is .Html { lower(b) } else { b }
+        if ea != eb { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_void(text: str, t: Tag) -> bool {
+    name_is(text, t, "area", .Html) || name_is(text, t, "base", .Html)
+        || name_is(text, t, "br", .Html) || name_is(text, t, "col", .Html)
+        || name_is(text, t, "embed", .Html) || name_is(text, t, "hr", .Html)
+        || name_is(text, t, "img", .Html) || name_is(text, t, "input", .Html)
+        || name_is(text, t, "link", .Html) || name_is(text, t, "meta", .Html)
+        || name_is(text, t, "param", .Html) || name_is(text, t, "source", .Html)
+        || name_is(text, t, "track", .Html) || name_is(text, t, "wbr", .Html)
+}
+
+priv fn same_name(text: str, a: Tag, b: Tag, mode: Mode) -> bool {
+    let al = a.name_hi - a.name_lo
+    if al != b.name_hi - b.name_lo { return false }
+    let i: u64 = 0
+    while i < al {
+        let x = text.byte(a.name_lo + i)
+        let y = text.byte(b.name_lo + i)
+        let ex = if mode is .Html { lower(x) } else { x }
+        let ey = if mode is .Html { lower(y) } else { y }
+        if ex != ey { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn scan(text: str, mode: Mode) -> Scanned {
+    let tags: Vec<Tag> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) != 60u8 { i += 1; continue }
+        // i is at '<'
+        if starts(text, i, "<!--") {
+            let e = find_seq(text, i + 4, "-->")
+            if e is .Some(at) { i = at + 3; continue }
+            return Scanned { tags: move tags, bad: .Some(i) }
+        }
+        if starts(text, i, "<![CDATA[") {
+            let e = find_seq(text, i + 9, "]]>")
+            if e is .Some(at) { i = at + 3; continue }
+            return Scanned { tags: move tags, bad: .Some(i) }
+        }
+        let b1 = if i + 1 < n { text.byte(i + 1) } else { 0u8 }
+        if b1 == 33u8 || b1 == 63u8 {
+            // declaration <!...> or processing instruction <?...>
+            let e = find_seq(text, i + 2, ">")
+            if e is .Some(at) { i = at + 1; continue }
+            return Scanned { tags: move tags, bad: .Some(i) }
+        }
+        if b1 == 47u8 {
+            // closing tag
+            if i + 2 >= n || !is_name_start(text.byte(i + 2)) {
+                return Scanned { tags: move tags, bad: .Some(i) }
+            }
+            let name_lo = i + 2
+            let j = name_lo
+            while j < n && is_name_char(text.byte(j)) { j += 1 }
+            let k = j
+            while k < n && is_ws(text.byte(k)) { k += 1 }
+            if k < n && text.byte(k) == 62u8 {
+                tags.push(Tag { kind: .Close, tag_lo: i, tag_hi: k + 1, name_lo: name_lo, name_hi: j })
+                i = k + 1
+                continue
+            }
+            return Scanned { tags: move tags, bad: .Some(i) }
+        }
+        if is_name_start(b1) {
+            let name_lo = i + 1
+            let j = name_lo
+            while j < n && is_name_char(text.byte(j)) { j += 1 }
+            let k = j
+            let self_close = false
+            let closed = false
+            while k < n {
+                let c = text.byte(k)
+                if c == 62u8 { k += 1; closed = true; break }
+                if c == 47u8 && k + 1 < n && text.byte(k + 1) == 62u8 {
+                    self_close = true
+                    k += 2
+                    closed = true
+                    break
+                }
+                if c == 34u8 || c == 39u8 {
+                    let q = c
+                    k += 1
+                    while k < n && text.byte(k) != q { k += 1 }
+                    if k >= n { return Scanned { tags: move tags, bad: .Some(i) } }
+                    k += 1
+                    continue
+                }
+                if c == 60u8 { return Scanned { tags: move tags, bad: .Some(i) } }
+                k += 1
+            }
+            if !closed { return Scanned { tags: move tags, bad: .Some(i) } }
+            let t0 = Tag { kind: .Open, tag_lo: i, tag_hi: k, name_lo: name_lo, name_hi: j }
+            let kind: Kind = if self_close { Kind.SelfClose } else if mode is .Html && is_void(text, t0) { Kind.Void } else { Kind.Open }
+            tags.push(Tag { kind: kind, tag_lo: i, tag_hi: k, name_lo: name_lo, name_hi: j })
+            i = k
+            continue
+        }
+        // '<' that does not start a tag
+        if mode is .Xml { return Scanned { tags: move tags, bad: .Some(i) } }
+        i += 1
+    }
+    Scanned { tags: move tags, bad: .None }
+}
+
+/// Find the partner for `sc.tags[idx]`. `Ok(None)` for a self-closing or void tag.
+priv fn find_pair(text: str, sc: Scanned, idx: u64, mode: Mode) -> Result<Option<Tag>, Problem> {
+    let t = sc.tags[idx]
+    if t.kind is .SelfClose || t.kind is .Void { return .Ok(.None) }
+    if t.kind is .Open {
+        let depth: u64 = 1
+        let j = idx + 1
+        while j < sc.tags.len() {
+            let u = sc.tags[j]
+            if same_name(text, t, u, mode) {
+                if u.kind is .Close {
+                    depth -= 1
+                    if depth == 0 { return .Ok(.Some(u)) }
+                } else if u.kind is .Open {
+                    depth += 1
+                }
+            }
+            j += 1
+        }
+        if sc.bad is .Some(at) { return .Err(Problem.Malformed { at: at }) }
+        return .Err(Problem.UnmatchedOpen { at: t.tag_lo })
+    }
+    // closing tag: search backwards
+    let depth: u64 = 1
+    let j = idx
+    while j > 0 {
+        j -= 1
+        let u = sc.tags[j]
+        if same_name(text, t, u, mode) {
+            if u.kind is .Close {
+                depth += 1
+            } else if u.kind is .Open {
+                depth -= 1
+                if depth == 0 { return .Ok(.Some(u)) }
+            }
+        }
+    }
+    .Err(Problem.UnmatchedClose { at: t.tag_lo })
+}
+
+/// The tag whose name span contains or touches `pos` (byte offset).
+pub fn tag_at(text: str, pos: u64, mode: Mode) -> Option<Tag> {
+    let sc = scan(text, mode)
+    for t in sc.tags {
+        if pos >= t.name_lo && pos <= t.name_hi { return .Some(t) }
+    }
+    .None
+}
+
+priv fn resolve_at(text: str, pos: u64, mode: Mode) -> Result<Found, Problem> {
+    let sc = scan(text, mode)
+    let hit: Option<u64> = .None
+    let k: u64 = 0
+    while k < sc.tags.len() && hit.is_none() {
+        let t = sc.tags[k]
+        if pos >= t.name_lo && pos <= t.name_hi { hit = .Some(k) }
+        k += 1
+    }
+    let .Some(idx) = hit else {
+        if sc.bad is .Some(at) && pos >= at { return .Err(Problem.Malformed { at: at }) }
+        return .Err(Problem.NoTag)
+    }
+    let t = sc.tags[idx]
+    match find_pair(text, sc, idx, mode) {
+        .Err(p) => .Err(p),
+        .Ok(partner) => {
+            if t.kind is .Close {
+                let .Some(o) = partner else { return .Err(Problem.UnmatchedClose { at: t.tag_lo }) }
+                .Ok(Found { open: o, close: .Some(t) })
+            } else {
+                .Ok(Found { open: t, close: partner })
+            }
+        }
+    }
+}
+
+/// Valid tag name for a replacement: ASCII letters, digits, `_`, `:`, `-`, `.`, `$`;
+/// first byte a letter, `_`, `:` or `$`. Non-ASCII bytes are refused.
+pub fn valid_name(name: str) -> bool {
+    if name.len() == 0 { return false }
+    if !is_name_start(name.byte(0)) { return false }
+    let i: u64 = 1
+    while i < name.len() {
+        if !is_name_char(name.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn idle() -> Session {
+    Session {
+        active: false,
+        mode: .Html,
+        paired: false,
+        open_lo: 0,
+        open_hi: 0,
+        close_lo: 0,
+        close_hi: 0,
+        open_name: "",
+        close_name: "",
+        new_name: "",
+        problem: .None
+    }
+}
+
+priv fn refused(mode: Mode, new_name: str, p: Problem) -> Session {
+    let s = idle()
+    s.mode = mode
+    s.new_name = new_name.clone()
+    s.problem = .Some(p)
+    s
+}
+
+priv fn session_from_found(text: str, f: Found, new_name: str, mode: Mode) -> Session {
+    let s = idle()
+    s.active = true
+    s.mode = mode
+    s.new_name = new_name.clone()
+    s.open_lo = f.open.name_lo
+    s.open_hi = f.open.name_hi
+    s.open_name = text[f.open.name_lo..f.open.name_hi].clone()
+    if f.close is .Some(c) {
+        s.paired = true
+        s.close_lo = c.name_lo
+        s.close_hi = c.name_hi
+        s.close_name = text[c.name_lo..c.name_hi].clone()
+    }
+    s
+}
+
+/// Begin a linked edit at a cursor byte offset (`name_lo <= pos <= name_hi` of an open, close,
+/// self-closing or void tag). On refusal the session is inactive with `problem` set.
+pub fn begin_at(text: str, pos: u64, new_name: str, mode: Mode) -> Session {
+    match resolve_at(text, pos, mode) {
+        .Err(p) => refused(mode, new_name, p),
+        .Ok(f) => session_from_found(text, f, new_name, mode)
+    }
+}
+
+/// Begin a linked edit on the `which`-th (zero-based, document order) opening tag named `old`.
+/// Under `Mode.Html` `old` matches ASCII case-insensitively, like the scanner. Only paired
+/// opening tags are counted; self-closing and void tags are not selected by this call.
+pub fn begin_named(text: str, old: str, new_name: str, mode: Mode, which: u64) -> Session {
+    let sc = scan(text, mode)
+    let seen: u64 = 0
+    let hit: Option<u64> = .None
+    let k: u64 = 0
+    while k < sc.tags.len() && hit.is_none() {
+        let t = sc.tags[k]
+        if t.kind is .Open && name_is(text, t, old, mode) {
+            if seen == which { hit = .Some(k) } else { seen += 1 }
+        }
+        k += 1
+    }
+    let .Some(idx) = hit else {
+        if sc.bad is .Some(at) { return refused(mode, new_name, Problem.Malformed { at: at }) }
+        return refused(mode, new_name, Problem.NotFound)
+    }
+    match find_pair(text, sc, idx, mode) {
+        .Err(p) => refused(mode, new_name, p),
+        .Ok(partner) => {
+            let t = sc.tags[idx]
+            session_from_found(text, Found { open: t, close: partner }, new_name, mode)
+        }
+    }
+}
+
+/// Update the replacement name of a session (for live typing). Preview or apply next.
+pub fn set_name(mut s: Session, new_name: str) {
+    s.new_name = new_name.clone()
+}
+
+/// Drop the session; preview/apply afterwards are refused with `NoTag`.
+pub fn cancel(mut s: Session) {
+    s.active = false
+    s.paired = false
+    s.open_lo = 0
+    s.open_hi = 0
+    s.close_lo = 0
+    s.close_hi = 0
+    s.open_name = ""
+    s.close_name = ""
+    s.problem = .None
+}
+
+priv fn slice_eq(text: str, lo: u64, hi: u64, want: str) -> bool {
+    if lo > hi || hi > text.len() || hi - lo != want.len() { return false }
+    if lo == hi || !text.is_char_boundary(lo) || !text.is_char_boundary(hi) { return false }
+    let i: u64 = 0
+    while i < want.len() {
+        if text.byte(lo + i) != want.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Deterministic resolve of a session against `text`; `preview` and `apply` share it.
+/// Refuses `Stale` when either captured span no longer holds the original name bytes.
+pub fn preview(text: str, s: Session) -> Outcome {
+    if !s.active { return .Refused(s.problem ?? Problem.NoTag) }
+    if !valid_name(s.new_name) { return .Refused(Problem.BadName) }
+    if !slice_eq(text, s.open_lo, s.open_hi, s.open_name) { return .Refused(Problem.Stale) }
+    if s.paired && !slice_eq(text, s.close_lo, s.close_hi, s.close_name) { return .Refused(Problem.Stale) }
+    if s.paired && s.close_lo < s.open_hi { return .Refused(Problem.Stale) }
+    let edits: Vec<Edit> = []
+    if s.open_name != s.new_name {
+        edits.push(Edit { lo: s.open_lo, hi: s.open_hi, text: s.new_name.clone() })
+    }
+    if s.paired && s.close_name != s.new_name {
+        edits.push(Edit { lo: s.close_lo, hi: s.close_hi, text: s.new_name.clone() })
+    }
+    let changed = edits.len() > 0
+    let new_text = match apply_edits(text, edits) {
+        .Some(t) => t,
+        .None => return .Refused(Problem.Stale)
+    }
+    Outcome.Renamed(Renamed {
+        paired: s.paired,
+        open_lo: s.open_lo,
+        open_hi: s.open_hi,
+        close_lo: s.close_lo,
+        close_hi: s.close_hi,
+        edits: edits,
+        text: move new_text,
+        changed: changed
+    })
+}
+
+/// Same as `preview`; named separately because the app applies the returned text on accept.
+pub fn apply(text: str, s: Session) -> Outcome { preview(text, s) }
+
+/// Rename at a cursor byte offset in one call: begin at `pos`, then preview/apply.
+pub fn rename_at(text: str, pos: u64, new_name: str, mode: Mode) -> Outcome {
+    preview(text, begin_at(text, pos, new_name, mode))
+}
+
+/// Rename the `which`-th opening tag named `old` in one call.
+pub fn rename_named(text: str, old: str, new_name: str, mode: Mode, which: u64) -> Outcome {
+    preview(text, begin_named(text, old, new_name, mode, which))
+}
+
+/// Apply pre-computed edits on UTF-8 scalar boundaries. Edits must be sorted by `lo`, non-overlapping and in bounds;
+/// otherwise `.None` is returned and the text is not touched.
+pub fn apply_edits(text: str, edits: Vec<Edit>) -> Option<str> {
+    let prev: u64 = 0
+    let i: u64 = 0
+    while i < edits.len() {
+        let e = edits[i]
+        if e.lo < prev || e.hi < e.lo || e.hi > text.len() { return .None }
+        if !text.is_char_boundary(e.lo) || !text.is_char_boundary(e.hi) { return .None }
+        prev = e.hi
+        i += 1
+    }
+    let out = std.text.Builder.with_capacity(text.len() + 16)
+    let from: u64 = 0
+    for e in edits {
+        out.push_str(text[from..e.lo])
+        out.push_str(e.text)
+        from = e.hi
+    }
+    out.push_str(text[from..text.len()])
+    .Some(out.finish())
+}
+
+/// Short label for a problem, for status lines.
+pub fn Problem.text(p: Problem) -> str {
+    match p {
+        .NoTag => "Place the cursor in a tag name",
+        .NotFound => "Tag not found",
+        .UnmatchedOpen { .. } => "Opening tag has no matching close tag",
+        .UnmatchedClose { .. } => "Closing tag has no matching open tag",
+        .Malformed { .. } => "Text is not valid markup at this point",
+        .BadName => "Tag name is not valid",
+        .Stale => "Text changed since the rename began"
+    }
+}

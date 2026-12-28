@@ -1,0 +1,902 @@
+/// VS Code's fuzzy scoring for quick pickers.
+///
+/// Ported from VS Code 1.151.0 src/vs/base/common/fuzzyScorer.ts (scoreFuzzy, scoreItemFuzzy,
+/// prepareQuery, compareItemScores) and the `matchesPrefix` / `createMatches` helpers of
+/// src/vs/base/common/filters.ts. Copyright (c) Microsoft Corporation. MIT License.
+///
+/// Differences from the TypeScript: text is walked as UTF-8 bytes and only ASCII letters fold
+/// case, matching the rest of Aorta (`aorta.file_score`); the exact-score cache and the
+/// separate `fuzzyScore2` / `fuzzyScore` bit-table scorer for symbols are not ported.
+namespace aorta.palette
+
+/// Identity match on the whole path (highest tier).
+pub const PATH_IDENTITY_SCORE: i64 = 1 << 18
+/// Base score of a match at the start of the label.
+pub const LABEL_PREFIX_SCORE_THRESHOLD: i64 = 1 << 17
+/// Base score of any other match inside the label.
+pub const LABEL_SCORE_THRESHOLD: i64 = 1 << 16
+
+/// Result of [[score_fuzzy]]: `score` is zero when nothing matched, otherwise `positions` are
+/// ascending byte offsets into the target.
+pub struct FuzzyScore {
+    pub score: i64 = 0
+    pub positions: Vec<u64> = []
+}
+
+/// One whitespace-separated piece of a prepared query.
+pub struct QueryPiece {
+    pub original: str
+    pub normalized: str
+    pub normalized_lower: str
+    pub expect_contiguous: bool
+}
+
+/// A query prepared for scoring (see [[prepare_query]]).
+pub struct Query {
+    pub original: str
+    pub path_normalized: str
+    pub normalized: str
+    pub normalized_lower: str
+    pub expect_contiguous: bool
+    pub contains_separator: bool
+    /// One piece per space-separated word, when the query has more than one.
+    pub values: Vec<QueryPiece>
+}
+
+/// Score of one item: label, optional description and optional full path.
+pub struct ItemScore {
+    pub score: i64 = 0
+    /// Matched byte ranges inside the label.
+    pub label: Vec<Span> = []
+    /// Matched byte ranges inside the description.
+    pub desc: Vec<Span> = []
+    /// The label matched at its very start.
+    pub prefix: bool = false
+    /// The whole path matched exactly.
+    pub identity: bool = false
+    /// Length from the first to the last matched byte of the label.
+    pub compact: i64 = 0
+    /// Distance between the first and last match over label and description.
+    pub dist: i64 = 0
+    pub has_label: bool = false
+}
+
+/// Everything [[key_cmp]] needs to order two scored items; plain data, safe in `S`.
+///
+/// Higher tiers and scores win; ties fall back the way VS Code's `compareItemScores` does:
+/// compact label match, shorter label, label match over description-only, smaller match
+/// distance, shorter text, shorter path, then the caller's own order (earlier first).
+@derive(Copy, Eq)
+pub struct Key {
+    pub tier: u8 = 0
+    pub score: i64 = 0
+    pub compact: i64 = 0
+    pub label_len: i64 = 0
+    pub has_label: u8 = 0
+    pub dist: i64 = 0
+    pub total_len: i64 = 0
+    pub path_len: i64 = 0
+}
+
+pub fn Key.none() -> Key { Key {} }
+
+/// Positive when `a` ranks before `b`, negative when after, zero when tied.
+pub fn key_cmp(a: Key, b: Key) -> i64 {
+    if a.tier == 3 || b.tier == 3 {
+        if a.tier != b.tier { return if a.tier == 3 { 1 } else { -1 } }
+    }
+    if a.tier == 2 || b.tier == 2 {
+        if a.score != b.score { return if a.score > b.score { 1 } else { -1 } }
+        if a.score < LABEL_PREFIX_SCORE_THRESHOLD && b.score < LABEL_PREFIX_SCORE_THRESHOLD && a.compact != b.compact {
+            return if a.compact < b.compact { 1 } else { -1 }
+        }
+        if a.label_len != b.label_len { return if a.label_len < b.label_len { 1 } else { -1 } }
+    }
+    if a.score != b.score { return if a.score > b.score { 1 } else { -1 } }
+    if a.has_label != b.has_label { return if a.has_label == 1 { 1 } else { -1 } }
+    if a.dist != 0 && b.dist != 0 && a.dist != b.dist { return if a.dist < b.dist { 1 } else { -1 } }
+    if a.total_len != b.total_len { return if a.total_len < b.total_len { 1 } else { -1 } }
+    if a.path_len != b.path_len { return if a.path_len < b.path_len { 1 } else { -1 } }
+    0
+}
+
+pub fn key_beats(a: Key, b: Key) -> bool { key_cmp(a, b) > 0 }
+
+/// Ordering key of `s` for an item whose parts are `label_len`, `desc_len` (without a
+/// separator) and `path_len` bytes long.
+pub fn key_of(s: ItemScore, label_len: u64, desc_len: u64, path_len: u64) -> Key {
+    let tier: u8 = if s.identity { 3 } else if s.score > LABEL_SCORE_THRESHOLD { 2 } else if s.score > 0 { 1 } else { 0 }
+    Key {
+        tier, score: s.score, compact: s.compact, label_len: label_len.to_i64(), has_label: if s.has_label { 1u8 } else { 0u8 }
+        dist: s.dist, total_len: (label_len + desc_len).to_i64(), path_len: path_len.to_i64()
+    }
+}
+
+/// ASCII lowercase copy of `s`; other bytes are kept, so non-ASCII text matches exactly.
+pub fn fold_ascii(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        out.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    out.into_str_lossy()
+}
+
+@inline
+priv fn sc_fold(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+@inline
+priv fn sc_is_sep(c: u8) -> bool { c == 47u8 || c == 92u8 }
+
+@inline
+priv fn sc_fold_sep(c: u8) -> u8 { if c == 92u8 { 47u8 } else { sc_fold(c) } }
+
+/// Zero-allocation exact path comparison ignoring ASCII case and separator direction.
+priv fn sc_path_exact(q_norm: [u8], path: [u8]) -> bool {
+    if q_norm.len() != path.len() { return false }
+    for i in 0u64..q_norm.len() {
+        if sc_fold_sep(q_norm[i]) != sc_fold_sep(path[i]) { return false }
+    }
+    true
+}
+
+/// Fast single-pass subsequence check before entering the DP matrix.
+priv fn sc_has_subseq(t: [u8], q: [u8], ql: [u8]) -> bool {
+    let tn = t.len()
+    let qn = q.len()
+    if qn == 0 || tn < qn { return false }
+    if qn == 2u64 {
+        let q0 = ql[0]
+        let q1 = ql[1]
+        if !sc_is_sep(q0) && !sc_is_sep(q1) {
+            let ti = 0u64
+            let last0 = tn - 1u64
+            while ti < last0 {
+                if sc_fold(t[ti]) == q0 {
+                    let tj = ti + 1u64
+                    while tj < tn {
+                        if sc_fold(t[tj]) == q1 { return true }
+                        tj += 1u64
+                    }
+                    return false
+                }
+                ti += 1u64
+            }
+            return false
+        }
+    } else if qn == 3u64 {
+        let q0 = ql[0]
+        let q1 = ql[1]
+        let q2 = ql[2]
+        if !sc_is_sep(q0) && !sc_is_sep(q1) && !sc_is_sep(q2) {
+            let ti = 0u64
+            let last0 = tn - 2u64
+            while ti < last0 {
+                if sc_fold(t[ti]) == q0 {
+                    let tj = ti + 1u64
+                    let last1 = tn - 1u64
+                    while tj < last1 {
+                        if sc_fold(t[tj]) == q1 {
+                            let tk = tj + 1u64
+                            while tk < tn {
+                                if sc_fold(t[tk]) == q2 { return true }
+                                tk += 1u64
+                            }
+                            return false
+                        }
+                        tj += 1u64
+                    }
+                    return false
+                }
+                ti += 1u64
+            }
+            return false
+        }
+    }
+    let qi = 0u64
+    let qbyte = ql[0]
+    let qsep = sc_is_sep(q[0])
+    for ti in 0u64..tn {
+        let tc = t[ti]
+        if qbyte == sc_fold(tc) || (qsep && sc_is_sep(tc)) {
+            qi += 1
+            if qi == qn { return true }
+            qbyte = ql[qi]
+            qsep = sc_is_sep(q[qi])
+        }
+        if tn - ti - 1 < qn - qi { return false }
+    }
+    false
+}
+
+/// Zero-allocation prefix check on byte slices (ASCII case-insensitive, `/` == `\`).
+@inline
+priv fn sc_has_prefix(t: [u8], q: [u8], ql: [u8]) -> bool {
+    let qn = q.len()
+    if t.len() < qn { return false }
+    let i = 0u64
+    while i < qn {
+        let tc = t[i]
+        if ql[i] != sc_fold(tc) && !(sc_is_sep(q[i]) && sc_is_sep(tc)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// True when `q` contains no separator characters that can grant a post-separator bonus.
+priv fn sc_is_alnum_only(q: [u8]) -> bool {
+    for i in 0u64..q.len() {
+        let c = q[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Strict upper bound on `score_fuzzy` for a query of length `qn`.
+/// When `alnum_only` is true, no separator bonus can fire inside a consecutive run.
+priv fn sc_max_dp_score(qn: u64, alnum_only: bool) -> i64 {
+    if qn == 0u64 { return 0i64 }
+    let total = 10i64 // qi = 0: 1 + 8 (start) + 1 (exact case)
+    if alnum_only {
+        let qi = 1u64
+        while qi < qn {
+            let full = if qi < 3u64 { qi.to_i64() } else { 3i64 }
+            let extra = if qi > 3u64 { (qi - 3u64).to_i64() * 3i64 } else { 0i64 }
+            total += 2i64 + full * 6i64 + extra
+            qi += 1u64
+        }
+    } else {
+        let qi = 1u64
+        while qi < qn {
+            let full = if qi < 3u64 { qi.to_i64() } else { 3i64 }
+            let extra = if qi > 3u64 { (qi - 3u64).to_i64() * 3i64 } else { 0i64 }
+            total += 7i64 + full * 6i64 + extra
+            qi += 1u64
+        }
+    }
+    total
+}
+
+/// Exact DP score when `t` is already known to contain `q` as a subsequence (for `allow`).
+priv fn sc_dp_buf_core(mut fs: FastScore, t: [u8], q: [u8], ql: [u8], allow: bool, known_subseq: bool) -> i64 {
+    let tn = t.len()
+    let qn = q.len()
+    if tn == 0 || qn == 0 || tn < qn || ql.len() != qn { return 0 }
+    if qn == 1 { return sc_single_char_score(t, q[0], ql[0]) }
+    if allow {
+        if !known_subseq && !sc_has_subseq(t, q, ql) { return 0 }
+    } else if !sc_has_substr(t, q, ql) {
+        return 0
+    }
+    let first_lo = 0u64
+    let qi = 0u64
+    while qi < qn {
+        let qc = q[qi]
+        let qcl = ql[qi]
+        let q_sep = sc_is_sep(qc)
+        let left: i64 = 0
+        let first_hit = tn
+        let ti = first_lo
+        let max_ti = tn - (qn - qi) + 1
+        while ti < max_ti {
+            fs.cur[ti] = left
+            fs.cseq[ti] = 0
+            let tc = t[ti]
+            if qcl == sc_fold(tc) || (q_sep && sc_is_sep(tc)) {
+                let diag = if qi > 0 && ti > 0 { fs.prev[ti - 1] } else { 0i64 }
+                if qi == 0 || diag > 0 {
+                    let seq = if qi > 0 && ti > 0 { fs.pseq[ti - 1] } else { 0i64 }
+                    let score = diag + sc_char_score(qc, t, ti, seq)
+                    if score >= left {
+                        let ok = true
+                        if !allow && qi == 0 {
+                            ok = ti + qn <= tn
+                            if ok {
+                                let k = 1u64
+                                while k < qn {
+                                    let tk = t[ti + k]
+                                    if ql[k] != sc_fold(tk) && !(sc_is_sep(q[k]) && sc_is_sep(tk)) { ok = false; break }
+                                    k += 1
+                                }
+                            }
+                        }
+                        if ok {
+                            left = score
+                            fs.cur[ti] = score
+                            fs.cseq[ti] = seq + 1
+                            if first_hit == tn { first_hit = ti }
+                        }
+                    }
+                }
+            }
+            ti += 1
+        }
+        if first_hit == tn { return 0 }
+        while ti < tn {
+            fs.cur[ti] = left
+            fs.cseq[ti] = 0
+            ti += 1
+        }
+        // Carry only the reachable suffix forward.
+        let copy_i = first_hit
+        while copy_i < tn {
+            fs.prev[copy_i] = fs.cur[copy_i]
+            fs.pseq[copy_i] = fs.cseq[copy_i]
+            copy_i += 1
+        }
+        first_lo = first_hit + 1
+        qi += 1
+    }
+    fs.prev[tn - 1]
+}
+
+/// Fast single-pass contiguous substring check (ASCII case-insensitive, `/` == `\`).
+priv fn sc_has_substr(t: [u8], q: [u8], ql: [u8]) -> bool {
+    let tn = t.len()
+    let qn = q.len()
+    if qn == 0 || tn < qn { return false }
+    let last = tn - qn
+    let q0 = ql[0]
+    let q0_sep = sc_is_sep(q[0])
+    for ti in 0u64..last + 1 {
+        let c0 = t[ti]
+        if q0 != sc_fold(c0) && !(q0_sep && sc_is_sep(c0)) { continue }
+        let ok = true
+        let k = 1u64
+        while k < qn {
+            let tk = t[ti + k]
+            if ql[k] != sc_fold(tk) && !(sc_is_sep(q[k]) && sc_is_sep(tk)) { ok = false; break }
+            k += 1
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Characters VS Code drops from a query before scoring: whitespace, `*`, `"` and the ellipsis.
+priv fn sc_normalize(original: str) -> (str, str, str) {
+    let b: [u8] = original
+    let path = std.bytes.Bytes.with_capacity(b.len())
+    let norm = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 47u8 || c == 92u8 {
+            path.push_byte(47u8)
+            norm.push_byte(47u8)
+        } else if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8 || c == 42u8 || c == 34u8 {
+            path.push_byte(c)
+        } else if c == 0xE2u8 && i + 2 < b.len() && b[i + 1] == 0x80u8 && b[i + 2] == 0xA6u8 {
+            i += 2
+        } else {
+            path.push_byte(c)
+            norm.push_byte(c)
+        }
+        i += 1
+    }
+    // A trailing `#` is a language-server modifier unless the whole query is just `#`.
+    if norm.len() >= 2 && norm.byte(norm.len() - 1) == 35u8 { norm.truncate(norm.len() - 1) }
+    let norm_s = norm.into_str_lossy()
+    let lower = fold_ascii(norm_s)
+    (path.into_str_lossy(), move norm_s, move lower)
+}
+
+priv fn sc_expects_exact(original: str) -> bool {
+    original.len() >= 1 && original.byte(0) == 34u8 && original.byte(original.len() - 1) == 34u8
+}
+
+/// Prepare a raw query for [[score_fuzzy]] and [[score_item]], as VS Code's `prepareQuery`.
+pub fn prepare_query(original: str) -> Query {
+    let (path, norm, lower) = sc_normalize(original)
+    let contains_separator = false
+    let pb: [u8] = path
+    for i in 0u64..pb.len() { if pb[i] == 47u8 || pb[i] == 92u8 { contains_separator = true } }
+    let values: Vec<QueryPiece> = []
+    let has_space = original.contains(" ")
+    if has_space {
+        for piece in original.split(" ") {
+            let (_, pn, pl) = sc_normalize(piece)
+            if !pn.is_empty() {
+                values.push(QueryPiece { original: piece.clone(), normalized: move pn, normalized_lower: move pl, expect_contiguous: sc_expects_exact(piece) })
+            }
+        }
+    }
+    Query {
+        original: original.clone(), path_normalized: move path, normalized: move norm, normalized_lower: move lower
+        expect_contiguous: sc_expects_exact(original), contains_separator, values
+    }
+}
+
+@inline
+priv fn sc_same(a: u8, b: u8, q: u8, t: u8) -> bool {
+    if a == b { return true }
+    sc_is_sep(q) && sc_is_sep(t)
+}
+
+@inline
+priv fn sc_sep_score(c: u8) -> i64 {
+    if c == 47u8 || c == 92u8 { 5 }
+    else if c == 95u8 || c == 45u8 || c == 46u8 || c == 32u8 || c == 39u8 || c == 34u8 || c == 58u8 { 4 }
+    else { 0 }
+}
+
+@inline
+priv fn sc_char_score(q: u8, t: [u8], ti: u64, seq: i64) -> i64 {
+    let score: i64 = 1
+    if seq > 0 {
+        let full = if seq < 3 { seq } else { 3 }
+        score += full * 6
+        if seq > 3 { score += (seq - 3) * 3 }
+    }
+    if q == t[ti] { score += 1 }
+    if ti == 0 {
+        score += 8
+    } else {
+        let sep = sc_sep_score(t[ti - 1])
+        if sep > 0 {
+            score += sep
+        } else {
+            let c = t[ti]
+            if c >= 65u8 && c <= 90u8 && seq == 0 { score += 2 }
+        }
+    }
+    score
+}
+
+/// Score `target` against `query` (with `query_lower` already lowercased), the dynamic
+/// programme of VS Code's `scoreFuzzy`. Zero means no match.
+///
+/// Word starts, separators, adjacent letters and equal case add points; `/` and `\` match each
+/// other. With `allow_non_contiguous` false the first query character must start a contiguous
+/// run of the whole query.
+pub fn score_fuzzy(target: str, query: str, query_lower: str, allow_non_contiguous: bool) -> FuzzyScore {
+    let t: [u8] = target
+    let q: [u8] = query
+    let ql: [u8] = query_lower
+    let out = FuzzyScore {}
+    let tn = t.len()
+    let qn = q.len()
+    if tn == 0 || qn == 0 || tn < qn || ql.len() != qn { return out }
+    let tlower: Vec<u8> = Vec.with_capacity(tn)
+    for i in 0u64..tn { tlower.push(sc_fold(t[i])) }
+    let tl: [u8] = tlower.view_of()
+    let prev: Vec<i64> = Vec.filled(tn, 0i64)
+    let cur: Vec<i64> = Vec.filled(tn, 0i64)
+    let pseq: Vec<i64> = Vec.filled(tn, 0i64)
+    let cseq: Vec<i64> = Vec.filled(tn, 0i64)
+    let words = (tn + 63) / 64
+    let jump: Vec<u64> = Vec.filled(qn * words, 0u64)
+    for qi in 0u64..qn {
+        let left0: i64 = 0
+        for ti in 0u64..tn {
+            let left = if ti > 0 { cur[ti - 1] } else { left0 }
+            cur[ti] = left
+            cseq[ti] = 0
+            if !sc_same(ql[qi], tl[ti], q[qi], t[ti]) { continue }
+            let diag = if qi > 0 && ti > 0 { prev[ti - 1] } else { 0i64 }
+            if qi > 0 && diag == 0 { continue }
+            let seq = if qi > 0 && ti > 0 { pseq[ti - 1] } else { 0i64 }
+            let score = diag + sc_char_score(q[qi], t, ti, seq)
+            let ok = score >= left
+            if ok && !allow_non_contiguous && qi == 0 {
+                ok = false
+                if ti + qn <= tn {
+                    ok = true
+                    let k = 0u64
+                    while k < qn {
+                        if !sc_same(ql[k], tl[ti + k], q[k], t[ti + k]) { ok = false; break }
+                        k += 1
+                    }
+                }
+            }
+            if ok {
+                cur[ti] = score
+                cseq[ti] = seq + 1
+                jump[qi * words + ti / 64] |= 1u64 << (ti % 64)
+            }
+        }
+        for i in 0u64..tn { prev[i] = cur[i]; pseq[i] = cseq[i] }
+    }
+    let best = prev[tn - 1]
+    if best <= 0 { return out }
+    let pos: Vec<u64> = Vec.with_capacity(qn)
+    let qi = qn
+    let ti = tn
+    while qi > 0 && ti > 0 {
+        let at = ti - 1
+        if jump[(qi - 1) * words + at / 64] & (1u64 << (at % 64)) != 0 {
+            pos.push(at)
+            qi -= 1
+        }
+        ti -= 1
+    }
+    let ordered: Vec<u64> = Vec.with_capacity(pos.len())
+    for i in 0u64..pos.len() { ordered.push(pos[pos.len() - 1 - i]) }
+    FuzzyScore { score: best, positions: move ordered }
+}
+
+/// True when `text` starts with `query`, ignoring ASCII case.
+pub fn matches_prefix(query: str, text: str) -> bool {
+    if text.len() < query.len() { return false }
+    let q: [u8] = query
+    let t: [u8] = text
+    for i in 0u64..q.len() {
+        if sc_fold_sep(q[i]) != sc_fold_sep(t[i]) { return false }
+    }
+    true
+}
+
+/// Merge ascending match positions into byte ranges.
+pub fn matches_from(positions: Vec<u64>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for p in positions {
+        let n = out.len()
+        if n > 0 && out[n - 1].hi == p { out[n - 1].hi = p + 1 } else { out.push(Span { lo: p, hi: p + 1 }) }
+    }
+    out
+}
+
+priv fn sc_push(mut out: Vec<Span>, lo: u64, hi: u64) {
+    let n = out.len()
+    if n > 0 && out[n - 1].hi == lo { out[n - 1].hi = hi } else { out.push(Span { lo, hi }) }
+}
+
+priv fn sc_sort_merge(mut out: Vec<Span>) -> Vec<Span> {
+    out.sort_by(|a: Span, b: Span| -> std.Ordering { a.lo.cmp(b.lo) })
+    let merged: Vec<Span> = []
+    for i in 0u64..out.len() {
+        let s = out[i]
+        let n = merged.len()
+        if n > 0 && s.lo <= merged[n - 1].hi {
+            if s.hi > merged[n - 1].hi { merged[n - 1].hi = s.hi }
+        } else {
+            merged.push(s)
+        }
+    }
+    merged
+}
+
+priv fn sc_span_len(spans: Vec<Span>) -> i64 {
+    if spans.is_empty() { return 0 }
+    (spans[spans.len() - 1].hi - spans[0].lo).to_i64()
+}
+
+priv fn sc_item_dist(label: Vec<Span>, desc: Vec<Span>, desc_len: u64) -> i64 {
+    let start: i64 = -1
+    let end: i64 = -1
+    if !desc.is_empty() { start = desc[0].lo.to_i64() } else if !label.is_empty() { start = label[0].lo.to_i64() }
+    if !label.is_empty() {
+        end = label[label.len() - 1].hi.to_i64()
+        if !desc.is_empty() { end += desc_len.to_i64() }
+    } else if !desc.is_empty() {
+        end = desc[desc.len() - 1].hi.to_i64()
+    }
+    end - start
+}
+
+priv fn sc_empty() -> ItemScore { ItemScore {} }
+
+priv fn sc_score_single(label: str, desc: str, path: bool, piece: QueryPiece, prefer_label: bool, allow: bool) -> ItemScore {
+    let contiguous = allow && !piece.expect_contiguous
+    let ql = piece.normalized_lower
+    if prefer_label || desc.is_empty() {
+        let fs = score_fuzzy(label, piece.normalized, ql, contiguous)
+        if fs.score > 0 {
+            let prefix = matches_prefix(piece.normalized, label)
+            let base = if prefix { LABEL_PREFIX_SCORE_THRESHOLD + ((piece.normalized.len() * 100 + label.len() / 2) / label.len()).to_i64() } else { LABEL_SCORE_THRESHOLD }
+            let spans: Vec<Span> = if prefix { [Span { lo: 0, hi: piece.normalized.len() }] } else { matches_from(fs.positions) }
+            let out = ItemScore { score: base + fs.score, compact: sc_span_len(spans), dist: sc_span_len(spans), identity: false, has_label: true, prefix }
+            for s in spans { out.label.push(s) }
+            return out
+        }
+    }
+    if !desc.is_empty() {
+        let cut = desc.len() + 1
+        let joined = "${desc}/${label}"
+        let fs = score_fuzzy(joined, piece.normalized, ql, contiguous)
+        if fs.score > 0 {
+            let spanned = matches_from(fs.positions)
+            let out = ItemScore { score: fs.score }
+            for h in spanned {
+                if h.lo < cut && h.hi > cut {
+                    sc_push(mut out.label, 0, h.hi - cut)
+                    sc_push(mut out.desc, h.lo, cut)
+                } else if h.lo >= cut {
+                    sc_push(mut out.label, h.lo - cut, h.hi - cut)
+                } else {
+                    sc_push(mut out.desc, h.lo, h.hi)
+                }
+            }
+            out.has_label = !out.label.is_empty()
+            out.compact = sc_span_len(out.label)
+            out.dist = sc_item_dist(out.label, out.desc, desc.len())
+            let _ = path
+            return out
+        }
+    }
+    sc_empty()
+}
+
+/// Score an item made of `label`, optional `desc` (shown after the label, such as a folder)
+/// and optional `path` (the full path for files), as VS Code's `scoreItemFuzzy`.
+pub fn score_item(label: str, desc: str, path: str, q: Query, allow_non_contiguous: bool) -> ItemScore {
+    if label.is_empty() || q.normalized.is_empty() { return sc_empty() }
+    let has_path = !path.is_empty()
+    if has_path && sc_path_exact(q.path_normalized, path) {
+        // Whole path matched exactly, ignoring ASCII case and separator direction.
+        let out = ItemScore { score: PATH_IDENTITY_SCORE, identity: true, has_label: true, compact: label.len().to_i64() }
+        out.label.push(Span { lo: 0, hi: label.len() })
+        if !desc.is_empty() { out.desc.push(Span { lo: 0, hi: desc.len() }) }
+        out.dist = out.label[0].hi.to_i64() - out.label[0].lo.to_i64()
+        return out
+    }
+    let prefer_label = !has_path || !q.contains_separator
+    if q.values.len() > 1 {
+        let total = ItemScore {}
+        for piece in q.values {
+            let one = sc_score_single(label, desc, has_path, piece, prefer_label, allow_non_contiguous)
+            if one.score == 0 { return sc_empty() }
+            total.score += one.score
+            if !one.label.is_empty() { sc_push(mut total.label, one.label[0].lo, one.label[one.label.len() - 1].hi) }
+            if !one.desc.is_empty() { sc_push(mut total.desc, one.desc[0].lo, one.desc[one.desc.len() - 1].hi) }
+        }
+        total.label = sc_sort_merge(mut total.label)
+        total.desc = sc_sort_merge(mut total.desc)
+        total.has_label = !total.label.is_empty()
+        total.compact = sc_span_len(total.label)
+        total.dist = sc_item_dist(total.label, total.desc, desc.len())
+        total.prefix = matches_prefix(q.normalized, label)
+        return total
+    }
+    let piece = QueryPiece { original: q.original.clone(), normalized: q.normalized.clone(), normalized_lower: q.normalized_lower.clone(), expect_contiguous: q.expect_contiguous }
+    sc_score_single(label, desc, has_path, piece, prefer_label, allow_non_contiguous)
+}
+
+/// Key of an item scored by [[score_item]].
+pub fn item_key(label: str, desc: str, path: str, q: Query, allow_non_contiguous: bool) -> Key {
+    let s = score_item(label, desc, path, q, allow_non_contiguous)
+    key_of(s, label.len(), desc.len(), path.len())
+}
+
+/// Convenience: score `label` only against a raw query.
+pub fn score_text(label: str, query: str) -> ItemScore {
+    let q = prepare_query(query)
+    score_item(label, "", "", q, true)
+}
+
+/// Reusable stack-free scratch for [[fast_tier]]; keep one inside the palette so no keystroke allocates.
+pub struct FastScore {
+    prev: [i64; 256] = [0i64; 256]
+    cur: [i64; 256] = [0i64; 256]
+    pseq: [i64; 256] = [0i64; 256]
+    cseq: [i64; 256] = [0i64; 256]
+    buf: [u8; 512] = [0u8; 512]
+}
+
+/// Exact score for a 1-byte query without entering the DP loop.
+priv fn sc_single_char_score(t: [u8], qc: u8, qcl: u8) -> i64 {
+    let tn = t.len()
+    let q_sep = sc_is_sep(qc)
+    let best: i64 = 0
+    for ti in 0u64..tn {
+        let tc = t[ti]
+        if qcl == sc_fold(tc) || (q_sep && sc_is_sep(tc)) {
+            let s = sc_char_score(qc, t, ti, 0)
+            if s > best { best = s }
+        }
+    }
+    best
+}
+
+/// Score-only form of the dynamic programme, over scratch buffers. `t` is at most 256 bytes and `q`
+/// at most 64; callers fall back to [[score_fuzzy]] past that.
+priv fn sc_dp_buf(mut fs: FastScore, t: [u8], q: [u8], ql: [u8], allow: bool) -> i64 {
+    sc_dp_buf_core(mut fs, t, q, ql, allow, false)
+}
+
+/// Folder text of a path (before the last separator), empty at the root; byte offset of the file name.
+pub fn split_base(path: str) -> (str, str) {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 && b[i - 1] != 47u8 && b[i - 1] != 92u8 { i -= 1 }
+    if i == 0 { return ("", path.clone()) }
+    (path[0..i - 1].clone(), path[i..b.len()].clone())
+}
+
+/// Fast zero-allocation score for a single-piece or multi-piece label (e.g. Command Palette).
+/// Returns `(tier, score)` matching [[item_key]] for single-piece queries, or `(2, sum)` / `(0, 0)`
+/// for multi-piece queries.
+pub fn fast_label_score(mut fs: FastScore, label: str, q: Query, allow: bool) -> (u8, i64) {
+    let none = (0u8, 0i64)
+    if label.is_empty() || q.normalized.is_empty() { return none }
+    let tb: [u8] = label
+    let ln = tb.len()
+    if q.values.len() > 1 {
+        let total: i64 = 0
+        for p in q.values {
+            let cont = allow && !p.expect_contiguous
+            let qb: [u8] = p.normalized
+            let qlb: [u8] = p.normalized_lower
+            let s = if qb.len() <= 64 && ln <= 256 { sc_dp_buf(mut fs, tb, qb, qlb, cont) } else { score_fuzzy(label, p.normalized, p.normalized_lower, cont).score }
+            if s == 0 { return none }
+            let prefix = matches_prefix(p.normalized, label)
+            let base_score = if prefix { LABEL_PREFIX_SCORE_THRESHOLD + ((qb.len() * 100 + ln / 2) / ln).to_i64() } else { LABEL_SCORE_THRESHOLD }
+            total += base_score + s
+        }
+        return (2u8, total)
+    }
+    let cont = allow && !q.expect_contiguous
+    let qb: [u8] = q.normalized
+    let qlb: [u8] = q.normalized_lower
+    let s = if qb.len() <= 64 && ln <= 256 { sc_dp_buf(mut fs, tb, qb, qlb, cont) } else { score_fuzzy(label, q.normalized, q.normalized_lower, cont).score }
+    if s == 0 { return none }
+    let prefix = matches_prefix(q.normalized, label)
+    let base_score = if prefix { LABEL_PREFIX_SCORE_THRESHOLD + ((qb.len() * 100 + ln / 2) / ln).to_i64() } else { LABEL_SCORE_THRESHOLD }
+    (2u8, base_score + s)
+}
+
+/// Fast zero-allocation score for a path in Quick Open; handles exact path identity (tier 3),
+/// label-only matches (tier 2), folder+label matches (tier 1), and multi-piece queries.
+pub fn fast_tier(mut fs: FastScore, path: str, q: Query, allow: bool) -> (u8, i64) {
+    fast_tier_min(mut fs, path, q, allow, 0u8)
+}
+
+/// Like [[fast_tier]], but when `min_tier >= 2` and a path only matches via folder+label (tier 1),
+/// skips computing its DP score because it cannot enter the full top-K list; still returns
+/// `(1, 1)` on match so `total` and narrowed candidate sets remain exact.
+pub fn fast_tier_min(mut fs: FastScore, path: str, q: Query, allow: bool, min_tier: u8) -> (u8, i64) {
+    let base = base_at(path)
+    fast_tier_bounds(mut fs, path, base, true, q, allow, min_tier, 0i64, false, 0i64)
+}
+
+/// Internal bounded form of [[fast_tier_min]] accepting a precomputed basename offset,
+/// single-piece label mask hit, and current top-K score floor. When the floor is already at or
+/// above [[LABEL_PREFIX_SCORE_THRESHOLD]], non-prefix label matches and under-bound prefix
+/// matches skip DP scoring completely while still returning `(1, 1)` or `(2, 1)` on match so
+/// `total` and narrowed candidate sets stay exact.
+fn fast_tier_bounds(
+    mut fs: FastScore,
+    path: str,
+    base: u64,
+    label_mask_ok: bool,
+    q: Query,
+    allow: bool,
+    min_tier: u8,
+    min_score: i64,
+    single_exact_mask: bool,
+    max_dp: i64,
+) -> (u8, i64) {
+    let none = (0u8, 0i64)
+    if q.normalized.is_empty() { return none }
+    let tb: [u8] = path
+    if tb.len() == q.path_normalized.len() && sc_path_exact(q.path_normalized, tb) {
+        return (3u8, PATH_IDENTITY_SCORE)
+    }
+    let prefer_label = !q.contains_separator
+    if q.values.len() > 1 {
+        let total: i64 = 0
+        let label = tb[base..tb.len()]
+        let ln = label.len()
+        let cut = if base > 0 { base - 1 } else { 0 }
+        let combined_ready = false
+        let combined_len = 0u64
+        for p in q.values {
+            let cont = allow && !p.expect_contiguous
+            let qb: [u8] = p.normalized
+            let qlb: [u8] = p.normalized_lower
+            let matched = false
+            if prefer_label || base == 0 {
+                let s = if qb.len() <= 64 && ln <= 256 { sc_dp_buf(mut fs, label, qb, qlb, cont) } else { score_fuzzy(path[base..path.len()], p.normalized, p.normalized_lower, cont).score }
+                if s > 0 {
+                    let prefix = matches_prefix(p.normalized, path[base..path.len()])
+                    let base_score = if prefix { LABEL_PREFIX_SCORE_THRESHOLD + ((qb.len() * 100 + ln / 2) / ln).to_i64() } else { LABEL_SCORE_THRESHOLD }
+                    total += base_score + s
+                    matched = true
+                }
+            }
+            if !matched && base > 0 {
+                let tot = cut + 1 + ln
+                if tot <= 256 && qb.len() <= 64 && tb[cut] == 47u8 {
+                    let s = sc_dp_buf(mut fs, tb, qb, qlb, cont)
+                    if s > 0 {
+                        total += s
+                        matched = true
+                    }
+                } else if tot <= 512 && qb.len() <= 64 {
+                    if !combined_ready {
+                        for i in 0u64..cut { fs.buf[i] = tb[i] }
+                        fs.buf[cut] = 47u8
+                        for i in base..tb.len() { fs.buf[cut + 1 + i - base] = tb[i] }
+                        combined_ready = true
+                        combined_len = tot
+                    }
+                    let s = sc_dp_buf(mut fs, fs.buf[0..combined_len], qb, qlb, cont)
+                    if s > 0 {
+                        total += s
+                        matched = true
+                    }
+                } else {
+                    let combined = "${path[0..cut]}/${path[base..path.len()]}"
+                    let s = score_fuzzy(combined, p.normalized, p.normalized_lower, cont).score
+                    if s > 0 {
+                        total += s
+                        matched = true
+                    }
+                }
+            }
+            if !matched { return none }
+        }
+        let tier: u8 = if total > LABEL_SCORE_THRESHOLD { 2u8 } else { 1u8 }
+        return (tier, total)
+    }
+    let searchable = allow && !q.expect_contiguous
+    let qb: [u8] = q.normalized
+    let qlb: [u8] = q.normalized_lower
+    let qn = qb.len()
+    let label = tb[base..tb.len()]
+    let ln = label.len()
+    let need_prefix_only = min_tier >= 2u8 && min_score >= LABEL_PREFIX_SCORE_THRESHOLD && qn <= 64u64 && tb.len() <= 512u64
+    if need_prefix_only && (prefer_label || base == 0) {
+        if label_mask_ok && sc_has_prefix(label, qb, qlb) {
+            let prefix_base = LABEL_PREFIX_SCORE_THRESHOLD + ((qn * 100 + ln / 2) / ln).to_i64()
+            if max_dp > 0i64 && prefix_base + max_dp < min_score {
+                return (2u8, 1i64)
+            }
+            let s = if ln <= 256 { sc_dp_buf_core(mut fs, label, qb, qlb, searchable, true) } else { score_fuzzy(path[base..path.len()], q.normalized, q.normalized_lower, searchable).score }
+            if s > 0 { return (2u8, prefix_base + s) }
+        }
+        if base == 0 {
+            if !label_mask_ok { return none }
+            if single_exact_mask && searchable { return (1u8, 1i64) }
+            let hit = if searchable { sc_has_subseq(label, qb, qlb) } else { sc_has_substr(label, qb, qlb) }
+            return if hit { (1u8, 1i64) } else { none }
+        }
+        if single_exact_mask && searchable { return (1u8, 1i64) }
+        let hit = if searchable { sc_has_subseq(tb, qb, qlb) } else { sc_has_substr(tb, qb, qlb) }
+        return if hit { (1u8, 1i64) } else { none }
+    }
+    if (prefer_label || base == 0) && label_mask_ok {
+        let s = if qn <= 64 && ln <= 256 { sc_dp_buf(mut fs, label, qb, qlb, searchable) } else { score_fuzzy(path[base..path.len()], q.normalized, q.normalized_lower, searchable).score }
+        if s > 0 {
+            let prefix = sc_has_prefix(label, qb, qlb)
+            let base_score = if prefix { LABEL_PREFIX_SCORE_THRESHOLD + ((qn * 100 + ln / 2) / ln).to_i64() } else { LABEL_SCORE_THRESHOLD }
+            return (2u8, base_score + s)
+        }
+    }
+    if base > 0 {
+        // Only bounded inputs can use the score-less tier-1 shortcut: their maximum
+        // DP score stays below LABEL_SCORE_THRESHOLD, so folder-only hits stay tier 1.
+        if min_tier >= 2u8 && qn <= 64u64 && tb.len() <= 512u64 {
+            if single_exact_mask && searchable { return (1u8, 1i64) }
+            let hit = if searchable { sc_has_subseq(tb, qb, qlb) } else { sc_has_substr(tb, qb, qlb) }
+            return if hit { (1u8, 1i64) } else { none }
+        }
+        let cut = base - 1
+        let total = tb.len()
+        if total <= 256 && qn <= 64 && tb[cut] == 47u8 {
+            let s = sc_dp_buf(mut fs, tb, qb, qlb, searchable)
+            if s > 0 { return (if s > LABEL_SCORE_THRESHOLD { 2u8 } else { 1u8 }, s) }
+        } else if total <= 512 && qn <= 64 {
+            if searchable && qn > 1 && !sc_has_subseq(tb, qb, qlb) { return none }
+            for i in 0u64..cut { fs.buf[i] = tb[i] }
+            fs.buf[cut] = 47u8
+            for i in base..tb.len() { fs.buf[cut + 1 + i - base] = tb[i] }
+            let s = sc_dp_buf_core(mut fs, fs.buf[0..total], qb, qlb, searchable, searchable && qn > 1)
+            if s > 0 { return (if s > LABEL_SCORE_THRESHOLD { 2u8 } else { 1u8 }, s) }
+        } else {
+            let combined = "${path[0..cut]}/${path[base..path.len()]}"
+            let s = score_fuzzy(combined, q.normalized, q.normalized_lower, searchable).score
+            if s > 0 { return (if s > LABEL_SCORE_THRESHOLD { 2u8 } else { 1u8 }, s) }
+        }
+    }
+    none
+}
+
+/// Highlight ranges of a file row: label (file name) and folder. For the view only, on visible rows.
+pub fn file_highlights(path: str, q: Query) -> (Vec<Span>, Vec<Span>) {
+    let (desc, label) = split_base(path)
+    let s = score_item(label, desc, path, q, true)
+    (s.label, s.desc)
+}

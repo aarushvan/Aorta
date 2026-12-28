@@ -1,0 +1,1343 @@
+/// Output channels, ported from VS Code 1.151.0
+/// src/vs/workbench/contrib/output/common/outputChannelModel.ts
+/// src/vs/workbench/contrib/output/common/outputLinkComputer.ts
+/// src/vs/workbench/contrib/output/browser/outputServices.ts (OutputChannel / OutputService state)
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// A pure, owned model: append/replace/clear, log-level filtering, log entry parsing, file-backed
+/// channels, multi-file (compound) channels that merge entries by timestamp, and the channel
+/// registry/disposal state used by the OutputService tests. No files, processes, timers or UI.
+namespace aorta.buildlog
+
+/// Mirror of platform/log/common/log.ts `LogLevel`.
+@derive(Copy, Eq)
+pub enum LogLevel {
+    Off
+    Trace
+    Debug
+    Info
+    Warning
+    Error
+}
+
+/// Numeric value matching VS Code's `LogLevel` enum (Off=0 ... Error=5).
+pub fn LogLevel.number(l: LogLevel) -> u64 {
+    match l {
+        .Off => 0
+        .Trace => 1
+        .Debug => 2
+        .Info => 3
+        .Warning => 4
+        .Error => 5
+    }
+}
+
+/// Display name ("off", "trace", "debug", "info", "warning", "error").
+pub fn LogLevel.label(l: LogLevel) -> str {
+    match l {
+        .Off => "off"
+        .Trace => "trace"
+        .Debug => "debug"
+        .Info => "info"
+        .Warning => "warning"
+        .Error => "error"
+    }
+}
+
+/// Parse a case-insensitive log level name (`info`, `trace`, `debug`, `warning`, `error`, `off`).
+pub fn parse_log_level(text: str) -> Option<LogLevel> {
+    let s = lower_ascii(text)
+    if s == "trace" { return .Some(.Trace) }
+    if s == "debug" { return .Some(.Debug) }
+    if s == "info" { return .Some(.Info) }
+    if s == "warning" { return .Some(.Warning) }
+    if s == "error" { return .Some(.Error) }
+    if s == "off" { return .Some(.Off) }
+    .None
+}
+
+/// `shouldLog`: true when a message at `level` passes a logger configured with `threshold`.
+/// `.Off` as the threshold filters everything; otherwise Error(5) is the most verbose-allowed.
+pub fn should_log(threshold: LogLevel, level: LogLevel) -> bool {
+    match threshold {
+        .Off => false
+        _ => level.number() >= threshold.number()
+    }
+}
+
+/// `Math.min` over the effective levels of a channel's sources, seeded with Error (the upstream
+/// `OutputService.getLogLevel` reduction).
+pub fn min_source_log_level(levels: Vec<LogLevel>) -> LogLevel {
+    let best: u64 = 5 // LogLevel.Error
+    let i: u64 = 0
+    while i < levels.len() {
+        let n = levels[i].number()
+        if n < best { best = n }
+        i += 1
+    }
+    match best {
+        0 => .Off
+        1 => .Trace
+        2 => .Debug
+        3 => .Info
+        4 => .Warning
+        _ => .Error
+    }
+}
+
+fn lower_ascii(s: str) -> str {
+    std.text.lower(s)
+}
+
+fn oc_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+fn digit(b: u8) -> i64 { (b - 48u8).to_i64() }
+
+fn two_digits(s: str, at: u64) -> i64 {
+    digit(s.byte(at)) * 10 + digit(s.byte(at + 1))
+}
+
+fn three_digits(s: str, at: u64) -> i64 {
+    digit(s.byte(at)) * 100 + digit(s.byte(at + 1)) * 10 + digit(s.byte(at + 2))
+}
+
+fn four_digits(s: str, at: u64) -> i64 {
+    digit(s.byte(at)) * 1000 + digit(s.byte(at + 1)) * 100 + digit(s.byte(at + 2)) * 10 + digit(s.byte(at + 3))
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Parse a `YYYY-MM-DD HH:MM:SS.mmm` timestamp into milliseconds since the Unix epoch (UTC).
+/// Returns `.None` when the shape or any digit is invalid.
+pub fn parse_timestamp_ms(text: str) -> Option<i64> {
+    if text.len() < 23 { return .None }
+    if text.byte(4) != 45u8 || text.byte(7) != 45u8 { return .None }
+    if text.byte(10) != 32u8 || text.byte(13) != 58u8 || text.byte(16) != 58u8 || text.byte(19) != 46u8 { return .None }
+    let i: u64 = 0
+    while i < 23 {
+        let is_sep = i == 4 || i == 7 || i == 10 || i == 13 || i == 16 || i == 19
+        if !is_sep && !oc_is_digit(text.byte(i)) { return .None }
+        i += 1
+    }
+    let year = four_digits(text, 0)
+    let month = two_digits(text, 5)
+    let day = two_digits(text, 8)
+    let hour = two_digits(text, 11)
+    let minute = two_digits(text, 14)
+    let second = two_digits(text, 17)
+    let millis = three_digits(text, 20)
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 { return .None }
+    let days = days_from_civil(year, month, day)
+    .Some(days * 86400000 + hour * 3600000 + minute * 60000 + second * 1000 + millis)
+}
+
+/// The header matched by `LOG_ENTRY_REGEX` at the start of a line.
+pub struct LogHeader {
+    pub timestamp: i64 = 0
+    pub level: LogLevel = .Info
+    pub category: Option<str> = .None
+    /// Column (1-based) where the `[level]` token starts (upstream `logLevelRange.startColumn`).
+    pub level_start: u64 = 24
+    /// Column (1-based, exclusive) where the `[level]` token ends.
+    pub level_end: u64 = 30
+}
+
+fn parse_log_header(line: str) -> Option<LogHeader> {
+    if line.len() < 30 { return .None }
+    let ts = match parse_timestamp_ms(line) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let p: u64 = 23
+    let ws = line.byte(p)
+    if ws != 32u8 && ws != 9u8 { return .None }
+    p += 1
+    if p >= line.len() || line.byte(p) != 91u8 { return .None }
+    let token_start = p
+    p += 1
+    let level_start = p
+    while p < line.len() && line.byte(p) != 93u8 {
+        let b = line.byte(p)
+        if b < 97u8 || b > 122u8 { return .None }
+        p += 1
+    }
+    if p >= line.len() { return .None }
+    let level = match parse_log_level(line[level_start..p]) {
+        .Some(l) => l
+        .None => return .None
+    }
+    let token_end = p + 1
+    p = token_end
+    if p >= line.len() { return .None }
+    let sep = line.byte(p)
+    if sep != 32u8 && sep != 9u8 { return .None }
+    p += 1
+    let category: Option<str> = .None
+    if p < line.len() && line.byte(p) == 91u8 {
+        let cat_start = p + 1
+        let q = cat_start
+        while q < line.len() && line.byte(q) != 93u8 && line.byte(q) != 10u8 && line.byte(q) != 13u8 {
+            q += 1
+        }
+        if q >= line.len() || line.byte(q) != 93u8 { return .None }
+        category = .Some(line[cat_start..q].clone())
+    }
+    .Some(LogHeader {
+        timestamp: ts,
+        level: level,
+        category: category,
+        level_start: token_start + 1,
+        level_end: token_end
+    })
+}
+
+/// One parsed log entry (`ILogEntry`), with the line/column fields the editor ranges carry.
+pub struct LogEntry {
+    pub timestamp: i64 = 0
+    pub level: LogLevel = .Info
+    pub category: Option<str> = .None
+    pub start_line: u64 = 1
+    pub end_line: u64 = 1
+    pub start_column: u64 = 1
+    pub end_column: u64 = 1
+    pub timestamp_start: u64 = 1
+    pub timestamp_end: u64 = 23
+    pub level_start: u64 = 24
+    pub level_end: u64 = 30
+    pub text: str = ""
+}
+
+/// Split text into lines the way the editor text model does: LF, CRLF or CR, keeping a final
+/// empty line when the content ends in a line break.
+pub fn split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 {
+            lines.push(text[start..i].clone())
+            if b == 13u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 { i += 1u64 }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    lines.push(text[start..text.len()].clone())
+    lines
+}
+
+pub fn join_lines(lines: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(lines[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn text_column(text: str) -> u64 {
+    // Count UTF-16 code units (the editor's column unit) without allocating.
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 128u8 {
+            col += 1
+            i += 1
+        } else if b < 224u8 {
+            col += 1
+            i += 2
+        } else if b < 240u8 {
+            col += 1
+            i += 3
+        } else {
+            col += 2
+            i += 4
+        }
+    }
+    col + 1
+}
+
+/// `parseLogEntryAt(model, lineNumber)` over the lines of a text model. 1-based line numbers.
+/// `lines` is the result of `split_lines(content)`. Returns `.None` when the line does not start
+/// with a log entry header.
+pub fn parse_log_entry_at(lines: Vec<str>, line_number: u64) -> Option<LogEntry> {
+    if line_number == 0 || line_number > lines.len() { return .None }
+    let start_index = line_number - 1
+    let first = lines[start_index].clone()
+    let header = match parse_log_header(first) {
+        .Some(h) => h
+        .None => return .None
+    }
+    let line_count = lines.len()
+    let end_line = line_number
+    while end_line < line_count {
+        let next = lines[end_line].clone()
+        let is_last_empty = end_line + 1 == line_count && next == ""
+        if is_last_empty { break }
+        match parse_log_header(next) {
+            .Some(_) => break
+            .None => {}
+        }
+        end_line += 1
+    }
+    let body = ""
+    let ln = line_number
+    while ln <= end_line {
+        if ln > line_number { body.push("\n") }
+        body.push(lines[ln - 1].clone())
+        ln += 1
+    }
+    let last_text = lines[end_line - 1].clone()
+    .Some(LogEntry {
+        timestamp: header.timestamp,
+        level: header.level,
+        category: header.category,
+        start_line: line_number,
+        end_line: header_level_adjust(end_line, header.level_start),
+        start_column: 1,
+        end_column: text_column(last_text),
+        timestamp_start: 1,
+        timestamp_end: 23,
+        level_start: header.level_start,
+        level_end: header.level_end,
+        text: body
+    })
+}
+
+// Keeps end_line expression readable while avoiding an unused-parameter warning.
+fn header_level_adjust(end_line: u64, _level_start: u64) -> u64 { end_line }
+
+/// Parse a whole text into all top-level log entries (the `logEntryIterator` walk).
+pub fn parse_log_entries(content: str) -> Vec<LogEntry> {
+    let lines = split_lines(content)
+    let entries: Vec<LogEntry> = []
+    let count = lines.len()
+    let line_number: u64 = 1
+    while line_number <= count {
+        match parse_log_entry_at(lines.clone(), line_number) {
+            .Some(entry) => {
+                let next_line = entry.end_line + 1
+                entries.push(entry)
+                line_number = next_line
+            }
+            .None => line_number += 1
+        }
+    }
+    entries
+}
+
+/// `OutputChannelUpdateMode`.
+@derive(Copy, Eq)
+pub enum OutputChannelUpdateMode {
+    Clear
+    Replace
+    Append
+}
+
+/// `OutputChannelModel`: the owner of one channel's visible text and (optionally) its backing
+/// log file. A plain or file-backed channel is the same type with `file_backed` set.
+///
+/// * `min_level` filters appends/replaces (like `loggerService` log levels).
+/// * `visible` is the editor model text; `file_content` is the full file when file-backed.
+/// * `offset` is the byte length written to the file so far (`OutputChannelBackedByFile._offset`).
+pub struct OutputChannelModel {
+    pub id: str = ""
+    pub name: str = ""
+    pub min_level: LogLevel = .Trace
+    pub file_backed: bool = false
+    pub visible: str = ""
+    pub file_content: str = ""
+    pub offset: u64 = 0
+    pub disposed: bool = false
+    pub dispose_count: u64 = 0
+}
+
+pub fn OutputChannelModel.new(id: str, name: str) -> OutputChannelModel {
+    OutputChannelModel { id: id.clone(), name: name.clone(), min_level: .Trace, file_backed: false }
+}
+
+pub fn OutputChannelModel.file_backed(id: str, name: str) -> OutputChannelModel {
+    OutputChannelModel { id: id.clone(), name: name.clone(), min_level: .Trace, file_backed: true }
+}
+
+pub fn OutputChannelModel.set_log_level(mut m: OutputChannelModel, level: LogLevel) {
+    m.min_level = level
+}
+
+pub fn OutputChannelModel.content(m: OutputChannelModel) -> str {
+    m.visible.clone()
+}
+
+pub fn OutputChannelModel.is_empty(m: OutputChannelModel) -> bool {
+    m.visible.len() == 0
+}
+
+pub fn OutputChannelModel.line_count(m: OutputChannelModel) -> u64 {
+    let count: u64 = 1
+    let after_cr = false
+    for i in 0u64..m.visible.len() {
+        let b = m.visible.byte(i)
+        if b == 13u8 || (b == 10u8 && !after_cr) { count += 1u64 }
+        after_cr = b == 13u8
+    }
+    count
+}
+
+/// Append at `level`; silently dropped when filtered by `min_level`. Returns true when written.
+pub fn OutputChannelModel.append_at(mut m: OutputChannelModel, level: LogLevel, message: str) -> bool {
+    if m.disposed { return false }
+    if !should_log(m.min_level, level) { return false }
+    if m.file_backed {
+        m.file_content.push(message.clone())
+        m.offset += message.len()
+    }
+    m.visible.push(message.clone())
+    true
+}
+
+/// Plain `append(message)` (untyped output is Info-level).
+pub fn OutputChannelModel.append(mut m: OutputChannelModel, message: str) -> bool {
+    m.append_at(.Info, message)
+}
+
+/// Replace all visible content with `message` written at `level`. For a file-backed channel the
+/// message is appended to the backing file and only the newly written slice becomes visible
+/// (`OutputChannelBackedByFile.replace`: till = old offset, write, update Replace till).
+pub fn OutputChannelModel.replace_at(mut m: OutputChannelModel, level: LogLevel, message: str) -> bool {
+    if m.disposed { return false }
+    if !should_log(m.min_level, level) { return false }
+    if m.file_backed {
+        let till = m.offset
+        m.file_content.push(message.clone())
+        m.offset += message.len()
+        m.visible = m.file_content[till..m.offset].clone()
+    } else {
+        m.visible = message.clone()
+    }
+    true
+}
+
+/// Plain `replace(value)`.
+pub fn OutputChannelModel.replace(mut m: OutputChannelModel, message: str) -> bool {
+    m.replace_at(.Info, message)
+}
+
+/// Clear the visible text. A file-backed channel keeps its file and offset and clears only the
+/// viewport (`resetToEnd`), matching `FileOutputChannelModel.clear`.
+pub fn OutputChannelModel.clear(mut m: OutputChannelModel) {
+    m.visible = ""
+}
+
+/// Reset a file-backed channel's read window to `offset` (clear/rebuild from an earlier point).
+pub fn OutputChannelModel.reset_file(mut m: OutputChannelModel, offset: u64) {
+    let end = m.file_content.floor_char_boundary(if m.offset < m.file_content.len() { m.offset } else { m.file_content.len() })
+    let start = if offset < end { offset } else { end }
+    while start < end && (m.file_content.byte(start) & 0xC0u8) == 0x80u8 { start += 1u64 }
+    m.visible = m.file_content[start..end].clone()
+}
+
+/// All log entries currently visible in the channel.
+pub fn OutputChannelModel.get_log_entries(m: OutputChannelModel) -> Vec<LogEntry> {
+    parse_log_entries(m.visible.clone())
+}
+
+/// Entries at or above a log level (`getLogEntries` filtered by a viewer level).
+pub fn OutputChannelModel.filtered_entries(m: OutputChannelModel, min_level: LogLevel) -> Vec<LogEntry> {
+    let all = parse_log_entries(m.visible.clone())
+    let out: Vec<LogEntry> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let e = all[i].clone()
+        if should_log(min_level, e.level) { out.push(e) }
+        i += 1
+    }
+    out
+}
+
+/// `OutputChannel.update(mode, till, immediate)` with the file-backed semantics.
+pub fn OutputChannelModel.update(mut m: OutputChannelModel, mode: OutputChannelUpdateMode, till: Option<u64>) {
+    match mode {
+        .Clear => {
+            match till {
+                .Some(t) => {
+                    m.visible = ""
+                    m.offset = m.offset
+                    let _ = t
+                }
+                .None => m.visible = ""
+            }
+        }
+        .Replace => {
+            match till {
+                .Some(t) => {
+                    if t <= m.offset {
+                        m.visible = m.file_content[t..m.offset].clone()
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Append => {}
+    }
+}
+
+pub fn OutputChannelModel.dispose(mut m: OutputChannelModel) {
+    if !m.disposed {
+        m.disposed = true
+        m.dispose_count += 1
+    }
+}
+
+/// Small model-lifecycle tracker mirroring `AbstractFileOutputChannelModel.loadModel`:
+/// issuing the same model while it is alive returns the cached generation, and a new model is
+/// created after the previous one is disposed.
+pub struct LoadedChannelModel {
+    pub generation: u64 = 0,
+    pub alive: bool = false,
+    pub create_calls: u64 = 0
+}
+
+pub fn LoadedChannelModel.load(mut l: LoadedChannelModel) -> u64 {
+    if l.alive && l.generation > 0 {
+        return l.generation
+    }
+    l.create_calls += 1
+    l.generation = l.create_calls
+    l.alive = true
+    l.generation
+}
+
+pub fn LoadedChannelModel.dispose(mut l: LoadedChannelModel) {
+    l.alive = false
+}
+
+/// One file source of a multi-file (compound) channel (`IOutputContentSource`).
+pub struct OutputFileSource {
+    pub name: str = ""
+    pub content: str = ""
+}
+
+/// The merged content and entries produced by `MultiFileContentProvider.combineLogEntries`.
+pub struct CombinedOutput {
+    pub content: str = ""
+    pub entries: Vec<LogEntry> = []
+}
+
+fn rewrite_entry(content: str, entry: LogEntry, name: str) -> (LogEntry, str) {
+    let out = entry.clone()
+    let text = entry.text.clone()
+    if name.len() > 0 {
+        let cut = entry.level_end
+        let pref = ""
+        if cut <= text.len() {
+            pref.push(text[0..cut].clone())
+            pref.push(" [")
+            pref.push(name.clone())
+            pref.push("]")
+            pref.push(text[cut..text.len()].clone())
+        } else {
+            pref.push(text.clone())
+        }
+        text = pref
+        out.category = .Some(name.clone())
+        out.level_start = entry.level_start
+        out.end_column = entry.end_column + name.len() + 3
+    }
+    (out, text)
+}
+
+fn renumber_entry(entry: LogEntry, line_number: u64) -> LogEntry {
+    let out = entry.clone()
+    let span = entry.end_line - entry.start_line
+    out.start_line = line_number
+    out.end_line = line_number + span
+    out.timestamp_start = 1
+    out.timestamp_end = 23
+    let _ = entry.timestamp_start
+    out
+}
+
+/// Merge multiple files into one timeline. Entries from subsequent files are inserted by
+/// timestamp (binary-search position like upstream), and each line is tagged with `[name]`
+/// after its `[level]` token when `name` is non-empty. Lines are renumbered after `last_entry`.
+pub fn combine_log_entries(outputs: Vec<OutputFileSource>, last_entry: Option<LogEntry>) -> CombinedOutput {
+    let present: Vec<OutputFileSource> = []
+    let oi: u64 = 0
+    while oi < outputs.len() {
+        if outputs[oi].content.len() > 0 { present.push(outputs[oi].clone()) }
+        oi += 1
+    }
+    if present.len() == 0 {
+        return CombinedOutput {}
+    }
+
+    let all_entries: Vec<LogEntry> = []
+    let all_contents: Vec<str> = []
+    let merged_entries: Vec<LogEntry> = all_entries
+    let merged_contents: Vec<str> = all_contents
+
+    // First file seeds the timeline.
+    let first = present[0].clone()
+    let first_entries = parse_log_entries(first.content.clone())
+    let i: u64 = 0
+    while i < first_entries.len() {
+        let (entry, content) = rewrite_entry(first.content.clone(), first_entries[i].clone(), first.name.clone())
+        merged_entries.push(entry)
+        merged_contents.push(content)
+        i += 1
+    }
+
+    let fi: u64 = 1
+    while fi < present.len() {
+        let file = present[fi].clone()
+        let entries = parse_log_entries(file.content.clone())
+        let ei: u64 = 0
+        while ei < entries.len() {
+            let (entry, content) = rewrite_entry(file.content.clone(), entries[ei].clone(), file.name.clone())
+            let batch_entries: Vec<LogEntry> = []
+            let batch_contents: Vec<str> = []
+            let be = batch_entries
+            let bc = batch_contents
+            be.push(entry.clone())
+            bc.push(content)
+            let insertion: u64 = 0
+            let last_ts = if merged_entries.len() > 0 { merged_entries[merged_entries.len() - 1].timestamp } else { -9223372036854775807 }
+            if entry.timestamp >= last_ts || merged_entries.len() == 0 {
+                insertion = merged_entries.len()
+                ei += 1
+                while ei < entries.len() {
+                    let (e2, c2) = rewrite_entry(file.content.clone(), entries[ei].clone(), file.name.clone())
+                    be.push(e2)
+                    bc.push(c2)
+                    ei += 1
+                }
+            } else {
+                if entry.timestamp <= merged_entries[0].timestamp {
+                    insertion = 0
+                } else {
+                    // lower-bound binary search on timestamp; clamp to a valid index
+                    let lo: u64 = 0
+                    let hi: u64 = merged_entries.len()
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2
+                        if merged_entries[mid].timestamp < entry.timestamp {
+                            lo = mid + 1
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    insertion = lo
+                    if insertion >= merged_entries.len() { insertion = merged_entries.len() - 1 }
+                }
+                let limit_ts = merged_entries[insertion].timestamp
+                ei += 1
+                while ei < entries.len() {
+                    let next_entry = entries[ei].clone()
+                    if next_entry.timestamp > limit_ts { break }
+                    let (e2, c2) = rewrite_entry(file.content.clone(), next_entry, file.name.clone())
+                    be.push(e2)
+                    bc.push(c2)
+                    ei += 1
+                }
+            }
+            merged_entries = vec_splice_entries(merged_entries, insertion, be)
+            merged_contents = vec_splice_strings(merged_contents, insertion, bc)
+        }
+        fi += 1
+    }
+
+    let content = ""
+    let out_entries: Vec<LogEntry> = []
+    let next_line: u64 = match last_entry {
+        .Some(e) => e.end_line + 1
+        .None => 1
+    }
+    let j: u64 = 0
+    while j < merged_entries.len() {
+        content.push(merged_contents[j].clone())
+        content.push("\n")
+        let updated = renumber_entry(merged_entries[j].clone(), next_line)
+        let span = updated.end_line - updated.start_line + 1
+        let _ = span
+        next_line = updated.end_line + 1
+        out_entries.push(updated)
+        j += 1
+    }
+    CombinedOutput { content: content, entries: out_entries }
+}
+
+fn vec_splice_entries(base: Vec<LogEntry>, at: u64, insert: Vec<LogEntry>) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    let i: u64 = 0
+    while i < at && i < base.len() {
+        out.push(base[i].clone())
+        i += 1
+    }
+    let k: u64 = 0
+    while k < insert.len() {
+        out.push(insert[k].clone())
+        k += 1
+    }
+    while i < base.len() {
+        out.push(base[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn vec_splice_strings(base: Vec<str>, at: u64, insert: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < at && i < base.len() {
+        out.push(base[i].clone())
+        i += 1
+    }
+    let k: u64 = 0
+    while k < insert.len() {
+        out.push(insert[k].clone())
+        k += 1
+    }
+    while i < base.len() {
+        out.push(base[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// `MultiFileOutputChannelModel` state: named files plus the combined view. Filtering can be
+/// applied on top of the merged entry stream.
+pub struct CompoundOutputChannel {
+    pub id: str = ""
+    pub name: str = ""
+    pub min_level: LogLevel = .Trace
+    pub files: Vec<OutputFileSource> = []
+    pub last_entry: Option<LogEntry> = .None
+}
+
+pub fn CompoundOutputChannel.new(id: str) -> CompoundOutputChannel {
+    CompoundOutputChannel { id: id.clone(), name: id.clone(), min_level: .Trace }
+}
+
+pub fn CompoundOutputChannel.set_log_level(mut c: CompoundOutputChannel, level: LogLevel) {
+    c.min_level = level
+}
+
+pub fn CompoundOutputChannel.add_file(mut c: CompoundOutputChannel, name: str, content: str) {
+    c.files.push(OutputFileSource { name: name.clone(), content: content.clone() })
+}
+
+pub fn CompoundOutputChannel.append_at(mut c: CompoundOutputChannel, level: LogLevel, message: str) -> bool {
+    if !should_log(c.min_level, level) { return false }
+    if c.files.len() == 0 { c.add_file(c.name.clone(), "") }
+    c.files[0].content.push(message.clone())
+    true
+}
+
+pub fn CompoundOutputChannel.combine(c: CompoundOutputChannel) -> CombinedOutput {
+    combine_log_entries(c.files.clone(), c.last_entry.clone())
+}
+
+/// Combined view filtered by the channel's `min_level`.
+pub fn CompoundOutputChannel.visible(c: CompoundOutputChannel) -> CombinedOutput {
+    let merged = combine_log_entries(c.files.clone(), c.last_entry.clone())
+    let kept: Vec<LogEntry> = []
+    let i: u64 = 0
+    while i < merged.entries.len() {
+        let e = merged.entries[i].clone()
+        if should_log(c.min_level, e.level) { kept.push(e) }
+        i += 1
+    }
+    let content = ""
+    let k: u64 = 0
+    while k < kept.len() {
+        content.push(kept[k].text.clone())
+        content.push("\n")
+        k += 1
+    }
+    CombinedOutput { content: content, entries: kept }
+}
+
+/// `IOutputChannelDescriptor`.
+pub struct OutputChannelDescriptor {
+    pub id: str = ""
+    pub label: str = ""
+    pub log: bool = false
+    pub source: str = ""
+}
+
+/// One registered output channel (`OutputChannel` in outputServices.ts).
+pub struct OutputChannelRecord {
+    pub id: str = ""
+    pub label: str = ""
+    pub model: OutputChannelModel = OutputChannelModel {}
+    pub disposed: bool = false
+}
+
+/// `OutputService`'s registry/channel/disposal state. Keeps the same lifecycle rules the upstream
+/// disposal tests check: a channel owns exactly one disposal-listener registration, disposal and
+/// registry removal both release it, disposing the active channel falls back to another open
+/// channel, and service shutdown disposes each open channel exactly once.
+pub struct OutputServiceState {
+    pub registry: Vec<OutputChannelDescriptor> = []
+    pub channels: Vec<OutputChannelRecord> = []
+    pub active_id: str = ""
+    pub disposal_listeners: u64 = 0
+    pub dispose_events: u64 = 0
+    pub disposed: bool = false
+    pub dispose_calls: u64 = 0
+}
+
+pub fn OutputServiceState.new() -> OutputServiceState {
+    OutputServiceState {}
+}
+
+fn index_of_descriptor(items: Vec<OutputChannelDescriptor>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn index_of_channel(items: Vec<OutputChannelRecord>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// `registry.registerChannel(descriptor)` followed by the service creating the channel.
+pub fn OutputServiceState.register_channel(mut s: OutputServiceState, descriptor: OutputChannelDescriptor) -> u64 {
+    let id = descriptor.id.clone()
+    s.registry.push(descriptor.clone())
+    s.channels.push(OutputChannelRecord {
+        id: id.clone(),
+        label: id.clone(),
+        model: OutputChannelModel { id: id.clone(), name: id.clone() },
+        disposed: false
+    })
+    s.disposal_listeners += 1
+    s.channels.len()
+}
+
+pub fn OutputServiceState.has_channel(s: OutputServiceState, id: str) -> bool {
+    match index_of_channel(s.channels.clone(), id.clone()) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn OutputServiceState.has_registered(s: OutputServiceState, id: str) -> bool {
+    match index_of_descriptor(s.registry.clone(), id.clone()) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn OutputServiceState.active_channel(s: OutputServiceState) -> str {
+    if s.active_id.len() == 0 { return "" }
+    if s.has_channel(s.active_id.clone()) { s.active_id.clone() } else { "" }
+}
+
+/// `getChannel(id)` returns the channel record when present.
+pub fn OutputServiceState.channel_index(s: OutputServiceState, id: str) -> Option<u64> {
+    index_of_channel(s.channels.clone(), id.clone())
+}
+
+pub fn OutputServiceState.model_text(s: OutputServiceState, id: str) -> str {
+    match index_of_channel(s.channels.clone(), id.clone()) {
+        .Some(i) => s.channels[i].model.content()
+        .None => ""
+    }
+}
+
+pub fn OutputServiceState.show_channel(mut s: OutputServiceState, id: str) -> bool {
+    if !s.has_channel(id.clone()) { return false }
+    s.active_id = id.clone()
+    true
+}
+
+fn remove_descriptor_in_place(items: Vec<OutputChannelDescriptor>, id: str) -> Vec<OutputChannelDescriptor> {
+    let out: Vec<OutputChannelDescriptor> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].id != id { out.push(items[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+fn remove_channel_in_place(items: Vec<OutputChannelRecord>, id: str) -> Vec<OutputChannelRecord> {
+    let out: Vec<OutputChannelRecord> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].id != id { out.push(items[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+fn first_channel_id(channels: Vec<OutputChannelRecord>) -> str {
+    if channels.len() == 0 { "".clone() } else { channels[0].id.clone() }
+}
+
+/// `channel.dispose()`: fires onDispose once, removes the channel and its registry descriptor,
+/// releases the listener registration, and if it was active picks the next open channel.
+pub fn OutputServiceState.dispose_channel(mut s: OutputServiceState, id: str) {
+    if !s.has_channel(id.clone()) { return }
+    // find and dispose the model
+    let i: u64 = 0
+    while i < s.channels.len() {
+        if s.channels[i].id == id {
+            if !s.channels[i].disposed {
+                s.channels[i].disposed = true
+                s.channels[i].model.dispose()
+                s.dispose_events += 1
+                s.dispose_calls += 1
+            }
+        }
+        i += 1
+    }
+    s.channels = remove_channel_in_place(s.channels.clone(), id.clone())
+    s.registry = remove_descriptor_in_place(s.registry.clone(), id.clone())
+    if s.disposal_listeners > 0 { s.disposal_listeners -= 1 }
+    if s.active_id == id {
+        s.active_id = first_channel_id(s.channels.clone())
+    }
+}
+
+/// `registry.removeChannel(id)`: releases the registry descriptor and any channel it owns,
+/// including its disposal listener.
+pub fn OutputServiceState.remove_channel(mut s: OutputServiceState, id: str) {
+    if !s.has_registered(id.clone()) && !s.has_channel(id.clone()) { return }
+    let was_present = s.has_channel(id.clone())
+    if was_present {
+        // Channel disposal path also removes the registry entry.
+        s.dispose_channel(id.clone())
+    } else {
+        s.registry = remove_descriptor_in_place(s.registry.clone(), id.clone())
+        if s.disposal_listeners > 0 { s.disposal_listeners -= 1 }
+    }
+}
+
+/// Service shutdown: dispose every open channel once and clear the registry.
+pub fn OutputServiceState.shutdown(mut s: OutputServiceState) {
+    if s.disposed { return }
+    s.disposed = true
+    let i: u64 = s.channels.len()
+    while i > 0 {
+        i -= 1
+        let id = s.channels[i].id.clone()
+        if !s.channels[i].disposed {
+            s.channels[i].disposed = true
+            s.channels[i].model.dispose()
+            s.dispose_events += 1
+            s.dispose_calls += 1
+        }
+        let _ = id
+    }
+    s.channels = []
+    s.registry = []
+    s.active_id = ""
+    s.disposal_listeners = 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// OutputLinkComputer port (outputLinkComputer.ts)
+// ---------------------------------------------------------------------------------------------
+
+/// One workspace-root pattern (`createPatterns` produces one entry per root variant).
+pub struct LinkPattern {
+    pub root: str = ""
+}
+
+pub struct OutputLinkRange {
+    pub start_line: u64 = 1
+    pub start_column: u64 = 1
+    pub end_line: u64 = 1
+    pub end_column: u64 = 1
+}
+
+pub struct OutputLink {
+    pub url: str = ""
+    pub range: OutputLinkRange = OutputLinkRange {}
+}
+
+pub struct LinkContext {
+    pub root_scheme_prefix: str = "file:///c%3A",
+}
+
+pub fn LinkContext.new() -> LinkContext {
+    LinkContext {}
+}
+
+/// `TestContextService.toResource(relative)`: URI.file(join('C:\\', relative)).toString() with the
+/// same percent-encoding for spaces and colons the tests compare against.
+pub fn LinkContext.to_resource(c: LinkContext, folder_relative_path: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(c.root_scheme_prefix)
+    for i in 0u64..folder_relative_path.len() {
+        let b = folder_relative_path.byte(i)
+        let safe = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || oc_is_digit(b)
+            || b == 45u8 || b == 46u8 || b == 47u8 || b == 95u8 || b == 126u8
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+    }
+    out.finish()
+}
+
+pub fn create_link_patterns(workspace_folder_path: str) -> Vec<LinkPattern> {
+    let patterns: Vec<LinkPattern> = []
+    patterns.push(LinkPattern { root: workspace_folder_path.clone() })
+    // On Windows the file URI has both the native backslash path and the slashed variant.
+    if workspace_folder_path.contains("\\") {
+        patterns.push(LinkPattern { root: workspace_folder_path.replace("\\", "/") })
+    }
+    patterns
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn find_ci(hay: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0 { return .Some(from) }
+    if from >= hay.len() || needle.len() > hay.len() - from { return .None }
+    let i = from
+    while i + needle.len() <= hay.len() {
+        let j: u64 = 0
+        let ok = true
+        while j < needle.len() {
+            if lower_byte(hay.byte(i + j)) != lower_byte(needle.byte(j)) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn valid_path_char_ci(line: str, i: u64) -> bool {
+    if i >= line.len() { return false }
+    let b = line.byte(i)
+    if b <= 32u8 { return false }
+    if b == 40u8 || b == 41u8 || b == 58u8 || b == 60u8 || b == 62u8 || b == 39u8 || b == 34u8 { return false }
+    true
+}
+
+fn is_path_pattern(text: str) -> bool {
+    // `(?:valid| valid)+ \. valid+`
+    if text.len() == 0 { return false }
+    let i: u64 = 0
+    let last_dot: Option<u64> = .None
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 46u8 { last_dot = .Some(i); if !valid_path_char_ci(text, i) { return false } }
+        else if b == 32u8 {
+            if i + 1 >= text.len() || !valid_path_char_ci(text, i + 1) { return false }
+            i += 1
+        } else if !valid_path_char_ci(text, i) {
+            return false
+        }
+        i += 1
+    }
+    match last_dot {
+        .Some(d) => d > 0 && d + 1 < text.len()
+        .None => false
+    }
+}
+
+fn strict_path_end(line: str, start: u64) -> u64 {
+    let i = start
+    while valid_path_char_ci(line, i) { i += 1 }
+    i
+}
+
+fn path_pattern_end(line: str, start: u64) -> u64 {
+    // Scan one or more of valid / (space + valid). Return end of valid trailing char.
+    let i = start
+    let last_valid = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if valid_path_char_ci(line, i) {
+            i += 1
+            last_valid = i
+        } else if b == 32u8 && i + 1 < line.len() && valid_path_char_ci(line, i + 1) {
+            i += 2
+            last_valid = i
+        } else {
+            break
+        }
+    }
+    last_valid
+}
+
+fn digits_forward(line: str, start: u64) -> (u64, u64) {
+    // Returns (number-as-u64, end index after digits); value 0 and unchanged end when none.
+    let i = start
+    let n: u64 = 0
+    while i < line.len() && oc_is_digit(line.byte(i)) {
+        let digit = (line.byte(i) - 48u8).to_u64()
+        if n > (0xffff_ffff_ffff_ffffu64 - digit) / 10u64 { return (0u64, start) }
+        n = n * 10u64 + digit
+        i += 1u64
+    }
+    (n, i)
+}
+
+fn rtrim_dots(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 46u8 { end -= 1 }
+    s[0..end].clone()
+}
+
+struct ParsedLinkMatch {
+    /// index in line where the full match starts (0-based)
+    start: u64
+    /// index just after the full match (before trailing-dot trim)
+    end: u64
+    /// path group text (starts with the separator after root)
+    path: str
+    line: u64
+    column: u64
+}
+
+fn ranges_overlap(a: OutputLinkRange, b: OutputLinkRange) -> bool {
+    if a.start_line != b.start_line { return false }
+    // Touching counts as intersecting in Range.areIntersectingOrTouching.
+    a.start_column <= b.end_column && b.start_column <= a.end_column
+}
+
+fn push_link(mut links: Vec<OutputLink>, ctx: LinkContext, line: str, line_index: u64, m: ParsedLinkMatch) {
+    let path = rtrim_dots(m.path)
+    let url = ctx.to_resource(path.replace("\\", "/"))
+    if m.line > 0 {
+        if m.column > 0 {
+            url.push("#")
+            url.push("${m.line},${m.column}")
+        } else {
+            url.push("#")
+            url.push("${m.line}")
+        }
+    }
+    let start_column = text_column(line[0u64..m.start])
+    let range = OutputLinkRange {
+        start_line: line_index,
+        start_column,
+        end_line: line_index,
+        end_column: start_column + text_column(line[m.start..m.end]) - 1u64
+    }
+    let i: u64 = 0
+    while i < links.len() {
+        if ranges_overlap(links[i].range, range) {
+            return
+        }
+        i += 1
+    }
+    links.push(OutputLink { url: url, range: range })
+}
+
+/// `OutputLinkComputer.detectLinks(line, lineIndex, patterns, resourceCreator)`.
+pub fn detect_links(line: str, line_index: u64, patterns: Vec<LinkPattern>, ctx: LinkContext) -> Vec<OutputLink> {
+    let links: Vec<OutputLink> = []
+    let pi: u64 = 0
+    while pi < patterns.len() {
+        let root = patterns[pi].root.clone()
+        pi += 1
+        if root.is_empty() { continue }
+        // Pattern 1: <root><path> on line N[, column M]   (case-insensitive)
+        scan_suffix_links(mut links, line, line_index, ctx, root.clone(), 1)
+        // Pattern 2: <root><path>:line N[, column M]      (case-insensitive)
+        scan_suffix_links(mut links, line, line_index, ctx, root.clone(), 2)
+        // Pattern 3: <root><path> (N[, M]) or <root><path>(N[, M])
+        scan_paren_links(mut links, line, line_index, ctx, root.clone())
+        // Pattern 4: <root><strictPath>[:N][:M]
+        scan_colon_links(mut links, line, line_index, ctx, root.clone())
+    }
+    links
+}
+
+fn scan_suffix_links(mut links: Vec<OutputLink>, line: str, line_index: u64, ctx: LinkContext, root: str, kind: u64) {
+    let from: u64 = 0
+    while from <= line.len() {
+        let root_start = match find_ci(line, root.clone(), from) {
+            .Some(v) => v
+            .None => break
+        }
+        let root_end = root_start + root.len()
+        let path_start = root_end
+        // Find suffix occurrences after at least one path char.
+        let needle = if kind == 1 { " on line " } else { ":line " }
+        let search = path_start
+        let matched = false
+        while search <= line.len() {
+            let suffix_at = match find_ci(line, needle, search) {
+                .Some(v) => v
+                .None => break
+            }
+            if suffix_at > path_start {
+                let path = line[path_start..suffix_at].clone()
+                if is_path_pattern(path.clone()) {
+                    let p = suffix_at + needle.len()
+                    let (ln, p2) = digits_forward(line, p)
+                    let col: u64 = 0
+                    let end = p2
+                    if ln > 0 {
+                        // optional ", column M"
+                        let col_at = match find_ci(line, ", column ", p2) {
+                            .Some(v) => v
+                            .None => p2
+                        }
+                        if col_at == p2 && p2 + 9 <= line.len() {
+                            let (cn, p3) = digits_forward(line, p2 + 9)
+                            if cn > 0 {
+                                col = cn
+                                end = p3
+                            }
+                        } else if col_at != p2 {
+                            end = p2
+                        } else {
+                            end = p2
+                        }
+                    }
+                    let m = ParsedLinkMatch {
+                        start: root_start,
+                        end: end,
+                        path: path,
+                        line: ln,
+                        column: col
+                    }
+                    push_link(mut links, ctx.clone(), line, line_index, m)
+                    matched = true
+                    from = end
+                    break
+                }
+            }
+            search = suffix_at + 1
+        }
+        if !matched { from = root_end }
+    }
+}
+
+fn scan_paren_links(mut links: Vec<OutputLink>, line: str, line_index: u64, ctx: LinkContext, root: str) {
+    let from: u64 = 0
+    while from <= line.len() {
+        let root_start = match find_ci(line, root.clone(), from) {
+            .Some(v) => v
+            .None => break
+        }
+        let root_end = root_start + root.len()
+        let path_end = path_pattern_end(line, root_end)
+        let path = line[root_end..path_end].clone()
+        if path_end > root_end && is_path_pattern(path.clone()) {
+            let p = path_end
+            if p < line.len() && line.byte(p) == 32u8 { p += 1 }
+            if p < line.len() && line.byte(p) == 40u8 {
+                let (ln, p2) = digits_forward(line, p + 1)
+                if ln > 0 {
+                    let col: u64 = 0
+                    let q = p2
+                    if q < line.len() && line.byte(q) == 44u8 {
+                        let (cn, q2) = digits_forward(line, q + 1)
+                        if cn > 0 { col = cn; q = q2 }
+                    }
+                    if q < line.len() && line.byte(q) == 41u8 {
+                        let end = q + 1
+                        let m = ParsedLinkMatch { start: root_start, end: end, path: path, line: ln, column: col }
+                        push_link(mut links, ctx.clone(), line, line_index, m)
+                        from = end
+                        continue
+                    }
+                }
+            }
+        }
+        from = root_end
+    }
+}
+
+fn scan_colon_links(mut links: Vec<OutputLink>, line: str, line_index: u64, ctx: LinkContext, root: str) {
+    let from: u64 = 0
+    while from <= line.len() {
+        let root_start = match find_ci(line, root.clone(), from) {
+            .Some(v) => v
+            .None => break
+        }
+        let root_end = root_start + root.len()
+        let path_end = strict_path_end(line, root_end)
+        if path_end > root_end {
+            let path = line[root_end..path_end].clone()
+            let p = path_end
+            let ln: u64 = 0
+            let col: u64 = 0
+            if p < line.len() && line.byte(p) == 58u8 {
+                let (n1, p1) = digits_forward(line, p + 1)
+                if n1 > 0 {
+                    ln = n1
+                    p = p1
+                    if p < line.len() && line.byte(p) == 58u8 {
+                        let (n2, p2) = digits_forward(line, p + 1)
+                        if n2 > 0 {
+                            col = n2
+                            p = p2
+                        }
+                    }
+                }
+            }
+            // Trailing sentence dot is trimmed from the full match and path.
+            let end = p
+            // If path itself ends with '.', the trimmed match excludes it; adjust end accordingly.
+            let trimmed_path = rtrim_dots(path.clone())
+            let removed = path.len() - trimmed_path.len()
+            if ln == 0 && removed > 0 {
+                end -= removed
+            }
+            let m = ParsedLinkMatch { start: root_start, end: end, path: path, line: ln, column: col }
+            push_link(mut links, ctx.clone(), line, line_index, m)
+            from = end
+            continue
+        }
+        from = root_end
+    }
+}
+
+test "build output links percent-encode paths and report UTF-16 columns" {
+    let ctx = LinkContext.new()
+    assert ctx.to_resource("/é #%.c") == "file:///c%3A/%C3%A9%20%23%25.c"
+    let links = detect_links("界😀 C:\\rép\\é.ts:3:4", 1u64, create_link_patterns("C:\\rép"), ctx)
+    assert links.len() == 1u64 && links[0].url == "file:///c%3A/%C3%A9.ts#3,4"
+    assert links[0].range.start_column == 5u64 && links[0].range.end_column == 20u64
+    assert detect_links("no root", 1u64, create_link_patterns(""), ctx).is_empty()
+    assert digits_forward("18446744073709551616", 0u64) == (0u64, 0u64)
+}
+
+test "build output reset clamps to the recorded UTF-8 content" {
+    let m = OutputChannelModel.file_backed("build", "Build")
+    assert m.append("é\r\nβ\n")
+    assert split_lines(m.visible) == ["é", "β", ""]
+    assert m.line_count() == 3u64
+    m.reset_file(1u64)
+    assert m.content() == "\r\nβ\n"
+    m.reset_file(m.offset + 1u64)
+    assert m.is_empty()
+}

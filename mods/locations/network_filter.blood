@@ -1,0 +1,729 @@
+/// VS Code 1.151.0 `platform/networkFilter` port for `aorta.locations`:
+/// domain normalization and extraction, allow/deny pattern matching (hosts, wildcards,
+/// router IPv4 forms and IPv6 literals), restrictive listing rules, and
+/// `AgentNetworkFilterService` with sandbox restrictions and an LRU domain cache.
+/// Pure and deterministic; no network access or GUI.
+namespace aorta.locations
+
+/// Setting keys for agent network domain filtering (`AgentNetworkDomainSettingId`).
+pub const NETWORK_FILTER_SETTING: str = "chat.agent.networkFilter"
+pub const ALLOWED_NETWORK_DOMAINS_SETTING: str = "chat.agent.sandbox.network.allowedDomains"
+pub const DENIED_NETWORK_DOMAINS_SETTING: str = "chat.agent.sandbox.network.deniedDomains"
+
+/// Mirrors `AgentSandboxNetworkRestrictions` (the fields used by the filter service).
+pub struct SandboxNetworkRestrictions {
+    pub sandbox_enabled: bool
+    pub allow_network: bool
+    pub allowed_domains: Vec<str>
+    pub denied_domains: Vec<str>
+}
+
+/// Settings snapshot read from configuration by `AgentNetworkFilterService`.
+pub struct NetworkFilterSettings {
+    pub network_filter_enabled: bool
+    pub allowed_domains: Vec<str>
+    pub denied_domains: Vec<str>
+}
+
+// ---- small ASCII / byte helpers ----
+
+priv fn nf_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn nf_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        out.push_byte(nf_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn nf_eq_ignore_ascii(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if nf_lower_byte(a.byte(i)) != nf_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn nf_is_hex(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+}
+
+priv fn nf_hex_val(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        c - 48u8
+    } else if c >= 97u8 && c <= 102u8 {
+        c - 87u8
+    } else {
+        0u8
+    }
+}
+
+priv fn nf_is_alpha_num(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+}
+
+// ---- normalizeDomain ----
+
+/// Match `[a-z0-9.;,)!?:-]+` on a byte range.
+priv fn nf_charset_ok(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+            || c == 46u8 || c == 59u8 || c == 44u8 || c == 41u8 || c == 33u8
+            || c == 63u8 || c == 58u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Match `^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?))*$`.
+priv fn nf_valid_hostname(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        let at_end = i == s.len()
+        if at_end || s.byte(i) == 46u8 {
+            let label_len = i - start
+            if label_len == 0 { return false }
+            if !nf_is_alpha_num(s.byte(start)) { return false }
+            if !nf_is_alpha_num(s.byte(i - 1)) { return false }
+            for k in (start + 1)..(i - 1) {
+                let c = s.byte(k)
+                if !nf_is_alpha_num(c) && c != 45u8 { return false }
+            }
+            if at_end { break }
+            start = i + 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn nf_is_file_extension(s: str) -> bool {
+    let exts: Vec<str> = [
+        "7z", "bz2", "cjs", "class", "cpp", "cs", "css", "csv", "dll", "exe", "gif", "gz", "ico", "jar",
+        "env", "java", "jpeg", "jpg", "js", "json", "jsx", "lock", "log", "md", "mjs", "pdf", "php", "png",
+        "py", "rar", "rs", "so", "sql", "svg", "tar", "tgz", "toml", "ts", "tsx", "txt", "wasm", "webp",
+        "xml", "yaml", "yml", "zip",
+    ]
+    for e in exts {
+        if s == e { return true }
+    }
+    false
+}
+
+priv fn nf_is_well_known_suffix(s: str) -> bool {
+    let suffixes: Vec<str> = ["ai", "cloud", "com", "dev", "io", "me", "net", "org", "tech"]
+    for e in suffixes {
+        if s == e { return true }
+    }
+    false
+}
+
+/// Normalizes and validates a domain string. Strips user info, port, trailing dots and
+/// trailing punctuation; accepts bare `*` and `*.example.com`. When `from_url` is false,
+/// enforces the conservative file-extension / well-known-TLD filter used for freeform text.
+pub fn normalize_domain(value: str, from_url: bool) -> Option<str> {
+    if value.len() == 0 { return .None }
+    let normalized = nf_lower_ascii(std.text.trim(value))
+
+    // replace(/^[^@]+@/, '')
+    let first_at = nf_find_byte(normalized, 64u8, 0)
+    if first_at is .Some(idx) {
+        if idx > 0 {
+            normalized = normalized[idx + 1..normalized.len()].clone()
+        }
+    }
+
+    // replace(/:\d+$/, '')
+    if normalized.len() > 0 {
+        let last = normalized.len() - 1
+        let last_byte = normalized.byte(last)
+        if last_byte >= 48u8 && last_byte <= 57u8 {
+            let k = last
+            while k > 0 {
+                let c = normalized.byte(k)
+                if c >= 48u8 && c <= 57u8 {
+                    k -= 1
+                } else {
+                    break
+                }
+            }
+            // k points at the last non-digit (or 0). If that's ':', strip from k.
+            if normalized.byte(k) == 58u8 {
+                // Need at least one digit after the colon: guaranteed since last was digit.
+                if k + 1 <= last {
+                    normalized = normalized[0..k].clone()
+                }
+            }
+        }
+    }
+
+    // replace(/\.+$/, '')
+    while normalized.len() > 0 && normalized.byte(normalized.len() - 1) == 46u8 {
+        normalized = normalized[0..normalized.len() - 1].clone()
+    }
+
+    if normalized.len() == 0 || normalized.contains("/") || normalized == "." || normalized == ".." {
+        return .None
+    }
+
+    if normalized == "*" {
+        return .Some("*")
+    }
+
+    // /^\*?\.?[a-z0-9.;,)!?:-]+$/
+    let p: u64 = 0
+    if p < normalized.len() && normalized.byte(p) == 42u8 { p += 1 }
+    if p < normalized.len() && normalized.byte(p) == 46u8 { p += 1 }
+    if p >= normalized.len() { return .None }
+    if !nf_charset_ok(normalized[p..normalized.len()]) { return .None }
+
+    // const stripped = normalized.replace(/[),;:!?]+$/, '');
+    let stripped = normalized.clone()
+    while stripped.len() > 0 {
+        let c = stripped.byte(stripped.len() - 1)
+        if c == 41u8 || c == 44u8 || c == 59u8 || c == 58u8 || c == 33u8 || c == 63u8 {
+            stripped = stripped[0..stripped.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    if stripped.len() == 0 { return .None }
+
+    let has_wildcard_prefix = stripped.starts_with("*.")
+    let domain_to_validate = if has_wildcard_prefix {
+        stripped[2..stripped.len()].clone()
+    } else {
+        stripped.clone()
+    }
+    if !nf_valid_hostname(domain_to_validate) { return .None }
+
+    let host = if has_wildcard_prefix {
+        stripped[2..stripped.len()].clone()
+    } else {
+        stripped.clone()
+    }
+    if host.len() == 0 { return .None }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !((c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 45u8) {
+            return .None
+        }
+    }
+
+    if !from_url {
+        let last_label = match nf_rfind_byte(host, 46u8) {
+            .Some(idx) => host[idx + 1..host.len()].clone(),
+            .None => host.clone(),
+        }
+        if nf_is_file_extension(last_label) { return .None }
+        if !nf_is_well_known_suffix(last_label) { return .None }
+    }
+
+    if has_wildcard_prefix {
+        .Some(std.text.concat("*.", host))
+    } else {
+        .Some(host)
+    }
+}
+
+priv fn nf_find_byte(s: str, needle: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn nf_rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+// ---- URL authority / URI extraction ----
+
+priv fn nf_percent_decode(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 37u8 {
+            if i + 2 >= s.len() { return .None }
+            let a = s.byte(i + 1)
+            let b = s.byte(i + 2)
+            if !((a >= 48u8 && a <= 57u8) || (a >= 65u8 && a <= 70u8) || (a >= 97u8 && a <= 102u8)) {
+                return .None
+            }
+            if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)) {
+                return .None
+            }
+            let hi = if a >= 97u8 { a - 87u8 } else if a >= 65u8 { a - 55u8 } else { a - 48u8 }
+            let lo = if b >= 97u8 { b - 87u8 } else if b >= 65u8 { b - 55u8 } else { b - 48u8 }
+            out.push_byte(hi * 16u8 + lo)
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    let decoded = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(decoded)
+}
+
+priv fn nf_parse_http_url(authority: str) -> Option<std.url.Url> {
+    let text = std.text.concat("http://", authority.clone())
+    let url = try { std.url.parse(text)? } catch { std.Malformed { .. } => return .None }
+    .Some(url)
+}
+
+priv fn nf_normalize_bare_ipv6(value: str) -> Option<str> {
+    if !value.contains(":") { return .None }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 || c == 92u8 || c == 64u8 || c == 91u8 || c == 93u8 {
+            return .None
+        }
+    }
+    normalize_uri_authority(std.text.concat(std.text.concat("[", value.clone()), "]"))
+}
+
+priv fn nf_host_like_credential(raw: str) -> bool {
+    if raw.len() == 0 { return false }
+    let decoded = match nf_percent_decode(raw) {
+        .Some(d) => nf_lower_ascii(d),
+        .None => return true,
+    }
+    if decoded.contains("@") { return false }
+    if decoded.contains(".") && normalize_domain(decoded.clone(), true).is_some() {
+        return true
+    }
+    nf_normalize_bare_ipv6(decoded).is_some()
+}
+
+priv fn nf_has_host_like_credentials(url: std.url.Url) -> bool {
+    let user = std.text.concat("", std.url.Url.username(url).to_owned())
+    let pass = std.text.concat("", std.url.Url.password(url).to_owned())
+    if nf_host_like_credential(user) { return true }
+    nf_host_like_credential(pass)
+}
+
+priv fn normalize_uri_authority(authority: str) -> Option<str> {
+    if authority.len() == 0 { return .None }
+    for i in 0..authority.len() {
+        let c = authority.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 || c == 92u8 { return .None }
+    }
+    let lower_authority = std.text.lower(authority)
+    let url = match nf_parse_http_url(lower_authority) {
+        .Some(u) => u,
+        .None => return .None,
+    }
+    if nf_has_host_like_credentials(url.clone()) { return .None }
+    let hostname = nf_lower_ascii(url.host.clone())
+    if hostname.starts_with("[") {
+        if hostname.ends_with("]") { return .Some(hostname) }
+        return .None
+    }
+    normalize_domain(hostname, true)
+}
+
+/// Extracts the domain portion from an allow/deny pattern. When the pattern contains
+/// `://`, its URI authority is returned; otherwise the trimmed pattern is returned as-is.
+pub fn extract_domain_pattern(pattern: str) -> str {
+    let trimmed = std.text.trim(pattern)
+    if trimmed == "*" {
+        return trimmed
+    }
+    if !trimmed.contains("://") {
+        return trimmed
+    }
+    let parsed = Uri.parse(trimmed)
+    parsed.authority
+}
+
+/// Normalizes an administrator allow/deny pattern to the canonical host form used for matching.
+pub fn normalize_domain_pattern(pattern: str) -> Option<str> {
+    let extracted = extract_domain_pattern(pattern)
+    if extracted == "*" {
+        return .Some(extracted)
+    }
+    if extracted.starts_with("*.") {
+        let suffix = extracted[2..extracted.len()].clone()
+        let normalized_suffix = normalize_uri_authority(suffix.clone())
+        let candidate = match normalized_suffix {
+            .Some(ns) => std.text.concat("*.", ns),
+            .None => extracted.clone(),
+        }
+        let normalized_pattern = match normalize_domain(candidate, true) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        let suffix2 = normalized_pattern[2..normalized_pattern.len()].clone()
+        let final_suffix = match normalize_uri_authority(suffix2.clone()) {
+            .Some(s) => s,
+            .None => suffix2,
+        }
+        return .Some(std.text.concat("*.", final_suffix))
+    }
+    match nf_normalize_bare_ipv6(extracted.clone()) {
+        .Some(v) => return .Some(v),
+        .None => ()
+    }
+    match normalize_uri_authority(extracted.clone()) {
+        .Some(v) => return .Some(v),
+        .None => ()
+    }
+    normalize_domain(extracted, true)
+}
+
+// ---- embedded IPv4 extraction from IPv6 literals ----
+
+priv fn nf_parse_hex_group(s: str) -> Option<u32> {
+    if s.len() == 0 || s.len() > 4 { return .None }
+    let v: u32 = 0u32
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !nf_is_hex(c) { return .None }
+        v = v * 16u32 + nf_hex_val(c).to_u32()
+    }
+    .Some(v)
+}
+
+/// Matches `[::ffff:H:L]`, or `[::H:L]` / `[::L]` (excluding `::` and `::1`). Returns the
+/// dotted-decimal IPv4 spelling.
+priv fn normalize_embedded_ipv4(value: str) -> Option<str> {
+    if value.starts_with("[::ffff:") && value.ends_with("]") && value.len() > 9 {
+        let inner = value[8..value.len() - 1]
+        let colon = nf_find_byte(inner, 58u8, 0)
+        if colon is .Some(ci) {
+            if nf_find_byte(inner, 58u8, ci + 1).is_some() { return .None }
+            let high_s = inner[0..ci]
+            let low_s = inner[ci + 1..inner.len()]
+            let high = match nf_parse_hex_group(high_s) { .Some(v) => v, .None => return .None }
+            let low = match nf_parse_hex_group(low_s) { .Some(v) => v, .None => return .None }
+            return .Some(nf_ipv4_string(high, low))
+        }
+        return .None
+    }
+    if value.starts_with("[::") && value.ends_with("]") && value.len() >= 5 {
+        let inner = value[3..value.len() - 1]
+        let high: u32 = 0u32
+        let low: u32 = 0u32
+        let colon = nf_find_byte(inner, 58u8, 0)
+        if colon is .Some(ci) {
+            if nf_find_byte(inner, 58u8, ci + 1).is_some() { return .None }
+            let hs = inner[0..ci]
+            let ls = inner[ci + 1..inner.len()]
+            high = match nf_parse_hex_group(hs) { .Some(v) => v, .None => return .None }
+            low = match nf_parse_hex_group(ls) { .Some(v) => v, .None => return .None }
+        } else {
+            high = 0u32
+            low = match nf_parse_hex_group(inner) { .Some(v) => v, .None => return .None }
+        }
+        if high == 0u32 && low <= 1u32 { return .None }
+        return .Some(nf_ipv4_string(high, low))
+    }
+    .None
+}
+
+priv fn nf_ipv4_string(high: u32, low: u32) -> str {
+    let h1 = high >> 8u32
+    let h2 = high & 255u32
+    let l1 = low >> 8u32
+    let l2 = low & 255u32
+    let a = "$h1"
+    let b = "$h2"
+    let c = "$l1"
+    let d = "$l2"
+    std.text.concat(
+        std.text.concat(std.text.concat(a, "."), std.text.concat(b, ".")),
+        std.text.concat(std.text.concat(c, "."), d),
+    )
+}
+
+/// Whether a normalized domain matches an allow/deny pattern (exact, `*`, `*.suffix`).
+pub fn matches_domain_pattern(domain: str, pattern: str) -> bool {
+    let normalized_pattern = match normalize_domain_pattern(pattern) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if normalized_pattern == "*" { return true }
+    if normalized_pattern.starts_with("*.") {
+        let suffix = normalized_pattern[2..normalized_pattern.len()].clone()
+        let normalized_domain = match normalize_embedded_ipv4(domain.clone()) {
+            .Some(d) => d,
+            .None => domain.clone(),
+        }
+        if normalized_domain == suffix { return true }
+        return normalized_domain.ends_with(std.text.concat(".", suffix))
+    }
+    let lhs = match normalize_embedded_ipv4(domain) {
+        .Some(d) => d,
+        .None => domain.clone(),
+    }
+    let rhs = match normalize_embedded_ipv4(normalized_pattern.clone()) {
+        .Some(d) => d,
+        .None => normalized_pattern,
+    }
+    lhs == rhs
+}
+
+/// Extracts and normalizes a domain from a URI's authority.
+pub fn extract_domain_from_uri(uri: Uri) -> Option<str> {
+    normalize_uri_authority(uri.authority)
+}
+
+/// Determines whether a domain is allowed by the allow/deny lists. Denied takes precedence,
+/// denying `localhost` also covers reserved `*.localhost` subdomains, an empty pair of lists
+/// denies everything, and a deny-only configuration allows every non-denied domain.
+pub fn is_domain_allowed(domain: str, allowed_patterns: Vec<str>, denied_patterns: Vec<str>) -> bool {
+    if allowed_patterns.len() == 0 && denied_patterns.len() == 0 {
+        return false
+    }
+    let is_localhost_subdomain = domain.ends_with(".localhost")
+    for i in 0..denied_patterns.len() {
+        let p = denied_patterns[i].clone()
+        if matches_domain_pattern(domain.clone(), p.clone())
+            || (is_localhost_subdomain && matches_domain_pattern("localhost", p)) {
+            return false
+        }
+    }
+    if allowed_patterns.len() == 0 { return true }
+    for i in 0..allowed_patterns.len() {
+        if matches_domain_pattern(domain.clone(), allowed_patterns[i].clone()) {
+            return true
+        }
+    }
+    false
+}
+
+// ---- AgentNetworkFilterService ----
+
+/// Mirrors VS Code's `AgentNetworkFilterService`: reads network filter configuration,
+/// resolves URIs (including effects of explicit sandbox restrictions and the LRU domain cache),
+/// and formats the policy-block error message.
+pub struct AgentNetworkFilterService {
+    priv network_filter_enabled: bool
+    priv allowed_patterns: Vec<str>
+    priv denied_patterns: Vec<str>
+    priv cache_keys: Vec<str>
+    priv cache_values: Map<str, bool>
+    /// Number of times the filter configuration reloaded and notified listeners
+    /// (mirrors `onDidChange` firing).
+    pub change_count: u64
+}
+
+/// Construct a service from a settings snapshot (`readConfiguration` in the constructor).
+pub fn AgentNetworkFilterService.new(settings: NetworkFilterSettings) -> AgentNetworkFilterService {
+    AgentNetworkFilterService {
+        network_filter_enabled: settings.network_filter_enabled,
+        allowed_patterns: settings.allowed_domains.clone(),
+        denied_patterns: settings.denied_domains.clone(),
+        cache_keys: Vec.new<str>(),
+        cache_values: Map.new<str, bool>(),
+        change_count: 0u64,
+    }
+}
+
+priv fn nf_map_get_bool(m: Map<str, bool>, key: str) -> Option<bool> {
+    match m.get_view_str(key) {
+        .Some(v) => {
+            let out: bool = v.to_owned()
+            .Some(out)
+        }
+        .None => .None,
+    }
+}
+
+priv fn nf_cache_clear(mut s: AgentNetworkFilterService) {
+    s.cache_keys.clear()
+    s.cache_values = Map.new<str, bool>()
+}
+
+priv fn nf_cache_get(s: AgentNetworkFilterService, domain: str) -> Option<bool> {
+    nf_map_get_bool(s.cache_values, domain)
+}
+
+priv fn nf_cache_put(mut s: AgentNetworkFilterService, domain: str, value: bool) {
+    let next: Vec<str> = Vec.new<str>()
+    for i in 0..s.cache_keys.len() {
+        let k = s.cache_keys[i].clone()
+        if k != domain {
+            next.push(k)
+        }
+    }
+    if next.len() >= 100 {
+        let trimmed: Vec<str> = Vec.new<str>()
+        for i in 1..next.len() {
+            trimmed.push(next[i].clone())
+        }
+        next = trimmed
+    }
+    next.push(domain.clone())
+    s.cache_keys = next
+    s.cache_values.insert(domain.clone(), value)
+}
+
+priv fn nf_read_configuration(mut s: AgentNetworkFilterService, settings: NetworkFilterSettings) {
+    s.network_filter_enabled = settings.network_filter_enabled
+    s.allowed_patterns = settings.allowed_domains.clone()
+    s.denied_patterns = settings.denied_domains.clone()
+    nf_cache_clear(mut s)
+}
+
+/// Reload settings when one of the three network-filter keys changed, clears the cache, and
+/// fires the change notification (increments `change_count`). Returns whether it fired.
+pub fn AgentNetworkFilterService.apply_configuration_change(
+    mut s: AgentNetworkFilterService,
+    settings: NetworkFilterSettings,
+    affected_keys: Vec<str>,
+) -> bool {
+    let affected = false
+    for i in 0..affected_keys.len() {
+        let k = affected_keys[i]
+        if k == NETWORK_FILTER_SETTING || k == ALLOWED_NETWORK_DOMAINS_SETTING
+            || k == DENIED_NETWORK_DOMAINS_SETTING {
+            affected = true
+            break
+        }
+    }
+    if !affected { return false }
+    nf_read_configuration(mut s, settings)
+    s.change_count += 1u64
+    true
+}
+
+priv fn nf_is_filtered_network_scheme(uri: Uri) -> bool {
+    nf_eq_ignore_ascii(uri.scheme, "http")
+        || nf_eq_ignore_ascii(uri.scheme, "https")
+        || nf_eq_ignore_ascii(uri.scheme, "ws")
+        || nf_eq_ignore_ascii(uri.scheme, "wss")
+}
+
+/// Whether network filtering is currently active for the given restrictions.
+pub fn AgentNetworkFilterService.is_enabled(
+    s: AgentNetworkFilterService,
+    restrictions: Option<SandboxNetworkRestrictions>,
+) -> bool {
+    if s.network_filter_enabled { return true }
+    match restrictions {
+        .Some(r) => r.sandbox_enabled,
+        .None => false,
+    }
+}
+
+/// Whether the URI's domain is allowed under the filter and optional sandbox restrictions.
+pub fn AgentNetworkFilterService.is_uri_allowed(
+    mut s: AgentNetworkFilterService,
+    uri: Uri,
+    restrictions: Option<SandboxNetworkRestrictions>,
+) -> bool {
+    if !s.is_enabled(restrictions.clone()) { return true }
+
+    let filtered = nf_is_filtered_network_scheme(uri.clone())
+    if nf_eq_ignore_ascii(uri.scheme, "file") || (uri.authority.len() == 0 && !filtered) {
+        return true
+    }
+
+    let has_restrictions = false
+    let sandbox_enabled = false
+    let allow_network = false
+    let restriction_allowed: Vec<str> = Vec.new<str>()
+    let restriction_denied: Vec<str> = Vec.new<str>()
+    match restrictions {
+        .Some(r) => {
+            has_restrictions = true
+            sandbox_enabled = r.sandbox_enabled
+            allow_network = r.allow_network
+            restriction_allowed = r.allowed_domains.clone()
+            restriction_denied = r.denied_domains.clone()
+        }
+        .None => ()
+    }
+
+    if has_restrictions && sandbox_enabled && !allow_network {
+        return false
+    }
+
+    let domain = match extract_domain_from_uri(uri.clone()) {
+        .Some(d) => d,
+        .None => return !filtered,
+    }
+
+    if has_restrictions {
+        let allowed = if sandbox_enabled && restriction_allowed.len() == 0 {
+            let star: Vec<str> = ["*"]
+            star
+        } else {
+            restriction_allowed.clone()
+        }
+        return is_domain_allowed(domain, allowed, restriction_denied)
+    }
+
+    match nf_cache_get(s.clone(), domain.clone()) {
+        .Some(result) => result,
+        .None => {
+            let result = is_domain_allowed(
+                domain.clone(),
+                s.allowed_patterns.clone(),
+                s.denied_patterns.clone(),
+            )
+            nf_cache_put(mut s, domain, result)
+            result
+        }
+    }
+}
+
+/// Localized error message for a URI blocked by policy.
+pub fn AgentNetworkFilterService.format_error(s: AgentNetworkFilterService, uri: Uri) -> str {
+    let domain = match extract_domain_from_uri(uri.clone()) {
+        .Some(d) => d,
+        .None => uri.authority.clone(),
+    }
+    let out = std.text.concat("Access to ", domain)
+    out = std.text.concat(out, " is blocked by network domain policy (see `")
+    out = std.text.concat(out, ALLOWED_NETWORK_DOMAINS_SETTING)
+    out = std.text.concat(out, "` and `")
+    out = std.text.concat(out, DENIED_NETWORK_DOMAINS_SETTING)
+    std.text.concat(out, "` settings).")
+}
+
+/// A view of a filter service with fixed sandbox restrictions baked in
+/// (`createSandboxNetworkFilter` upstream).
+pub struct SandboxNetworkFilter {
+    priv service: AgentNetworkFilterService
+    priv restrictions: SandboxNetworkRestrictions
+}
+
+/// Wrap a service with fixed sandbox restrictions.
+pub fn create_sandbox_network_filter(
+    service: AgentNetworkFilterService,
+    restrictions: SandboxNetworkRestrictions,
+) -> SandboxNetworkFilter {
+    SandboxNetworkFilter { service: service.clone(), restrictions: restrictions.clone() }
+}
+
+/// `isUriAllowed` on the restricted wrapper.
+pub fn SandboxNetworkFilter.is_uri_allowed(mut w: SandboxNetworkFilter, uri: Uri) -> bool {
+    w.service.is_uri_allowed(uri, .Some(w.restrictions.clone()))
+}
+
+/// `isEnabled` on the restricted wrapper.
+pub fn SandboxNetworkFilter.is_enabled(w: SandboxNetworkFilter) -> bool {
+    w.service.is_enabled(.Some(w.restrictions.clone()))
+}
+
+/// `formatError` on the restricted wrapper.
+pub fn SandboxNetworkFilter.format_error(w: SandboxNetworkFilter, uri: Uri) -> str {
+    w.service.format_error(uri)
+}

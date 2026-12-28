@@ -1,0 +1,294 @@
+/// The side that owns processes. `Link.serve` runs in one task and is the only place a
+/// `LocalSession` ever exists; the window talks to it through two channels and never waits.
+namespace aorta.term
+
+/// Output messages that may wait for the window before a shell is left to block on its own pipe.
+priv const NOTE_CAP: u64 = 16
+priv const NOTE_BYTES: u64 = 131_072
+/// Output one `sync` hands to the screens before it lets the window draw.
+priv const SYNC_BYTES: u64 = 524_288
+/// Longest time one `Link.sync` spends feeding output to the screens before returning with more to do.
+priv const SLICE_NS: u64 = 6_000_000
+priv const MS: u64 = 1_000_000
+
+/// From the window to the shells.
+pub enum Order {
+    Open { id: u64, program: str, args: Vec<str>, folder: str, size: vt.GridSize }
+    Write { id: u64, bytes: std.bytes.Bytes }
+    Resize { id: u64, size: vt.GridSize, pixels: Option<vt.PixelSize> }
+    Close { id: u64 }
+}
+
+/// From the shells to the window.
+pub enum Note {
+    Output { id: u64, bytes: std.bytes.Bytes }
+    Ended { id: u64, code: Option<u32> }
+    Failed { id: u64, reason: str }
+}
+
+/// Linear: it must be released, and only after `serve` has returned.
+pub struct Link {
+    priv orders: std.sync.Channel<Order>
+    priv notes: std.sync.Channel<Note>
+}
+
+priv struct Slot {
+    id: u64
+    session: ui.terminal.LocalSession
+}
+
+/// What the window should do after a `sync`.
+@derive(Copy, Eq, Show)
+pub struct Turn {
+    redraw: bool
+    /// Longest time the window may sleep before the next `sync`. 0 means more output is ready.
+    wait_ms: u64
+}
+
+pub fn Link.open() -> Link {
+    Link { orders: std.sync.Channel.unbounded<Order>(), notes: std.sync.Channel.unbounded<Note>() }
+}
+
+/// Ask `serve` to kill every shell and return. Safe to call more than once.
+pub fn Link.stop(link: Link) { link.orders.close() }
+
+pub fn Link.release(move link: Link) {
+    let Link { orders, notes } = move link
+    std.sync.Channel.release<Order>(move orders)
+    std.sync.Channel.release<Note>(move notes)
+}
+
+priv fn Link.say(link: Link, move note: Note) {
+    let _ = link.notes.try_send(move note)
+}
+
+/// Runs every shell until `stop`. Kills all of them before it returns.
+pub fn Link.serve(link: Link) needs { pty.PtySys, std.os.Libc } {
+    let slots: Vec<Slot> = Vec.new_linear<Slot>()
+    let last = std.perf.now_ns()
+    let open = true
+    while open {
+        // Windows pipes cannot be waited on, so look often only while something is happening.
+        let quiet = std.perf.now_ns() - last
+        let wait = if slots.len() == 0 { 10_000 * MS } else if quiet < 200 * MS { 2 * MS } else if quiet < 5_000 * MS { 10 * MS } else { 25 * MS }
+        match link.orders.recv_timeout(wait) {
+            .Ok(order) => {
+                last = std.perf.now_ns()
+                link.obey(mut slots, move order)
+                loop {
+                    match link.orders.try_recv() {
+                        .Ok(next) => link.obey(mut slots, move next)
+                        .Err(why) => {
+                            if why is .Closed { open = false }
+                            break
+                        }
+                    }
+                }
+            }
+            .Err(why) => { if why is .Closed { open = false } }
+        }
+        if open && link.pump(mut slots) { last = std.perf.now_ns() }
+    }
+    while slots.len() > 0 {
+        let Slot { session, .. } = slots.pop_linear() ?? break
+        let _ = ui.terminal.LocalSession.kill_and_close(move session)
+    }
+    std.Vec.drain_with(move slots) { move s =>
+        let Slot { session, .. } = move s
+        let _ = ui.terminal.LocalSession.kill_and_close(move session)
+    }
+    link.notes.close()
+}
+
+priv fn slot_at(slots: Vec<Slot>, id: u64) -> Option<u64> {
+    for i in 0..slots.len() { if slots[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Kill the shell and everything it started, then report how it ended.
+priv fn drop_slot(mut slots: Vec<Slot>, at: u64) -> Option<u32> needs { pty.PtySys, std.os.Libc } {
+    let Slot { session, .. } = slots.swap_remove(at) ?? return .None
+    ui.terminal.LocalSession.kill_and_close(move session).code()
+}
+
+priv fn why(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "the program or folder was not found"
+        .Denied => "access was denied"
+        .NotDir => "the folder is not a folder"
+        _ => "the system refused to start it"
+    }
+}
+
+priv fn Link.obey(link: Link, mut slots: Vec<Slot>, move order: Order) needs { pty.PtySys, std.os.Libc } {
+    match move order {
+        .Open { id, program, args, folder, size } => {
+            try {
+                let session = ui.terminal.LocalSession.spawn(program, args.view_of(), folder, size)?
+                slots.push_linear(Slot { id, session: move session })
+            } catch {
+                std.sys.IoError { kind, path } => link.say(.Failed { id, reason: why(std.sys.IoError { kind, path }) })
+            }
+        }
+        .Write { id, bytes } => {
+            let .Some(at) = slot_at(slots, id) else { return }
+            try { let _ = slots[at].session.send(bytes.view_of())? } catch {
+                std.sys.IoError { kind, .. } => {
+                    // A dead pipe is reported by the read side, after its last output.
+                    if !(kind is .WouldBlock) { slots[at].session.clear_tx() }
+                }
+            }
+        }
+        .Resize { id, size, pixels } => {
+            let .Some(at) = slot_at(slots, id) else { return }
+            try { slots[at].session.resize(size, pixels)? } catch { std.sys.IoError { .. } => {} }
+        }
+        .Close { id } => {
+            let .Some(at) = slot_at(slots, id) else { return }
+            let _ = drop_slot(mut slots, at)
+        }
+    }
+}
+
+/// Move waiting bytes both ways once. True when anything moved.
+priv fn Link.pump(link: Link, mut slots: Vec<Slot>) -> bool needs { pty.PtySys, std.os.Libc } {
+    let moved = false
+    let i: u64 = 0
+    while i < slots.len() {
+        let id = slots[i].id
+        if slots[i].session.has_pending_tx() {
+            try { if slots[i].session.flush_tx()? > 0 { moved = true } } catch {
+                std.sys.IoError { .. } => slots[i].session.clear_tx()
+            }
+        }
+        if link.notes.len() >= NOTE_CAP { i += 1; continue }
+        let bytes = std.bytes.Bytes.new()
+        let done = false
+        while bytes.len() < NOTE_BYTES {
+            let got: ui.terminal.PollRead = try { slots[i].session.poll_read(mut bytes)? } catch {
+                std.sys.IoError { .. } => .Eof
+            }
+            if got is .Pending { break }
+            if got is .Eof { done = true; break }
+        }
+        if bytes.len() > 0 {
+            moved = true
+            link.say(.Output { id, bytes: move bytes })
+        }
+        if done {
+            moved = true
+            // Reads the real exit code first; closing alone would report the kill.
+            let known = slots[i].session.try_wait()
+            let killed = drop_slot(mut slots, i)
+            link.say(.Ended { id, code: if known is .Some(s) { s.code() } else { killed } })
+        } else { i += 1 }
+    }
+    moved
+}
+
+/// Once per turn on the UI thread, after `Runner.next`. Hands typed input to the shells and their
+/// output to the screens. `now` is `Runner.now_ns`.
+pub fn Link.sync(link: Link, mut t: Terms, now: u64) -> Turn {
+    link.sync_visible(mut t, now, true)
+}
+
+/// Keep draining hidden shells. Only relax the polling cap when no output was read.
+/// Pane deadlines and backlogged output still take precedence.
+pub fn Link.sync_visible(link: Link, mut t: Terms, now: u64, visible: bool) -> Turn {
+    let started = std.perf.now_ns()
+    let used: u64 = 0
+    let more = false
+    loop {
+        // Time-slice as well as byte-cap: at most SLICE_NS of feeding per call so the window
+        // stays responsive while a shell floods output; the next frame continues with wait 0.
+        if used >= SYNC_BYTES || (used > 0u64 && std.perf.now_ns() - started >= SLICE_NS) { more = link.notes.len() > 0; break }
+        match link.notes.try_recv() {
+            .Ok(note) => {
+                if note is .Output { bytes, .. } { used += bytes.len() }
+                t.hear(move note, now)
+            }
+            .Err(_) => break
+        }
+    }
+    let (redraw, wait) = t.tick(now)
+    let orders = std.mem.replace(mut t.orders, [])
+    for o in move orders { let _ = link.orders.try_send(move o) }
+    let live = false
+    for tab in t.tabs { if tab.life is .Live { live = true; break } }
+    let cap = if visible || used > 0 { 8u64 } else { 50u64 }
+    let idle = if live && wait > cap { cap } else { wait }
+    Turn { redraw, wait_ms: if more { 0 } else { idle } }
+}
+
+
+
+
+priv fn test_echo_shell() -> Shell needs { std.sys.Env } {
+    if std.os.target_os() == 2u8 {
+        let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        Shell { name: "Cmd", program: "$root\\System32\\cmd.exe", args: ["/C", "echo hemled"] }
+    } else {
+        Shell { name: "Sh", program: "/bin/sh", args: ["-c", "echo hemled"] }
+    }
+}
+
+test "serve carries real output, reports the exit and joins on stop" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let t = Terms.new(test_echo_shell())
+        t.resize(640.0, 240.0)
+        let link = Link.open()
+        scope {
+            let task = fork { link.serve() }
+            let id = t.open("")
+            let now: u64 = 0
+            let rounds: u64 = 0
+            while rounds < 500 && !(t.tabs[0].life is .Ended) {
+                now += 20_000_000
+                let _ = link.sync(mut t, now)
+                let _ = try { std.tasks.sleep(std.time.Duration { ns: 5_000_000 })? } catch { _ => {} }
+                rounds += 1
+            }
+            assert t.tabs[0].life is .Ended
+            assert screen(t, id).contains("hemled")
+            assert screen(t, id).contains("The shell ended with code 0.")
+            link.stop()
+            std.tasks.Task.join_ok(move task)
+        }
+        link.release()
+    }
+}
+
+test "closing or stopping a live shell does not hang or leave the tab behind" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let slow = if std.os.target_os() == 2u8 {
+            let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+            Shell { name: "Cmd", program: "$root\\System32\\cmd.exe", args: [] }
+        } else {
+            Shell { name: "Sh", program: "/bin/sh", args: [] }
+        }
+        let t = Terms.new(move slow)
+        t.resize(640.0, 240.0)
+        let link = Link.open()
+        scope {
+            let task = fork { link.serve() }
+            let now: u64 = 0
+            let a = t.open("")
+            let b = t.open("")
+            let rounds: u64 = 0
+            while rounds < 80 {
+                now += 20_000_000
+                let _ = link.sync(mut t, now)
+                let _ = try { std.tasks.sleep(std.time.Duration { ns: 5_000_000 })? } catch { _ => {} }
+                rounds += 1
+            }
+            assert t.tabs.len() == 2
+            t.close(a)
+            t.select(b)
+            assert t.active_id() == .Some(b)
+            let _ = link.sync(mut t, now + 20_000_000)
+            link.stop()
+            std.tasks.Task.join_ok(move task)
+        }
+        link.release()
+    }
+}

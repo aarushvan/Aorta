@@ -1,0 +1,597 @@
+/// Save over an existing UTF-8 file without discarding someone else's change.
+///
+/// The caller passes the exact bytes it last read or wrote. If the file no longer holds them, the
+/// save is refused. New text goes to an exclusive temporary file in the same directory, is flushed,
+/// and then replaces the target in one rename, so readers see the old file or the new one.
+///
+/// Remaining races and limits:
+/// - Neither Windows nor POSIX offers "rename if the target still holds these bytes". The target is
+///   compared again after the slow write and flush, but a change landing between that comparison
+///   and the rename is overwritten. On Windows std retries a blocked rename for up to about 63 ms,
+///   which widens that gap. No lock is taken, because other editors would not honor it.
+/// - A program that opened the old file before the rename and writes later writes to the replaced
+///   file, and that write is lost.
+/// - Parent directories are resolved by name on each step. Do not save inside a directory that an
+///   untrusted user can rename or replace.
+/// - A crash can leave a `.<name>.blood-tmp-*` file beside the target.
+/// - The replacement is a new file. POSIX permission bits (0777) are kept. On Windows,
+///   `std.sys.Fs.replace_os` uses `ReplaceFileW` to replace an existing file so ACLs, alternate
+///   data streams, attributes and creation time are kept (falling back to `MoveFileExW` when
+///   creating a new file or when a volume does not support `ReplaceFileW`). On macOS,
+///   `std.sys.copy_file_metadata` copies extended attributes and ACLs via `fcopyfile` onto the
+///   staged temp file before `rename`. Ownership is not guaranteed and other hard links keep the
+///   old contents.
+namespace aorta;
+
+/// Why a save was refused. In every case this save did not replace the target.
+@derive(Eq, Show)
+pub enum DiskSaveError {
+    /// The file differs from the expected bytes, or was replaced while the save was running.
+    Conflict,
+    /// Nothing exists at the path. This function never creates a file.
+    Missing,
+    /// The expected original is not UTF-8, so saving would change the file's encoding.
+    NotUtf8,
+    /// The path is a symbolic link, directory or other special file.
+    NotRegular,
+    ReadOnly,
+    Io { error: std.sys.IoError },
+}
+
+/// A completed save. The new text is in place even when `durable` is false.
+@derive(Eq, Show, Copy)
+pub struct DiskSaved {
+    /// False when flushing the parent directory failed after the replacement, so a power loss
+    /// could still bring back the old file.
+    pub durable: bool,
+}
+
+/// The file a save is allowed to replace.
+@derive(Copy)
+priv struct DiskTarget {
+    id: Option<std.sys.FileId>,
+    mode: u16,
+}
+
+/// A flushed and closed temporary file waiting to replace its target.
+priv struct DiskStaged {
+    tmp: std.path.OsPath,
+    target: DiskTarget,
+}
+
+/// Replaces the existing file at `path` with `text` if it still holds exactly `expected`.
+///
+/// `text` is written byte for byte: line endings and a leading byte order mark are neither added
+/// nor removed. After success, use the bytes of `text` as `expected` for the next save. Resolve a
+/// symbolic link with `std.sys.Fs.resolve` first if its target should be saved.
+pub fn disk_save_existing(path: str, expected: [u8], text: str) -> DiskSaved needs { std.sys.Fs } fails { DiskSaveError } {
+    let staged = disk_stage(path, expected, text)?
+    disk_publish(path, expected, staged)?
+}
+
+/// For callers that validated the original encoding and encoded the replacement.
+pub fn disk_save_encoded(path: str, expected: [u8], bytes: [u8]) -> DiskSaved needs { std.sys.Fs } fails { DiskSaveError } {
+    let staged = disk_stage_bytes(path, expected, bytes)?
+    disk_publish(path, expected, staged)?
+}
+
+/// Like `disk_save_encoded` for callers that kept only the size and xxh64 of the original bytes,
+/// so an open file needs no second copy of its text in memory.
+pub fn disk_save_matching(path: str, len: u64, hash: u64, bytes: [u8]) -> DiskSaved needs { std.sys.Fs } fails { DiskSaveError } {
+    let (target, src_fd) = disk_check_matching_open(path, len, hash)?
+    let staged = {
+        defer std.sys.close_quiet(move src_fd)
+        disk_write_beside(path, target, src_fd, bytes)?
+    }
+    let target_path = std.path.OsPath.from_str(path)
+    {
+        errdefer disk_remove_quiet(staged.tmp)
+        let now = disk_check_matching(path, len, hash)?
+        if now.id != staged.target.id || now.mode != staged.target.mode { fail DiskSaveError.Conflict }
+        try { std.sys.Fs.replace_os(staged.tmp, target_path, false)? } catch { e => fail disk_io_error(e.with_path(path)) }
+    }
+    DiskSaved { durable: disk_sync_parent(target_path) }
+}
+
+/// The save-state failure that matches a refused save.
+pub fn disk_failure_kind(error: DiskSaveError) -> SaveFailureKind {
+    match error {
+        .Conflict | .Missing => .ExternalChange,
+        .ReadOnly => .ReadOnly,
+        .NotUtf8 | .NotRegular => .Other,
+        .Io { error: io } => if io.kind is .Denied { .Permission } else { .Io },
+    }
+}
+
+priv fn disk_io_error(error: std.sys.IoError) -> DiskSaveError {
+    if error.kind is .NotFound { return .Missing }
+    .Io { error: error.clone() }
+}
+
+/// Confirms that `path` is a writable regular file holding exactly `expected`, returning both
+/// its identity/mode and the open descriptor so callers can copy metadata without reopening.
+priv fn disk_check_open(path: str, expected: [u8]) -> (DiskTarget, std.os.Fd) needs { std.sys.Fs } fails { DiskSaveError } {
+    let (target, found, fd) = disk_read_target_open(path, expected.len)?
+    errdefer std.sys.close_quiet(move fd)
+    if found.view_of() != expected { fail DiskSaveError.Conflict }
+    (target, move fd)
+}
+
+/// Confirms that `path` is a writable regular file holding exactly `expected`.
+priv fn disk_check(path: str, expected: [u8]) -> DiskTarget needs { std.sys.Fs } fails { DiskSaveError } {
+    let (target, fd) = disk_check_open(path, expected)?
+    std.sys.close_quiet(move fd)
+    target
+}
+
+/// The same check against a size and hash, keeping the descriptor open for metadata copy.
+priv fn disk_check_matching_open(path: str, len: u64, hash: u64) -> (DiskTarget, std.os.Fd) needs { std.sys.Fs } fails { DiskSaveError } {
+    let (target, found, fd) = disk_read_target_open(path, len)?
+    errdefer std.sys.close_quiet(move fd)
+    if found.len() != len || std.hash.xxh64(found.view_of(), 0) != hash { fail DiskSaveError.Conflict }
+    (target, move fd)
+}
+
+/// The same check against a size and hash.
+priv fn disk_check_matching(path: str, len: u64, hash: u64) -> DiskTarget needs { std.sys.Fs } fails { DiskSaveError } {
+    let (target, fd) = disk_check_matching_open(path, len, hash)?
+    std.sys.close_quiet(move fd)
+    target
+}
+
+/// A writable regular file of exactly `len` bytes, those bytes, and its open descriptor.
+priv fn disk_read_target_open(path: str, len: u64) -> (DiskTarget, std.bytes.Bytes, std.os.Fd) needs { std.sys.Fs } fails { DiskSaveError } {
+    let named = try { std.sys.Fs.stat(path)? } catch { e => fail disk_io_error(e) }
+    if !(named.kind is .File) { fail DiskSaveError.NotRegular }
+    // Rename ignores the target's own write permission, and std clears the Windows read-only
+    // attribute to get through. Mode zero means an in-memory filesystem without permissions.
+    if named.mode != 0 && (named.mode & 146) == 0 { fail DiskSaveError.ReadOnly }
+    // Opening for write checks the real permission. Nothing is written through this descriptor.
+    let fd = try { std.sys.Fs.open(path, .ReadWriteNoFollow)? } catch { e => fail disk_io_error(e) }
+    errdefer std.sys.close_quiet(move fd)
+    let opened = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail disk_io_error(e.with_path(path)) }
+    if !(opened.kind is .File) { fail DiskSaveError.NotRegular }
+    if opened.file_id() != named.file_id() || opened.len != len { fail DiskSaveError.Conflict }
+    let found = std.bytes.Bytes.with_capacity(len + 1)
+    // Ask for one extra byte so growth after the size check is noticed.
+    while found.len() <= len {
+        let at = found.len()
+        let n = try {
+            std.sys.Fs.read_at(fd, at, len + 1 - at, mut found)?
+        } catch { e => fail disk_io_error(e.with_path(path)) }
+        if n == 0 { break }
+    }
+    (DiskTarget { id: opened.file_id(), mode: opened.mode }, move found, move fd)
+}
+
+priv fn disk_remove_quiet(path: std.path.OsPath) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_os(path)
+}
+
+/// Flushes the parent directory after replacement; returns whether it succeeded.
+priv fn disk_sync_parent(target: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    let .Some(dir) = target.parent_in(std.path.host_flavor()) else { return false }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(dir))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Atomically writes `bytes` to `path`, creating the file when it does not yet exist or
+/// replacing it in place while preserving metadata when it already exists.
+///
+/// On Windows, existing files are replaced via `ReplaceFileW` (preserving ACLs, alternate data
+/// streams, attributes, and creation time), falling back cleanly to `MoveFileExW` when the file
+/// does not yet exist. On macOS, extended attributes and ACLs are copied onto the staged temp
+/// file via `fcopyfile` and POSIX permission bits (0777) are copied via `set_file_mode` before
+/// `rename`. On other POSIX systems, POSIX permission bits (0777) are preserved before `rename`.
+priv fn disk_copy_mac_metadata_from_path(src_path: str, dst_fd: std.os.Fd) needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) { return }
+    let src_fd = try { std.sys.Fs.open(src_path, .ReadWriteNoFollow)? } catch { _ => return }
+    defer std.sys.close_quiet(move src_fd)
+    std.sys.copy_file_metadata(src_fd, dst_fd)
+}
+
+/// Atomically writes `bytes` to `path`, creating the file when it does not yet exist or
+/// replacing it in place while preserving metadata when it already exists.
+///
+/// On Windows, existing files are replaced via `ReplaceFileW` (preserving ACLs, alternate data
+/// streams, attributes, and creation time), falling back cleanly to `MoveFileExW` when the file
+/// does not yet exist. On macOS, extended attributes and ACLs are copied onto the staged temp
+/// file via `fcopyfile` and POSIX permission bits (0777) are copied via `set_file_mode` before
+/// `rename`. On other POSIX systems, POSIX permission bits (0777) are preserved before `rename`.
+pub fn disk_save_or_create(path: str, bytes: [u8]) -> DiskSaved needs { std.sys.Fs } fails { DiskSaveError } {
+    let existing: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch { e => {
+        if e.kind is .NotFound {
+            .None
+        } else {
+            fail disk_io_error(e)
+        }
+    } }
+    let has_target = false
+    let permissions: u32 = 0u32
+    if existing is .Some(st) {
+        if !(st.kind is .File) { fail DiskSaveError.NotRegular }
+        if st.mode != 0 && (st.mode & 146) == 0 { fail DiskSaveError.ReadOnly }
+        has_target = true
+        permissions = (st.mode & 511).to_u32()
+    }
+    let create_mode: u32 = if has_target { 384u32 } else { 420u32 }
+    let file = try { std.sys.AtomicFile.create(path, create_mode)? } catch { e => fail disk_io_error(e) }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move file)
+    errdefer disk_remove_quiet(tmp)
+    let written: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        if has_target {
+            disk_copy_mac_metadata_from_path(path, fd)
+        }
+        if permissions != 0 {
+            std.sys.set_file_mode(fd, permissions)?
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+        .None
+    } catch { e => .Some(e.with_path(path)) }
+    if written is .Some(e) {
+        std.sys.close_quiet(move fd)
+        fail disk_io_error(e)
+    }
+    try { std.sys.Fs.close(move fd)? } catch { e => fail disk_io_error(e.with_path(path)) }
+    let target = std.path.OsPath.from_str(path)
+    try { std.sys.Fs.replace_os(tmp, target, true)? } catch { e => fail disk_io_error(e.with_path(path)) }
+    DiskSaved { durable: disk_sync_parent(target) }
+}
+
+/// Checks the target, then writes and flushes the replacement beside it.
+priv fn disk_stage(path: str, expected: [u8], text: str) -> DiskStaged needs { std.sys.Fs } fails { DiskSaveError } {
+    try { std.bytes.validate_utf8(expected)? } catch { std.Malformed { .. } => fail DiskSaveError.NotUtf8 }
+    disk_stage_bytes(path, expected, std.bytes.of_str(text))?
+}
+
+priv fn disk_stage_bytes(path: str, expected: [u8], bytes: [u8]) -> DiskStaged needs { std.sys.Fs } fails { DiskSaveError } {
+    let (target, src_fd) = disk_check_open(path, expected)?
+    defer std.sys.close_quiet(move src_fd)
+    disk_write_beside(path, target, src_fd, bytes)?
+}
+
+/// Writes and flushes `bytes` in a temporary file next to the checked target, copying metadata.
+priv fn disk_write_beside(path: str, target: DiskTarget, src_fd: std.os.Fd, bytes: [u8]) -> DiskStaged needs { std.sys.Fs } fails { DiskSaveError } {
+    let permissions = (target.mode & 511).to_u32()
+    // Private until the original's permissions are applied, so a protected file never leaks.
+    let file = try { std.sys.AtomicFile.create(path, 384)? } catch { e => fail disk_io_error(e) }
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move file)
+    errdefer disk_remove_quiet(tmp)
+    let written: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.copy_file_metadata(src_fd, fd)
+        if permissions != 0 { std.sys.set_file_mode(fd, permissions)? }
+        std.sys.Fs.sync(fd, .Stable)?
+        .None
+    } catch { e => .Some(e.with_path(path)) }
+    if written is .Some(e) {
+        std.sys.close_quiet(move fd)
+        fail disk_io_error(e)
+    }
+    // Windows needs the handle closed before the replacement.
+    try { std.sys.Fs.close(move fd)? } catch { e => fail disk_io_error(e.with_path(path)) }
+    DiskStaged { tmp, target }
+}
+
+/// Checks the target again and replaces it with the staged file, or removes the staged file.
+priv fn disk_publish(path: str, expected: [u8], staged: DiskStaged) -> DiskSaved needs { std.sys.Fs } fails { DiskSaveError } {
+    let target = std.path.OsPath.from_str(path)
+    {
+        errdefer disk_remove_quiet(staged.tmp)
+        let now = disk_check(path, expected)?
+        if now.id != staged.target.id || now.mode != staged.target.mode { fail DiskSaveError.Conflict }
+        try { std.sys.Fs.replace_os(staged.tmp, target, false)? } catch { e => fail disk_io_error(e.with_path(path)) }
+    }
+    // The new file is already in place, so a failure from here on is not a failed save.
+    DiskSaved { durable: disk_sync_parent(target) }
+}
+
+// ---- Tests ----
+// Real-filesystem tests stay inside a fresh std TempDir. The rest use an in-memory filesystem.
+
+priv fn disk_refusal(path: str, expected: str, text: str) -> Option<DiskSaveError> needs { std.sys.Fs } {
+    try {
+        let _ = disk_save_existing(path, std.bytes.of_str(expected), text)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn disk_publish_refusal(path: str, expected: str, staged: DiskStaged) -> Option<DiskSaveError> needs { std.sys.Fs } {
+    try {
+        let _ = disk_publish(path, std.bytes.of_str(expected), staged)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "disk.save replaces a real file byte for byte and leaves no temporary file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "caf\u{e9}.txt")
+        let before = "\u{feff}a\r\nb\n"
+        let after = "\u{feff}e\u{301} \u{1f332}\r\nb\nlast"
+        std.sys.write_text(path, before)?
+        assert disk_save_existing(path, std.bytes.of_str(before), after)?.durable
+        assert std.sys.Fs.read(path)? == std.bytes.of_str(after)
+        // The saved text is the baseline for the next save, including an empty file.
+        assert disk_refusal(path, after, "").is_none()
+        assert disk_refusal(path, "", "again").is_none()
+        assert std.sys.Fs.read_text(path)? == "again"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "disk.save refuses a changed real file and keeps it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "note.txt")
+        std.sys.write_text(path, "theirs")?
+        for expected in ["others", "their", "theirs plus"] {
+            assert disk_refusal(path, expected, "mine") == .Some(DiskSaveError.Conflict)
+        }
+        assert std.sys.Fs.read_text(path)? == "theirs"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "disk.save refuses a read-only real file and keeps ordinary permissions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "note.txt")
+        std.sys.write_text(path, "old")?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 292)?
+        assert disk_refusal(path, "old", "new") == .Some(DiskSaveError.ReadOnly)
+        assert std.sys.Fs.read_text(path)? == "old"
+        std.sys.set_file_mode(fd, 384)?
+        let mode = std.sys.Fs.stat(path)?.mode
+        assert disk_refusal(path, "old", "new").is_none()
+        assert std.sys.Fs.stat(path)?.mode == mode
+        assert std.sys.Fs.read_text(path)? == "new"
+    }
+}
+
+test "disk.save catches a real file edited or replaced while the new text is written" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "note.txt")
+        std.sys.write_text(path, "old")?
+        let staged = disk_stage(path, std.bytes.of_str("old"), "mine")?
+        assert std.sys.Fs.read_text(path)? == "old"
+        std.sys.write_text(path, "new")?
+        assert disk_publish_refusal(path, "old", staged) == .Some(DiskSaveError.Conflict)
+        assert std.sys.Fs.read_text(path)? == "new"
+        // Same bytes, different file: keep a sibling open so its identity cannot be reused.
+        let other = std.path.join(dir.path(), "other.txt")
+        std.sys.write_text(other, "new")?
+        let again = disk_stage(path, std.bytes.of_str("new"), "mine")?
+        std.sys.Fs.rename(other, path)?
+        assert disk_publish_refusal(path, "new", again) == .Some(DiskSaveError.Conflict)
+        assert std.sys.Fs.read_text(path)? == "new"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "disk.save never creates a file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        assert disk_refusal("/work/gone.txt", "", "new") == .Some(DiskSaveError.Missing)
+        std.sys.write_text("/work/note.txt", "old")?
+        let staged = disk_stage("/work/note.txt", std.bytes.of_str("old"), "mine")?
+        std.sys.Fs.remove("/work/note.txt")?
+        assert disk_publish_refusal("/work/note.txt", "old", staged) == .Some(DiskSaveError.Missing)
+        assert std.sys.Fs.list("/work")?.is_empty()
+    }
+}
+
+test "disk.save refuses links and directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/sub")?
+        std.sys.write_text("/work/note.txt", "old")?
+        std.sys.Fs.symlink("/work/note.txt", "/work/link")?
+        assert disk_refusal("/work/link", "old", "new") == .Some(DiskSaveError.NotRegular)
+        assert disk_refusal("/work/sub", "", "new") == .Some(DiskSaveError.NotRegular)
+        assert std.sys.Fs.read_text("/work/note.txt")? == "old"
+        assert std.sys.Fs.stat("/work/link")?.kind is .Symlink
+    }
+}
+
+test "disk.save refuses an original that is not UTF-8" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        let utf16: Vec<u8> = [255, 254, 97, 0]
+        std.sys.Fs.write("/work/note.txt", utf16)?
+        let refused: Option<DiskSaveError> = try {
+            let _ = disk_save_existing("/work/note.txt", utf16, "a")?
+            .None
+        } catch { e => .Some(e) }
+        assert refused == .Some(DiskSaveError.NotUtf8)
+        assert std.sys.Fs.read("/work/note.txt")? == utf16
+    }
+}
+
+test "disk.failures map to save state kinds" {
+    assert disk_failure_kind(.Conflict) == .ExternalChange
+    assert disk_failure_kind(.Missing) == .ExternalChange
+    assert disk_failure_kind(.ReadOnly) == .ReadOnly
+    assert disk_failure_kind(.NotRegular) == .Other
+    assert disk_failure_kind(.NotUtf8) == .Other
+    assert disk_failure_kind(.Io { error: std.sys.io(.Denied, "x") }) == .Permission
+    assert disk_failure_kind(.Io { error: std.sys.io(.TimedOut, "x") }) == .Io
+}
+
+test "disk.save detects same-size growth and shrink and round-trips empty files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/note.txt", "abc")?
+        for expected in ["", "ab", "abcd", "abcx", "abX"] {
+            assert disk_refusal("/work/note.txt", expected, "next") == .Some(DiskSaveError.Conflict)
+        }
+        assert std.sys.Fs.read_text("/work/note.txt")? == "abc"
+        assert std.sys.Fs.list("/work")?.len() == 1
+        assert disk_refusal("/work/note.txt", "abc", "").is_none()
+        assert std.sys.Fs.read_text("/work/note.txt")? == ""
+        assert disk_refusal("/work/note.txt", "", "xyz").is_none()
+        assert std.sys.Fs.read_text("/work/note.txt")? == "xyz"
+        assert std.sys.Fs.list("/work")?.len() == 1
+    }
+}
+
+test "disk.save rejects non-UTF-8 expected bytes and missing parent directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/note.txt", "ok")?
+        let bad: Vec<u8> = [111, 107, 128]
+        let refused: Option<DiskSaveError> = try {
+            let _ = disk_save_existing("/work/note.txt", bad, "new")?
+            .None
+        } catch { e => .Some(e) }
+        assert refused == .Some(DiskSaveError.NotUtf8)
+        assert std.sys.Fs.read_text("/work/note.txt")? == "ok"
+        assert std.sys.Fs.list("/work")?.len() == 1
+        assert disk_refusal("/work/missing/note.txt", "", "new") == .Some(DiskSaveError.Missing)
+        assert std.sys.Fs.read_text("/work/note.txt")? == "ok"
+        assert std.sys.Fs.list("/work")?.len() == 1
+    }
+}
+
+test "disk.save removes the staged temporary when the target turns read-only before publish" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "note.txt")
+        std.sys.write_text(path, "old")?
+        let staged = disk_stage(path, std.bytes.of_str("old"), "mine")?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 292)?
+        assert disk_publish_refusal(path, "old", staged) == .Some(DiskSaveError.ReadOnly)
+        assert std.sys.Fs.read_text(path)? == "old"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        std.sys.set_file_mode(fd, 384)?
+    }
+}
+
+test "disk.save by fingerprint saves over the bytes it was given and refuses others" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/note.txt", "old")?
+        let print = std.hash.xxh64(std.bytes.of_str("old"), 0)
+        for text in ["olt", "older"] {
+            let refused: Option<DiskSaveError> = try {
+                let _ = disk_save_matching("/work/note.txt", text.len(), std.hash.xxh64(std.bytes.of_str(text), 0), std.bytes.of_str("new"))?
+                .None
+            } catch { e => .Some(e) }
+            assert refused == .Some(DiskSaveError.Conflict)
+        }
+        assert std.sys.Fs.read_text("/work/note.txt")? == "old"
+        let saved: bool = try {
+            let _ = disk_save_matching("/work/note.txt", 3, print, std.bytes.of_str("new"))?
+            true
+        } catch { _ => false }
+        assert saved
+        assert std.sys.Fs.read_text("/work/note.txt")? == "new"
+        assert std.sys.Fs.list("/work")?.len() == 1
+    }
+}
+
+test "disk.save_or_create creates a new file and overwrites an existing one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "fresh.txt")
+        assert disk_save_or_create(path, std.bytes.of_str("first"))?.durable
+        assert std.sys.Fs.read_text(path)? == "first"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        assert disk_save_or_create(path, std.bytes.of_str("second"))?.durable
+        assert std.sys.Fs.read_text(path)? == "second"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "disk.save_or_create refuses links and directories on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/sub")?
+        assert disk_save_or_create("/work/new.txt", std.bytes.of_str("hello"))?.durable
+        assert std.sys.Fs.read_text("/work/new.txt")? == "hello"
+        assert disk_save_or_create("/work/new.txt", std.bytes.of_str("updated"))?.durable
+        assert std.sys.Fs.read_text("/work/new.txt")? == "updated"
+        std.sys.Fs.symlink("/work/new.txt", "/work/link")?
+        let link_err: Option<DiskSaveError> = try {
+            let _ = disk_save_or_create("/work/link", std.bytes.of_str("x"))?
+            .None
+        } catch { e => .Some(e) }
+        assert link_err == .Some(DiskSaveError.NotRegular)
+        let dir_err: Option<DiskSaveError> = try {
+            let _ = disk_save_or_create("/work/sub", std.bytes.of_str("x"))?
+            .None
+        } catch { e => .Some(e) }
+        assert dir_err == .Some(DiskSaveError.NotRegular)
+    }
+}
+
+test "disk.save_or_create refuses a read-only real file and keeps it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ro.txt")
+        std.sys.write_text(path, "locked")?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 292)?
+        let refused: Option<DiskSaveError> = try {
+            let _ = disk_save_or_create(path, std.bytes.of_str("overwrite"))?
+            .None
+        } catch { e => .Some(e) }
+        assert refused == .Some(DiskSaveError.ReadOnly)
+        assert std.sys.Fs.read_text(path)? == "locked"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        std.sys.set_file_mode(fd, 384)?
+    }
+}
+
+test "disk.save preserves Windows alternate data streams" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "meta.txt")
+        let ads = std.text.concat(path, ":aorta_stream")
+        std.sys.write_text(path, "v1")?
+        // Write the alternate data stream directly: atomic temp-file writes cannot name a stream.
+        let sfd = std.sys.Fs.open(ads, .ReadWriteCreateTrunc)?
+        {
+            errdefer std.sys.close_quiet(move sfd)
+            std.sys.Fs.write_all(sfd, std.bytes.of_str("keep-me"))?
+        }
+        std.sys.Fs.close(move sfd)?
+        assert disk_save_existing(path, std.bytes.of_str("v1"), "v2")?.durable
+        assert std.sys.Fs.read_text(path)? == "v2"
+        let rfd = std.sys.Fs.open(ads, .Read)?
+        let sbuf = std.bytes.Bytes.with_capacity(32)
+        {
+            errdefer std.sys.close_quiet(move rfd)
+            let _ = std.sys.Fs.read_at(rfd, 0, 32, mut sbuf)?
+        }
+        std.sys.Fs.close(move rfd)?
+        assert sbuf.view_of() == std.bytes.of_str("keep-me")
+        // Also verify disk_save_or_create uses ReplaceFileW when overwriting an existing file.
+        assert disk_save_or_create(path, std.bytes.of_str("v3"))?.durable
+        assert std.sys.Fs.read_text(path)? == "v3"
+        let rfd2 = std.sys.Fs.open(ads, .Read)?
+        defer std.sys.close_quiet(move rfd2)
+        let sbuf2 = std.bytes.Bytes.with_capacity(32)
+        let _ = std.sys.Fs.read_at(rfd2, 0, 32, mut sbuf2)?
+        assert sbuf2.view_of() == std.bytes.of_str("keep-me")
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}

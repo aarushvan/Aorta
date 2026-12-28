@@ -1,0 +1,763 @@
+/// Multi-root `.code-workspace` loading: local folder roots, aliases, duplicate removal and
+/// workspace exclusion patterns. Reading only; `tasks`, `launch` and extensions are never run.
+namespace aorta.roots
+
+/// Something the workspace reader could not use. `line` and `column` are 1-based and are 0 for
+/// problems that are not tied to a byte of the file.
+@derive(Eq)
+pub struct Problem {
+    line: u64 = 0
+    column: u64 = 0
+    message: str
+}
+
+/// One line for the UI. `file` is the workspace file path, usually `Workspace.file`.
+pub fn Problem.text(p: Problem, file: str) -> str {
+    if p.line > 0 { "$file:${p.line}:${p.column}: ${p.message}" } else { "$file: ${p.message}" }
+}
+
+/// A local folder root. `path` is absolute and normalized with `/` separators; `raw_path` is the
+/// text from the workspace file. `name` is the alias, or the folder's basename when there is none.
+/// `label` is unique among active roots, so `name` collisions get a ` (2)`, ` (3)` suffix.
+@derive(Eq)
+pub struct Folder {
+    path: str
+    name: str
+    label: str
+    raw_path: str
+    alias: bool
+    /// Set by `load_workspace` from the filesystem; `parse_workspace` assumes true.
+    exists: bool = true
+}
+
+/// A later folder entry whose resolved root is already open. It is not added to `folders`.
+@derive(Eq)
+pub struct Duplicate {
+    /// Zero-based position of the duplicate entry in the original `folders` list.
+    index: u64
+    path: str
+    name: str
+    /// Active folder index that was kept.
+    first: u64
+}
+
+/// One `"pattern": true|false` entry. Rules apply in file order and the last matching rule wins;
+/// `false` re-includes a path excluded by an earlier rule.
+@derive(Eq)
+pub struct ExcludeRule {
+    pattern: str
+    exclude: bool
+}
+
+/// Loaded workspace data. Every field owns its data, so a `Workspace` fits the `S` type of
+/// `ui.app.Runner.next` (`std.Storable`) and no handle needs to live outside it.
+pub struct Workspace {
+    /// Normalized workspace file path, or the path passed to `parse_workspace`.
+    file: str = ""
+    /// Folder containing the workspace file; relative folder paths resolve against it.
+    dir: str = ""
+    folders: Vec<Folder> = []
+    duplicates: Vec<Duplicate> = []
+    /// `settings["files.exclude"]`, in file order.
+    file_excludes: Vec<ExcludeRule> = []
+    /// `settings["search.exclude"]`, in file order.
+    search_excludes: Vec<ExcludeRule> = []
+    /// Top-level sections other than `folders` and `settings`, in file order, such as `tasks`,
+    /// `launch` and `extensions`. They are reported and ignored, never executed.
+    ignored: Vec<str> = []
+    problems: Vec<Problem> = []
+}
+
+/// True when parsing and loading found nothing to report.
+pub fn Workspace.is_clean(w: Workspace) -> bool { w.problems.is_empty() }
+
+/// Replace backslashes with forward slashes without changing anything else.
+pub fn slash_path(path: str) -> str {
+    if !path.contains("\\") { path.clone() } else { path.replace("\\", "/") }
+}
+
+priv fn is_ascii_letter(c: u8) -> bool { (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) }
+
+priv fn ascii_lower(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+/// Lowercase ASCII only; other bytes are left as they are.
+pub fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_lower(s.byte(i)))
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// True for `/...`, `//server/share` and `C:/...` (either slash direction before normalizing).
+pub fn is_absolute(path: str) -> bool {
+    let s = slash_path(path.trim())
+    if s.starts_with("/") { return true }
+    s.len() >= 3 && is_ascii_letter(s.byte(0)) && s.byte(1) == 58u8 && s.byte(2) == 47u8
+}
+
+/// Lexically normalize a path: `/` separators, drive letter uppercase, `.` and `..` resolved.
+/// No filesystem or symlink lookup is done. A relative path keeps its leading `..` segments.
+pub fn normalize_path(path: str) -> str {
+    let s = slash_path(path.trim())
+    if s.is_empty() { return "" }
+    let out = std.text.Builder.new()
+    let i: u64 = 0
+    let rooted = false
+    if s.len() >= 2 && is_ascii_letter(s.byte(0)) && s.byte(1) == 58u8 {
+        out.push_scalar((ascii_lower(s.byte(0)) - 32u8).to_u32())
+        out.push_str(":/")
+        rooted = true
+        i = 2
+        while i < s.len() && s.byte(i) == 47u8 { i += 1 }
+    } else if s.starts_with("//") {
+        out.push_str("//")
+        rooted = true
+        i = 2
+        while i < s.len() && s.byte(i) == 47u8 { i += 1 }
+    } else if s.starts_with("/") {
+        out.push_str("/")
+        rooted = true
+        i = 1
+        while i < s.len() && s.byte(i) == 47u8 { i += 1 }
+    }
+    let segs: Vec<str> = []
+    while i < s.len() {
+        let start = i
+        while i < s.len() && s.byte(i) != 47u8 { i += 1 }
+        let seg = s[start..i]
+        if i < s.len() { i += 1 }
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !segs.is_empty() && segs[segs.len() - 1] != ".." {
+                let _ = segs.pop() ?? ""
+                continue
+            }
+            if !rooted { segs.push("..") }
+            continue
+        }
+        segs.push(seg.clone())
+    }
+    let k: u64 = 0
+    while k < segs.len() {
+        if k > 0 { out.push_str("/") }
+        out.push_str(segs[k])
+        k += 1
+    }
+    out.finish()
+}
+
+/// Join `rel` onto `base` and normalize. An absolute `rel` replaces `base`.
+pub fn join_path(base: str, rel: str) -> str {
+    let r = slash_path(rel.trim())
+    if r.is_empty() { return normalize_path(base) }
+    if is_absolute(r) { return normalize_path(r) }
+    let b = normalize_path(base)
+    if b.is_empty() { return normalize_path(r) }
+    if b.ends_with("/") { normalize_path("$b$r") } else { normalize_path("${b}/$r") }
+}
+
+/// Directory containing a file path, or `""` when there is none. `C:/a.code-workspace` gives
+/// `C:/`; `/a.code-workspace` gives `/`.
+pub fn parent_dir(path: str) -> str {
+    let s = normalize_path(path)
+    if s.is_empty() { return "" }
+    let end = if s.len() > 1 && s.ends_with("/") { s.len() - 1 } else { s.len() }
+    let cut: Option<u64> = .None
+    let i: u64 = 0
+    while i < end {
+        if s.byte(i) == 47u8 { cut = .Some(i) }
+        i += 1
+    }
+    match cut {
+        .None => ""
+        .Some(0) => "/"
+        .Some(at) => {
+            if at == 2 && s.byte(1) == 58u8 { s[0..3].clone() } else { s[0..at].clone() }
+        }
+    }
+}
+
+/// Last path segment, used as the default folder name. `C:/` gives `C:` and `/` gives `/`.
+pub fn base_name(path: str) -> str {
+    let s = normalize_path(path)
+    if s.is_empty() { return "" }
+    let end = if s.len() > 1 && s.ends_with("/") { s.len() - 1 } else { s.len() }
+    let slash: Option<u64> = .None
+    let i: u64 = 0
+    while i < end {
+        if s.byte(i) == 47u8 { slash = .Some(i) }
+        i += 1
+    }
+    match slash {
+        .None => s[0..end].clone(),
+        .Some(at) => {
+            if at + 1 < end { s[at + 1..end].clone() } else { s.clone() }
+        }
+    }
+}
+
+/// Comparison key for duplicate roots: normalized and ASCII-lowercased.
+pub fn path_key(path: str) -> str { lower_ascii(normalize_path(path)) }
+
+/// `path` relative to `root` with `/` separators, or None when `path` is outside `root`.
+/// Both paths are normalized and compared ASCII case-insensitively.
+pub fn path_relative(root: str, path: str) -> Option<str> {
+    let nr = normalize_path(root)
+    let np = normalize_path(path)
+    let rk = lower_ascii(nr)
+    let pk = lower_ascii(np)
+    if pk == rk { return .Some("") }
+    let cut: u64 = 0
+    if rk.ends_with("/") {
+        if !pk.starts_with(rk) { return .None }
+        cut = rk.len()
+    } else {
+        let prefix = "${rk}/"
+        if !pk.starts_with(prefix) { return .None }
+        cut = rk.len() + 1
+    }
+    .Some(np[cut..].clone())
+}
+
+// ---------- Workspace parsing ----------
+
+/// Read `.code-workspace` text. Never fails: syntax errors, bad folder entries and bad exclusion
+/// values are recorded in `Workspace.problems`; every valid root and rule still applies.
+/// `workspace_file` only supplies the directory relative folder paths resolve against.
+pub fn parse_workspace(text: str, workspace_file: str) -> Workspace {
+    let file = normalize_path(workspace_file)
+    let out = Workspace { file: file.clone(), dir: parent_dir(file.clone()) }
+    let doc = try { parse_jsonc(text)? } catch {
+        e => {
+            out.problems.push(Problem { line: e.line, column: e.column, message: e.reason.clone() })
+            return out
+        }
+    }
+    let is_object = match doc { .Object { .. } => true, _ => false }
+    if !is_object {
+        out.problems.push(Problem { message: "The workspace file must contain one JSON object." })
+        return out
+    }
+    // Top-level sections other than folders and settings are data for other programs. Aorta
+    // only reports them here; in particular it never runs tasks or launch configurations.
+    if doc is .Object { members: top } {
+        for m in top {
+            if m.key != "folders" && m.key != "settings" && !out.ignored.contains(m.key) {
+                out.ignored.push(m.key.clone())
+            }
+        }
+    }
+    let used = Set.new<str>()
+    match doc.member("folders") {
+        .None => out.problems.push(Problem { message: "The workspace has no \"folders\" list." })
+        .Some(.Array { items }) => {
+            let i: u64 = 0
+            for item in items {
+                add_folder(mut out, item, i, mut used)
+                i += 1
+            }
+        }
+        .Some(other) => out.problems.push(Problem {
+            message: "The workspace \"folders\" value must be a list, not ${other.kind()}."
+        })
+    }
+    match doc.member("settings") {
+        .None => {}
+        .Some(settings) => {
+            let is_settings_object = match settings { .Object { .. } => true, _ => false }
+            if !is_settings_object {
+                out.problems.push(Problem {
+                    message: "The workspace \"settings\" value must be an object, not ${settings.kind()}."
+                })
+            } else {
+                match settings.member("files.exclude") {
+                    .Some(ex) => {
+                        let (rules, problems) = collect_excludes("files.exclude", ex)
+                        out.file_excludes = rules
+                        for p in problems { out.problems.push(p.clone()) }
+                    }
+                    .None => {}
+                }
+                match settings.member("search.exclude") {
+                    .Some(ex) => {
+                        let (rules, problems) = collect_excludes("search.exclude", ex)
+                        out.search_excludes = rules
+                        for p in problems { out.problems.push(p.clone()) }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn add_folder(mut ws: Workspace, item: Json, i: u64, mut used: Set<str>) {
+    let n = i + 1
+    let is_object = match item { .Object { .. } => true, _ => false }
+    if !is_object {
+        ws.problems.push(Problem { message: "Folder entry $n must be an object with a \"path\"." })
+        return
+    }
+    let alias = false
+    let alias_name = ""
+    match item.member("name") {
+        .Some(.Str { value }) => {
+            let t = value.trim()
+            if !t.is_empty() { alias = true; alias_name = t.clone() }
+        }
+        .Some(other) => ws.problems.push(Problem {
+            message: "Folder entry $n has a \"name\" that is not a string, so its default name is used instead of ${other.kind()}."
+        })
+        .None => {}
+    }
+    let raw_path: str = ""
+    match item.member("path") {
+        .Some(.Str { value }) => {
+            let t = value.trim()
+            if t.is_empty() {
+                ws.problems.push(Problem { message: "Folder entry $n has an empty \"path\" and was skipped." })
+                return
+            }
+            raw_path = t.clone()
+        }
+        .Some(other) => {
+            ws.problems.push(Problem {
+                message: "Folder entry $n has a \"path\" that must be a string, not ${other.kind()}; it was skipped."
+            })
+            return
+        }
+        .None => {
+            if item.member("uri") is .Some(_) {
+                ws.problems.push(Problem {
+                    message: "Folder entry $n uses a \"uri\". Remote and URI folders are not supported and were skipped."
+                })
+            } else {
+                ws.problems.push(Problem { message: "Folder entry $n has no \"path\" and was skipped." })
+            }
+            return
+        }
+    }
+    let dir = ws.dir.clone()
+    let abs = join_path(dir, raw_path.clone())
+    let key = path_key(abs.clone())
+    let first: Option<u64> = .None
+    let j: u64 = 0
+    while j < ws.folders.len() {
+        if path_key(ws.folders[j].path.clone()) == key {
+            first = .Some(j)
+            break
+        }
+        j += 1
+    }
+    if first is .Some(k) {
+        let wanted = if alias { alias_name.clone() } else { base_name(abs.clone()) }
+        ws.duplicates.push(Duplicate { index: i, path: ws.folders[k].path.clone(), name: wanted, first: k })
+        return
+    }
+    let base = if alias { alias_name.clone() } else { base_name(abs.clone()) }
+    let label = base.clone()
+    let suffix: u64 = 2
+    while !used.insert(label.clone()) {
+        label = "${base} (${suffix})"
+        suffix += 1
+    }
+    ws.folders.push(Folder {
+        path: abs,
+        name: base,
+        label,
+        raw_path,
+        alias,
+        exists: true,
+    })
+}
+
+/// Turn one `files.exclude` or `search.exclude` object into ordered rules.
+priv fn collect_excludes(key: str, j: Json) -> (Vec<ExcludeRule>, Vec<Problem>) {
+    let rules: Vec<ExcludeRule> = []
+    let problems: Vec<Problem> = []
+    match j {
+        .Object { members } => {
+            for m in members {
+                match m.value {
+                    .Bool { value } => rules.push(ExcludeRule { pattern: m.key.clone(), exclude: value })
+                    .Object { .. } => problems.push(Problem {
+                        message: "Exclusion \"${m.key}\" in $key uses a conditional object; conditions are not supported and the entry was ignored."
+                    })
+                    .Array { .. } => problems.push(Problem {
+                        message: "Exclusion \"${m.key}\" in $key must be true or false, not a list."
+                    })
+                    .Null => problems.push(Problem {
+                        message: "Exclusion \"${m.key}\" in $key must be true or false, not null."
+                    })
+                    .Number { .. } => problems.push(Problem {
+                        message: "Exclusion \"${m.key}\" in $key must be true or false, not a number."
+                    })
+                    .Str { .. } => problems.push(Problem {
+                        message: "Exclusion \"${m.key}\" in $key must be true or false, not a string."
+                    })
+                }
+            }
+        }
+        _ => problems.push(Problem { message: "\"$key\" must be an object of patterns to true or false." })
+    }
+    (rules, problems)
+}
+
+/// Read a `.code-workspace` file. Never fails and never writes: an unreadable or invalid file
+/// answers an empty workspace with a problem. Each active folder's `exists` is checked on disk;
+/// a missing folder stays listed with `exists == false` and adds a problem.
+pub fn load_workspace(path: str) -> Workspace needs { std.sys.Fs } {
+    let file = normalize_path(path)
+    let empty = Workspace { file: file.clone(), dir: parent_dir(file.clone()) }
+    let text = try {
+        std.sys.Fs.read_text(file.clone())?
+    } catch {
+        std.sys.IoError { .. } => {
+            empty.problems.push(Problem { message: "The workspace file could not be read." })
+            return empty
+        }
+        std.Malformed { .. } => {
+            empty.problems.push(Problem { message: "The workspace file is not valid UTF-8." })
+            return empty
+        }
+    }
+    let ws = parse_workspace(text, file)
+    let missing: Vec<str> = []
+    for i in 0..ws.folders.len() {
+        let folder_path = ws.folders[i].path.clone()
+        let ok = try { std.sys.Fs.exists(folder_path.clone())? } catch { std.sys.IoError { .. } => false }
+        ws.folders[i].exists = ok
+        if !ok { missing.push(folder_path) }
+    }
+    for p in missing {
+        ws.problems.push(Problem { message: "Folder root \"$p\" does not exist on disk." })
+    }
+    ws
+}
+
+// ---------- Exclusions ----------
+
+/// Normalize a relative path for matching: `/` separators, no leading `./` or `/`, no trailing `/`.
+priv fn clean_rel(path: str) -> str {
+    let n = normalize_path(path)
+    let start: u64 = 0
+    while start < n.len() && n.byte(start) == 47u8 { start += 1 }
+    let end = n.len()
+    while end > start && n.byte(end - 1) == 47u8 { end -= 1 }
+    if end > start { n[start..end].clone() } else { "" }
+}
+
+/// Expand `{a,b}` alternatives in a pattern (nested and repeated), up to 64 results.
+priv fn expand_braces(pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    expand_braces_into(pattern, mut out, 0)
+    out
+}
+
+priv fn expand_braces_into(p: str, mut out: Vec<str>, depth: u64) {
+    if depth > 8 || out.len() >= 64 {
+        if !out.contains(p) { out.push(p.clone()) }
+        return
+    }
+    let open: Option<u64> = .None
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == 123u8 { open = .Some(i); break }
+        i += 1
+    }
+    let o: u64 = 0
+    match open {
+        .Some(x) => o = x
+        .None => {
+            if !out.contains(p) { out.push(p.clone()) }
+            return
+        }
+    }
+    let nested: u64 = 0
+    let parts: Vec<str> = []
+    let close: Option<u64> = .None
+    let start = o + 1
+    let k = o + 1
+    while k < p.len() {
+        let c = p.byte(k)
+        if c == 123u8 {
+            nested += 1
+        } else if c == 125u8 {
+            if nested == 0 {
+                parts.push(p[start..k].clone())
+                close = .Some(k)
+                break
+            }
+            nested -= 1
+        } else if c == 44u8 && nested == 0 {
+            parts.push(p[start..k].clone())
+            start = k + 1
+        }
+        k += 1
+    }
+    let cl: u64 = 0
+    match close {
+        .Some(x) => cl = x
+        .None => {
+            // No closing brace: keep the pattern literally.
+            if !out.contains(p) { out.push(p.clone()) }
+            return
+        }
+    }
+    if parts.len() <= 1 {
+        // A single item or `{}` is not an alternation; keep the original text.
+        if !out.contains(p) { out.push(p.clone()) }
+        return
+    }
+    let pre = p[0..o].clone()
+    let post = p[cl + 1..p.len()].clone()
+    for part in parts {
+        expand_braces_into("$pre$part$post", mut out, depth + 1)
+    }
+}
+
+priv fn char_width(b: u8) -> u64 {
+    if b < 128u8 { 1 } else if b < 224u8 { 2 } else if b < 240u8 { 3 } else { 4 }
+}
+
+priv fn class_matches(class: str, c: u32) -> bool {
+    let i: u64 = 0
+    let negate = false
+    if class.len() > 0 && (class.byte(0) == 33u8 || class.byte(0) == 94u8) {
+        negate = true
+        i = 1
+    }
+    let hit = false
+    while i < class.len() {
+        let a = std.text.decode_char(class, i)
+        i += a.len
+        if i + 1 < class.len() && class.byte(i) == 45u8 {
+            let b = std.text.decode_char(class, i + 1)
+            if c >= a.c && c <= b.c { hit = true }
+            i += 1 + b.len
+        } else if c == a.c { hit = true }
+    }
+    if negate { !hit } else { hit }
+}
+
+/// Match one path segment against `*`, `?` and `[...]` wildcards. No `/` is present.
+priv fn segment_match(pat: str, s: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: Option<u64> = .None
+    let star_j: u64 = 0
+    while j < s.len() {
+        if i < pat.len() {
+            let pc = pat.byte(i)
+            if pc == 42u8 {
+                star = .Some(i)
+                star_j = j
+                i += 1
+                continue
+            }
+            if pc == 63u8 {
+                i += 1
+                j += char_width(s.byte(j))
+                continue
+            }
+            if pc == 91u8 {
+                let k = i + 1
+                let close: Option<u64> = .None
+                while k < pat.len() {
+                    if pat.byte(k) == 93u8 { close = .Some(k); break }
+                    k += 1
+                }
+                if close is .Some(cl) {
+                    let cp = std.text.decode_char(s, j)
+                    if class_matches(pat[i + 1..cl], cp.c) {
+                        i = cl + 1
+                        j += cp.len
+                        continue
+                    }
+                } else if pc == s.byte(j) {
+                    i += 1
+                    j += 1
+                    continue
+                }
+            } else if pc == s.byte(j) {
+                i += 1
+                j += 1
+                continue
+            }
+        }
+        if star is .Some(si) {
+            i = si + 1
+            star_j += char_width(s.byte(star_j))
+            j = star_j
+            continue
+        }
+        return false
+    }
+    while i < pat.len() && pat.byte(i) == 42u8 { i += 1 }
+    i == pat.len()
+}
+
+priv fn glob_at(ps: [str], ss: [str], pi: u64, si: u64, mut memo: Vec<u8>) -> bool {
+    let cols = ss.len() + 1
+    let idx = pi * cols + si
+    let known = memo[idx]
+    if known == 1u8 { return false }
+    if known == 2u8 { return true }
+    let ans: bool = false
+    if pi == ps.len() {
+        ans = si == ss.len()
+    } else if ps[pi] == "**" {
+        let ok = false
+        let k = si
+        loop {
+            if glob_at(ps, ss, pi + 1, k, mut memo) { ok = true; break }
+            if k >= ss.len() { break }
+            k += 1
+        }
+        ans = ok
+    } else if si < ss.len() && segment_match(ps[pi], ss[si]) {
+        ans = glob_at(ps, ss, pi + 1, si + 1, mut memo)
+    } else {
+        ans = false
+    }
+    memo[idx] = if ans { 2u8 } else { 1u8 }
+    ans
+}
+
+/// Whole-path glob match with `/` segments; `**` matches zero or more whole segments.
+priv fn glob_path(pat: str, rel: str) -> bool {
+    let ps = pat.split("/")
+    let ss = rel.split("/")
+    let total = (ps.len() + 1) * (ss.len() + 1)
+    let memo: Vec<u8> = []
+    let k: u64 = 0
+    while k < total { memo.push(0u8); k += 1 }
+    glob_at(ps, ss, 0, 0, mut memo)
+}
+
+/// True when a VS Code-style exclusion glob matches `rel_path`. Patterns are ASCII
+/// case-insensitive. `*` and `?` stay inside one segment, `**` spans segments, `[...]` is a
+/// character class and `{a,b}` is an alternation. A pattern without `/` matches any segment
+/// (`*.log`, `node_modules`); a pattern with `/` is relative to the root; a leading `/` or `./`
+/// anchors even a single-segment pattern; a pattern matching a directory excludes everything
+/// under it.
+pub fn pattern_matches(pattern: str, rel_path: str) -> bool {
+    let rel = lower_ascii(clean_rel(rel_path))
+    if rel.is_empty() { return false }
+    let raw = slash_path(pattern.trim())
+    if raw.is_empty() { return false }
+    let p = raw.clone()
+    let anchored = false
+    loop {
+        if p.starts_with("./") {
+            p = p[2..p.len()].clone()
+            anchored = true
+        } else if p.starts_with("/") {
+            p = p[1..p.len()].clone()
+            anchored = true
+        } else {
+            break
+        }
+    }
+    while p.ends_with("/") && p.len() > 0 { p = p[0..p.len() - 1].clone() }
+    if p.is_empty() { return false }
+    // Collapse repeated slashes so empty segments never reach the glob matcher.
+    let clean = std.text.Builder.new()
+    let start = 0u64
+    for k in 0..p.len() {
+        if p.byte(k) == 47u8 && k > 0 && p.byte(k - 1) == 47u8 {
+            clean.push_str(p[start..k])
+            start = k + 1
+        }
+    }
+    clean.push_str(p[start..p.len()])
+    let alternatives = expand_braces(lower_ascii(clean.finish()))
+    let segs = rel.split("/")
+    for alt in alternatives {
+        if !alt.contains("/") && !anchored {
+            for seg in segs {
+                if segment_match(alt, seg) { return true }
+            }
+        } else {
+            if glob_path(alt.clone(), rel.clone()) { return true }
+            // Also test every ancestor directory prefix, so excluding a directory excludes its
+            // contents even when the caller asks about a file directly.
+            let k: u64 = 0
+            while k < rel.len() {
+                if rel.byte(k) == 47u8 {
+                    if glob_path(alt.clone(), rel[0..k].clone()) { return true }
+                }
+                k += 1
+            }
+        }
+    }
+    false
+}
+
+/// Apply exclusion rules in order; the last matching rule decides. Nothing matches by default.
+/// `_is_dir` is accepted so callers can pass their knowledge of the entry; patterns already
+/// cover both directories and their descendants.
+pub fn is_excluded(rules: [ExcludeRule], rel_path: str, _is_dir: bool) -> bool {
+    let excluded = false
+    for r in rules {
+        if pattern_matches(r.pattern.clone(), rel_path.clone()) { excluded = r.exclude }
+    }
+    excluded
+}
+
+/// True when `rel_path` inside the active folder at `folder` is hidden by `files.exclude`.
+pub fn Workspace.is_file_excluded(w: Workspace, folder: u64, rel_path: str, is_dir: bool) -> bool {
+    if folder >= w.folders.len() { return false }
+    is_excluded(w.file_excludes, rel_path, is_dir)
+}
+
+/// True when `rel_path` inside the active folder at `folder` is hidden from search by
+/// `search.exclude`.
+pub fn Workspace.is_search_excluded(w: Workspace, folder: u64, rel_path: str, is_dir: bool) -> bool {
+    if folder >= w.folders.len() { return false }
+    is_excluded(w.search_excludes, rel_path, is_dir)
+}
+
+/// Active root containing `abs_path`, choosing the longest matching root when roots are nested.
+pub fn Workspace.root_of(w: Workspace, abs_path: str) -> Option<u64> {
+    let p = normalize_path(abs_path)
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0..w.folders.len() {
+        let root = w.folders[i].path.clone()
+        if path_relative(root.clone(), p.clone()) is .Some(_) {
+            let len = root.len()
+            if best is .None || len > best_len {
+                best = .Some(i)
+                best_len = len
+            }
+        }
+    }
+    best
+}
+
+/// True when an absolute path is inside an active root and hidden by `files.exclude`.
+pub fn Workspace.is_excluded_path(w: Workspace, abs_path: str, is_dir: bool) -> bool {
+    match w.root_of(abs_path.clone()) {
+        .Some(i) => {
+            let rel = path_relative(w.folders[i].path.clone(), abs_path) ?? ""
+            w.is_file_excluded(i, rel, is_dir)
+        }
+        .None => false
+    }
+}
+
+/// True when an absolute path is inside an active root and hidden from search.
+pub fn Workspace.is_search_excluded_path(w: Workspace, abs_path: str, is_dir: bool) -> bool {
+    match w.root_of(abs_path.clone()) {
+        .Some(i) => {
+            let rel = path_relative(w.folders[i].path.clone(), abs_path) ?? ""
+            w.is_search_excluded(i, rel, is_dir)
+        }
+        .None => false
+    }
+}

@@ -1,0 +1,982 @@
+/// Session restore, recent folders and crash-recovery snapshots over `aorta.store`.
+///
+/// All data lives under a caller- or env-configurable folder (`App.session_dir`, then
+/// `AORTA_DATA_DIR`, then the normal per-user store). Tests point this at a temp folder.
+namespace aorta.app
+
+/// Writing a snapshot writes the whole text, so above this size it is not done on every change.
+priv const SNAP_BIG: u64 = 1_048_576
+/// A big buffer's snapshot is at most this far behind its text (VS Code backs up after 1 s too).
+priv const SNAP_EVERY_NS: u64 = 1_000_000_000
+
+/// Tracks the last snapshot written for one buffer so repeated frames do not rewrite it.
+pub struct SnapMark {
+    pub id: u64
+    pub seen: u64
+    pub key: str
+    pub revision: u64
+    /// Path recorded in that snapshot; empty for an untitled buffer. Renaming changes the
+    /// buffer's path without changing its revision, so sync must compare this too.
+    pub path: str = ""
+    /// Monotonic clock at the last attempted write; 0 makes the next change write at once.
+    pub at: u64
+}
+
+/// Directory containing the running executable (for portable-mode detection beside `Aorta.exe`).
+pub fn resolve_exe_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw) = std.sys.Env.arg0_bytes() else { return "" }
+    let exe = try { raw.to_str()? } catch { _ => return "" }
+    if exe.is_empty() { return "" }
+    let flavor = std.path.host_flavor()
+    let full = if std.path.is_abs_in(flavor, exe) {
+        exe
+    } else {
+        let cwd = launch_cwd()
+        if cwd.is_empty() { return "" }
+        std.path.join(cwd, exe)
+    }
+    let .Some(parent_bytes) = std.path.OsPath.from_str(full).parent_in(flavor) else { return "" }
+    try { std.path.OsPath.from_bytes(parent_bytes).to_str()? } catch { _ => "" }
+}
+
+priv fn session_data_override(selected: str) -> str needs { std.sys.Env } {
+    if !selected.is_empty() { return selected.clone() }
+    let dir = std.sys.Env.var("AORTA_DATA_DIR") ?? ""
+    if dir.trim().is_empty() { "" } else { dir }
+}
+
+/// The data folder for this window: explicit caller choice, then `AORTA_DATA_DIR`, then portable
+/// `data` beside `exe_dir` (when `portable` or `data/` exists), else the per-user `aorta.store`.
+pub fn resolve_session_dir_with_exe(selected: str, exe_dir: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let dir = session_data_override(selected)
+    if dir.is_empty() { aorta.store.locate(exe_dir).root } else { dir }
+}
+
+/// The data folder for this window: explicit caller choice, then `AORTA_DATA_DIR`, then portable
+/// `data` beside the executable, else the usual per-user `aorta.store` location.
+pub fn resolve_session_dir(selected: str) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    resolve_session_dir_with_exe(selected, resolve_exe_dir())
+}
+
+test "portable data dir is detected beside executable without AORTA_DATA_DIR" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-portable")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe_dir = dir.join("app")?
+        std.sys.Fs.make_dir_all(exe_dir.clone())?
+        std.sys.write_text(std.path.join(exe_dir.clone(), "portable"), "portable\n")?
+        let expected = std.path.join(exe_dir.clone(), "data")
+        // Verify portable marker activates <exe_dir>/data when AORTA_DATA_DIR is unset.
+        let s = aorta.store.locate(exe_dir.clone())
+        assert s.portable
+        assert s.root == expected
+        // Also verify a pre-existing data/ folder alone activates portable mode.
+        let exe_dir2 = dir.join("app2")?
+        let data2 = std.path.join(exe_dir2.clone(), "data")
+        std.sys.Fs.make_dir_all(data2.clone())?
+        let s2 = aorta.store.locate(exe_dir2.clone())
+        assert s2.portable
+        assert s2.root == data2
+    }
+}
+
+pub fn App.store_for_session(s: App) -> aorta.store.Store needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let dir = session_data_override(s.session_dir)
+    if dir.is_empty() { aorta.store.locate(resolve_exe_dir()) } else { aorta.store.open_store(dir) }
+}
+
+/// Record a session warning and show it through the status notice when it is new.
+pub fn App.session_set_note(mut s: App, note: str) {
+    s.session_note = note.clone()
+    if note.is_empty() || s.session_note_shown == note { return }
+    s.session_note_shown = note.clone()
+    s.say(note, true)
+}
+
+/// Show a store problem (data/recovery unavailable) when present; true when one was shown.
+pub fn App.session_surface_store_problem(mut s: App, store: aorta.store.Store) -> bool {
+    if store.problem is .Some(msg) {
+        s.session_note_shown = msg.clone()
+        s.say(msg.clone(), true)
+        return true
+    }
+    false
+}
+
+/// Publish startup warnings together so opening tabs or applying launch arguments cannot hide them.
+pub fn App.session_surface_startup_warning(mut s: App, store: aorta.store.Store) {
+    let problem = store.problem ?? ""
+    let note = s.session_note
+    if problem.is_empty() && note.is_empty() { return }
+    let warning = if problem.is_empty() { note.clone() }
+        else if note.is_empty() || note == problem { problem.clone() }
+        else { "${problem}\n${note}" }
+    if s.bad && !s.notice.is_empty() && s.notice != problem && s.notice != note {
+        s.say("${s.notice}\n${warning}", true)
+    } else {
+        s.say(warning, true)
+    }
+}
+
+/// The current window state in the shape `aorta.store` saves. Untitled buffers are kept by
+/// crash-recovery snapshots rather than the tab list.
+pub fn App.session_snapshot(s: App) -> aorta.store.Session {
+    let session = aorta.store.Session {
+        folder: s.root.clone()
+        sidebar_open: s.side
+        panel: if s.panel_size > 0.0 { s.panel_size } else { s.h / 3.0 }
+        panel_tab: match s.panel_view {
+            .Terminal => "terminal"
+            .Problems => "problems"
+            .Output => "output"
+            .DebugConsole => "debugConsole"
+        }
+        panel_open: s.panel
+        active: 0
+    }
+    let active: u64 = 0
+    let any_active = false
+    for i in 0..s.bufs.len() {
+        let b = s.bufs[i]
+        if is_welcome_buffer(b) || is_trust_buffer(b) { continue }
+        if b.path is .Some(p) {
+            if i == s.active { active = session.files.len(); any_active = true }
+            session.files.push(aorta.store.Tab {
+                path: p.clone(), anchor: b.anchor, caret: b.caret, top: b.top, left: b.left
+            })
+        }
+    }
+    if any_active { session.active = active } else { session.active = 0 }
+    session
+}
+
+/// Replace the window contents with a stored session: folder, tabs, active tab and view state.
+pub fn App.session_apply(mut s: App, session: aorta.store.Session) needs { std.sys.Fs } {
+    let folder = session.folder.clone()
+    let active = session.active
+    let sidebar_open = session.sidebar_open
+    let panel_open = session.panel_open
+    for b in s.bufs { s.ux_forget(b.id) }
+    s.bufs = []
+    s.active = 0
+    // Ids restart below, so the old strip, split bindings, watcher sig and closed tabs must go too.
+    s.tabs = aorta.tabgroups.TabGroups.new()
+    s.tablabels = aorta.tablabels.TabLabels.new()
+    s.group_tabs = []
+    s.closed_bufs = []
+    s.snap_marks = []
+    s.live_sig_ok = false
+    s.next_id = 1
+    if !folder.is_empty() { s.open_folder(folder) }
+    let active_id: Option<u64> = .None
+    for ti in 0..session.files.len() {
+        let t = session.files[ti]
+        let path = t.path.clone()
+        s.open_path(path.clone())
+        if s.bufs.len() > 0 {
+            let i = s.active
+            if s.bufs[i].path is .Some(p) {
+                if aorta.store.same_path(p, path) {
+                    if ti == active { active_id = .Some(s.bufs[i].id) }
+                    let len = s.bufs[i].len()
+                    s.bufs[i].caret = if t.caret <= len { t.caret } else { len }
+                    s.bufs[i].anchor = if t.anchor <= len { t.anchor } else { len }
+                    s.bufs[i].top = if t.top >= 0.0 { t.top } else { 0.0 }
+                    s.bufs[i].left = if t.left >= 0.0 { t.left } else { 0.0 }
+                }
+            }
+        }
+    }
+    if !s.bufs.is_empty() { s.tab_activate(active_id ?? s.bufs[0].id) }
+    s.side = sidebar_open
+    s.panel = panel_open
+    if !session.panel_tab.is_empty() {
+        s.panel_size = session.panel
+        s.panel_view = if session.panel_tab == "problems" { .Problems } else if session.panel_tab == "output" { .Output } else if session.panel_tab == "debugConsole" { .DebugConsole } else { .Terminal }
+    }
+    s.settle(false)
+}
+
+/// Fingerprint of the bytes a buffer last read or wrote, for recovery base checks.
+priv fn base_of(b: Buffer) -> str {
+    if b.path is .None { return "" }
+    aorta.store.fingerprint_of(b.disk_len, b.disk_hash)
+}
+
+priv fn mark_index(s: App, id: u64) -> Option<u64> {
+    for k in 0..s.snap_marks.len() { if s.snap_marks[k].id == id { return .Some(k) } }
+    .None
+}
+
+priv fn buffer_index(s: App, id: u64) -> Option<u64> {
+    for i in 0..s.bufs.len() { if s.bufs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Write snapshots for dirty buffers that changed since their last snapshot, and clear the
+/// snapshots of clean or closed buffers. Needs a claimed `Store` for this process.
+pub fn App.session_sync_dirty(mut s: App, store: aorta.store.Store) needs { std.sys.Clock, std.sys.Fs } {
+    if store.root.is_empty() || store.instance.is_empty() { return }
+    for i in 0..s.bufs.len() {
+        let b = s.bufs[i]
+        if !b.dirty { continue }
+        let id = b.id
+        // A queued paste may replace text just cut from this buffer; wait for it to land so the
+        // snapshot never captures the transient post-cut text and the previous mark stays put.
+        if s.paste_pending(id) { continue }
+        let rev = b.rev()
+        let bpath = match b.path { .Some(p) => p.clone(), .None => "" }
+        let at = mark_index(s, id)
+        let path_changed = match at { .Some(k) => s.snap_marks[k].path != bpath, .None => false }
+        let stale = match at { .None => true, .Some(k) => s.snap_marks[k].seen != rev || path_changed }
+        if !stale { continue }
+        let now = std.sys.Clock.now()
+        // Renames change only the path, so they must rewrite the snapshot without waiting out the
+        // big-file debounce.
+        if b.len() > SNAP_BIG && !path_changed && at is .Some(k) && s.snap_marks[k].at > 0 && now - s.snap_marks[k].at < SNAP_EVERY_NS { continue }
+        let key = match at { .Some(k) => s.snap_marks[k].key.clone(), .None => aorta.store.buffer_key(id) }
+        let revision = match at { .Some(k) => s.snap_marks[k].revision + 1, .None => 1 }
+        let pt_txt = s.perf_begin()
+        let snap_text = b.full_text()
+        s.perf_add(PERF_SNAP_TEXT, pt_txt)
+        let draft = aorta.store.Draft {
+            key: key.clone(), path: b.path.clone(), name: b.name.clone(), base: base_of(b)
+            revision, text: snap_text
+        }
+        let pt_wr = s.perf_begin()
+        let wrote = try { aorta.store.write_snapshot(store, draft)?; true } catch { _ => false }
+        s.perf_add(PERF_SNAP_WRITE, pt_wr)
+        if wrote {
+            match at {
+                .Some(k) => {
+                    s.snap_marks[k].seen = rev
+                    s.snap_marks[k].revision = revision
+                    s.snap_marks[k].path = bpath.clone()
+                    s.snap_marks[k].at = now
+                }
+                .None => s.snap_marks.push(SnapMark { id, seen: rev, key, revision, path: bpath.clone(), at: now })
+            }
+        } else {
+            if at is .Some(k) { s.snap_marks[k].at = now }
+            s.session_set_note("Unsaved changes could not be kept for crash recovery.")
+        }
+    }
+    // Drop snapshots for buffers that are now clean or gone.
+    let kept: Vec<SnapMark> = []
+    for k in 0..s.snap_marks.len() {
+        let m = s.snap_marks[k]
+        let drop_mark = match buffer_index(s, m.id) {
+            .None => true
+            .Some(i) => !s.bufs[i].dirty && !s.paste_pending(s.bufs[i].id)
+        }
+        if drop_mark {
+            let _ = try { aorta.store.saved(store, m.key.clone(), m.revision)?; true } catch { _ => false }
+        } else {
+            kept.push(SnapMark { id: m.id, seen: m.seen, key: m.key.clone(), revision: m.revision, path: m.path.clone(), at: m.at })
+        }
+    }
+    s.snap_marks = move kept
+}
+
+/// Save the session file (small) when its contents changed; dirty text snapshots are separate.
+pub fn App.session_sync_session(mut s: App, store: aorta.store.Store) needs { std.sys.Clock, std.sys.Fs } {
+    if store.root.is_empty() { return }
+    let pt_sn = s.perf_begin()
+    let session = s.session_snapshot()
+    let sig = std.json.encode(session.clone())
+    s.perf_add(PERF_SESSION_SNAP, pt_sn)
+    if sig == s.session_sig { return }
+    let ok = try { aorta.store.save_session(store, session)?; true } catch { _ => false }
+    if ok {
+        s.session_sig = move sig
+    } else {
+        s.session_set_note("Your open tabs could not be remembered.")
+    }
+}
+
+/// Save the session file when its contents changed, and flush dirty snapshots immediately.
+pub fn App.session_sync(mut s: App, store: aorta.store.Store) needs { std.sys.Clock, std.sys.Fs } {
+    if store.root.is_empty() { return }
+    s.session_sync_dirty(store)
+    s.session_sync_session(store)
+}
+
+/// Keep exact layout and dirty-buffer identities. An unchanged tick compares borrowed paths
+/// without formatting strings or hashing the document. Only open/rename needs a new path copy.
+pub struct SessionBuffer {
+    pub id: u64
+    pub path: Option<str>
+    pub rev: u64 = 0
+}
+
+pub struct SessionWatch {
+    pub started: bool = false
+    pub root: str = ""
+    pub side: bool = false
+    pub panel: bool = false
+    pub active: u64 = 0
+    pub view: PanelView = .Terminal
+    pub size: u64 = 0
+    pub tabs: Vec<SessionBuffer> = []
+    pub dirty: Vec<SessionBuffer> = []
+}
+
+priv fn session_changed(mut entries: Vec<SessionBuffer>, i: u64, b: Buffer, rev: u64) -> bool {
+    if i == entries.len() {
+        entries.push(SessionBuffer { id: b.id, path: b.path.clone(), rev })
+        return true
+    }
+    if entries[i].id != b.id || entries[i].path != b.path {
+        entries[i] = SessionBuffer { id: b.id, path: b.path.clone(), rev }
+        return true
+    }
+    if entries[i].rev == rev { return false }
+    entries[i].rev = rev
+    true
+}
+
+priv fn App.session_changes(mut s: App) -> (bool, bool) {
+    let dirty = !s.session_watch.started
+    let layout = dirty || s.session_watch.root != s.root || s.session_watch.side != s.side
+        || s.session_watch.panel != s.panel || s.session_watch.active != s.active
+        || s.session_watch.view != s.panel_view || s.session_watch.size != s.panel_size.to_u64()
+    if layout {
+        s.session_watch.started = true
+        if s.session_watch.root != s.root { s.session_watch.root = s.root.clone() }
+        s.session_watch.side = s.side
+        s.session_watch.panel = s.panel
+        s.session_watch.active = s.active
+        s.session_watch.view = s.panel_view
+        s.session_watch.size = s.panel_size.to_u64()
+    }
+    let n = 0u64
+    for i in 0..s.bufs.len() {
+        let b = s.bufs[i]
+        if session_changed(mut s.session_watch.tabs, i, b, 0) { layout = true }
+        if b.dirty {
+            if session_changed(mut s.session_watch.dirty, n, b, b.rev()) { dirty = true }
+            n += 1u64
+        }
+    }
+    if s.session_watch.tabs.len() > s.bufs.len() { s.session_watch.tabs.truncate(s.bufs.len()); layout = true }
+    if s.session_watch.dirty.len() > n { s.session_watch.dirty.truncate(n); dirty = true }
+    (layout, dirty)
+}
+
+pub const SNAP_QUIET_MS: u64 = 350u64
+
+/// Window-loop tick: dirty snapshots wait 350 ms after the last edit before copying/writing the
+/// text (large files are additionally rate-limited by session_sync_dirty). session.json is only
+/// rewritten when tabs, folder or layout change, never on caret or scroll movement.
+pub fn App.session_tick(mut s: App, store: aorta.store.Store, now_ms: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if store.root.is_empty() { return false }
+    let (layout, dirty) = s.session_changes()
+    if layout { s.session_sync_session(store) }
+    if dirty {
+        s.session_dirty_pending = true
+        s.session_dirty_due_ms = now_ms + SNAP_QUIET_MS
+        return false
+    }
+    let quiet_due = s.session_dirty_pending && now_ms >= s.session_dirty_due_ms
+    let held_due = match s.snapshot_wait_ms(std.sys.Clock.now()) { .Some(ms) => ms <= 1u64, .None => false }
+    if quiet_due || held_due {
+        if quiet_due { s.session_dirty_pending = false }
+        let pt_d = s.perf_begin()
+        s.session_sync_dirty(store)
+        s.session_sync_session(store)
+        s.perf_add(PERF_SESSION_SYNC, pt_d)
+        return true
+    }
+    false
+}
+
+/// Write every waiting snapshot now, however recent the last one: used when the window closes.
+pub fn App.session_flush(mut s: App, store: aorta.store.Store) needs { std.sys.Clock, std.sys.Fs } {
+    for k in 0..s.snap_marks.len() { s.snap_marks[k].at = 0 }
+    s.session_sync(store)
+}
+
+/// How long until a held-back snapshot is due, so an idle window still wakes to write it.
+pub fn App.snapshot_wait_ms(s: App, now_ns: u64) -> Option<u64> {
+    let soonest: Option<u64> = .None
+    for k in 0..s.snap_marks.len() {
+        let m = s.snap_marks[k]
+        if buffer_index(s, m.id) is .Some(i) {
+            let b = s.bufs[i]
+            if !b.dirty { continue }
+            let renamed = match b.path { .Some(p) => m.path != p, .None => !m.path.is_empty() }
+            if b.rev() != m.seen || renamed {
+                let due = m.at + SNAP_EVERY_NS
+                let ms = if due > now_ns { (due - now_ns) / 1_000_000 + 1 } else { 1 }
+                if soonest is .Some(x) && x <= ms { continue }
+                soonest = .Some(ms)
+            }
+        }
+    }
+    soonest
+}
+
+/// Load recent lists and restore the last session.
+pub fn App.session_load_from(mut s: App, store: aorta.store.Store) needs { std.sys.Clock, std.sys.Fs } {
+    if store.root.is_empty() { return }
+    let recent = aorta.store.load_recent(store)
+    s.recent = move recent.value
+    let got = aorta.store.load_session(store)
+    if got.note is .Some(note) { s.session_set_note(note.clone()) }
+    s.session_apply(got.value)
+    s.session_sig = ""
+}
+
+priv struct DiskFile {
+    raw: Vec<u8>
+    decoded: aorta.encoding.Decoded
+}
+
+/// Read and decode a file the same way opening it does, keeping its original encoding.
+priv fn read_decoded_file(path: str) -> Option<DiskFile> needs { std.sys.Fs } {
+    let raw: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { _ => Option.None }
+    let .Some(bytes) = raw else { return .None }
+    let decoded: Option<aorta.encoding.Decoded> = try { Option.Some(aorta.encoding.decode(bytes)?) } catch { _ => Option.None }
+    let .Some(d) = decoded else { return .None }
+    .Some(DiskFile { raw: move bytes, decoded: move d })
+}
+
+priv enum DiskRead {
+    Missing
+    Unreadable
+    Corrupt
+    Ok { len: u64, hash: u64, decoded: aorta.encoding.Decoded }
+}
+
+/// Read and decode a regular file once for crash recovery (matching `aorta.store.base_state`
+/// without re-reading the target multiple times or introducing TOCTOU races).
+priv fn read_disk_for_recovery(path: str) -> DiskRead needs { std.sys.Fs } {
+    let raw: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded(path, 268_435_456u64)
+    let bytes: std.bytes.Bytes = match move raw {
+        .Ok(b) => b
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Missing
+        .Err(_) => return .Unreadable
+    }
+    let decoded: Option<aorta.encoding.Decoded> = try { Option.Some(aorta.encoding.decode(bytes)?) } catch { _ => Option.None }
+    let .Some(d) = decoded else { return .Corrupt }
+    .Ok { len: bytes.len(), hash: std.hash.xxh64(bytes, 0), decoded: move d }
+}
+
+/// Turn recovered snapshots into dirty buffers (or fold them into an already restored tab).
+pub fn App.session_recover(mut s: App, store: aorta.store.Store) needs { std.sys.Clock, std.sys.Fs } {
+    if store.root.is_empty() || store.instance.is_empty() { return }
+    let got = aorta.store.recover(store)
+    for note in got.notes { s.session_set_note(note.clone()) }
+    // Buffers already filled from an older snapshot this startup; another snapshot for the same
+    // path (two crashed windows editing one file) becomes its own buffer instead of overwriting it.
+    let recovered: Vec<u64> = []
+    let has_conflict = false
+    for f in got.items {
+        let text: Option<str> = try { aorta.store.read_snapshot(store, f.key.clone())? } catch { _ => .None }
+        let .Some(body) = text else {
+            s.integrity_failures += 1u64
+            let label = if f.name.is_empty() { "A recovery snapshot" } else { f.name.clone() }
+            s.session_set_note("${label} had a damaged recovery snapshot and could not be restored.")
+            continue
+        }
+        // Clean staging residue from an interrupted save before inspecting the target file.
+        if f.path is .Some(p) { let _ = s.recover_interrupted_save(p.clone()) }
+        // Read the target once so drop-if-same, base comparison, corruption notice and initial
+        // buffer disk metadata all observe the same bytes.
+        let disk_state: DiskRead = match f.path {
+            .Some(p) => read_disk_for_recovery(p)
+            .None => .Missing
+        }
+        // A snapshot whose text already equals the file on disk holds no unsaved work (for example
+        // the editor saved and crashed before cleanup). Drop it instead of offering a stale draft.
+        if f.path is .Some(_) {
+            if disk_state is .Ok { decoded, .. } && decoded.text == body {
+                let _ = try { aorta.store.saved(store, f.key.clone(), f.revision)?; true } catch { _ => false }
+                continue
+            }
+        }
+        // If the file no longer holds the bytes this snapshot was based on (edited, deleted or
+        // unreadable meanwhile), keep the recovered text as an untitled draft so saving it needs
+        // Save As and can never silently overwrite the newer file.
+        let conflict = false
+        if f.path is .Some(_) {
+            match disk_state {
+                .Ok { len, hash, .. } => {
+                    if aorta.store.fingerprint_of(len, hash) != f.base { conflict = true }
+                }
+                .Corrupt => {
+                    conflict = true
+                    s.integrity_failures += 1u64
+                    let label = if f.name.is_empty() { "The open file" } else { f.name.clone() }
+                    s.session_set_note("${label} on disk could not be read as text; recovered unsaved work was kept as a draft.")
+                }
+                .Missing | .Unreadable => { conflict = true }
+            }
+        }
+        let existing: Option<u64> = .None
+        if !conflict && f.path is .Some(p) {
+            for i in 0..s.bufs.len() {
+                if s.bufs[i].path is .Some(q) {
+                    if aorta.store.same_path(q, p) { existing = .Some(i) }
+                }
+            }
+        }
+        if existing is .Some(i) {
+            let used = false
+            for rid in recovered { if rid == s.bufs[i].id { used = true } }
+            if used { existing = .None }
+        }
+        // The mark describes the persisted snapshot until the replacement write succeeds.
+        let marked_path = match f.path { .Some(p) => p.clone(), .None => "" }
+        if existing is .Some(i) {
+            let _ = s.bufs[i].become_text(body.clone(), 0, 0)
+            s.bufs[i].caret = 0
+            s.bufs[i].anchor = 0
+            recovered.push(s.bufs[i].id)
+            if s.bufs[i].dirty {
+                s.snap_marks.push(SnapMark {
+                    id: s.bufs[i].id, seen: s.bufs[i].rev(), key: f.key.clone(), revision: f.revision, path: marked_path.clone(), at: 0
+                })
+            } else {
+                // Nothing unsaved remains in this snapshot (it already matches disk); drop it so
+                // a later restart cannot resurrect it as a bogus conflict draft.
+                let _ = try { aorta.store.saved(store, f.key.clone(), f.revision)?; true } catch { _ => false }
+            }
+        } else {
+            let id = s.next_id
+            s.next_id += 1
+            if conflict { has_conflict = true }
+            let base_name = if f.name.is_empty() { "Untitled" } else { f.name.clone() }
+            let name = if conflict { "${base_name} (recovered)" } else { base_name }
+            let path_out: Option<str> = if conflict { .None } else { f.path.clone() }
+            let b = Buffer.new(id, path_out, name, body.clone())
+            if !conflict && f.path is .Some(_) {
+                if disk_state is .Ok { len, hash, decoded } {
+                    b.encoding = decoded.encoding
+                    b.disk_len = len
+                    b.disk_hash = hash
+                    b.disk_text_hash = if decoded.encoding is .Utf8 { hash } else { aorta.live.text_hash(decoded.text) }
+                }
+            }
+            // Matching on-disk text was handled above. Empty untitled or conflicted drafts
+            // are unsaved work too.
+            b.mark_unsaved()
+            let b_rev = b.rev()
+            s.bufs.push(move b)
+            recovered.push(id)
+            s.snap_marks.push(SnapMark {
+                id, seen: b_rev, key: f.key.clone(), revision: f.revision, path: marked_path.clone(), at: 0
+            })
+        }
+    }
+    if !recovered.is_empty() { s.tab_adopt() }
+    // Persist the untitled classification before a second launch can attach the draft to the
+    // original file. The old snapshot stays available if the atomic replacement fails.
+    if has_conflict { s.session_sync_dirty(store) }
+    s.settle(false)
+}
+
+/// Startup: restore the last session, then offer any snapshots left by a crashed editor.
+pub fn App.session_startup(mut s: App, store: aorta.store.Store) needs { std.sys.Clock, std.sys.Fs } {
+    s.session_load_from(store)
+    s.session_recover(store)
+}
+
+/// Record a folder in the shared recent list.
+pub fn App.session_note_folder(mut s: App, store: aorta.store.Store, dir: str) needs { std.sys.Clock, std.sys.Fs } {
+    if dir.is_empty() || store.root.is_empty() { return }
+    let next: Option<aorta.store.Recent> = try {
+        .Some(aorta.store.note_recent(store, .Folder, dir.clone())?)
+    } catch { _ => .None }
+    if next is .Some(r) { s.recent = move r }
+}
+
+/// Palette command: write the session snapshot now.
+pub fn App.session_command_save(mut s: App) needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let store = s.store_for_session()
+    if store.problem is .Some(msg) { s.say(msg.clone(), true); return }
+    if s.session_save_to(store) {
+        s.say("Session snapshot saved", false)
+    } else {
+        s.say("The session snapshot could not be saved", true)
+    }
+}
+
+/// Palette command: reload the last saved session and recent lists. Never replaces buffers that
+/// have unsaved edits, and never replaces open tabs when no readable session exists.
+pub fn App.session_command_restore(mut s: App) needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    for i in 0..s.bufs.len() {
+        if s.bufs[i].dirty {
+            s.say("Save or close unsaved files before restoring the last session.", true)
+            return
+        }
+    }
+    let store = s.store_for_session()
+    if store.problem is .Some(msg) { s.say(msg.clone(), true); return }
+    let file = std.path.join(store.root, "session.json")
+    let exists = try { std.sys.Fs.exists(file)? } catch { _ => false }
+    if !exists { s.say("No saved session to restore.", true); return }
+    let got = aorta.store.load_session(store)
+    if got.note is .Some(note) { s.say("Could not restore the last session: ${note}", true); return }
+    let recent = aorta.store.load_recent(store)
+    s.recent = move recent.value
+    s.session_apply(got.value)
+    s.session_sig = ""
+    s.say("Last session restored", false)
+}
+
+/// Save the session to an already opened store, remembering what was written.
+pub fn App.session_save_to(mut s: App, store: aorta.store.Store) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if store.root.is_empty() { return false }
+    let session = s.session_snapshot()
+    let sig = std.json.encode(session.clone())
+    let ok = try { aorta.store.save_session(store, session)?; true } catch { _ => false }
+    if ok { s.session_sig = move sig }
+    ok
+}
+
+test "session snapshot round-trips tabs, active tab and recent folders in a temp dir" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-session-app")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data = temp.join("data")?
+        let work = temp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let a = std.path.join(work, "a.txt")
+        let b = std.path.join(work, "b.txt")
+        std.sys.write_text(a, "alpha\nline two\n")?
+        std.sys.write_text(b, "beta\n")?
+
+        let first = App {}
+        first.session_dir = data.clone()
+        first.open_folder(work.clone())
+        first.open_path(a.clone())
+        first.open_path(b.clone())
+        first.bufs[0].move_to(3, false)
+        first.bufs[0].top = 12.0
+        first.active = 0
+        let store = first.store_for_session()
+        first.session_note_folder(store, work.clone())
+        let cmds = ui.Cmds.new<Msg>()
+        first.run_command("session.save", mut cmds)
+        assert first.recent.folders.contains(work.clone())
+        assert std.sys.Fs.exists(std.path.join(data, "session.json"))?
+
+        let second = App {}
+        second.session_dir = data.clone()
+        let cmds2 = ui.Cmds.new<Msg>()
+        second.run_command("session.restore", mut cmds2)
+        assert second.root == work
+        assert second.bufs.len() == 2
+        assert second.bufs[0].path == .Some(a.clone())
+        assert second.bufs[1].path == .Some(b.clone())
+        assert second.active == 0
+        assert second.tabs.active() == .Some(second.bufs[0].id)
+        assert second.bufs[0].caret == 3 && second.bufs[0].top == 12.0
+        assert second.recent.folders.contains(work)
+        assert second.side
+        assert !second.panel
+    }
+}
+
+test "session restore focuses the saved tab when a preceding file disappeared" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-session-active")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let missing = std.path.join(temp.path(), "missing.txt")
+        let first = temp.join("first.txt")?
+        let active = temp.join("active.txt")?
+        std.sys.write_text(first.clone(), "first\n")?
+        std.sys.write_text(active.clone(), "active\n")?
+        let s = App {}
+        s.session_apply(aorta.store.Session {
+            active: 2u64
+            files: [aorta.store.Tab { path: missing }, aorta.store.Tab { path: first }, aorta.store.Tab { path: active.clone() }]
+        })
+        assert s.bufs.len() == 2u64 && s.bufs[s.active].path == .Some(active)
+        assert s.tabs.active() == .Some(s.bufs[s.active].id)
+    }
+}
+
+test "dirty buffers survive a crash and come back recovered from a temp dir" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-session-crash")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data = temp.join("data")?
+        let file = temp.join("dirty.txt")?
+        std.sys.write_text(file, "on disk\n")?
+
+        // First editor claims the store, opens the file, edits it and disappears without cleanup.
+        scope {
+            let first = App {}
+            first.session_dir = data.clone()
+            first.open_path(file.clone())
+            first.new_file()
+            first.bufs[1].insert("not saved yet")
+            first.bufs[0].insert("unsaved ")
+            assert first.bufs[0].dirty && first.bufs[1].dirty
+            let store = first.store_for_session()
+            assert store.problem is .None
+            let claim = aorta.store.claim(mut store)
+            defer aorta.store.release(store, move claim)
+            first.session_sync(store)
+            assert aorta.store.read_snapshot(store, aorta.store.buffer_key(first.bufs[0].id))? == .Some("unsaved on disk\n")
+            assert aorta.store.read_snapshot(store, aorta.store.buffer_key(first.bufs[1].id))? == .Some("not saved yet")
+        }
+        assert std.sys.Fs.read_text(file.clone())? == "on disk\n"
+
+        // Next editor starts on the same data folder and recovers both dirty buffers.
+        let second = App {}
+        second.session_dir = data.clone()
+        let store2 = second.store_for_session()
+        assert store2.problem is .None
+        let claim2 = aorta.store.claim(mut store2)
+        defer aorta.store.release(store2, move claim2)
+        second.session_startup(store2)
+        assert second.bufs.len() == 2
+        let file_i: u64 = if second.bufs[0].path is .Some(_) { 0 } else { 1 }
+        let untitled_i: u64 = 1 - file_i
+        assert second.bufs[file_i].path == .Some(file)
+        assert second.bufs[file_i].full_text() == "unsaved on disk\n" && second.bufs[file_i].dirty
+        assert second.bufs[untitled_i].path is .None
+        assert second.bufs[untitled_i].full_text() == "not saved yet" && second.bufs[untitled_i].dirty
+        assert std.sys.Fs.read_text(temp.join("dirty.txt")?)? == "on disk\n"
+    }
+}
+
+test "renaming a dirty buffer updates its crash recovery snapshot to the new path" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, aorta.files.FilesShell } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-session-rename-crash")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data = temp.join("data")?
+        let old_path = temp.join("old.txt")?
+        let new_path = temp.join("renamed.txt")?
+        std.sys.write_text(old_path.clone(), "on disk\n")?
+
+        scope {
+            let first = App {}
+            first.session_dir = data.clone()
+            first.open_path(old_path.clone())
+            first.bufs[0].insert("unsaved ")
+            assert first.bufs[0].dirty
+            let store = first.store_for_session()
+            assert store.problem is .None
+            let claim = aorta.store.claim(mut store)
+            defer aorta.store.release(store, move claim)
+            first.session_sync(store)
+            let key = aorta.store.buffer_key(first.bufs[0].id)
+            assert aorta.store.read_snapshot(store, key.clone())? == .Some("unsaved on disk\n")
+
+            // Rename the still-dirty buffer: its revision stays put, only its path changes.
+            assert first.rename_path_to(old_path.clone(), "renamed.txt")
+            assert first.bufs[0].path is .Some(p) && aorta.files.same_path(p, new_path.clone())
+            assert first.bufs[0].dirty && first.bufs[0].full_text() == "unsaved on disk\n"
+            // The next sync must rewrite the snapshot at the new path, not keep the old header.
+            first.session_sync(store)
+            assert aorta.store.read_snapshot(store, key.clone())? == .Some("unsaved on disk\n")
+        }
+        assert !std.sys.Fs.exists(old_path.clone())? && std.sys.Fs.exists(new_path.clone())?
+        assert std.sys.Fs.read_text(new_path.clone())? == "on disk\n"
+
+        // Recovery opens the dirty buffer at the renamed path instead of adding an old-path
+        // conflict draft beside a clean renamed tab.
+        let second = App {}
+        second.session_dir = data.clone()
+        let store2 = second.store_for_session()
+        assert store2.problem is .None
+        let claim2 = aorta.store.claim(mut store2)
+        defer aorta.store.release(store2, move claim2)
+        second.session_startup(store2)
+        assert second.bufs.len() == 1
+        assert second.bufs[0].path is .Some(p) && aorta.files.same_path(p, new_path.clone())
+        assert second.bufs[0].dirty && second.bufs[0].full_text() == "unsaved on disk\n"
+        assert std.sys.Fs.read_text(new_path)? == "on disk\n"
+    }
+}
+
+test "empty dirty conflict draft stays dirty, enters tab strip and keeps its snapshot" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-session-empty-conflict")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data = temp.join("data")?
+        let file = temp.join("wiped.txt")?
+        std.sys.write_text(file.clone(), "original\n")?
+
+        let key = ""
+        scope {
+            let first = App {}
+            first.session_dir = data.clone()
+            first.open_path(file.clone())
+            let _ = first.bufs[0].become_text("", 0, 0)
+            assert first.bufs[0].dirty && first.bufs[0].full_text() == ""
+            let store = first.store_for_session()
+            let claim = aorta.store.claim(mut store)
+            defer aorta.store.release(store, move claim)
+            first.session_sync(store)
+            key = aorta.store.buffer_key(first.bufs[0].id)
+            assert aorta.store.read_snapshot(store, key.clone())? == .Some("")
+        }
+        // Someone else overwrote the file before recovery.
+        std.sys.write_text(file.clone(), "theirs\n")?
+
+        let second = App {}
+        second.session_dir = data.clone()
+        let store2 = second.store_for_session()
+        let claim2 = aorta.store.claim(mut store2)
+        defer aorta.store.release(store2, move claim2)
+        second.session_startup(store2)
+        assert second.bufs.len() == 2
+        assert second.bufs[0].path is .Some(p) && aorta.files.same_path(p, file.clone())
+        assert !second.bufs[0].dirty && second.bufs[0].full_text() == "theirs\n"
+        assert second.bufs[1].path is .None
+        assert second.bufs[1].name == "wiped.txt (recovered)"
+        assert second.bufs[1].dirty && second.bufs[1].full_text() == ""
+        assert second.tabs.contains(second.bufs[1].id)
+        assert second.snap_marks.len() == 1
+        assert second.snap_marks[0].key.ends_with(key)
+        assert aorta.store.read_snapshot(store2, second.snap_marks[0].key.clone())? == .Some("")
+    }
+}
+
+test "recovery keeps unsaved edits as an untitled conflict draft when the file was edited externally" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-session-external-conflict")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data = temp.join("data")?
+        let file = temp.join("dirty.txt")?
+        std.sys.write_text(file.clone(), "on disk\n")?
+
+        scope {
+            let first = App {}
+            first.session_dir = data.clone()
+            first.open_path(file.clone())
+            first.bufs[0].insert("unsaved ")
+            assert first.bufs[0].dirty
+            let store = first.store_for_session()
+            assert store.problem is .None
+            let claim = aorta.store.claim(mut store)
+            defer aorta.store.release(store, move claim)
+            first.session_sync(store)
+        }
+        // Another program overwrites the file before the crashed editor is reopened.
+        std.sys.write_text(file.clone(), "external edit\n")?
+
+        scope {
+            let second = App {}
+            second.session_dir = data.clone()
+            let store2 = second.store_for_session()
+            let claim2 = aorta.store.claim(mut store2)
+            defer aorta.store.release(store2, move claim2)
+            second.session_startup(store2)
+            assert second.bufs.len() == 2
+            let clean_i: u64 = if second.bufs[0].path is .Some(_) { 0 } else { 1 }
+            let draft_i: u64 = 1 - clean_i
+            assert second.bufs[clean_i].path is .Some(p) && aorta.files.same_path(p, file)
+            assert !second.bufs[clean_i].dirty && second.bufs[clean_i].full_text() == "external edit\n"
+            assert second.bufs[draft_i].path is .None
+            assert second.bufs[draft_i].name == "dirty.txt (recovered)"
+            assert second.bufs[draft_i].dirty && second.bufs[draft_i].full_text() == "unsaved on disk\n"
+            assert second.snap_marks.len() == 1 && second.snap_marks[0].path == ""
+        }
+        assert std.sys.Fs.read_text(file.clone())? == "external edit\n"
+
+        let third = App { session_dir: data }
+        let store3 = third.store_for_session()
+        let claim3 = aorta.store.claim(mut store3)
+        defer aorta.store.release(store3, move claim3)
+        let found = aorta.store.recover(store3)
+        assert found.items.len() == 1 && found.items[0].path is .None
+        assert aorta.store.read_snapshot(store3, found.items[0].key)? == .Some("unsaved on disk\n")
+    }
+}
+
+test "power-loss recovery ignores leftover partial temp files and restores saved and untitled dirty buffers" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-session-powerloss")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let data = temp.join("data")?
+        let file = temp.join("work.blood")?
+        std.sys.write_text(file.clone(), "pub fn a() {}\n")?
+
+        scope {
+            let first = App {}
+            first.session_dir = data.clone()
+            first.open_path(file.clone())
+            first.bufs[0].insert("// unsaved edit\n")
+            first.new_file()
+            first.bufs[1].insert("untitled crash draft\n")
+            assert first.bufs[0].dirty && first.bufs[1].dirty
+            let store = first.store_for_session()
+            assert store.problem is .None
+            let claim = aorta.store.claim(mut store)
+            defer aorta.store.release(store, move claim)
+            first.session_sync(store)
+            // Simulate a sudden power loss leaving a truncated temp file inside the store dir.
+            std.sys.write_text(std.path.join(data.clone(), "session.json.tmp.partial"), "{\"trunc")?
+        }
+
+        let recovered = App {}
+        recovered.session_dir = data
+        let store2 = recovered.store_for_session()
+        assert store2.problem is .None
+        let claim2 = aorta.store.claim(mut store2)
+        defer aorta.store.release(store2, move claim2)
+        recovered.session_startup(store2)
+        assert recovered.bufs.len() == 2u64
+        let saw_saved = false
+        let saw_untitled = false
+        for b in recovered.bufs {
+            if b.path is .Some(p) && aorta.files.same_path(p, file.clone()) {
+                assert b.dirty && b.full_text() == "// unsaved edit\npub fn a() {}\n"
+                saw_saved = true
+            } else if b.path is .None {
+                assert b.dirty && b.full_text() == "untitled crash draft\n"
+                saw_untitled = true
+            }
+        }
+        assert saw_saved && saw_untitled
+    }
+}
+
+test "crash snapshots of a big file are held back briefly and written when due or on close" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-session-big")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("big.txt")?
+        std.sys.write_text(file, "0123456789abcdef\n".repeat(70000))?
+        let s = App {}
+        s.session_dir = temp.join("data")?
+        s.open_path(file.clone())
+        let store = s.store_for_session()
+        let claim = aorta.store.claim(mut store)
+        defer aorta.store.release(store, move claim)
+        let key = aorta.store.buffer_key(s.bufs[0].id)
+
+        s.bufs[0].insert("a")
+        s.session_sync(store)
+        let first: Option<str> = aorta.store.read_snapshot(store, key.clone())?
+        let .Some(one) = first else { assert false; return }
+        assert one.starts_with("a0123")
+
+        // A change right after waits, and the window knows when to wake for it.
+        s.bufs[0].insert("b")
+        s.session_sync(store)
+        assert aorta.store.read_snapshot(store, key.clone())? == .Some(one)
+        assert s.snapshot_wait_ms(std.sys.Clock.now()) is .Some(_)
+
+        // Closing writes it.
+        s.session_flush(store)
+        let closed: Option<str> = aorta.store.read_snapshot(store, key.clone())?
+        let .Some(two) = closed else { assert false; return }
+        assert two.starts_with("ab0123")
+        assert s.snapshot_wait_ms(std.sys.Clock.now()) is .None
+
+        // So does the wait running out.
+        s.bufs[0].insert("c")
+        s.snap_marks[0].at = 0
+        s.session_sync(store)
+        let later: Option<str> = aorta.store.read_snapshot(store, key.clone())?
+        let .Some(three) = later else { assert false; return }
+        assert three.starts_with("abc0123")
+    }
+}

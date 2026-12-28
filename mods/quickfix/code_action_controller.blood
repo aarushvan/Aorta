@@ -1,0 +1,1615 @@
+/// Code-action controller model: VS Code's `editor/contrib/codeAction` state, filtering,
+/// ranking, lightbulb presentation and keybinding resolution in plain owned data.
+///
+/// This ports the pure logic of:
+/// - `common/types.ts` (`CodeActionKind`, `CodeActionFilter`, `filtersAction`,
+///   `mayIncludeActionsOfKind`, `CodeActionTrigger`, `CodeActionCommandArgs`, `CodeActionItem`,
+///   `CodeActionSet`);
+/// - `browser/codeAction.ts` (`getCodeActions`, provider filtering, action ranking and
+///   documentation selection, `ManagedCodeActionSet`);
+/// - `browser/codeActionModel.ts` (`CodeActionModel`, `CodeActionOracle`, `CodeActionsState`,
+///   automatic triggering/debouncing, manual ownership and `takeCodeActions`);
+/// - `browser/lightBulbWidget.ts` (`computeLightBulbInfo` and widget visibility state);
+/// - `browser/codeActionKeybindingResolver.ts` (`CodeActionKeybindingResolver`).
+///
+/// As elsewhere in `aorta.quickfix`, no channels, timers or UI handles are kept here. The
+/// controller has a virtual millisecond clock (`advance`) so debounce and state-transition rules
+/// are deterministic and testable.
+namespace aorta.quickfix
+
+pub const KIND_QUICKFIX: str = "quickfix"
+pub const KIND_REFACTOR: str = "refactor"
+pub const KIND_REFACTOR_EXTRACT: str = "refactor.extract"
+pub const KIND_REFACTOR_INLINE: str = "refactor.inline"
+pub const KIND_REFACTOR_MOVE: str = "refactor.move"
+pub const KIND_REFACTOR_REWRITE: str = "refactor.rewrite"
+pub const KIND_NOTEBOOK: str = "notebook"
+pub const KIND_SOURCE: str = "source"
+pub const KIND_SOURCE_ORGANIZE_IMPORTS: str = "source.organizeImports"
+pub const KIND_SOURCE_FIX_ALL: str = "source.fixAll"
+pub const KIND_SURROUND_WITH: str = "refactor.surround"
+pub const KIND_NONE: str = "@@none@@"
+
+pub const CMD_CODE_ACTION: str = "editor.action.codeAction"
+pub const CMD_QUICK_FIX: str = "editor.action.quickFix"
+pub const CMD_AUTO_FIX: str = "editor.action.autoFix"
+pub const CMD_REFACTOR: str = "editor.action.refactor"
+pub const CMD_REFACTOR_PREVIEW: str = "editor.action.refactor.preview"
+pub const CMD_SOURCE_ACTION: str = "editor.action.sourceAction"
+pub const CMD_ORGANIZE_IMPORTS: str = "editor.action.organizeImports"
+pub const CMD_FIX_ALL: str = "editor.action.fixAll"
+pub const APPLY_FIX_ALL_COMMAND_ID: str = "_typescript.applyFixAllCodeAction"
+
+pub const AUTO_TRIGGER_DELAY: u64 = 250u64
+pub const MANUAL_TO_AUTO_DELAY: u64 = 500u64
+
+@derive(Copy, Eq, Show)
+pub enum TriggerType {
+    Auto
+    Invoke
+}
+
+@derive(Copy, Eq, Show)
+pub enum TriggerSource {
+    Refactor
+    RefactorPreview
+    Lightbulb
+    Default
+    SourceAction
+    QuickFix
+    FixAll
+    OrganizeImports
+    AutoFix
+    QuickFixHover
+    OnSave
+    ProblemsView
+}
+
+@derive(Copy, Eq, Show)
+pub enum AutoApply {
+    IfSingle
+    First
+    Never
+}
+
+@derive(Copy, Eq, Show)
+pub enum LightbulbMode {
+    Off
+    On
+    OnCode
+}
+
+@derive(Copy, Eq, Show)
+pub enum LightBulbIcon {
+    LightBulb
+    AutoFix
+    AiFix
+    AiFixAutoFix
+    SparkleFilled
+}
+
+@derive(Eq, Show)
+pub struct Command {
+    pub id: str
+    pub title: str
+}
+
+pub fn Command.new(id: str, title: str) -> Command {
+    Command { id: id.clone(), title: title.clone() }
+}
+
+@derive(Eq, Show)
+pub struct CodeActionFilter {
+    pub include: Option<str> = .None
+    pub excludes: Vec<str> = []
+    pub include_source_actions: bool = false
+    pub only_include_preferred_actions: bool = false
+}
+
+pub fn CodeActionFilter.none() -> CodeActionFilter {
+    CodeActionFilter {}
+}
+
+pub fn CodeActionFilter.including(kind: str) -> CodeActionFilter {
+    CodeActionFilter { include: .Some(kind.clone()) }
+}
+
+pub fn CodeActionFilter.including_source(kind: str) -> CodeActionFilter {
+    CodeActionFilter { include: .Some(kind.clone()), include_source_actions: true }
+}
+
+@derive(Eq, Show)
+pub struct Trigger {
+    pub type: TriggerType = .Auto
+    pub trigger_action: TriggerSource = .Default
+    pub CodeActionFilter: CodeActionFilter = CodeActionFilter {}
+    pub auto_apply: AutoApply = .Never
+    pub not_available_message: str = ""
+    pub position_line: u64 = 1u64
+    pub position_col: u64 = 1u64
+}
+
+pub fn Trigger.auto() -> Trigger {
+    Trigger {}
+}
+
+pub fn Trigger.invoke(source: TriggerSource, CodeActionFilter: CodeActionFilter) -> Trigger {
+    Trigger { type: .Invoke, trigger_action: source, CodeActionFilter: CodeActionFilter.clone() }
+}
+
+@derive(Eq, Show)
+pub struct CodeAction {
+    pub title: str
+    pub kind: str = ""
+    pub is_preferred: bool = false
+    pub is_ai: bool = false
+    pub disabled: bool = false
+    pub has_edit: bool = false
+    pub command_id: str = ""
+    pub arguments: Vec<str> = []
+    pub has_diagnostics: bool = false
+}
+
+pub fn CodeAction.new(title: str, kind: str) -> CodeAction {
+    CodeAction { title: title.clone(), kind: kind.clone() }
+}
+
+@derive(Eq, Show)
+pub struct Item {
+    pub action: CodeAction
+    pub provider: str
+}
+
+pub fn Item.new(action: CodeAction, provider: str) -> Item {
+    Item { action: action.clone(), provider: provider.clone() }
+}
+
+/// `CodeActionCommandArgs.fromUser`: defaults apply when an argument is missing or has the
+/// wrong type; `apply` is matched case-insensitively against first/never/ifsingle.
+@derive(Eq, Show)
+pub struct CodeActionCommandArgs {
+    pub kind: str
+    pub apply: AutoApply
+    pub preferred: bool
+}
+
+pub fn CodeActionCommandArgs.from_user(kind: Option<str>, apply: str, preferred: Option<bool>, default_kind: str, default_apply: AutoApply) -> CodeActionCommandArgs {
+    let k = match kind {
+        .Some(value) => value.clone()
+        .None => default_kind.clone()
+    }
+    let low = std.text.lower(apply.trim())
+    let a: AutoApply = if low == "first" {
+        AutoApply.First
+    } else if low == "never" {
+        AutoApply.Never
+    } else if low == "ifsingle" {
+        AutoApply.IfSingle
+    } else {
+        default_apply
+    }
+    let p = match preferred {
+        .Some(value) => value
+        .None => false
+    }
+    CodeActionCommandArgs { kind: k, apply: a, preferred: p }
+}
+
+/// `mayIncludeActionsOfKind`, used to skip providers whose `providedCodeActionKinds` cannot
+/// match the request. A provided kind may be a subset or superset of the filtered kind.
+pub fn may_include_actions_of_kind(CodeActionFilter: CodeActionFilter, provided_kind: str) -> bool {
+    match CodeActionFilter.include {
+        .Some(inc) => {
+            if !kind_contains(inc, provided_kind) && !kind_contains(provided_kind, inc) {
+                return false
+            }
+        }
+        .None => {}
+    }
+    for exclude in CodeActionFilter.excludes {
+        if excludes_action_opt(provided_kind, exclude, CodeActionFilter.include.clone()) {
+            return false
+        }
+    }
+    if !CodeActionFilter.include_source_actions && kind_contains(KIND_SOURCE, provided_kind) {
+        return false
+    }
+    true
+}
+
+priv fn excludes_action_opt(provided_kind: str, exclude: str, include: Option<str>) -> bool {
+    if !kind_contains(exclude, provided_kind) {
+        return false
+    }
+    match include {
+        .Some(inc) => {
+            if kind_contains(exclude, inc) {
+                return false
+            }
+        }
+        .None => {}
+    }
+    true
+}
+
+/// `filtersAction`: exact action filtering, including the missing-kind, source-action and
+/// preferred-only rules.
+pub fn filters_action(CodeActionFilter: CodeActionFilter, action: CodeAction) -> bool {
+    let has_kind = !action.kind.is_empty()
+    match CodeActionFilter.include {
+        .Some(inc) => {
+            if !has_kind || !kind_contains(inc, action.kind) {
+                return false
+            }
+        }
+        .None => {}
+    }
+    if has_kind {
+        for exclude in CodeActionFilter.excludes {
+            if excludes_action_opt(action.kind, exclude, CodeActionFilter.include.clone()) {
+                return false
+            }
+        }
+    }
+    if !CodeActionFilter.include_source_actions && has_kind && kind_contains(KIND_SOURCE, action.kind) {
+        return false
+    }
+    if CodeActionFilter.only_include_preferred_actions && !action.is_preferred {
+        return false
+    }
+    true
+}
+
+@derive(Eq, Show)
+pub struct DocEntry {
+    pub kind: str
+    pub command: Command
+}
+
+@derive(Eq, Show)
+pub struct Provider {
+    pub id: str
+    pub provided_kinds: Vec<str> = []
+    pub actions: Vec<CodeAction> = []
+    /// Test/utility provider that returns the requested `only` scope as its action.
+    pub echo_only: bool = false
+    pub documentation: Vec<DocEntry> = []
+}
+
+pub fn Provider.new(id: str, actions: [CodeAction]) -> Provider {
+    let owned: Vec<CodeAction> = []
+    for a in actions {
+        owned.push(a.clone())
+    }
+    Provider { id: id.clone(), actions: owned }
+}
+
+pub fn Provider.with_kinds(p: Provider, kinds: [str]) -> Provider {
+    let owned: Vec<str> = []
+    for k in kinds {
+        owned.push(k.clone())
+    }
+    Provider {
+        id: p.id.clone()
+        provided_kinds: owned
+        actions: p.actions.clone()
+        echo_only: p.echo_only
+        documentation: p.documentation.clone()
+    }
+}
+
+pub fn Provider.echo(id: str) -> Provider {
+    Provider { id: id.clone(), echo_only: true }
+}
+
+@derive(Eq, Show)
+pub struct ActionSet {
+    pub valid_actions: Vec<Item>
+    pub all_actions: Vec<Item>
+    pub documentation: Vec<Command>
+    pub has_auto_fix: bool
+    pub has_ai_fix: bool
+    pub all_ai_fixes: bool
+    /// Provider ids invoked while producing this set, in invocation order.
+    pub invoked: Vec<str>
+    /// Resource id used by the controller to model provider-list disposal ownership.
+    pub resource: u64 = 0u64
+}
+
+pub fn empty_action_set() -> ActionSet {
+    ActionSet {
+        valid_actions: []
+        all_actions: []
+        documentation: []
+        has_auto_fix: false
+        has_ai_fix: false
+        all_ai_fixes: false
+        invoked: []
+        resource: 0u64
+    }
+}
+
+pub fn ActionSet.is_empty(set: ActionSet) -> bool {
+    set.valid_actions.is_empty()
+}
+
+pub fn ActionSet.was_invoked(set: ActionSet, provider_id: str) -> bool {
+    for id in set.invoked {
+        if id == provider_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compare_code_actions(a: CodeAction, b: CodeAction) -> i64 {
+    if a.is_preferred && !b.is_preferred {
+        return -1i64
+    }
+    if !a.is_preferred && b.is_preferred {
+        return 1i64
+    }
+    0i64
+}
+
+/// `ManagedCodeActionSet.codeActionsComparator`: AI actions last, then actions carrying
+/// diagnostics, then preferred actions first; ties keep provider/action order.
+priv fn compare_items(a: Item, b: Item) -> i64 {
+    let ca = a.action.clone()
+    let cb = b.action.clone()
+    if ca.is_ai && !cb.is_ai {
+        return 1i64
+    }
+    if !ca.is_ai && cb.is_ai {
+        return -1i64
+    }
+    if ca.has_diagnostics {
+        if cb.has_diagnostics {
+            return compare_code_actions(ca, cb)
+        }
+        return -1i64
+    }
+    if cb.has_diagnostics {
+        return 1i64
+    }
+    compare_code_actions(ca, cb)
+}
+
+priv fn stable_sort_items(items: Vec<Item>) -> Vec<Item> {
+    let sorted: Vec<Item> = []
+    for item in items {
+        let next: Vec<Item> = []
+        let placed = false
+        for existing in sorted {
+            if !placed && compare_items(item.clone(), existing.clone()) < 0 {
+                next.push(item.clone())
+                next.push(existing.clone())
+                placed = true
+            } else {
+                next.push(existing.clone())
+            }
+        }
+        if !placed {
+            next.push(item.clone())
+        }
+        sorted = next
+    }
+    sorted
+}
+
+priv fn documentation_from_provider(provider: Provider, provided: Vec<CodeAction>, only: Option<str>) -> Option<Command> {
+    if provider.documentation.is_empty() {
+        return .None
+    }
+    match only {
+        .Some(target) => {
+            let best_kind = ""
+            let best_cmd: Option<Command> = .None
+            let found = false
+            for entry in provider.documentation.clone() {
+                if kind_contains(entry.kind, target) {
+                    if !found {
+                        found = true
+                        best_kind = entry.kind.clone()
+                        best_cmd = .Some(entry.command.clone())
+                    } else if kind_contains(best_kind, entry.kind) {
+                        best_kind = entry.kind.clone()
+                        best_cmd = .Some(entry.command.clone())
+                    }
+                }
+            }
+            if found {
+                return best_cmd
+            }
+        }
+        .None => {}
+    }
+    for action in provided {
+        if action.kind.is_empty() {
+            continue
+        }
+        for entry in provider.documentation.clone() {
+            if kind_contains(entry.kind, action.kind) {
+                return .Some(entry.command.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// `getCodeActions`: CodeActionFilter providers by `providedCodeActionKinds`, invoke the remaining ones,
+/// CodeActionFilter their actions, rank them (`ManagedCodeActionSet`) and select documentation.
+pub fn get_code_actions(registry: Vec<Provider>, model: EditorModel, selection: Selection, trigger: Trigger, cancelled: bool, resource: u64) -> ActionSet {
+    if cancelled {
+        return empty_action_set()
+    }
+    let CodeActionFilter = trigger.CodeActionFilter.clone()
+    let provider_filter = CodeActionFilter.clone()
+    if trigger.type == .Auto {
+        // Automatic triggers exclude notebook providers.
+        provider_filter.excludes.push(KIND_NOTEBOOK.clone())
+    }
+    let all_items: Vec<Item> = []
+    let documentation: Vec<Command> = []
+    let invoked: Vec<str> = []
+    for provider in registry {
+        let eligible = if provider.provided_kinds.is_empty() {
+            true
+        } else {
+            let any = false
+            for kind in provider.provided_kinds.clone() {
+                if may_include_actions_of_kind(provider_filter.clone(), kind) {
+                    any = true
+                }
+            }
+            any
+        }
+        if !eligible {
+            continue
+        }
+        invoked.push(provider.id.clone())
+        let provided: Vec<CodeAction> = if provider.echo_only {
+            let only = match CodeActionFilter.include.clone() {
+                .Some(k) => k
+                .None => ""
+            }
+            [CodeAction { title: only.clone(), kind: only.clone(), has_edit: true }]
+        } else {
+            provider.actions.clone()
+        }
+        let filtered: Vec<CodeAction> = []
+        for action in provided {
+            if filters_action(CodeActionFilter.clone(), action.clone()) {
+                filtered.push(action.clone())
+            }
+        }
+        let doc = documentation_from_provider(provider.clone(), filtered.clone(), CodeActionFilter.include.clone())
+        match doc {
+            .Some(cmd) => documentation.push(cmd.clone())
+            .None => {}
+        }
+        for action in filtered {
+            all_items.push(Item { action: action.clone(), provider: provider.id.clone() })
+        }
+    }
+    // One documentation command per provider that supplied one (already appended above).
+    let sorted = stable_sort_items(all_items.clone())
+    let valid: Vec<Item> = []
+    for item in sorted.clone() {
+        if !item.action.disabled {
+            valid.push(item.clone())
+        }
+    }
+    let has_auto_fix = false
+    let has_ai_fix = false
+    let all_ai_fixes = true
+    for item in valid.clone() {
+        let a = item.action.clone()
+        if !a.kind.is_empty() && kind_contains(KIND_QUICKFIX, a.kind) && a.is_preferred {
+            has_auto_fix = true
+        }
+        if a.is_ai {
+            has_ai_fix = true
+        } else {
+            all_ai_fixes = false
+        }
+    }
+    ActionSet {
+        valid_actions: valid
+        all_actions: sorted
+        documentation: documentation
+        has_auto_fix: has_auto_fix
+        has_ai_fix: has_ai_fix
+        all_ai_fixes: all_ai_fixes
+        invoked: invoked
+        resource: resource
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Editor / position data for the oracle and lightbulb.
+
+@derive(Eq, Show)
+pub struct EditorModel {
+    pub uri: str
+    pub language: str
+    pub lines: Vec<str>
+    pub read_only: bool = false
+}
+
+pub fn EditorModel.new(uri: str, language: str, text: str) -> EditorModel {
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        lines.push(line.clone())
+    }
+    EditorModel { uri: uri.clone(), language: language.clone(), lines: lines }
+}
+
+pub fn EditorModel.line(model: EditorModel, line_number: u64) -> str {
+    if line_number < 1u64 || line_number > model.lines.len() {
+        return ""
+    }
+    model.lines[line_number - 1u64].clone()
+}
+
+pub fn EditorModel.line_max_column(model: EditorModel, line_number: u64) -> u64 {
+    model.line(line_number).len() + 1u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub line: u64
+    pub col: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub start_line: u64
+    pub start_col: u64
+    pub end_line: u64
+    pub end_col: u64
+}
+
+pub fn Selection.at(line: u64, col: u64) -> Selection {
+    Selection { start_line: line, start_col: col, end_line: line, end_col: col }
+}
+
+pub fn Selection.range(start_line: u64, start_col: u64, end_line: u64, end_col: u64) -> Selection {
+    Selection {
+        start_line: start_line
+        start_col: start_col
+        end_line: end_line
+        end_col: end_col
+    }
+}
+
+pub fn Selection.is_empty(s: Selection) -> bool {
+    s.start_line == s.end_line && s.start_col == s.end_col
+}
+
+pub fn Selection.start_position(s: Selection) -> Position {
+    Position { line: s.start_line, col: s.start_col }
+}
+
+pub fn Selection.position(s: Selection) -> Position {
+    Position { line: s.end_line, col: s.end_col }
+}
+
+@derive(Eq, Show)
+pub struct Marker {
+    pub uri: str
+    pub start_line: u64
+    pub start_col: u64
+    pub end_line: u64
+    pub end_col: u64
+    pub message: str = ""
+    pub severity: u64 = 1u64
+    pub code: str = ""
+    pub source: str = ""
+    pub related_information: bool = false
+}
+
+pub fn Marker.error(uri: str, start_line: u64, start_col: u64, end_line: u64, end_col: u64) -> Marker {
+    Marker {
+        uri: uri.clone()
+        start_line: start_line
+        start_col: start_col
+        end_line: end_line
+        end_col: end_col
+        message: "error".clone()
+    }
+}
+
+priv fn is_whitespace(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+/// `CodeActionOracle._getRangeOfSelectionUnlessWhitespaceEnclosed`.
+pub fn oracle_selection(model: Option<EditorModel>, selection: Selection, trigger: Trigger, mode: LightbulbMode, ignore_lightbulb_off: bool) -> Option<Selection> {
+    match model {
+        .None => return .None
+        .Some(m) => {
+            if trigger.type == .Invoke {
+                return .Some(selection)
+            }
+            if mode == .Off && !ignore_lightbulb_off {
+                return .None
+            }
+            if mode == .Off || mode == .On {
+                return .Some(selection)
+            }
+            // OnCode
+            if !selection.is_empty() {
+                return .Some(selection)
+            }
+            let pos = selection.position()
+            let text = m.line(pos.line)
+            let len = text.len()
+            if len == 0u64 {
+                return .None
+            }
+            if pos.col == 1u64 {
+                if is_whitespace(text.byte(0u64)) {
+                    return .None
+                }
+            } else if pos.col == len + 1u64 {
+                if is_whitespace(text.byte(len - 1u64)) {
+                    return .None
+                }
+            } else {
+                if pos.col >= 2u64 && pos.col <= len {
+                    if is_whitespace(text.byte(pos.col - 2u64)) && is_whitespace(text.byte(pos.col - 1u64)) {
+                        return .None
+                    }
+                }
+            }
+            .Some(selection)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lightbulb info and widget state (`lightBulbWidget.ts`).
+
+@derive(Eq, Show)
+pub struct LightBulbInfo {
+    pub actions: ActionSet
+    pub trigger: Trigger
+    pub icon: LightBulbIcon
+    pub auto_run: bool
+    pub title: str
+    pub is_gutter: bool
+}
+
+/// `computeLightBulbInfo`: chooses the icon, auto-run state and accessible title. No info is
+/// produced when there are no valid actions.
+pub fn compute_light_bulb_info(actions: ActionSet, trigger: Trigger, preferred_kb_label: Option<str>, quick_fix_kb_label: Option<str>, for_gutter: bool) -> Option<LightBulbInfo> {
+    if actions.valid_actions.is_empty() {
+        return .None
+    }
+    let auto_run = actions.all_ai_fixes && actions.valid_actions.len() == 1u64
+    let icon: LightBulbIcon = if actions.all_ai_fixes {
+        LightBulbIcon.SparkleFilled
+    } else if actions.has_auto_fix {
+        if actions.has_ai_fix { LightBulbIcon.AiFixAutoFix } else { LightBulbIcon.AutoFix }
+    } else if actions.has_ai_fix {
+        LightBulbIcon.AiFix
+    } else {
+        LightBulbIcon.LightBulb
+    }
+    let title = if auto_run {
+        "Run: ${actions.valid_actions[0u64].action.title.clone()}"
+    } else if actions.has_auto_fix && preferred_kb_label.is_some() {
+        let label = match preferred_kb_label {
+            .Some(v) => v
+            .None => ""
+        }
+        "Show Code Actions. Preferred Quick Fix Available (${label})"
+    } else if !actions.has_auto_fix && quick_fix_kb_label.is_some() {
+        let label = match quick_fix_kb_label {
+            .Some(v) => v
+            .None => ""
+        }
+        "Show Code Actions (${label})"
+    } else {
+        "Show Code Actions".clone()
+    }
+    .Some(LightBulbInfo {
+        actions: actions.clone()
+        trigger: trigger.clone()
+        icon: icon
+        auto_run: auto_run
+        title: title
+        is_gutter: for_gutter
+    })
+}
+
+@derive(Eq, Show)
+pub struct LightBulbWidgetState {
+    pub only_with_empty_selection: bool = false
+    pub showing: bool = false
+    pub gutter_showing: bool = false
+    pub actions: Option<ActionSet> = .None
+    pub trigger: Option<Trigger> = .None
+    pub editor_line: u64 = 0u64
+    pub editor_col: u64 = 0u64
+    pub widget_line: u64 = 0u64
+    pub widget_col: u64 = 0u64
+    pub preferred_kb_label: Option<str> = .None
+    pub quick_fix_kb_label: Option<str> = .None
+}
+
+pub fn LightBulbWidgetState.new() -> LightBulbWidgetState {
+    LightBulbWidgetState {}
+}
+
+pub fn LightBulbWidgetState.hide(mut w: LightBulbWidgetState) -> bool {
+    let had = w.showing
+    w.showing = false
+    had
+}
+
+pub fn LightBulbWidgetState.gutter_hide(mut w: LightBulbWidgetState) -> bool {
+    let had = w.gutter_showing
+    w.gutter_showing = false
+    had
+}
+
+/// Apply the visibility gates of `LightBulbWidget.update` and place the content widget. The
+/// simplified placement keeps the current line unless the lightbulb is forced into the gutter.
+pub fn LightBulbWidgetState.update(mut w: LightBulbWidgetState, actions: ActionSet, trigger: Trigger, at: Position, selection_empty: bool, has_text_focus: bool, mode: LightbulbMode, has_model: bool) -> bool {
+    if actions.valid_actions.is_empty() || !has_model || !has_text_focus || mode == .Off {
+        w.gutter_hide()
+        w.hide()
+        return false
+    }
+    if w.only_with_empty_selection && !selection_empty {
+        w.gutter_hide()
+        w.hide()
+        return false
+    }
+    w.showing = true
+    w.gutter_showing = false
+    w.editor_line = at.line
+    w.editor_col = at.col
+    w.widget_line = at.line
+    w.widget_col = at.col
+    w.actions = .Some(actions.clone())
+    w.trigger = .Some(trigger.clone())
+    true
+}
+
+pub fn LightBulbWidgetState.info(w: LightBulbWidgetState, for_gutter: bool) -> Option<LightBulbInfo> {
+    if for_gutter {
+        if !w.gutter_showing {
+            return .None
+        }
+    } else {
+        if !w.showing {
+            return .None
+        }
+    }
+    match w.actions {
+        .Some(actions) => {
+            let trigger = match w.trigger {
+                .Some(t) => t
+                .None => Trigger {}
+            }
+            compute_light_bulb_info(actions, trigger, w.preferred_kb_label.clone(), w.quick_fix_kb_label.clone(), for_gutter)
+        }
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CodeActionModel (`codeActionModel.ts`).
+
+@derive(Copy, Eq, Show)
+pub enum StateType {
+    Empty
+    Triggered
+}
+
+@derive(Eq, Show)
+pub struct StateEvent {
+    pub type: StateType
+    pub trigger_type: TriggerType
+    pub trigger_action: TriggerSource
+    pub position: Position
+    pub valid_titles: Vec<str>
+    pub pending: bool
+    pub at_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct DeferredState {
+    pub resource: u64
+    pub canceled: bool
+}
+
+@derive(Eq, Show)
+pub struct CodeActionModel {
+    pub disposed: bool = false
+    pub model: Option<EditorModel> = .None
+    pub selection: Selection = Selection { start_line: 1u64, start_col: 1u64, end_line: 1u64, end_col: 1u64 }
+    pub registry: Vec<Provider> = []
+    pub markers: Vec<Marker> = []
+    pub lightbulb: LightbulbMode = .On
+    pub ignore_lightbulb_off: bool = false
+    pub include_nearby_quick_fixes: bool = false
+    pub now_ms: u64 = 0u64
+    pub auto_deadline: Option<u64> = .None
+    pub transition_deadline: Option<u64> = .None
+    pub pending_transition: Option<StateEvent> = .None
+    pub state_type: StateType = .Empty
+    pub state_trigger: Option<Trigger> = .None
+    pub state_position: Position = Position { line: 1u64, col: 1u64 }
+    pub state_valid_titles: Vec<str> = []
+    pub state_pending: bool = false
+    pub state_set: Option<ActionSet> = .None
+    pub events: Vec<StateEvent> = []
+    pub supported_code_actions: str = ""
+    pub next_resource: u64 = 1u64
+    pub owned_resource: Option<u64> = .None
+    pub deferred_auto: bool = false
+    pub canceled_resource: Option<u64> = .None
+    pub canceled_pending: Vec<DeferredState> = []
+    pub disposed_resources: Vec<u64> = []
+}
+
+pub fn CodeActionModel.new(model: Option<EditorModel>, registry: [Provider], selection: Selection, markers: [Marker], include_nearby: bool) -> CodeActionModel {
+    let providers: Vec<Provider> = []
+    for p in registry {
+        providers.push(p.clone())
+    }
+    let owned_markers: Vec<Marker> = []
+    for m in markers {
+        owned_markers.push(m.clone())
+    }
+    let c = CodeActionModel {
+        model: model.clone()
+        selection: selection
+        registry: providers
+        markers: owned_markers
+        include_nearby_quick_fixes: include_nearby
+    }
+    c.update()
+    c
+}
+
+pub fn CodeActionModel.new_deferred(model: Option<EditorModel>, registry: [Provider], selection: Selection, markers: [Marker], include_nearby: bool) -> CodeActionModel {
+    let providers: Vec<Provider> = []
+    for p in registry {
+        providers.push(p.clone())
+    }
+    let owned_markers: Vec<Marker> = []
+    for m in markers {
+        owned_markers.push(m.clone())
+    }
+    let c = CodeActionModel {
+        model: model.clone()
+        selection: selection
+        registry: providers
+        markers: owned_markers
+        include_nearby_quick_fixes: include_nearby
+        deferred_auto: true
+    }
+    c.update()
+    c
+}
+
+pub fn CodeActionModel.dispose_count(c: CodeActionModel, resource: u64) -> u64 {
+    let n = 0u64
+    for id in c.disposed_resources {
+        if id == resource {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn CodeActionModel.is_resource_disposed(c: CodeActionModel, resource: u64) -> bool {
+    c.dispose_count(resource) > 0u64
+}
+
+priv fn CodeActionModel.record_dispose(mut c: CodeActionModel, resource: u64) {
+    if resource != 0u64 {
+        c.disposed_resources.push(resource)
+    }
+}
+
+pub fn CodeActionModel.dispose(mut c: CodeActionModel) {
+    if c.disposed {
+        return
+    }
+    c.disposed = true
+    c.auto_deadline = .None
+    c.transition_deadline = .None
+    match c.owned_resource {
+        .Some(r) => {
+            c.record_dispose(r)
+            c.owned_resource = .None
+        }
+        .None => {}
+    }
+    c.state_type = .Empty
+    c.state_trigger = .None
+    c.state_valid_titles = []
+    c.state_pending = false
+    c.state_set = .None
+}
+
+priv fn CodeActionModel.push_event(mut c: CodeActionModel, event: StateEvent) {
+    c.events.push(event.clone())
+}
+
+pub fn CodeActionModel.clear_events(mut c: CodeActionModel) {
+    c.events = []
+}
+
+pub fn CodeActionModel.triggered_events(c: CodeActionModel) -> Vec<StateEvent> {
+    let out: Vec<StateEvent> = []
+    for e in c.events.clone() {
+        if e.type == .Triggered {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+pub fn CodeActionModel.auto_triggered_count(c: CodeActionModel) -> u64 {
+    let n = 0u64
+    for e in c.events.clone() {
+        if e.type == .Triggered && e.trigger_type == .Auto {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn CodeActionModel.set_state_empty(mut c: CodeActionModel) {
+    if c.state_type == .Empty {
+        return
+    }
+    if c.state_type == .Triggered && c.state_pending {
+        // Canceling a pending automatic request records it for completion-time disposal.
+        match c.auto_deadline {
+            .Some(_) => {}
+            .None => {}
+        }
+    }
+    c.state_type = .Empty
+    c.state_trigger = .None
+    c.state_valid_titles = []
+    c.state_pending = false
+    c.state_set = .None
+    let ev = StateEvent {
+        type: .Empty
+        trigger_type: .Auto
+        trigger_action: .Default
+        position: c.state_position
+        valid_titles: []
+        pending: false
+        at_ms: c.now_ms
+    }
+    c.push_event(ev)
+}
+
+/// Defer the next automatic request so its late completion can be tested (mirrors a provider
+/// whose promise is still pending when a manual trigger arrives).
+pub fn CodeActionModel.defer_next_automatic(mut c: CodeActionModel) {
+    c.deferred_auto = true
+}
+
+pub fn CodeActionModel.advance(mut c: CodeActionModel, ms: u64) {
+    let target = c.now_ms + ms
+    // Process timers chronologically by repeatedly moving to the earliest deadline.
+    let guard = 0u64
+    while guard < 64u64 {
+        guard += 1u64
+        let next = target + 1u64
+        match c.auto_deadline {
+            .Some(t) => if t <= target && t < next { next = t }
+            .None => {}
+        }
+        match c.transition_deadline {
+            .Some(t) => if t <= target && t < next { next = t }
+            .None => {}
+        }
+        if next > target {
+            break
+        }
+        c.now_ms = next
+        let fire_auto = match c.auto_deadline {
+            .Some(t) => t == next
+            .None => false
+        }
+        if fire_auto {
+            c.auto_deadline = .None
+            c.fire_auto()
+        }
+        let fire_transition = match c.transition_deadline {
+            .Some(t) => t == next
+            .None => false
+        }
+        if fire_transition {
+            c.transition_deadline = .None
+            match c.pending_transition.clone() {
+                .Some(ev) => {
+                    c.pending_transition = .None
+                    c.state_type = ev.type
+                    c.state_position = ev.position
+                    c.state_valid_titles = ev.valid_titles.clone()
+                    c.state_pending = ev.pending
+                    c.push_event(ev)
+                }
+                .None => {}
+            }
+        }
+    }
+    c.now_ms = target
+}
+
+pub fn CodeActionModel.set_lightbulb(mut c: CodeActionModel, mode: LightbulbMode) {
+    c.lightbulb = mode
+    c.update()
+}
+
+pub fn CodeActionModel.set_selection(mut c: CodeActionModel, selection: Selection) {
+    c.selection = selection
+    c.schedule_auto()
+}
+
+pub fn CodeActionModel.set_position(mut c: CodeActionModel, line: u64, col: u64) {
+    c.set_selection(Selection.at(line, col))
+}
+
+pub fn CodeActionModel.change_markers(mut c: CodeActionModel, uri: str, markers: [Marker]) {
+    // Replace markers belonging to uri.
+    let kept: Vec<Marker> = []
+    for m in c.markers.clone() {
+        if m.uri != uri {
+            kept.push(m.clone())
+        }
+    }
+    for m in markers {
+        kept.push(m.clone())
+    }
+    c.markers = kept
+    match c.model.clone() {
+        .Some(m) => if m.uri == uri { c.schedule_auto() }
+        .None => {}
+    }
+}
+
+pub fn CodeActionModel.set_model(mut c: CodeActionModel, model: Option<EditorModel>) {
+    c.model = model.clone()
+    c.update()
+}
+
+priv fn CodeActionModel.schedule_auto(mut c: CodeActionModel) {
+    if c.disposed {
+        return
+    }
+    c.auto_deadline = .Some(c.now_ms + AUTO_TRIGGER_DELAY)
+}
+
+priv fn CodeActionModel.registry_has(c: CodeActionModel, model: EditorModel) -> bool {
+    let any = false
+    for p in c.registry.clone() {
+        // Registry.has ignores language matching details in this pure model: any provider
+        // registered in the controller is considered available for the editor language.
+        any = true
+    }
+    any
+}
+
+priv fn CodeActionModel.registry_supported(c: CodeActionModel, model: EditorModel) -> str {
+    let kinds: Vec<str> = []
+    for p in c.registry.clone() {
+        for k in p.provided_kinds.clone() {
+            kinds.push(k.clone())
+        }
+    }
+    // Join with spaces matching SUPPORTED_CODE_ACTIONS context value.
+    let out = ""
+    for k in kinds {
+        if out.is_empty() {
+            out = k.clone()
+        } else {
+            out = "${out} ${k.clone()}"
+        }
+    }
+    out
+}
+
+pub fn CodeActionModel.update(mut c: CodeActionModel) {
+    if c.disposed {
+        return
+    }
+    c.auto_deadline = .None
+    c.transition_deadline = .None
+    c.pending_transition = .None
+    c.set_state_empty()
+    // codeActionsDisposable.clear()
+    match c.owned_resource {
+        .Some(r) => {
+            c.record_dispose(r)
+            c.owned_resource = .None
+        }
+        .None => {}
+    }
+    match c.model.clone() {
+        .Some(model) => {
+            if c.registry_has(model.clone()) && !model.read_only {
+                c.supported_code_actions = c.registry_supported(model.clone())
+                // Constructor/first oracle trigger is immediate Auto, matching _update().
+                c.perform_trigger(Trigger.auto(), c.selection)
+            } else {
+                c.supported_code_actions = ""
+            }
+        }
+        .None => {
+            c.supported_code_actions = ""
+        }
+    }
+}
+
+/// Trigger the model with an explicit trigger (e.g. Invoke QuickFix). Cancels/clears previous
+/// owned actions and (if it is an automatic trigger) honores the debounced oracle range.
+pub fn CodeActionModel.trigger(mut c: CodeActionModel, trigger: Trigger) {
+    if c.disposed {
+        return
+    }
+    let model = match c.model.clone() {
+        .Some(m) => m
+        .None => {
+            c.set_state_empty()
+            return
+        }
+    }
+    // trigger() clears currently owned actions before the new oracle result is installed.
+    match c.owned_resource {
+        .Some(r) => {
+            c.record_dispose(r)
+            c.owned_resource = .None
+        }
+        .None => {}
+    }
+    let prev_type = c.state_type
+    let prev_trigger = c.state_trigger.clone()
+    let prev_position = c.state_position
+    let selection_opt = oracle_selection(.Some(model.clone()), c.selection, trigger.clone(), c.lightbulb, c.ignore_lightbulb_off)
+    let selection = match selection_opt {
+        .Some(s) => s
+        .None => {
+            c.set_state_empty()
+            return
+        }
+    }
+    if trigger.type == .Auto {
+        c.perform_trigger(trigger, selection)
+        return
+    }
+    // Manual trigger: perform immediately.
+    let _ = prev_type
+    let _ = prev_trigger
+    let _ = prev_position
+    c.perform_trigger(trigger, selection)
+}
+
+pub fn CodeActionModel.fire_auto(mut c: CodeActionModel) {
+    if c.disposed {
+        return
+    }
+    let model = match c.model.clone() {
+        .Some(m) => m
+        .None => return
+    }
+    let trigger = Trigger.auto()
+    let selection_opt = oracle_selection(.Some(model), c.selection, trigger.clone(), c.lightbulb, c.ignore_lightbulb_off)
+    match selection_opt {
+        .Some(selection) => c.perform_trigger(trigger, selection)
+        .None => c.set_state_empty()
+    }
+}
+
+priv fn CodeActionModel.allocate_resource(mut c: CodeActionModel) -> u64 {
+    let r = c.next_resource
+    c.next_resource = r + 1u64
+    r
+}
+
+priv fn is_manual_to_auto(prev_type: StateType, prev_trigger: Option<Trigger>, prev_pos: Position, trigger: Trigger, new_pos: Position) -> bool {
+    if prev_type != .Triggered || trigger.type != .Auto {
+        return false
+    }
+    match prev_trigger {
+        .Some(old) => old.type == .Invoke && (prev_pos.line != new_pos.line || prev_pos.col != new_pos.col)
+        .None => false
+    }
+}
+
+priv fn CodeActionModel.perform_trigger(mut c: CodeActionModel, trigger: Trigger, selection: Selection) {
+    if c.disposed {
+        return
+    }
+    let model = match c.model.clone() {
+        .Some(m) => m
+        .None => return
+    }
+    let position = selection.start_position()
+    if trigger.type == .Auto && c.deferred_auto {
+        c.deferred_auto = false
+        let resource = c.allocate_resource()
+        let titles: Vec<str> = []
+        // Store pending resource on a field consumed when canceled/completed.
+        c.canceled_resource = .Some(resource)
+        let ev = StateEvent {
+            type: .Triggered
+            trigger_type: trigger.type
+            trigger_action: trigger.trigger_action
+            position: position
+            valid_titles: titles
+            pending: true
+            at_ms: c.now_ms
+        }
+        c.state_type = .Triggered
+        c.state_trigger = .Some(trigger.clone())
+        c.state_position = position
+        c.state_valid_titles = []
+        c.state_pending = true
+        c.state_set = .None
+        c.push_event(ev)
+        return
+    }
+    let resource = c.allocate_resource()
+    let set = if c.include_nearby_quick_fixes && trigger.type == .Invoke && c.is_nearby_request(trigger.clone()) {
+        c.nearby_get_code_actions(model.clone(), selection, trigger.clone(), resource)
+    } else {
+        get_code_actions(c.registry.clone(), model.clone(), selection, trigger.clone(), false, resource)
+    }
+    // _setCodeActions installs ownership of the result.
+    c.owned_resource = .Some(resource)
+    c.state_set = .Some(set.clone())
+    let titles: Vec<str> = []
+    for item in set.valid_actions.clone() {
+        titles.push(item.action.title.clone())
+    }
+    // Manual-to-auto transition with a different position is reported 500ms later.
+    let delayed = is_manual_to_auto(c.state_type, c.state_trigger.clone(), c.state_position, trigger.clone(), position)
+    // Cancel previous pending automatic request if any.
+    if c.state_type == .Triggered && c.state_pending {
+        match c.canceled_resource {
+            .Some(r) => {
+                c.canceled_pending.push(DeferredState { resource: r, canceled: true })
+                c.canceled_resource = .None
+            }
+            .None => {}
+        }
+    }
+    let ev = StateEvent {
+        type: .Triggered
+        trigger_type: trigger.type
+        trigger_action: trigger.trigger_action
+        position: position
+        valid_titles: titles.clone()
+        pending: false
+        at_ms: c.now_ms
+    }
+    if delayed {
+        c.pending_transition = .Some(ev)
+        c.transition_deadline = .Some(c.now_ms + MANUAL_TO_AUTO_DELAY)
+    } else {
+        c.transition_deadline = .None
+        c.pending_transition = .None
+        c.state_type = .Triggered
+        c.state_trigger = .Some(trigger.clone())
+        c.state_position = position
+        c.state_valid_titles = titles
+        c.state_pending = false
+        c.push_event(ev)
+    }
+}
+
+priv fn CodeActionModel.is_nearby_request(c: CodeActionModel, trigger: Trigger) -> bool {
+    if trigger.trigger_action == .QuickFix {
+        return true
+    }
+    match trigger.CodeActionFilter.include.clone() {
+        .Some(inc) => kind_contains(KIND_QUICKFIX, inc)
+        .None => false
+    }
+}
+
+pub fn CodeActionModel.take_code_actions(mut c: CodeActionModel, actions: ActionSet) -> Option<ActionSet> {
+    match c.owned_resource {
+        .Some(r) => {
+            if r == actions.resource {
+                c.owned_resource = .None
+                return .Some(actions.clone())
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+pub fn CodeActionModel.dispose_actions(mut c: CodeActionModel, actions: ActionSet) -> u64 {
+    c.record_dispose(actions.resource)
+    match c.owned_resource {
+        .Some(r) => if r == actions.resource { c.owned_resource = .None }
+        .None => {}
+    }
+    c.dispose_count(actions.resource)
+}
+
+/// Complete a previously deferred automatic request that was canceled by the manual trigger.
+/// The canceled result is disposed and discarded; it never replaces or disposes the manual set.
+pub fn CodeActionModel.complete_canceled_automatic(mut c: CodeActionModel) {
+    let remaining: Vec<DeferredState> = []
+    for d in c.canceled_pending.clone() {
+        c.record_dispose(d.resource)
+    }
+    c.canceled_pending = remaining
+}
+
+/// Nearby quick fix search from `codeActionModel.ts`: use quick fixes found at the selection,
+/// else search markers on the cursor line, query quickfix actions at each marker end, dedupe by
+/// title and rank preferred first with AI fixes last.
+priv fn CodeActionModel.nearby_get_code_actions(mut c: CodeActionModel, model: EditorModel, selection: Selection, trigger: Trigger, resource: u64) -> ActionSet {
+    let base = get_code_actions(c.registry.clone(), model.clone(), selection, trigger.clone(), false, resource)
+    let all_actions = base.all_actions.clone()
+    let current_actions = base.valid_actions.clone()
+    let found = false
+    for item in base.valid_actions.clone() {
+        let a = item.action.clone()
+        if !a.kind.is_empty() && kind_contains(KIND_QUICKFIX, a.kind) && !a.is_ai {
+            found = true
+        }
+    }
+    let documentation = base.documentation.clone()
+    let invoked = base.invoked.clone()
+    if found {
+        return ActionSet {
+            valid_actions: current_actions
+            all_actions: all_actions
+            documentation: documentation
+            has_auto_fix: base.has_auto_fix
+            has_ai_fix: base.has_ai_fix
+            all_ai_fixes: base.all_ai_fixes
+            invoked: invoked
+            resource: resource
+        }
+    }
+    let all_markers: Vec<Marker> = []
+    for m in c.markers.clone() {
+        if m.uri == model.uri {
+            all_markers.push(m.clone())
+        }
+    }
+    if all_markers.is_empty() {
+        return base
+    }
+    let curr = selection.position()
+    let distance = 18446744073709551615u64
+    for marker in all_markers.clone() {
+        let col = marker.end_col
+        let row = marker.end_line
+        let start_row = marker.start_line
+        if row == curr.line || start_row == curr.line {
+            let inner_filter = trigger.CodeActionFilter.clone()
+            if inner_filter.include.is_none() {
+                inner_filter.include = .Some(KIND_QUICKFIX.clone())
+            }
+            let inner_trigger = Trigger {
+                type: trigger.type
+                trigger_action: trigger.trigger_action
+                CodeActionFilter: inner_filter
+                auto_apply: trigger.auto_apply
+                not_available_message: trigger.not_available_message.clone()
+                position_line: row
+                position_col: col
+            }
+            let at_marker = Selection.at(row, col)
+            let actions_at_marker = get_code_actions(c.registry.clone(), model.clone(), at_marker, inner_trigger, false, resource)
+            for id in actions_at_marker.invoked.clone() {
+                invoked.push(id.clone())
+            }
+            if !actions_at_marker.valid_actions.is_empty() {
+                if base.all_actions.is_empty() {
+                    for item in actions_at_marker.all_actions.clone() {
+                        all_actions.push(item.clone())
+                    }
+                }
+                let new_distance = if curr.col > col { curr.col - col } else { col - curr.col }
+                if new_distance < distance {
+                    let prepend: Vec<Item> = actions_at_marker.valid_actions.clone()
+                    for item in current_actions.clone() {
+                        prepend.push(item.clone())
+                    }
+                    current_actions = prepend
+                } else {
+                    for item in actions_at_marker.valid_actions.clone() {
+                        current_actions.push(item.clone())
+                    }
+                }
+            }
+            distance = if curr.col > col { curr.col - col } else { col - curr.col }
+        }
+    }
+    // Dedupe by action title, keeping first occurrence.
+    let deduped: Vec<Item> = []
+    for item in current_actions {
+        let seen = false
+        for existing in deduped.clone() {
+            if existing.action.title == item.action.title {
+                seen = true
+            }
+        }
+        if !seen {
+            deduped.push(item.clone())
+        }
+    }
+    // Stable sort: preferred first, then non-AI before AI.
+    let sorted: Vec<Item> = []
+    for item in deduped {
+        let next: Vec<Item> = []
+        let placed = false
+        for existing in sorted {
+            if !placed && nearby_compare(item.clone(), existing.clone()) < 0 {
+                next.push(item.clone())
+                next.push(existing.clone())
+                placed = true
+            } else {
+                next.push(existing.clone())
+            }
+        }
+        if !placed {
+            next.push(item.clone())
+        }
+        sorted = next
+    }
+    let has_auto_fix = false
+    let has_ai_fix = false
+    let all_ai_fixes = true
+    for item in sorted.clone() {
+        let a = item.action.clone()
+        if !a.kind.is_empty() && kind_contains(KIND_QUICKFIX, a.kind) && a.is_preferred {
+            has_auto_fix = true
+        }
+        if a.is_ai { has_ai_fix = true } else { all_ai_fixes = false }
+    }
+    ActionSet {
+        valid_actions: sorted
+        all_actions: all_actions
+        documentation: documentation
+        has_auto_fix: has_auto_fix
+        has_ai_fix: has_ai_fix
+        all_ai_fixes: all_ai_fixes
+        invoked: invoked
+        resource: resource
+    }
+}
+
+priv fn nearby_compare(a: Item, b: Item) -> i64 {
+    let ca = a.action.clone()
+    let cb = b.action.clone()
+    if ca.is_preferred && !cb.is_preferred {
+        return -1i64
+    }
+    if !ca.is_preferred && cb.is_preferred {
+        return 1i64
+    }
+    if ca.is_ai && !cb.is_ai {
+        return 1i64
+    }
+    if !ca.is_ai && cb.is_ai {
+        return -1i64
+    }
+    0i64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keybinding resolver (`codeActionKeybindingResolver.ts`).
+
+@derive(Eq, Show)
+pub struct KeybindingItem {
+    pub command: str
+    pub kind: Option<str> = .None
+    pub apply: str = ""
+    pub preferred: Option<bool> = .None
+    pub resolved: Option<str> = .None
+}
+
+pub fn KeybindingItem.new(command: str, kind: Option<str>, resolved: str) -> KeybindingItem {
+    KeybindingItem { command: command.clone(), kind: kind.clone(), resolved: .Some(resolved.clone()) }
+}
+
+@derive(Eq, Show)
+pub struct ResolveBinding {
+    pub kind: str
+    pub preferred: bool
+    pub resolved_keybinding: str
+}
+
+priv fn is_code_action_command(command: str) -> bool {
+    command == CMD_REFACTOR || command == CMD_CODE_ACTION || command == CMD_SOURCE_ACTION || command == CMD_ORGANIZE_IMPORTS || command == CMD_FIX_ALL
+}
+
+/// Build the resolver's candidate list from keybinding items, applying the organize-imports and
+/// fix-all command-argument special cases and `CodeActionCommandArgs.fromUser` defaults.
+pub fn resolve_bindings(items: [KeybindingItem]) -> Vec<ResolveBinding> {
+    let out: Vec<ResolveBinding> = []
+    for item in items {
+        if !is_code_action_command(item.command.clone()) {
+            continue
+        }
+        match item.resolved.clone() {
+            .None => continue
+            .Some(resolved) => {
+                let kind = item.kind.clone()
+                let apply = item.apply.clone()
+                if item.command == CMD_ORGANIZE_IMPORTS {
+                    kind = .Some(KIND_SOURCE_ORGANIZE_IMPORTS.clone())
+                    apply = ""
+                } else if item.command == CMD_FIX_ALL {
+                    kind = .Some(KIND_SOURCE_FIX_ALL.clone())
+                    apply = ""
+                }
+                let args = CodeActionCommandArgs.from_user(kind, apply, item.preferred, KIND_NONE, .Never)
+                out.push(ResolveBinding {
+                    kind: args.kind
+                    preferred: args.preferred
+                    resolved_keybinding: resolved
+                })
+            }
+        }
+    }
+    out
+}
+
+/// `bestKeybindingForCodeAction`: candidates whose kind contains the action kind, filtered to
+/// preferred-only candidates when the action is not preferred, then choose the most specific.
+pub fn best_keybinding(action: CodeAction, candidates: Vec<ResolveBinding>) -> Option<ResolveBinding> {
+    if action.kind.is_empty() {
+        return .None
+    }
+    let matching: Vec<ResolveBinding> = []
+    for candidate in candidates.clone() {
+        if !kind_contains(candidate.kind, action.kind) {
+            continue
+        }
+        if candidate.preferred && !action.is_preferred {
+            continue
+        }
+        matching.push(candidate.clone())
+    }
+    let current: Option<ResolveBinding> = .None
+    let i = matching.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        i -= 1u64
+        let candidate = matching[idx].clone()
+        match current.clone() {
+            .None => current = .Some(candidate)
+            .Some(best) => {
+                if kind_contains(best.kind, candidate.kind) {
+                    current = .Some(candidate)
+                }
+            }
+        }
+    }
+    current
+}
+
+/// Resolve the keybinding label for a code action.
+pub fn resolve_keybinding(action: CodeAction, candidates: Vec<ResolveBinding>) -> Option<str> {
+    if action.kind.is_empty() {
+        return .None
+    }
+    match best_keybinding(action, candidates) {
+        .Some(b) => .Some(b.resolved_keybinding.clone())
+        .None => .None
+    }
+}

@@ -1,0 +1,913 @@
+/// Multiple selections and multi-cursor editing for the Aorta editor.
+///
+/// Every offset is a UTF-8 byte offset into the document text. Carets and selection edges are
+/// normalised to extended grapheme cluster boundaries, so an edit never splits a combining
+/// sequence, an emoji or a CRLF pair. The cursor at the end of the list is the primary cursor.
+///
+/// Overlapping or duplicate selections are allowed while they are being collected. Commands that
+/// read the selection set or edit the document first take the union of overlapping spans, so the
+/// same bytes are never replaced twice.
+namespace aorta.cursors
+
+priv const TAB_COLS: u64 = 4
+
+/// One selection with its remembered screen column for vertical movement.
+@derive(Copy, Eq)
+pub struct Cursor {
+    pub anchor: u64,
+    pub caret: u64,
+    /// Screen column last aimed for; kept when vertical movement clamps on a short row.
+    pub goal: u64,
+}
+
+/// Half-open byte range `[lo, hi)` covered by a cursor, whichever way it is directed.
+pub fn Cursor.lo(c: Cursor) -> u64 {
+    if c.anchor < c.caret { c.anchor } else { c.caret }
+}
+
+pub fn Cursor.hi(c: Cursor) -> u64 {
+    if c.anchor > c.caret { c.anchor } else { c.caret }
+}
+
+pub fn Cursor.is_empty(c: Cursor) -> bool {
+    c.anchor == c.caret
+}
+
+/// The complete multi-cursor state of one view. The last entry is primary.
+@derive(Eq)
+pub struct Cursors {
+    priv list: Vec<Cursor>,
+}
+
+/// The first and last byte any cursor covers.
+pub fn Cursors.range(state: Cursors) -> (u64, u64) {
+    let lo = state.list[0].lo()
+    let hi = state.list[0].hi()
+    for c in state.list {
+        if c.lo() < lo { lo = c.lo() }
+        if c.hi() > hi { hi = c.hi() }
+    }
+    (lo, hi)
+}
+
+/// The same cursors in text that starts `add - sub` bytes later: moving them into a window of the
+/// document and back again, so an edit need not copy the whole file.
+pub fn Cursors.moved(state: Cursors, add: u64, sub: u64) -> Cursors {
+    let out: Vec<Cursor> = Vec.with_capacity(state.list.len())
+    for c in state.list { out.push(Cursor { anchor: c.anchor + add - sub, caret: c.caret + add - sub, goal: c.goal }) }
+    Cursors { list: move out }
+}
+
+/// Result of a multi-cursor edit: the whole new text (one undo step) and the collapsed cursors.
+@derive(Eq)
+pub struct EditResult {
+    pub text: str,
+    pub cursors: Cursors,
+}
+
+/// Number of cursors, always at least one.
+pub fn Cursors.len(state: Cursors) -> u64 {
+    state.list.len()
+}
+
+/// Cursor at list index `i`, if present.
+pub fn Cursors.get(state: Cursors, i: u64) -> Option<Cursor> {
+    state.list.get_cloned(i)
+}
+
+/// The primary cursor, the last one in the list.
+pub fn Cursors.primary(state: Cursors) -> Cursor {
+    state.list[state.list.len() - 1]
+}
+
+/// A copy of every cursor in list order, primary last.
+pub fn Cursors.all(state: Cursors) -> Vec<Cursor> {
+    copy_list(state)
+}
+
+priv fn copy_list(state: Cursors) -> Vec<Cursor> {
+    let out: Vec<Cursor> = Vec.with_capacity(state.list.len())
+    let i: u64 = 0
+    while i < state.list.len() {
+        out.push(state.list[i])
+        i += 1
+    }
+    out
+}
+
+/// Largest extended grapheme boundary at or before `at`, clamped to the text length.
+@budget(max_heap_allocs: 0)
+priv fn snap(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if at >= n { return n }
+    if at == 0 { return 0 }
+    // Walk back to the cluster touching `at` instead of rescanning the whole prefix.
+    let p = at
+    while p > 0 && !text.is_char_boundary(p) { p -= 1 }
+    if p == 0 { return 0 }
+    let start = std.text.prev_grapheme(text, p)
+    let next = std.text.next_grapheme(text, start)
+    while next < p {
+        start = next
+        next = std.text.next_grapheme(text, start)
+    }
+    if next == p { p } else { start }
+}
+
+/// Screen columns one grapheme takes when it starts at column `col`.
+priv fn cell_cols(cluster: str, col: u64) -> u64 {
+    let first = cluster.byte(0)
+    if first == 9u8 { return TAB_COLS - col % TAB_COLS }
+    if first < 128u8 { return 1 }
+    let w = cluster.str_width()
+    if w == 0 { 1 } else { w }
+}
+
+/// Screen column of the grapheme boundary `at` on its row.
+priv fn column_of(index: aorta.LineIndex, text: str, at: u64) -> u64 {
+    let row = index.row_of(at) ?? 0
+    let start = index.line_start(row) ?? 0
+    let end = index.line_end(text, row) ?? text.len()
+    let stop = if at < end { at } else { end }
+    let i = start
+    let col: u64 = 0
+    while i < stop {
+        let next = std.text.next_grapheme(text, i)
+        col += cell_cols(text[i..next], col)
+        i = next
+    }
+    col
+}
+
+/// Byte offset nearest to screen column `want` on `row`, clamped to the row end.
+priv fn at_col(index: aorta.LineIndex, text: str, row: u64, want: u64) -> u64 {
+    let start = index.line_start(row) ?? 0
+    let end = index.line_end(text, row) ?? text.len()
+    let i = start
+    let col: u64 = 0
+    while i < end {
+        let next = std.text.next_grapheme(text, i)
+        let w = cell_cols(text[i..next], col)
+        if col + w > want { return if (want - col) * 2 >= w && w > 1 { next } else { i } }
+        col += w
+        i = next
+    }
+    end
+}
+
+/// A boundary-snapped cursor with its goal column recomputed from its caret.
+priv fn seat_with(index: aorta.LineIndex, text: str, anchor: u64, caret: u64) -> Cursor {
+    let a = snap(text, anchor)
+    let c = snap(text, caret)
+    Cursor { anchor: a, caret: c, goal: column_of(index, text, c) }
+}
+
+/// A boundary-snapped cursor built from its own line index.
+priv fn seat(text: str, anchor: u64, caret: u64) -> Cursor {
+    let index = aorta.LineIndex.new(text)
+    seat_with(index, text, anchor, caret)
+}
+
+priv fn with_list(move list: Vec<Cursor>) -> Cursors {
+    Cursors { list: list }
+}
+
+/// A fresh state holding one cursor. Out-of-range offsets clamp and split clusters snap left.
+pub fn cursors_new(text: str, anchor: u64, caret: u64) -> Cursors {
+    with_list([seat(text, anchor, caret)])
+}
+
+/// Adds another cursor. Overlaps are kept in the list until the selection set is read or edited.
+pub fn cursors_add(text: str, state: Cursors, anchor: u64, caret: u64) -> Cursors {
+    let out = copy_list(state)
+    out.push(seat(text, anchor, caret))
+    with_list(out)
+}
+
+/// The primary cursor alone, collapsed or selected as it was.
+pub fn cursors_primary_only(text: str, state: Cursors) -> Cursors {
+    let p = state.list[state.list.len() - 1]
+    with_list([seat(text, p.anchor, p.caret)])
+}
+
+/// Whether two spans overlap, or one is an empty caret touching or inside the other.
+priv fn spans_join(a: aorta.FindMatch, b: aorta.FindMatch) -> bool {
+    if b.start < a.end { return true }
+    if b.start == a.end && (a.start == a.end || b.start == b.end) { return true }
+    a.start == a.end && a.start == b.start
+}
+
+/// Sorted, merged union of every selection: the ranges an edit or a draw actually touches.
+pub fn cursors_spans(text: str, state: Cursors) -> Vec<aorta.FindMatch> {
+    if state.list.len() == 1 {
+        let c = state.list[0]
+        return [aorta.FindMatch { start: snap(text, c.lo()), end: snap(text, c.hi()) }]
+    }
+    let raw: Vec<aorta.FindMatch> = Vec.with_capacity(state.list.len())
+    let k: u64 = 0
+    while k < state.list.len() {
+        let c = state.list[k]
+        raw.push(aorta.FindMatch { start: snap(text, c.lo()), end: snap(text, c.hi()) })
+        k += 1
+    }
+    let n = raw.len()
+    raw.sort_by { (a: aorta.FindMatch, b: aorta.FindMatch) -> Ordering =>
+        if a.start != b.start {
+            if a.start < b.start { .Less } else { .Greater }
+        } else if a.end != b.end {
+            if a.end < b.end { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<aorta.FindMatch> = []
+    let p: u64 = 0
+    while p < n {
+        let hit = raw[p]
+        if out.is_empty() {
+            out.push(hit)
+        } else {
+            let last = out.len() - 1
+            let cur = out[last]
+            if spans_join(cur, hit) {
+                if hit.end > cur.end { out[last] = aorta.FindMatch { start: cur.start, end: hit.end } }
+            } else {
+                out.push(hit)
+            }
+        }
+        p += 1
+    }
+    out
+}
+
+/// Index of the merged span that owns the primary cursor's range.
+priv fn primary_group(text: str, state: Cursors, merged: Vec<aorta.FindMatch>) -> u64 {
+    let p = state.list[state.list.len() - 1]
+    let lo = snap(text, p.lo())
+    let hi = snap(text, p.hi())
+    let i: u64 = 0
+    while i < merged.len() {
+        let m = merged[i]
+        if lo >= m.start && hi <= m.end { return i }
+        i += 1
+    }
+    0
+}
+
+/// Moves the cursor belonging to `primary` to the end of the list.
+priv fn rotate_primary(list: Vec<Cursor>, primary: u64) -> Vec<Cursor> {
+    let out: Vec<Cursor> = Vec.with_capacity(list.len())
+    let i: u64 = 0
+    while i < list.len() {
+        if i != primary { out.push(list[i]) }
+        i += 1
+    }
+    if primary < list.len() { out.push(list[primary]) }
+    out
+}
+
+/// Applies non-overlapping sorted splices, leaving one collapsed cursor after each replacement.
+priv fn apply_splices(text: str, primary: u64, splices: Vec<aorta.FindMatch>, replacement: str) -> EditResult {
+    let size = text.len()
+    for cut in splices { size = size - (cut.end - cut.start) + replacement.len() }
+    let b = std.text.Builder.with_capacity(size)
+    let positions: Vec<u64> = Vec.with_capacity(splices.len())
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < splices.len() {
+        let cut = splices[i]
+        if cut.start > pos { b.push_str(text[pos..cut.start]) }
+        b.push_str(replacement)
+        positions.push(b.len())
+        pos = cut.end
+        i += 1
+    }
+    if pos < text.len() { b.push_str(text[pos..text.len()]) }
+    let next = b.finish()
+    let index = aorta.LineIndex.new(next)
+    let list: Vec<Cursor> = Vec.with_capacity(positions.len())
+    let j: u64 = 0
+    while j < positions.len() {
+        let at = positions[j]
+        let floor = snap(next, at)
+        let caret = if floor == at { at } else { std.text.next_grapheme(next, floor) }
+        list.push(Cursor { anchor: caret, caret: caret, goal: column_of(index, next, caret) })
+        j += 1
+    }
+    let ordered: Vec<Cursor> = if list.is_empty() { [Cursor { anchor: 0, caret: 0, goal: 0 }] } else { rotate_primary(list, primary) }
+    EditResult { text: next, cursors: with_list(ordered) }
+}
+
+/// Typing: replaces every selected range with `typed` and collapses the cursors after it.
+/// Overlapping selections become one replacement, so shared bytes are never duplicated.
+pub fn cursors_insert(text: str, state: Cursors, typed: str) -> EditResult {
+    let merged = cursors_spans(text, state)
+    let primary = primary_group(text, state, merged)
+    apply_splices(text, primary, merged, typed)
+}
+
+/// One deletion per merged range, or one grapheme cluster beside an empty caret.
+priv fn erase(text: str, state: Cursors, back: bool) -> EditResult {
+    let merged = cursors_spans(text, state)
+    let primary = primary_group(text, state, merged)
+    let n = text.len()
+    let splices: Vec<aorta.FindMatch> = Vec.with_capacity(merged.len())
+    let i: u64 = 0
+    while i < merged.len() {
+        let m = merged[i]
+        if m.end > m.start {
+            splices.push(aorta.FindMatch { start: m.start, end: m.end })
+        } else if back {
+            if m.start > 0 {
+                let prev = std.text.prev_grapheme(text, m.start)
+                splices.push(aorta.FindMatch { start: prev, end: m.start })
+            } else {
+                splices.push(aorta.FindMatch { start: 0, end: 0 })
+            }
+        } else {
+            if m.start < n {
+                let next = std.text.next_grapheme(text, m.start)
+                splices.push(aorta.FindMatch { start: m.start, end: next })
+            } else {
+                splices.push(aorta.FindMatch { start: n, end: n })
+            }
+        }
+        i += 1
+    }
+    apply_splices(text, primary, splices, "")
+}
+
+/// Backspace: removes each selection, or the grapheme cluster before each empty caret.
+pub fn cursors_backspace(text: str, state: Cursors) -> EditResult {
+    erase(text, state, true)
+}
+
+/// Delete: removes each selection, or the grapheme cluster after each empty caret.
+pub fn cursors_delete(text: str, state: Cursors) -> EditResult {
+    erase(text, state, false)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+/// Word around `at`; a caret just after a word still picks that word.
+priv fn word_at(text: str, at: u64) -> aorta.FindMatch {
+    let n = text.len()
+    let lo = at
+    let hi = at
+    if at < n && is_word_byte(text.byte(at)) {
+        while lo > 0 && is_word_byte(text.byte(lo - 1)) { lo -= 1 }
+        while hi < n && is_word_byte(text.byte(hi)) { hi += 1 }
+    } else if at > 0 && at <= n && is_word_byte(text.byte(at - 1)) {
+        while lo > 0 && is_word_byte(text.byte(lo - 1)) { lo -= 1 }
+        while hi < n && is_word_byte(text.byte(hi)) { hi += 1 }
+    }
+    aorta.FindMatch { start: lo, end: hi }
+}
+
+priv fn covered(spans: Vec<aorta.FindMatch>, hit: aorta.FindMatch) -> bool {
+    let i: u64 = 0
+    while i < spans.len() {
+        let s = spans[i]
+        if hit.start < s.end && hit.end > s.start { return true }
+        if hit.start == s.start && hit.end == s.end { return true }
+        i += 1
+    }
+    false
+}
+
+/// Find a literal occurrence whose endpoints can be selected without splitting a grapheme.
+priv fn find_cluster_match(text: str, query: str, from: u64) -> Option<aorta.FindMatch> {
+    let next = from
+    loop {
+        let .Some(hit) = aorta.find_next(text, query, next, false) else { return .None }
+        let floor = snap(text, hit.start)
+        if floor == hit.start && snap(text, hit.end) == hit.end { return .Some(hit) }
+        next = std.text.next_grapheme(text, floor)
+    }
+}
+
+/// Ctrl+D. With an empty primary caret, selects the word under it. With a selection, adds the
+/// next non-overlapping literal occurrence of the primary text after the primary end, wrapping
+/// at the document end and skipping spans already selected. Returns an unchanged copy when no
+/// candidate exists.
+pub fn cursors_select_next(text: str, state: Cursors) -> Cursors {
+    let index = aorta.LineIndex.new(text)
+    let p = state.list[state.list.len() - 1]
+    let lo = snap(text, p.lo())
+    let hi = snap(text, p.hi())
+    if lo == hi {
+        let word = word_at(text, lo)
+        if word.end == word.start { return with_list(copy_list(state)) }
+        let out = copy_list(state)
+        out[out.len() - 1] = seat_with(index, text, word.start, word.end)
+        return with_list(out)
+    }
+    let query = text[lo..hi]
+    let spans = cursors_spans(text, state)
+    let out = copy_list(state)
+    let at = hi
+    let left = text.len() + 1
+    let pos = at
+    let found: Option<aorta.FindMatch> = .None
+    let steps: u64 = 0
+    while steps < left {
+        steps += 1
+        let .Some(hit) = find_cluster_match(text, query, pos) else { break }
+        if !covered(spans, hit) {
+            found = .Some(hit)
+            break
+        }
+        pos = hit.end
+    }
+    if found.is_none() {
+        let limit = hi
+        let pos2: u64 = 0
+        let steps2: u64 = 0
+        while steps2 < left && pos2 < limit {
+            steps2 += 1
+            let .Some(hit) = find_cluster_match(text, query, pos2) else { break }
+            if hit.start >= limit { break }
+            if !covered(spans, hit) {
+                found = .Some(hit)
+                break
+            }
+            pos2 = hit.end
+        }
+    }
+    if found is .Some(hit) {
+        out.push(seat_with(index, text, hit.start, hit.end))
+    }
+    with_list(out)
+}
+
+/// Ctrl+Shift+L. Selects every non-overlapping literal occurrence of the primary selection, or
+/// of the word under an empty primary caret. The occurrences are produced in document order.
+pub fn cursors_select_all(text: str, state: Cursors) -> Cursors {
+    let index = aorta.LineIndex.new(text)
+    let p = state.list[state.list.len() - 1]
+    let lo = snap(text, p.lo())
+    let hi = snap(text, p.hi())
+    let query: str = if lo == hi {
+        let word = word_at(text, lo)
+        if word.end == word.start { return with_list(copy_list(state)) }
+        text[word.start..word.end]
+    } else {
+        text[lo..hi]
+    }
+    let out: Vec<Cursor> = []
+    let pos: u64 = 0
+    let n = text.len()
+    while pos <= n {
+        let .Some(hit) = find_cluster_match(text, query, pos) else { break }
+        out.push(seat_with(index, text, hit.start, hit.end))
+        pos = hit.end
+    }
+    if out.is_empty() { return with_list(copy_list(state)) }
+    with_list(out)
+}
+
+/// Whether a caret already sits empty at `at` in `list`.
+priv fn has_caret(list: Vec<Cursor>, at: u64) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        let c = list[i]
+        if c.lo() == at && c.hi() == at { return true }
+        i += 1
+    }
+    false
+}
+
+/// Adds one cursor above or below every existing cursor's caret row at its remembered column.
+/// The original primary cursor stays primary. Cursors that would duplicate an empty caret are
+/// skipped, and cursors on the first (above) or last (below) row contribute nothing.
+priv fn add_vertical(text: str, state: Cursors, up: bool) -> Cursors {
+    let index = aorta.LineIndex.new(text)
+    let rows = index.line_count()
+    let count = state.list.len()
+    let primary = state.list[count - 1]
+    let out: Vec<Cursor> = Vec.with_capacity(count * 2)
+    let k: u64 = 0
+    while k + 1 < count {
+        out.push(state.list[k])
+        k += 1
+    }
+    let added: Vec<Cursor> = []
+    let i: u64 = 0
+    while i < count {
+        let c = state.list[i]
+        let caret = snap(text, c.caret)
+        let row = index.row_of(caret) ?? 0
+        let can = if up { row > 0 } else { row + 1 < rows }
+        if can {
+            let target = if up { row - 1 } else { row + 1 }
+            let at = at_col(index, text, target, c.goal)
+            if !has_caret(state.list, at) && !has_caret(added, at) {
+                added.push(Cursor { anchor: at, caret: at, goal: c.goal })
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < added.len() {
+        out.push(added[j])
+        j += 1
+    }
+    out.push(primary)
+    with_list(out)
+}
+
+/// Ctrl+Alt+Up (Windows/Linux) or the platform's add-cursor-above chord.
+pub fn cursors_add_above(text: str, state: Cursors) -> Cursors {
+    add_vertical(text, state, true)
+}
+
+/// Ctrl+Alt+Down (Windows/Linux) or the platform's add-cursor-below chord.
+pub fn cursors_add_below(text: str, state: Cursors) -> Cursors {
+    add_vertical(text, state, false)
+}
+
+// ---- Tests ----
+
+test "cursors.new clamps offsets and keeps direction" {
+    let text = "abc"
+    let c = cursors_new(text, 99, 2)
+    assert c.len() == 1
+    let p = c.primary()
+    assert p.anchor == 3 && p.caret == 2
+    assert p.lo() == 2 && p.hi() == 3 && !p.is_empty()
+    assert p.goal == 2
+    assert cursors_spans(text, c) == [aorta.FindMatch { start: 2, end: 3 }]
+    let e = cursors_new("", 10, 3)
+    assert e.primary().anchor == 0 && e.primary().caret == 0
+}
+
+test "cursors spans merge overlapping and duplicate selections but keep adjacent ones" {
+    let text = "abcdefghijkl"
+    let c = cursors_new(text, 1, 4)
+    let c = cursors_add(text, c, 3, 7)
+    let c = cursors_add(text, c, 5, 6)
+    let c = cursors_add(text, c, 2, 2)
+    assert c.len() == 4
+    assert cursors_spans(text, c) == [aorta.FindMatch { start: 1, end: 7 }]
+
+    let adj = cursors_new(text, 1, 3)
+    let adj = cursors_add(text, adj, 3, 5)
+    assert cursors_spans(text, adj) == [aorta.FindMatch { start: 1, end: 3 }, aorta.FindMatch { start: 3, end: 5 }]
+
+    let dup = cursors_new(text, 8, 8)
+    let dup = cursors_add(text, dup, 8, 8)
+    assert cursors_spans(text, dup) == [aorta.FindMatch { start: 8, end: 8 }]
+
+    let touching = cursors_new(text, 2, 5)
+    let touching = cursors_add(text, touching, 5, 5)
+    let touching = cursors_add(text, touching, 2, 2)
+    assert cursors_spans(text, touching) == [aorta.FindMatch { start: 2, end: 5 }]
+
+    let unsorted = cursors_new(text, 9, 11)
+    let unsorted = cursors_add(text, unsorted, 0, 2)
+    assert cursors_spans(text, unsorted) == [aorta.FindMatch { start: 0, end: 2 }, aorta.FindMatch { start: 9, end: 11 }]
+}
+
+test "cursors.insert replaces every selection and collapses after each one" {
+    let text = "foo bar foo baz foo"
+    let c = cursors_new(text, 3, 3)
+    let c = cursors_add(text, c, 11, 11)
+    let c = cursors_add(text, c, 19, 19)
+    let r = cursors_insert(text, c, "X")
+    assert r.text == "fooX bar fooX baz fooX"
+    assert r.cursors.len() == 3
+    assert r.cursors.get(0) == .Some(Cursor { anchor: 4, caret: 4, goal: 4 })
+    assert r.cursors.get(1) == .Some(Cursor { anchor: 13, caret: 13, goal: 13 })
+    assert r.cursors.primary() == Cursor { anchor: 22, caret: 22, goal: 22 }
+
+    let s = cursors_new(text, 11, 8)
+    let s = cursors_add(text, s, 19, 16)
+    let r2 = cursors_insert(text, s, "hi")
+    assert r2.text == "foo bar hi baz hi"
+    assert r2.cursors.len() == 2
+    assert r2.cursors.get(0) == .Some(Cursor { anchor: 10, caret: 10, goal: 10 })
+    assert r2.cursors.primary().caret == 17
+}
+
+test "cursors.insert overlapping selections replace their union once" {
+    let text = "hello world"
+    let c = cursors_new(text, 0, 5)
+    let c = cursors_add(text, c, 3, 8)
+    let c = cursors_add(text, c, 4, 4)
+    let r = cursors_insert(text, c, "X")
+    assert r.text == "Xrld"
+    assert r.cursors.len() == 1
+    assert r.cursors.primary().caret == 1
+
+    let n = cursors_new("abcdef", 1, 4)
+    let n = cursors_add("abcdef", n, 2, 5)
+    let n = cursors_add("abcdef", n, 0, 6)
+    let rn = cursors_insert("abcdef", n, "")
+    assert rn.text == ""
+    assert rn.cursors.len() == 1 && rn.cursors.primary().caret == 0
+}
+
+test "cursors.insert on empty text and empty selections" {
+    let e = cursors_new("", 0, 0)
+    let r = cursors_insert("", e, "a")
+    assert r.text == "a" && r.cursors.primary().caret == 1
+    let r2 = cursors_insert("", r.cursors, "")
+    assert r2.text == "" && r2.cursors.primary().caret == 0
+
+    let c = cursors_new("abc", 1, 1)
+    let c = cursors_add("abc", c, 1, 1)
+    let typed = cursors_insert("abc", c, "Z")
+    assert typed.text == "aZbc"
+    assert typed.cursors.len() == 1 && typed.cursors.primary().caret == 2
+}
+
+test "cursors backspace and delete remove selections or one grapheme" {
+    let text = "abc\ndef\nghi"
+    let c = cursors_new(text, 3, 3)
+    let c = cursors_add(text, c, 7, 7)
+    let r = cursors_backspace(text, c)
+    assert r.text == "ab\nde\nghi"
+    assert r.cursors.len() == 2
+    assert r.cursors.get(1) == .Some(Cursor { anchor: 5, caret: 5, goal: 2 })
+    assert r.cursors.primary().caret == 5
+
+    let d = cursors_new(text, 0, 0)
+    let d = cursors_add(text, d, 4, 4)
+    let d = cursors_add(text, d, 8, 8)
+    let rd = cursors_delete(text, d)
+    assert rd.text == "bc\nef\nhi"
+    assert rd.cursors.len() == 3
+    assert rd.cursors.primary().caret == 6
+
+    let sel = cursors_new("foo bar baz", 0, 3)
+    let sel = cursors_add("foo bar baz", sel, 8, 11)
+    let rs = cursors_backspace("foo bar baz", sel)
+    assert rs.text == " bar "
+    assert rs.cursors.len() == 2
+    assert rs.cursors.get(0) == .Some(Cursor { anchor: 0, caret: 0, goal: 0 })
+    assert rs.cursors.primary().caret == 5
+
+    let rn = cursors_backspace("ab", cursors_new("ab", 0, 0))
+    assert rn.text == "ab"
+    let rd2 = cursors_delete("ab", cursors_new("ab", 2, 2))
+    assert rd2.text == "ab"
+
+    let edge = cursors_new("ab", 0, 0)
+    let edge = cursors_add("ab", edge, 2, 2)
+    let re = cursors_delete("ab", edge)
+    assert re.text == "b"
+    assert re.cursors.len() == 2
+    assert re.cursors.get(0) == .Some(Cursor { anchor: 0, caret: 0, goal: 0 })
+    assert re.cursors.primary().caret == 1
+}
+
+test "cursors edits never split combining clusters, emoji or CRLF" {
+    let text = "e\u{301}x \u{1f600}y"
+    // e + combining mark is bytes 0..3, x is 3..4, space 4..5, emoji 5..9, y 9..10.
+    let mid = cursors_new(text, 1, 2)
+    assert mid.primary().caret == 0 && mid.primary().anchor == 0
+    let b = cursors_new(text, 3, 3)
+    let rb = cursors_backspace(text, b)
+    assert rb.text == "x \u{1f600}y" && rb.cursors.primary().caret == 0
+    let del = cursors_new(text, 0, 0)
+    let rd = cursors_delete(text, del)
+    assert rd.text == "x \u{1f600}y" && rd.cursors.primary().caret == 0
+    let emo = cursors_new(text, 5, 5)
+    let re = cursors_delete(text, emo)
+    assert re.text == "e\u{301}x y" && re.cursors.primary().caret == 5
+    let be = cursors_new(text, 9, 9)
+    let rbe = cursors_backspace(text, be)
+    assert rbe.text == "e\u{301}x y" && rbe.cursors.primary().caret == 5
+
+    let crlf = "a\r\nb\r\nc"
+    let lf = cursors_new(crlf, 1, 1)
+    let lfd = cursors_delete(crlf, lf)
+    assert lfd.text == "ab\r\nc" && lfd.cursors.primary().caret == 1
+    let lb = cursors_new(crlf, 3, 3)
+    let lfb = cursors_backspace(crlf, lb)
+    assert lfb.text == "ab\r\nc" && lfb.cursors.primary().caret == 1
+}
+
+test "cursors ctrl+d selects the word first, then adds occurrences and wraps" {
+    let text = "one two one twone"
+    let c = cursors_new(text, 0, 0)
+    let one = cursors_select_next(text, c)
+    assert one.len() == 1
+    assert one.primary().anchor == 0 && one.primary().caret == 3
+
+    let two = cursors_select_next(text, one)
+    assert two.len() == 2
+    assert two.get(1) == .Some(Cursor { anchor: 8, caret: 11, goal: 11 })
+    assert two.primary().anchor == 8 && two.primary().caret == 11
+
+    let three = cursors_select_next(text, two)
+    assert three.len() == 3
+    assert three.primary().anchor == 14 && three.primary().caret == 17
+
+    let done = cursors_select_next(text, three)
+    assert done.len() == 3
+
+    let at_end = cursors_select_next(text, cursors_new(text, 3, 3))
+    assert at_end.len() == 1
+    assert at_end.primary().anchor == 0 && at_end.primary().caret == 3
+
+    let wrap = cursors_select_next(text, cursors_new(text, 14, 17))
+    assert wrap.len() == 2
+    assert wrap.primary().anchor == 0 && wrap.primary().caret == 3
+
+    let held = cursors_new(text, 0, 3)
+    let held = cursors_add(text, held, 14, 17)
+    let skip = cursors_select_next(text, held)
+    assert skip.len() == 3
+    assert skip.primary().anchor == 8 && skip.primary().caret == 11
+
+    let none = cursors_select_next("... ...", cursors_new("... ...", 1, 1))
+    assert none.len() == 1 && none.primary().is_empty()
+    let none2 = cursors_select_next(text, cursors_new(text, 3, 3))
+    assert none2.len() == 1
+
+    let case = cursors_new("One one one", 0, 3)
+    let same_case = cursors_select_next("One one one", case)
+    assert same_case.len() == 1
+    let lower = cursors_new("One one one", 4, 7)
+    let next_case = cursors_select_next("One one one", lower)
+    assert next_case.len() == 2
+    assert next_case.primary().anchor == 8 && next_case.primary().caret == 11
+}
+
+test "cursors ctrl+d works on multibyte words and matches" {
+    let text = "caf\u{e9} caf\u{e9} x"
+    let c = cursors_new(text, 1, 1)
+    let first = cursors_select_next(text, c)
+    assert first.primary().anchor == 0 && first.primary().caret == 5
+    let second = cursors_select_next(text, first)
+    assert second.len() == 2
+    assert second.primary().anchor == 6 && second.primary().caret == 11
+    let wrap = cursors_select_next(text, cursors_new(text, 6, 11))
+    assert wrap.len() == 2 && wrap.primary().anchor == 0
+
+    let emo = "a\u{1f600}b \u{1f600}"
+    let e0 = cursors_new(emo, 0, 0)
+    let eword = cursors_select_next(emo, e0)
+    // a + emoji + b is one word run at bytes 0..6.
+    assert eword.primary().anchor == 0 && eword.primary().caret == 6
+    let esel = cursors_new(emo, 1, 5)
+    let enext = cursors_select_next(emo, esel)
+    assert enext.len() == 2 && enext.primary().anchor == 7 && enext.primary().caret == 11
+}
+
+test "cursors select all occurrences covers word, selections and overlapping candidates" {
+    let text = "one two one twone"
+    let all = cursors_select_all(text, cursors_new(text, 1, 1))
+    assert all.len() == 3
+    assert all.get(0) == .Some(Cursor { anchor: 0, caret: 3, goal: 3 })
+    assert all.get(1) == .Some(Cursor { anchor: 8, caret: 11, goal: 11 })
+    assert all.primary() == Cursor { anchor: 14, caret: 17, goal: 17 }
+
+    let from_sel = cursors_select_all(text, cursors_new(text, 14, 17))
+    assert from_sel.len() == 3 && from_sel.primary().caret == 17
+
+    let aa = cursors_select_all("aaaa", cursors_new("aaaa", 0, 2))
+    assert aa.len() == 2
+    assert aa.get(0) == .Some(Cursor { anchor: 0, caret: 2, goal: 2 })
+    assert aa.primary().caret == 4
+
+    let single = cursors_select_all("abc", cursors_new("abc", 0, 1))
+    assert single.len() == 1 && single.primary().anchor == 0 && single.primary().caret == 1
+
+    let punct = cursors_select_all("... ...", cursors_new("... ...", 1, 1))
+    assert punct.len() == 1 && punct.primary().is_empty()
+
+    let uni = "caf\u{e9} th\u{e9} caf\u{e9}"
+    let all_uni = cursors_select_all(uni, cursors_new(uni, 0, 5))
+    assert all_uni.len() == 2
+    assert all_uni.get(0) == .Some(Cursor { anchor: 0, caret: 5, goal: 4 })
+    assert all_uni.primary().anchor == 11 && all_uni.primary().caret == 16
+
+    let emo = "\u{1f600}x\u{1f600}x"
+    let all_emo = cursors_select_all(emo, cursors_new(emo, 0, 4))
+    assert all_emo.len() == 2
+    assert all_emo.get(0) == .Some(Cursor { anchor: 0, caret: 4, goal: 2 })
+    assert all_emo.primary().anchor == 5 && all_emo.primary().caret == 9
+    let typed = cursors_insert(emo, all_emo, "Z")
+    assert typed.text == "ZxZx"
+    assert typed.cursors.len() == 2
+}
+
+test "cursors add above and below keep the column and the primary" {
+    let text = "abcdef\nx\nabcdef"
+    let c = cursors_new(text, 5, 5)
+    let down = cursors_add_below(text, c)
+    assert down.len() == 2
+    assert down.get(0) == .Some(Cursor { anchor: 8, caret: 8, goal: 5 })
+    assert down.primary() == Cursor { anchor: 5, caret: 5, goal: 5 }
+
+    let down2 = cursors_add_below(text, down)
+    assert down2.len() == 3
+    assert down2.get(0) == .Some(Cursor { anchor: 8, caret: 8, goal: 5 })
+    assert down2.get(1) == .Some(Cursor { anchor: 14, caret: 14, goal: 5 })
+    assert down2.primary() == Cursor { anchor: 5, caret: 5, goal: 5 }
+
+    let down3 = cursors_add_below(text, down2)
+    assert down3.len() == 3
+
+    let up = cursors_add_above(text, down2)
+    assert up.len() == 3
+    assert up.primary() == Cursor { anchor: 5, caret: 5, goal: 5 }
+
+    let top = cursors_add_above(text, c)
+    assert top.len() == 1 && top.primary() == c.primary()
+
+    let bottom = cursors_add_below(text, cursors_new(text, 14, 14))
+    assert bottom.len() == 1
+    let from_bottom = cursors_add_above(text, cursors_new(text, 14, 14))
+    assert from_bottom.len() == 2
+    assert from_bottom.get(0) == .Some(Cursor { anchor: 8, caret: 8, goal: 5 })
+}
+
+test "cursors add above and below handle tabs, wide clusters and combining marks" {
+    let tabs = "\tabc\n0123456789\n\tx"
+    // Caret after the tab and 'a' on row 0 is at screen column 5.
+    let c = cursors_new(tabs, 2, 2)
+    assert c.primary().goal == 5
+    let below = cursors_add_below(tabs, c)
+    assert below.len() == 2
+    assert below.get(0) == .Some(Cursor { anchor: 10, caret: 10, goal: 5 })
+    let below2 = cursors_add_below(tabs, below)
+    assert below2.len() == 3
+    assert below2.get(1) == .Some(Cursor { anchor: 18, caret: 18, goal: 5 })
+
+    let wide = "a\u{754c}b\nxx\n01234567"
+    // 'a' col 1, CJK '界' col 1..3, 'b' col 3; caret after '界' is at byte 4, column 3.
+    let w = cursors_new(wide, 4, 4)
+    assert w.primary().goal == 3
+    let wb = cursors_add_below(wide, w)
+    assert wb.get(0) == .Some(Cursor { anchor: 8, caret: 8, goal: 3 })
+    let wb2 = cursors_add_below(wide, wb)
+    assert wb2.get(1) == .Some(Cursor { anchor: 12, caret: 12, goal: 3 })
+
+    let combining = "e\u{301}x\ne\u{301}y"
+    // Caret after the combining cluster on row 0 is byte 3, column 1; row 1 starts at 5.
+    let comb = cursors_new(combining, 3, 3)
+    assert comb.primary().goal == 1
+    let cb = cursors_add_below(combining, comb)
+    assert cb.len() == 2
+    assert cb.get(0) == .Some(Cursor { anchor: 8, caret: 8, goal: 1 })
+}
+
+test "cursors add above and below with several cursors does not duplicate seats" {
+    let text = "aa\naa\naa"
+    // Rows start at 0, 3, 6. Carets after one 'a' on rows 1 and 2.
+    let c = cursors_new(text, 4, 4)
+    let c = cursors_add(text, c, 7, 7)
+    let up = cursors_add_above(text, c)
+    assert up.len() == 3
+    assert up.get(0) == .Some(Cursor { anchor: 4, caret: 4, goal: 1 })
+    assert up.get(1) == .Some(Cursor { anchor: 1, caret: 1, goal: 1 })
+    assert up.primary() == Cursor { anchor: 7, caret: 7, goal: 1 }
+
+    let typed = cursors_insert(text, up, "Z")
+    assert typed.text == "aZa\naZa\naZa"
+    assert typed.cursors.len() == 3
+}
+
+test "cursors work together across the full editing cycle" {
+    let text = "let x = 1\nlet y = 2\nlet z = 3"
+    let c = cursors_new(text, 28, 28)
+    let c = cursors_add_above(text, c)
+    let c = cursors_add_above(text, c)
+    assert c.len() == 3
+    assert cursors_spans(text, c) == [
+        aorta.FindMatch { start: 8, end: 8 },
+        aorta.FindMatch { start: 18, end: 18 },
+        aorta.FindMatch { start: 28, end: 28 },
+    ]
+    let r = cursors_insert(text, c, "0")
+    assert r.text == "let x = 01\nlet y = 02\nlet z = 03"
+    assert r.cursors.len() == 3
+    let b = cursors_backspace(r.text, r.cursors)
+    assert b.text == text
+    assert b.cursors.len() == 3
+    let only = cursors_primary_only(b.text, b.cursors)
+    assert only.len() == 1 && only.primary().caret == 28
+}
+
+test "multi-cursor literal selection skips matches that split a grapheme" {
+    let text = "a a\u{301} a"
+    let start = cursors_new(text, 0, 1)
+    let next = cursors_select_next(text, start)
+    assert next.len() == 2 && next.primary().lo() == 6 && next.primary().hi() == 7
+    let all = cursors_select_all(text, start)
+    assert all.len() == 2
+    assert cursors_insert(text, all, "x").text == "x a\u{301} x"
+}
+
+test "multi-cursor insertion reseats the caret when text joins the following grapheme" {
+    let text = "\u{301}!"
+    let result = cursors_insert(text, cursors_new(text, 0, 0), "a")
+    assert result.text == "a\u{301}!"
+    assert result.cursors.primary().caret == 3
+    assert cursors_backspace(result.text, result.cursors).text == "!"
+}

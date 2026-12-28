@@ -1,0 +1,922 @@
+/// The rest of everyday Git: fetch, pull, push and sync over the user's own login; stashes;
+/// whole-file pairs for a side-by-side view; and single-change inline diffs with stage/revert.
+namespace aorta.git
+
+/// One saved stash, with the fields the upstream Git extension keeps from `git stash list`.
+/// Ported from VS Code 1.151.0 extensions/git/src/git.ts (Stash, parseGitStashes).
+@derive(Eq, Show)
+pub struct Stash {
+    hash: str = ""
+    parents: Vec<str> = []
+    /// What Git calls it, such as `stash@{0}`.
+    ref_name: str = ""
+    index: u64 = 0
+    branch_name: str = ""
+    /// `WIP (<message>)` for a plain `git stash`, otherwise the given message.
+    description: str = ""
+    author_date: u64 = 0
+    commit_date: u64 = 0
+}
+
+/// The two sides of one file in a side-by-side diff. `left` is the older side (HEAD or the index).
+@derive(Eq, Show)
+pub struct FilePair {
+    path: str = ""
+    group: Group = .Changed
+    left_label: str = ""
+    right_label: str = ""
+    left: str = ""
+    right: str = ""
+    binary: bool = false
+}
+
+/// One changed block of a buffer against HEAD: what the gutter mark stands for.
+@derive(Eq, Show)
+pub struct InlineDiff {
+    found: bool = false
+    /// First buffer row the block touches, for placing the inline view.
+    row_start: u64 = 0
+    kind: MarkKind = .Changed
+    /// A context-free patch for just this block, in unified-diff coordinates.
+    hunk: Hunk = Hunk {}
+    /// Lines as shown in the inline view, without line endings.
+    old_lines: Vec<str> = []
+    new_lines: Vec<str> = []
+    /// The file has no committed version, so any change is the whole file.
+    base_absent: bool = false
+    /// Too many lines to show or apply one block at a time.
+    too_large: bool = false
+}
+
+// ---- Network actions ----
+
+priv fn Repo.default_remote(r: Repo) -> str needs { std.sys.Process } fails { Problem } {
+    let got = r.read(["remote"])?
+    if got.code != 0u8 { fail .Failed { message: got.message() } }
+    let text = got.text()?
+    let first = ""
+    for line in text.lines() {
+        let name = line.trim()
+        if name.is_empty() { continue }
+        if name == "origin" { return "origin" }
+        if first.is_empty() { first = name.clone() }
+    }
+    if first.is_empty() { fail .Failed { message: "No remote is configured for this repository." } }
+    first
+}
+
+/// Download new commits and prune gone remote branches. Uses the user's existing Git login.
+pub fn Repo.fetch(r: Repo) needs { std.sys.Process } fails { Problem } {
+    let got = r.git.run(r.root, .Net, ["fetch", "--prune", "--quiet"])?
+    if got.code != 0u8 { fail .Failed { message: got.message() } }
+}
+
+/// Pull the upstream branch, merging if the branches diverged. Never opens an editor.
+pub fn Repo.pull(r: Repo) needs { std.sys.Process } fails { Problem } {
+    let st = r.status()?
+    if st.head.detached { fail .Failed { message: "Cannot pull on a detached HEAD. Switch to a branch first." } }
+    if st.head.unborn { fail .Failed { message: "Make a commit before pulling." } }
+    if st.head.upstream is .None { fail .Failed { message: "No upstream branch is set. Push first to set one." } }
+    let got = r.git.run(r.root, .Net, ["pull", "--quiet", "--no-edit", "--no-rebase"])?
+    if got.code != 0u8 { fail .Failed { message: got.message() } }
+}
+
+/// Push the current branch. A branch without an upstream is pushed to `origin` (or the only remote)
+/// and starts tracking it.
+pub fn Repo.push(r: Repo) needs { std.sys.Process } fails { Problem } {
+    let st = r.status()?
+    if st.head.detached { fail .Failed { message: "Cannot push from a detached HEAD. Switch to a branch first." } }
+    if st.head.unborn { fail .Failed { message: "Make a commit before pushing." } }
+    let args: Vec<str> = ["push", "--quiet"]
+    if !(st.head.upstream is .Some(_) && !st.head.gone) {
+        let remote = r.default_remote()?
+        args.push("--set-upstream")
+        args.push(remote)
+        args.push(st.head.branch.clone())
+    }
+    let got = r.git.run(r.root, .Net, args)?
+    if got.code != 0u8 { fail .Failed { message: got.message() } }
+}
+
+/// Pull when the branch tracks an upstream, then push. With no upstream only the push runs, which
+/// sets the upstream. A pull conflict stops the sync and leaves the conflicts in status.
+pub fn Repo.sync(r: Repo) needs { std.sys.Process } fails { Problem } {
+    let st = r.status()?
+    if st.head.detached { fail .Failed { message: "Cannot sync a detached HEAD. Switch to a branch first." } }
+    if st.head.unborn { fail .Failed { message: "Make a commit before syncing." } }
+    if st.head.upstream is .Some(_) && !st.head.gone {
+        let got = r.git.run(r.root, .Net, ["pull", "--quiet", "--no-edit", "--no-rebase"])?
+        if got.code != 0u8 { fail .Failed { message: got.message() } }
+    }
+    r.push()?
+}
+
+// ---- Stashes ----
+
+/// The format `git stash list` writes for each stash: hash, parents, name, subject, dates, then NUL.
+pub const STASH_FORMAT: str = "%H%n%P%n%gd%n%gs%n%at%n%ct"
+
+/// Read `git stash list --format=STASH_FORMAT -z` output. Same rules as parseGitStashes upstream:
+/// `WIP on <branch>: <text>` becomes `WIP (<text>)`, `On <branch>: <text>` becomes `<text>`.
+pub fn parse_stashes(raw: str) -> Vec<Stash> {
+    let out: Vec<Stash> = []
+    for rec in raw.split("\0") {
+        let body = rec.trim()
+        if body.is_empty() { continue }
+        let f = body.split("\n")
+        if f.len() < 6 { continue }
+        let parents: Vec<str> = []
+        for p in f[1].trim().split(" ") {
+            let name = p.trim()
+            if !name.is_empty() { parents.push(name.clone()) }
+        }
+        let ref_name = f[2].trim().clone()
+        let index: u64 = 0
+        if ref_name.starts_with("stash@{") {
+            let inner = ref_name[7..ref_name.len()].trim()
+            let digits = if inner.ends_with("}") { inner[0..inner.len() - 1].clone() } else { inner.clone() }
+            index = std.num.parse_u64(digits) ?? 0
+        }
+        let subject = f[3].clone()
+        let wip = subject.starts_with("WIP on ") || subject.starts_with("WIP on\t")
+        let branch_name = ""
+        let description = subject.trim().clone()
+        if subject.starts_with("WIP on") || subject.starts_with("On ") {
+            let cut = subject.find(":") ?? subject.len()
+            if cut < subject.len() {
+                let before = subject[0..cut].trim()
+                branch_name = if before.starts_with("WIP on") { before[6..before.len()].trim().clone() }
+                    else if before.starts_with("On") { before[2..before.len()].trim().clone() } else { "" }
+                let text = subject[cut + 1..subject.len()].trim()
+                description = if wip && !text.is_empty() { "WIP ($text)" } else { text.clone() }
+            }
+        }
+        let author = std.num.parse_u64(f[4].trim()) ?? 0
+        let committed = std.num.parse_u64(f[5].trim()) ?? 0
+        out.push(Stash {
+            hash: f[0].trim().clone(), parents, ref_name, index
+            branch_name, description, author_date: author, commit_date: committed
+        })
+    }
+    out
+}
+
+/// `git stash list` with UTF-8 subjects, whatever the repository's log output encoding is.
+pub fn Repo.stashes(r: Repo) -> Vec<Stash> needs { std.sys.Process } fails { Problem } {
+    let got = r.read(["-c", "i18n.logOutputEncoding=UTF-8", "stash", "list", "--format=${STASH_FORMAT}", "-z"])?
+    if got.code != 0u8 { fail .Failed { message: got.message() } }
+    parse_stashes(got.text()?)
+}
+
+fn Repo.find_stash(r: Repo, ref_name: str) -> Stash needs { std.sys.Process } fails { Problem } {
+    let all = r.stashes()?
+    for st in all { if st.ref_name == ref_name { return st.clone() } }
+    fail .Failed { message: "That stash no longer exists. Refresh and look again." }
+}
+
+/// Save the working tree changes (and optionally untracked files) on the stash list.
+pub fn Repo.stash_push(r: Repo, message: str, include_untracked: bool) needs { std.sys.Process } fails { Problem } {
+    let s = r.status()?
+    let tracked = !(s.staged.is_empty() && s.changed.is_empty() && s.conflicted.is_empty())
+    if !tracked {
+        if s.untracked.is_empty() { fail .Failed { message: "No local changes to stash." } }
+        if !include_untracked { fail .Failed { message: "Only untracked files changed. Use Stash (Include Untracked)." } }
+    }
+    // Upstream createStash: `stash push`, then -u, -S, -m in that order.
+    let args: Vec<str> = ["stash", "push"]
+    if include_untracked { args.push("-u") }
+    let note = message.trim()
+    if !note.is_empty() {
+        args.push("-m")
+        args.push(note.clone())
+    }
+    let got = r.git.run(r.root, .Write, args)?
+    if got.code != 0u8 { fail .Failed { message: got.message() } }
+}
+
+/// Apply a stash and keep it on the list.
+pub fn Repo.stash_apply(r: Repo, ref_name: str) needs { std.sys.Process } fails { Problem } {
+    let _ = r.find_stash(ref_name.clone())?
+    let got = r.git.run(r.root, .Write, ["stash", "apply", "--quiet", ref_name.clone()])?
+    if got.code != 0u8 { fail .Failed { message: got.message() } }
+}
+
+/// Apply a stash and remove it from the list when that succeeds.
+pub fn Repo.stash_pop(r: Repo, ref_name: str) needs { std.sys.Process } fails { Problem } {
+    let _ = r.find_stash(ref_name.clone())?
+    let got = r.git.run(r.root, .Write, ["stash", "pop", "--quiet", ref_name.clone()])?
+    if got.code != 0u8 { fail .Failed { message: got.message() } }
+}
+
+/// Throw a stash away. Refuses unless `confirmed`, and refuses when the stash already vanished.
+pub fn Repo.stash_drop(r: Repo, ref_name: str, confirmed: bool) needs { std.sys.Process } fails { Problem } {
+    if !confirmed { fail .Failed { message: "Dropping a stash needs confirmation first." } }
+    let _ = r.find_stash(ref_name.clone())?
+    let got = r.git.run(r.root, .Write, ["stash", "drop", "--quiet", ref_name.clone()])?
+    if got.code != 0u8 { fail .Failed { message: got.message() } }
+}
+
+// ---- Whole-file pairs for side-by-side diffs ----
+
+fn same_bytes(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn has_nul(bytes: Vec<u8>) -> bool {
+    for b in bytes { if b == 0u8 { return true } }
+    false
+}
+
+/// The blob a revision or index spec names, and whether it exists.
+fn Repo.blob(r: Repo, spec: str) -> (Vec<u8>, bool) needs { std.sys.Process } fails { Problem } {
+    let got = r.read(["show", spec.clone()])?
+    if got.code != 0u8 { return ([], false) }
+    (got.out, true)
+}
+
+fn Repo.work_bytes(r: Repo, path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let got: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(r.abs(path))?) } catch { _ => Option.None }
+    match got {
+        .Some(b) => b
+        .None => []
+    }
+}
+
+/// The text of both sides of `file` in `group`, for the side-by-side view.
+pub fn Repo.file_pair(r: Repo, file: FileItem, group: Group) -> FilePair needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let pair = FilePair { path: file.path.clone(), group }
+    let left_b: Vec<u8> = []
+    let right_b: Vec<u8> = []
+    match group {
+        .Changed => {
+            let (idx, has_idx) = r.blob(":${file.path}")?
+            let mut_idx = idx
+            if !has_idx && file.orig is .Some(o) {
+                let (old_idx, _) = r.blob(":${o}")?
+                mut_idx = old_idx
+            }
+            let (head, has_head) = r.blob("HEAD:${file.path}")?
+            let mut_head = head
+            if !has_head && file.orig is .Some(o) {
+                let (old_head, _) = r.blob("HEAD:${o}")?
+                mut_head = old_head
+            }
+            left_b = mut_idx
+            right_b = r.work_bytes(file.path)
+            pair.left_label = if same_bytes(left_b.clone(), mut_head) { "HEAD" } else { "Index" }
+            pair.right_label = "Working Tree"
+        }
+        .Staged => {
+            let name = if file.orig is .Some(o) { o.clone() } else { file.path.clone() }
+            let (head, _) = r.blob("HEAD:$name")?
+            let (idx, _) = r.blob(":${file.path}")?
+            left_b = head
+            right_b = idx
+            pair.left_label = "HEAD"
+            pair.right_label = "Index"
+        }
+        .Untracked => {
+            right_b = r.work_bytes(file.path)
+            pair.left_label = ""
+            pair.right_label = "Working Tree"
+        }
+        .Conflicted => {
+            let (ours, ok) = r.blob(":2:${file.path}")?
+            if ok { left_b = ours } else {
+                let (head, _) = r.blob("HEAD:${file.path}")?
+                left_b = head
+            }
+            right_b = r.work_bytes(file.path)
+            pair.left_label = "Current (ours)"
+            pair.right_label = "Working Tree"
+        }
+    }
+    if has_nul(left_b.clone()) || has_nul(right_b.clone()) {
+        pair.binary = true
+    } else {
+        pair.left = std.text.from_utf8_lossy(left_b)
+        pair.right = std.text.from_utf8_lossy(right_b)
+    }
+    pair
+}
+
+// ---- Inline diffs and single-change actions ----
+
+/// The changed block of buffer text at `row`, compared with HEAD (or the index name `orig`).
+pub fn Repo.inline(r: Repo, path: str, orig: Option<str>, row: u64, text: str) -> InlineDiff needs { std.sys.Process } fails { Problem } {
+    let base = r.base(path, orig)?
+    let out = InlineDiff {}
+    if base is .Binary { return out }
+    let old_text = if base is .Text { text: t } { t.clone() } else { "" }
+    let blocks = line_blocks(base, text)
+    let old_all = split_lines(old_text)
+    let new_all = split_lines(text)
+    let m = new_all.len()
+    let hit: Option<Block> = .None
+    for b in blocks {
+        let matched = if b.new_len > 0 {
+            row >= b.new_at && row < b.new_at + b.new_len
+        } else {
+            row == b.new_at || (b.new_at >= m && m > 0 && row == m - 1)
+        }
+        if matched && hit is .None { hit = .Some(b) }
+    }
+    let .Some(b) = hit else { return out }
+    out.found = true
+    out.base_absent = base is .Absent
+    out.kind = if b.old_len == 0 { .Added } else if b.new_len == 0 { .Removed } else { .Changed }
+    out.row_start = if b.new_len > 0 { b.new_at } else if b.new_at < m { b.new_at } else if m > 0 { m - 1 } else { 0 }
+    if b.old_len + b.new_len > 4000 {
+        out.too_large = true
+        return out
+    }
+    let old_start = if b.old_len == 0 { b.old_at } else { b.old_at + 1 }
+    let new_start = if b.new_len == 0 { b.new_at } else { b.new_at + 1 }
+    let lines: Vec<DiffLine> = []
+    for k in b.old_at..b.old_at + b.old_len {
+        let l = old_all[k]
+        lines.push(DiffLine { kind: .Removed, text: raw_line(old_text, l), no_eol: !l.ended && k + 1 == old_all.len() })
+        out.old_lines.push(plain_line(old_text, l))
+    }
+    for k in b.new_at..b.new_at + b.new_len {
+        let l = new_all[k]
+        lines.push(DiffLine { kind: .Added, text: raw_line(text, l), no_eol: !l.ended && k + 1 == new_all.len() })
+        out.new_lines.push(plain_line(text, l))
+    }
+    out.hunk = Hunk { old_start, old_count: b.old_len, new_start, new_count: b.new_len, heading: "", lines: lines }
+    out
+}
+
+/// Apply a one-block patch to the index. Refuses with `.Stale` when the patch no longer fits.
+fn Repo.patch(r: Repo, patch: str, cached: bool, reverse: bool) needs { std.sys.Process } fails { Problem } {
+    let args: Vec<str> = ["-c", "apply.ignoreWhitespace=no", "apply", "--whitespace=nowarn", "--unidiff-zero"]
+    if cached { args.push("--cached") }
+    if reverse { args.push("--reverse") }
+    let check = args.clone()
+    check.push("--check")
+    check.push("-")
+    let got = r.git.run(r.root, .Write, check, .Some(patch.clone()))?
+    if got.code != 0u8 { fail .Stale }
+    args.push("-")
+    let _ = r.git.ok(r.root, .Write, args, .Some(patch.clone()))?
+}
+
+/// Stage one changed block of a working tree file (or unstage one block of a staged file).
+pub fn Repo.stage_block(r: Repo, file: FileItem, group: Group, hunk: Hunk) needs { std.sys.Process } fails { Problem } {
+    if group is .Conflicted { fail .Failed { message: "Resolve the conflict in the editor, then stage the whole file." } }
+    if group is .Staged {
+        if file.code == 'A' || file.code == 'R' || file.code == 'C' {
+            r.unstage([file.clone()])?
+            return
+        }
+        r.patch(hunk_patch(file.path, hunk), true, true)?
+        return
+    }
+    if group is .Untracked || file.code == 'A' || file.code == 'R' || file.code == 'C' {
+        r.stage([file.clone()])?
+        return
+    }
+    if !(group is .Changed) { fail .Failed { message: "This change cannot be staged here." } }
+    r.patch(hunk_patch(file.path, hunk), true, false)?
+}
+
+/// Put one changed block of a working tree file back to its committed text. Needs confirmation,
+/// and refuses with `.Stale` when the file changed since the block was read.
+pub fn Repo.revert_block(r: Repo, file: FileItem, group: Group, hunk: Hunk, confirmed: bool) needs { std.sys.Process } fails { Problem } {
+    if !confirmed { fail .Failed { message: "Reverting a change needs confirmation first." } }
+    if !(group is .Changed) { fail .Failed { message: "Only changes in the working tree can be reverted here." } }
+    if file.code == '?' || file.code == 'A' || file.code == 'R' || file.code == 'C' {
+        fail .Failed { message: "Discard the whole file instead." }
+    }
+    r.patch(hunk_patch(file.path, hunk), false, true)?
+}
+
+// ---- Source Control Graph data (git log page for the graph view) ----
+
+/// One reference label on a graph commit: a branch, a remote branch or a tag.
+@derive(Eq, Show)
+pub struct GraphRef { name: str = "", category: str = "" }
+
+/// One commit row of the graph: git log fields plus its parents and reference labels.
+@derive(Eq, Show)
+pub struct GraphCommit {
+    id: str = ""
+    parents: Vec<str> = []
+    subject: str = ""
+    author: str = ""
+    timestamp: u64 = 0
+    refs: Vec<GraphRef> = []
+}
+
+/// One page of `git log` for the graph. The page asks for one extra commit to know `has_more`.
+@derive(Eq, Show)
+pub struct GraphPage { commits: Vec<GraphCommit> = [], has_more: bool = false, skip: u64 = 0 }
+
+/// `%D` decoration text ("HEAD -> main, origin/main, tag: v1") as labels with a category:
+/// "head" for the checked-out branch, "remote" for remote branches, "tag" for tags, else "branch".
+pub fn parse_decorations(raw: str) -> Vec<GraphRef> {
+    let out: Vec<GraphRef> = []
+    for token in raw.split(", ") {
+        let t = token.trim()
+        if t.is_empty() { continue }
+        // A detached HEAD is printed as a bare "HEAD" decoration, not a branch name.
+        if t == "HEAD" { continue }
+        let category = "branch"
+        let name = t.clone()
+        if t.starts_with("tag: ") {
+            category = "tag"
+            name = t[5..t.len()].trim().clone()
+        } else if t.starts_with("HEAD -> ") {
+            category = "head"
+            name = t[8..t.len()].trim().clone()
+        } else if t.contains(" -> ") {
+            let cut = t.find(" -> ") ?? 0
+            name = t[cut + 4..t.len()].trim().clone()
+            if name.starts_with("origin/") { category = "remote" } else { category = "branch" }
+        } else if t.starts_with("origin/") {
+            category = "remote"
+        }
+        let dup = false
+        for r in out { if r.name == name && r.category == category { dup = true } }
+        if !dup { out.push(GraphRef { name, category }) }
+    }
+    out
+}
+
+/// Read records from `git log --format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e`.
+pub fn parse_graph_log(raw: str) -> Vec<GraphCommit> {
+    let out: Vec<GraphCommit> = []
+    for rec in raw.split("\u{1e}") {
+        let body = rec.trim()
+        if body.is_empty() { continue }
+        let f = body.split("\u{1f}")
+        if f.len() < 6 { continue }
+        let parents: Vec<str> = []
+        for p in f[1].trim().split(" ") {
+            let h = p.trim()
+            if !h.is_empty() { parents.push(h.clone()) }
+        }
+        let when = std.num.parse_u64(f[3].trim()) ?? 0
+        out.push(GraphCommit {
+            id: f[0].trim().clone(), parents, author: f[2].trim().clone(), timestamp: when
+            refs: parse_decorations(f[4].trim().clone()), subject: f[5].trim().clone()
+        })
+    }
+    out
+}
+
+/// Up to `limit` commits after skipping `skip`, newest first, as the graph shows them. The Git
+/// command is capped at `limit + 1` so `has_more` costs nothing extra. Runs in the worker.
+pub fn Repo.graph(r: Repo, skip: u64, limit: u64) -> GraphPage needs { std.sys.Process } fails { Problem } {
+    let want = if limit > 400u64 { 400u64 } else { limit }
+    let args: Vec<str> = [
+        "log", "--no-color", "--date-order", "--skip=${skip}", "--max-count=${want + 1}"
+        "--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e"
+    ]
+    let got = r.read(args)?
+    // An unborn branch has no commits yet: an empty graph, not an error.
+    if got.code != 0u8 {
+        if got.message().contains("does not have any commits") || got.message().contains("unknown revision") { return GraphPage { skip } }
+        fail .Failed { message: got.message() }
+    }
+    let commits = parse_graph_log(got.text()?)
+    let more = commits.len() > want
+    if more {
+        let kept: Vec<GraphCommit> = []
+        for i in 0..want { kept.push(commits[i].clone()) }
+        commits = kept
+    }
+    GraphPage { commits, has_more: more, skip }
+}
+
+// ---- The SCM action button (ported from extensions/git/src/actionButton.ts) ----
+
+/// The primary button under the commit box. `kind`: 0 Commit, 1 Publish Branch, 2 Sync Changes.
+@derive(Eq, Show)
+pub struct ActionButton {
+    kind: u8 = 0
+    title: str = "Commit"
+    tooltip: str = "Commit Changes"
+    enabled: bool = false
+}
+
+/// Upstream `ActionButton.button` with default settings (smart commit off, all showActionButton flags
+/// on): Commit when there are staged changes, else Publish Branch on a branch without upstream, else
+/// Sync Changes when the branch is ahead or behind, else a disabled Commit.
+pub fn action_button(s: Status, acting: bool) -> ActionButton {
+    let h = s.head
+    let branch = !h.detached && !h.branch.is_empty()
+    // actionButton.ts getCommitActionButtonPrimaryCommand: a merge in progress reads "Continue".
+    if !s.conflicted.is_empty() {
+        return ActionButton { kind: 3, title: "Continue", tooltip: "Continue Merge", enabled: !acting }
+    }
+    let has_changes = !s.staged.is_empty()
+    if has_changes {
+        return ActionButton { kind: 0, title: "Commit", tooltip: if acting { "Committing Changes..." } else { "Commit Changes" }, enabled: !acting }
+    }
+    if branch && h.upstream is .None {
+        return ActionButton { kind: 1, title: "Publish Branch", tooltip: "Publish Branch \"${h.branch}\"", enabled: !acting }
+    }
+    if branch && h.upstream is .Some(up) && (h.ahead > 0 || h.behind > 0) {
+        let title = "Sync Changes"
+        if h.behind > 0 { title = "$title ${h.behind}\u{2193}" }
+        if h.ahead > 0 { title = "$title ${h.ahead}\u{2191}" }
+        let cut = up.find("/") ?? up.len()
+        let remote = if cut < up.len() { up[0..cut].clone() } else { "" }
+        let name = if cut < up.len() { up[cut + 1..up.len()].clone() } else { up.clone() }
+        return ActionButton { kind: 2, title, tooltip: sync_tooltip(h.ahead, h.behind, remote, name), enabled: !acting }
+    }
+    ActionButton { kind: 0, title: "Commit", tooltip: "Commit Changes", enabled: false }
+}
+
+// ---- Wording shared with the view (ported from the Git extension) ----
+
+/// `git.stash` / `git.stashIncludeUntracked` titles from extensions/git/package.json.
+pub fn stash_command_label(include_untracked: bool) -> str {
+    if include_untracked { "Stash (Include Untracked)" } else { "Stash" }
+}
+
+/// The commit input placeholder from extensions/git/src/sourceControl.ts, with Ctrl+Enter on Windows.
+pub fn commit_placeholder(branch: str) -> str {
+    if branch.is_empty() { "Message (Ctrl+Enter to commit)" }
+    else { "Message (Ctrl+Enter to commit on \"$branch\")" }
+}
+
+/// `Repository.syncLabel`: behind first, then ahead.
+pub fn sync_label(ahead: u64, behind: u64) -> str {
+    if ahead == 0 && behind == 0 { "" } else { "${behind}\u{2193} ${ahead}\u{2191}" }
+}
+
+/// `Repository.syncTooltip` for a read-write remote.
+pub fn sync_tooltip(ahead: u64, behind: u64, upstream_remote: str, upstream_name: str) -> str {
+    let place = if upstream_remote.is_empty() { upstream_name.clone() } else { "$upstream_remote/$upstream_name" }
+    if ahead == 0 && behind == 0 { "Synchronize Changes" }
+    else if ahead == 0 { "Pull $behind commits from $place" }
+    else if behind == 0 { "Push $ahead commits to $place" }
+    else { "Pull $behind and push $ahead commits between $place" }
+}
+
+/// The stash drop warning from `GitCommands._stashDrop`.
+pub fn stash_drop_question(description: str) -> str {
+    "Are you sure you want to drop the stash: $description?"
+}
+
+/// The plain discard warning from `GitCommands.clean` for one modified file.
+pub fn discard_question(basename: str, untracked: bool) -> str {
+    if untracked { "Are you sure you want to DELETE the following untracked file: '$basename'?" }
+    else { "Are you sure you want to discard changes in '$basename'?" }
+}
+
+// ---- Tests ----
+
+test "line blocks match marks and keep patch text" {
+    let base = Base.Text { text: "a\nb\nc\n" }
+    assert line_blocks(base.clone(), "a\nB\nc\nd\n") == [Block { old_at: 1, old_len: 1, new_at: 1, new_len: 1 }, Block { old_at: 3, old_len: 0, new_at: 3, new_len: 1 }]
+    assert line_blocks(Base.Absent, "x\ny\n") == [Block { old_at: 0, old_len: 0, new_at: 0, new_len: 2 }]
+    assert line_blocks(base.clone(), "a\nc\n") == [Block { old_at: 1, old_len: 1, new_at: 1, new_len: 0 }]
+    assert line_blocks(base.clone(), "b\nc\n") == [Block { old_at: 0, old_len: 1, new_at: 0, new_len: 0 }]
+    assert line_blocks(base, "a\nb\n") == [Block { old_at: 2, old_len: 1, new_at: 2, new_len: 0 }]
+}
+
+test "fetch pull push and sync follow a local bare remote" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git-net")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        let remote = std.path.join(t.path(), "remote.git")
+        setup(r.git, t.path(), ["init", "--bare", "--quiet", "--initial-branch=main", remote.clone()])?
+        // No remote yet: push explains itself.
+        assert problem_of(try r.push()) is .Some(.Failed { .. })
+        assert problem_of(try r.pull()) is .Some(.Failed { .. })
+        setup(r.git, r.root, ["remote", "add", "origin", remote.clone()])?
+        put(r, "a.txt", "one\n")?
+        save_all(r, "first")?
+        // A new branch has no upstream: push sets it and reports clean ahead/behind.
+        r.push()?
+        let h = r.status()?.head
+        assert h.upstream == .Some("origin/main") && h.ahead == 0 && h.behind == 0
+
+        // Another clone adds a commit and pushes it.
+        let other = std.path.join(t.path(), "other")
+        setup(r.git, t.path(), ["clone", "--quiet", remote.clone(), other.clone()])?
+        setup(r.git, other, ["config", "user.name", "Other Person"])?
+        setup(r.git, other, ["config", "user.email", "other@example.invalid"])?
+        setup(r.git, other, ["config", "core.autocrlf", "false"])?
+        std.sys.write_text(std.path.join(other, "b.txt"), "from other\n")?
+        setup(r.git, other, ["add", "--all"])?
+        setup(r.git, other, ["commit", "--quiet", "-m", "other"])?
+        setup(r.git, other, ["push", "--quiet"])?
+
+        r.fetch()?
+        let behind = r.status()?.head
+        assert behind.behind == 1 && behind.ahead == 0
+        r.pull()?
+        assert get(r, "b.txt")? == "from other\n" && r.status()?.head.behind == 0
+
+        put(r, "c.txt", "mine\n")?
+        save_all(r, "mine")?
+        assert r.status()?.head.ahead == 1
+        r.push()?
+        assert r.status()?.head.ahead == 0
+
+        // Sync pulls what the other clone pushed, then pushes ours.
+        // The other clone takes our pushed commit before adding its own.
+        setup(r.git, other, ["pull", "--quiet", "--no-rebase"])?
+        std.sys.write_text(std.path.join(other, "d.txt"), "more\n")?
+        setup(r.git, other, ["add", "--all"])?
+        setup(r.git, other, ["commit", "--quiet", "-m", "more"])?
+        setup(r.git, other, ["push", "--quiet"])?
+        put(r, "e.txt", "sync\n")?
+        save_all(r, "ours")?
+        r.sync()?
+        assert get(r, "d.txt")? == "more\n"
+        let after = r.status()?.head
+        assert after.ahead == 0 && after.behind == 0
+        // The other clone can pull our sync commit.
+        setup(r.git, other, ["pull", "--quiet", "--no-rebase"])?
+        assert std.sys.Fs.read_text(std.path.join(other, "e.txt"))? == "sync\n"
+    }
+}
+
+test "a pull that conflicts leaves the file in the conflict list" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git-conflict-net")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        let remote = std.path.join(t.path(), "remote.git")
+        setup(r.git, t.path(), ["init", "--bare", "--quiet", "--initial-branch=main", remote.clone()])?
+        setup(r.git, r.root, ["remote", "add", "origin", remote.clone()])?
+        put(r, "a.txt", "base\n")?
+        save_all(r, "base")?
+        r.push()?
+        let other = std.path.join(t.path(), "other")
+        setup(r.git, t.path(), ["clone", "--quiet", remote.clone(), other.clone()])?
+        setup(r.git, other, ["config", "user.name", "Other Person"])?
+        setup(r.git, other, ["config", "user.email", "other@example.invalid"])?
+        setup(r.git, other, ["config", "core.autocrlf", "false"])?
+        std.sys.write_text(std.path.join(other, "a.txt"), "theirs\n")?
+        setup(r.git, other, ["add", "--all"])?
+        setup(r.git, other, ["commit", "--quiet", "-m", "theirs"])?
+        setup(r.git, other, ["push", "--quiet"])?
+        put(r, "a.txt", "ours\n")?
+        save_all(r, "ours")?
+        assert problem_of(try r.sync()) is .Some(.Failed { .. })
+        let s = r.status()?
+        assert listing(s) == "conflict U a.txt\n"
+        let pair = r.file_pair(s.conflicted[0], .Conflicted)?
+        assert pair.left == "ours\n" && pair.right.contains("<<<<<<<") && pair.left_label == "Current (ours)"
+        assert get(r, "a.txt")?.contains(">>>>>>>")
+    }
+}
+
+test "stash saves lists applies pops and drops only when confirmed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git-stash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        put(r, "a.txt", "one\n")?
+        save_all(r, "base")?
+        assert problem_of(try r.stash_push("", true)) is .Some(.Failed { .. })
+        put(r, "a.txt", "two\n")?
+        put(r, "new.txt", "untracked\n")?
+        // Stash without -u keeps untracked files where they are.
+        r.stash_push("tracked only", false)?
+        assert get(r, "a.txt")? == "one\n" && get(r, "new.txt")? == "untracked\n"
+        let tracked_stash = r.stashes()?
+        r.stash_pop(tracked_stash[0].ref_name.clone())?
+        assert get(r, "a.txt")? == "two\n"
+        // With only an untracked file changed, a plain stash explains itself.
+        put(r, "a.txt", "one\n")?
+        assert problem_of(try r.stash_push("only new", false)) is .Some(.Failed { .. })
+        put(r, "a.txt", "two\n")?
+        r.stash_push("work in progress", true)?
+        assert r.status()?.count() == 0 && get(r, "a.txt")? == "one\n" && !std.sys.Fs.exists(r.abs("new.txt"))?
+        let all = r.stashes()?
+        assert all.len() == 1 && all[0].ref_name == "stash@{0}" && all[0].description == "work in progress"
+        let top = all[0].ref_name.clone()
+        // Apply keeps the stash; pop removes it but keeps the changes.
+        r.stash_apply(top.clone())?
+        assert r.status()?.count() == 2 && r.stashes()?.len() == 1
+        // Put the tree back as it was so popping the same stash applies cleanly.
+        std.sys.Fs.remove(r.abs("new.txt"))?
+        setup(r.git, r.root, ["checkout", "--quiet", "--", "a.txt"])?
+        assert r.status()?.count() == 0
+        r.stash_pop(top.clone())?
+        assert r.stashes()?.is_empty() && get(r, "a.txt")? == "two\n" && get(r, "new.txt")? == "untracked\n"
+        r.stash_push("second", true)?
+        let now = r.stashes()?
+        let second = now[0].ref_name.clone()
+        assert problem_of(try r.stash_drop(second.clone(), false)) is .Some(.Failed { .. })
+        assert r.stashes()?.len() == 1
+        assert problem_of(try r.stash_drop("stash@{9}", true)) is .Some(.Failed { .. })
+        assert r.stashes()?.len() == 1
+        r.stash_drop(second, true)?
+        assert r.stashes()?.is_empty()
+    }
+}
+
+test "whole-file pairs show HEAD index working tree and binary files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git-pair")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        put(r, "a.txt", "1\n2\n3\n")?
+        save_all(r, "base")?
+        put(r, "a.txt", "1\nTWO\n3\n")?
+        let f = FileItem { path: "a.txt", code: 'M' }
+        let p = r.file_pair(f.clone(), .Changed)?
+        assert p.left == "1\n2\n3\n" && p.right == "1\nTWO\n3\n"
+        assert p.left_label == "HEAD" && p.right_label == "Working Tree" && !p.binary
+        r.stage([f.clone()])?
+        let staged = r.file_pair(f.clone(), .Staged)?
+        assert staged.left == "1\n2\n3\n" && staged.right == "1\nTWO\n3\n" && staged.right_label == "Index"
+        put(r, "a.txt", "1\nTWO\n3\n4\n")?
+        let both = r.file_pair(f.clone(), .Changed)?
+        assert both.left == "1\nTWO\n3\n" && both.left_label == "Index"
+        let u = FileItem { path: "new.txt", code: '?' }
+        put(r, "new.txt", "fresh\n")?
+        let fresh = r.file_pair(u, .Untracked)?
+        assert fresh.left.is_empty() && fresh.right == "fresh\n" && fresh.left_label.is_empty()
+        std.sys.Fs.write(r.abs("bin.dat"), [1u8, 0u8, 2u8])?
+        let bin = r.file_pair(FileItem { path: "bin.dat", code: '?' }, .Untracked)?
+        assert bin.binary && bin.left.is_empty() && bin.right.is_empty()
+    }
+}
+
+test "inline blocks stage revert unstage and refuse stale hunks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git-inline")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        let base = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n"
+        put(r, "a.txt", base)?
+        save_all(r, "base")?
+        let changed = "l1\nL2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nadded\n"
+        put(r, "a.txt", changed)?
+        let first = r.inline("a.txt", .None, 1, changed)?
+        assert first.found && first.kind is .Changed && !first.base_absent
+        assert first.old_lines == ["l2"] && first.new_lines == ["L2"] && first.row_start == 1
+        assert first.hunk.old_start == 2 && first.hunk.old_count == 1 && first.hunk.new_start == 2 && first.hunk.new_count == 1
+        let last = r.inline("a.txt", .None, 12, changed)?
+        assert last.found && last.kind is .Added && last.old_lines.is_empty() && last.new_lines == ["added"]
+        assert last.hunk.new_start == 13 && last.hunk.old_start == 12 && last.hunk.old_count == 0
+
+        let f = FileItem { path: "a.txt", code: 'M' }
+        r.stage_block(f.clone(), .Changed, first.hunk.clone())?
+        assert staged_text(r, "a.txt")? == "l1\nL2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n"
+        assert r.status()?.changed.len() == 1 && r.status()?.staged.len() == 1
+        // Reverting the other block needs confirmation and restores only that block.
+        assert problem_of(try r.revert_block(f.clone(), .Changed, last.hunk.clone(), false)) is .Some(.Failed { .. })
+        assert get(r, "a.txt")? == changed
+        r.revert_block(f.clone(), .Changed, last.hunk.clone(), true)?
+        assert get(r, "a.txt")? == "l1\nL2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n"
+        // The same saved hunk is stale now.
+        assert problem_of(try r.revert_block(f.clone(), .Changed, last.hunk.clone(), true)) == .Some(.Stale)
+        // Unstage the staged block with its saved hunk.
+        let top = r.status()?.staged[0].clone()
+        r.stage_block(top, .Staged, first.hunk.clone())?
+        assert r.status()?.staged.is_empty()
+        assert staged_text(r, "a.txt")? == base
+
+        // CRLF lines survive an inline revert intact.
+        let crlf = "a\r\nb\r\nc\r\n"
+        put(r, "win.txt", crlf)?
+        save_all(r, "win")?
+        let win_changed = "a\r\nB\r\nc\r\n"
+        put(r, "win.txt", win_changed)?
+        let w = r.inline("win.txt", .None, 1, win_changed)?
+        assert w.found && w.hunk.lines[0].text == "b\r" && w.old_lines == ["b"]
+        r.revert_block(FileItem { path: "win.txt", code: 'M' }, .Changed, w.hunk, true)?
+        assert std.sys.Fs.read(r.abs("win.txt"))? == std.bytes.of_str(crlf)
+
+        // A wholly new file has one added block and is discarded as a whole file, not by block.
+        put(r, "fresh.txt", "x\ny\n")?
+        let made = r.inline("fresh.txt", .None, 0, "x\ny\n")?
+        assert made.found && made.base_absent && made.kind is .Added && made.new_lines.len() == 2
+        assert problem_of(try r.revert_block(FileItem { path: "fresh.txt", code: '?' }, .Changed, made.hunk.clone(), true)) is .Some(.Failed { .. })
+    }
+}
+
+// ---- Tests ported from extensions/git/src/test/git.test.ts (VS Code 1.151.0) ----
+
+test "upstream git.test.ts: parses stashes" {
+    let stash = "1111111111111111111111111111111111111111"
+    let head = "2222222222222222222222222222222222222222"
+    let stash_index = "3333333333333333333333333333333333333333"
+    let raw = "$stash\n$head $stash_index\nstash@{0}\nWIP on main: 97c133c Change file\n1767312000\n1767312000\0"
+    let parsed = parse_stashes(raw)
+    assert parsed.len() == 1
+    let s = parsed[0]
+    assert s.hash == stash && s.parents == [head.clone(), stash_index.clone()]
+    assert s.ref_name == "stash@{0}" && s.index == 0
+    assert s.branch_name == "main" && s.description == "WIP (97c133c Change file)"
+    assert s.author_date == 1767312000 && s.commit_date == 1767312000
+    // A message given to `stash push -m` reads as the message itself.
+    let named = parse_stashes("$stash\n$head\nstash@{1}\nOn topic: keep this\n10\n20\0$stash\n$head\nstash@{2}\nWIP on main: msg\n30\n40\0")
+    assert named.len() == 2 && named[0].index == 1 && named[0].branch_name == "topic" && named[0].description == "keep this"
+    assert named[1].index == 2 && named[1].description == "WIP (msg)"
+}
+
+test "upstream git.test.ts: reads stash messages as UTF-8 when i18n.logOutputEncoding is set" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git-stash-utf8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        setup(r.git, r.root, ["commit", "--quiet", "--allow-empty", "-m", "initial"])?
+        put(r, "file.txt", "sample\n")?
+        r.stage([FileItem { path: "file.txt", code: '?' }])?
+        setup(r.git, r.root, ["config", "i18n.logOutputEncoding", "EUC-JP"])?
+        let pushed = problem_of(try r.stash_push("\u{30c6}\u{30b9}\u{30c8} stash", false))
+        if pushed is .Some(p) { dbg(aorta.git.Problem.text(p)) }
+        assert pushed is .None
+        let listed: Option<Vec<Stash>> = try { Option.Some(r.stashes()?) } catch { p => {
+            dbg(aorta.git.Problem.text(p))
+            Option.None
+        } }
+        let .Some(stashes) = listed else { assert false; return }
+        assert stashes.len() == 1 && stashes[0].description == "\u{30c6}\u{30b9}\u{30c8} stash"
+    }
+}
+
+test "upstream git.test.ts: git process input does not raise when git exits before reading it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git-input")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        // The input is larger than the pipe buffer, so the write fails once Git exits.
+        let chunk = ""
+        for _ in 0..65536 { chunk.push("x") }
+        let big = ""
+        for _ in 0..128 { big.push(chunk.clone()) }
+        assert big.len() == 8_388_608
+        let got = r.git.run(r.root, .Read, ["--version"], .Some(big))?
+        assert got.code == 0u8 && got.text()?.starts_with("git version ")
+    }
+}
+
+test "graph log pages newest first with decorations and a has_more flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git-graph")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        for i in 0..5u64 {
+            put(r, "f.txt", "v${i}\n")?
+            save_all(r, "commit ${i}")?
+        }
+        let first = r.graph(0, 2)?
+        assert first.commits.len() == 2 && first.has_more && first.skip == 0
+        assert first.commits[0].subject == "commit 4" && first.commits[1].subject == "commit 3"
+        assert first.commits[0].parents.len() == 1 && first.commits[0].author == "Test Person"
+        let refs = first.commits[0].refs
+        let is_main = false
+        for x in refs { if x.name == "main" && x.category == "head" { is_main = true } }
+        assert is_main
+        let second = r.graph(2, 2)?
+        assert second.commits.len() == 2 && second.has_more && second.commits[1].subject == "commit 1"
+        let last = r.graph(4, 2)?
+        assert last.commits.len() == 1 && !last.has_more && last.commits[0].subject == "commit 0"
+        // Decoration labels: remote branches, tags and HEAD.
+        let deco = parse_decorations("HEAD -> main, origin/main, origin/HEAD -> origin/main, tag: v1, topic")
+        assert deco.len() == 4
+        assert deco[0].name == "main" && deco[0].category == "head"
+        assert deco[1].name == "origin/main" && deco[1].category == "remote"
+        assert deco[2].name == "v1" && deco[2].category == "tag"
+        assert deco[3].name == "topic" && deco[3].category == "branch"
+        // An unborn repository returns an empty page instead of failing.
+        let unborn = std.path.join(t.path(), "unborn")
+        std.sys.Fs.make_dir_all(unborn.clone())?
+        let fresh = test_repo(unborn)?
+        let empty = fresh.graph(0, 30)?
+        assert empty.commits.is_empty() && !empty.has_more
+    }
+}
+
+test "upstream actionButton.ts: primary button chooses commit publish or sync" {
+    let plain = Status { head: Head { branch: "main" } }
+    let staged = Status { head: Head { branch: "main" }, staged: [FileItem { path: "a.txt", code: 'A' }] }
+    let c = action_button(staged, false)
+    assert c.kind == 0 && c.title == "Commit" && c.tooltip == "Commit Changes" && c.enabled
+    assert !action_button(staged, true).enabled
+    let publish = action_button(plain, false)
+    assert publish.kind == 1 && publish.title == "Publish Branch" && publish.tooltip == "Publish Branch \"main\"" && publish.enabled
+    let ahead = Status { head: Head { branch: "main", upstream: .Some("origin/main"), ahead: 2, behind: 1 } }
+    let sync = action_button(ahead, false)
+    assert sync.kind == 2 && sync.title == "Sync Changes 1\u{2193} 2\u{2191}" && sync.tooltip == "Pull 1 and push 2 commits between origin/main"
+    let clean = Status { head: Head { branch: "main", upstream: .Some("origin/main") } }
+    let idle = action_button(clean, false)
+    assert idle.kind == 0 && idle.title == "Commit" && !idle.enabled
+}
+
+test "upstream git.test.ts menu wording is what the panel shows" {
+    // Command titles from extensions/git/package.nls.json and input placeholder from sourceControl.ts.
+    assert stash_command_label(false) == "Stash"
+    assert stash_command_label(true) == "Stash (Include Untracked)"
+    assert commit_placeholder("main") == "Message (Ctrl+Enter to commit on \"main\")"
+    assert commit_placeholder("") == "Message (Ctrl+Enter to commit)"
+    assert sync_label(2, 1) == "1\u{2193} 2\u{2191}"
+    assert sync_tooltip(2, 1, "origin", "main") == "Pull 1 and push 2 commits between origin/main"
+    assert sync_tooltip(2, 0, "origin", "main") == "Push 2 commits to origin/main"
+    assert sync_tooltip(0, 3, "origin", "main") == "Pull 3 commits from origin/main"
+}

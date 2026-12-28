@@ -1,0 +1,503 @@
+/// Incremental Blood syntax highlighting.
+///
+/// `Highlight` owns the text it describes and a cached token run per row. An edit re-lexes from
+/// the row it touched only until the lexer state agrees with the old state of a later row; that row
+/// and everything after it keep their cached runs. The viewport call copies runs for the visible
+/// rows into one caller-owned vector, so drawing allocates nothing after the first frame.
+namespace aorta.highlight
+
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Plain,
+    Keyword,
+    Type,
+    Number,
+    StringLit,
+    Comment,
+    Operator,
+}
+
+/// A half-open `[start, end)` byte span with its tone. Spans returned by `viewport` are absolute
+/// offsets into the document; spans stored per row are relative to the row start.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+    pub tone: Tone
+}
+
+/// Lexer state at the start of a row: nested `/* ... */` comment depth and whether a double-quoted
+/// string carries on from the previous row.
+@derive(Copy, Eq, Show)
+pub struct State {
+    pub block: u32 = 0
+    pub string: bool = false
+}
+
+priv struct Row {
+    start: u64
+    state: State
+    spans: Vec<Span>
+}
+
+/// Text, row starts, lexer states and cached row runs. Plain owned data, so it fits `std.Storable`
+/// and can live inside the `S` type of `ui.app.Runner.next`; no linear handle is held.
+pub struct Highlight {
+    text: str
+    rows: Vec<Row>
+    /// Rows actually lexed, including the initial pass. Useful for tests and diagnostics.
+    lexed: u64 = 0
+}
+
+pub fn Highlight.new(move text: str) -> Highlight {
+    let h = Highlight { text: move text, rows: [] }
+    let start: u64 = 0
+    for i in 0..h.text.len() {
+        if h.text.byte(i) == 10u8 {
+            h.rows.push(Row { start, state: State {}, spans: [] })
+            start = i + 1
+        }
+    }
+    h.rows.push(Row { start, state: State {}, spans: [] })
+    while h.lexed < h.rows.len() {
+        let r = h.lexed
+        let (a, z) = row_bounds(h, r)
+        let st = h.rows[r].state
+        let spans: Vec<Span> = []
+        let end_state = lex_line(st, h.text[a..z], mut spans)
+        h.rows[r].spans = move spans
+        if r + 1 < h.rows.len() { h.rows[r + 1].state = end_state }
+        h.lexed += 1
+    }
+    h
+}
+
+pub fn Highlight.len(h: Highlight) -> u64 { h.text.len() }
+
+pub fn Highlight.rows(h: Highlight) -> u64 { h.rows.len() }
+
+/// A copy of the highlighted text.
+pub fn Highlight.text(h: Highlight) -> str { h.text.clone() }
+
+/// Total number of row lexes performed since creation, including edits.
+pub fn Highlight.lexed(h: Highlight) -> u64 { h.lexed }
+
+/// Lexer state at the start of `row`; default state past the last row.
+pub fn Highlight.state_at(h: Highlight, row: u64) -> State {
+    if row < h.rows.len() { h.rows[row].state } else { State {} }
+}
+
+/// Byte range of `row` without its line ending (`\n` or `\r\n`). A row past the end gives an
+/// empty range at the text length.
+pub fn Highlight.row_span(h: Highlight, row: u64) -> (u64, u64) {
+    if row >= h.rows.len() {
+        let n = h.text.len()
+        return (n, n)
+    }
+    row_bounds(h, row)
+}
+
+/// Replace `[lo, hi)` with `inserted`, updating row starts and cached runs incrementally.
+/// Offsets are clamped to the text and reversed offsets are swapped. Returns false for an edit
+/// inside a UTF-8 scalar or when both the range and inserted text are empty.
+pub fn Highlight.replace(mut h: Highlight, lo: u64, hi: u64, inserted: str) -> bool {
+    let n = h.text.len()
+    let low = if lo <= hi { lo } else { hi }
+    let high = if lo <= hi { hi } else { lo }
+    let a = if low > n { n } else { low }
+    let b = if high > n { n } else { high }
+    if a == b && inserted.is_empty() { return false }
+    if !h.text.is_char_boundary(a) || !h.text.is_char_boundary(b) { return false }
+
+    // The row containing the first changed byte. Its start and incoming lexer state do not change.
+    let lo_r: u64 = 0
+    let hi_r: u64 = h.rows.len()
+    while hi_r - lo_r > 1u64 {
+        let mid_r = lo_r + (hi_r - lo_r) / 2u64
+        if h.rows[mid_r].start <= a { lo_r = mid_r } else { hi_r = mid_r }
+    }
+    let r0: u64 = lo_r
+
+    // First old row that survives after the replaced range. A row starting exactly at b was
+    // preceded by a newline inside [a, b); it survives only when the inserted text ends in a
+    // newline that recreates that boundary. Otherwise its bytes join the row before it.
+    let old_suffix = h.rows.len()
+    let boundary = h.rows.len()
+    for i in r0 + 1..h.rows.len() {
+        let s = h.rows[i].start
+        if s == b && b > a && boundary == h.rows.len() { boundary = i }
+        if s > b {
+            old_suffix = i
+            break
+        }
+    }
+
+    let newlines: u64 = 0
+    for p in 0..inserted.len() {
+        if inserted.byte(p) == 10u8 { newlines += 1 }
+    }
+
+    // An insertion ending in a newline right at an existing row boundary recreates that boundary
+    // and does not add another row: that shifted old row already starts there.
+    let joins_suffix = boundary < h.rows.len() && newlines > 0
+        && inserted.len() > 0 && inserted.byte(inserted.len() - 1) == 10u8
+    if joins_suffix { old_suffix = boundary }
+
+    // Replace dropped old rows [r0 + 1, old_suffix) and insert new rows for newlines.
+    // Batch-rebuild when many rows change so large pastes/deletes stay O(rows).
+    let drop = old_suffix - (r0 + 1)
+    let added: u64 = 0
+    let new_rows_count = if joins_suffix && newlines > 0 { newlines - 1 } else { newlines }
+    if drop > 8u64 || new_rows_count > 8u64 {
+        let rebuilt: Vec<Row> = Vec.with_capacity(h.rows.len() - drop + new_rows_count)
+        let old_rows = std.mem.take(mut h.rows)
+        let idx: u64 = 0
+        for row in move old_rows {
+            if idx <= r0 {
+                rebuilt.push(move row)
+            } else if idx >= old_suffix {
+                if idx == old_suffix {
+                    let seen: u64 = 0
+                    for p in 0..inserted.len() {
+                        if inserted.byte(p) == 10u8 {
+                            seen += 1
+                            if joins_suffix && seen == newlines { continue }
+                            added += 1
+                            rebuilt.push(Row { start: a + p + 1, state: State {}, spans: [] })
+                        }
+                    }
+                }
+                rebuilt.push(move row)
+            }
+            idx += 1
+        }
+        if old_suffix >= idx {
+            let seen: u64 = 0
+            for p in 0..inserted.len() {
+                if inserted.byte(p) == 10u8 {
+                    seen += 1
+                    if joins_suffix && seen == newlines { continue }
+                    added += 1
+                    rebuilt.push(Row { start: a + p + 1, state: State {}, spans: [] })
+                }
+            }
+        }
+        h.rows = move rebuilt
+    } else {
+        while drop > 0 {
+            discard_row(mut h.rows, r0 + 1)
+            drop -= 1
+        }
+        let seen: u64 = 0
+        for p in 0..inserted.len() {
+            if inserted.byte(p) == 10u8 {
+                seen += 1
+                if joins_suffix && seen == newlines { continue }
+                added += 1
+                insert_row(mut h.rows, r0 + added, Row {
+                    start: a + p + 1
+                    state: State {}
+                    spans: []
+                })
+            }
+        }
+    }
+
+    // Shift the surviving suffix rows by the byte and row-count change.
+    let suffix_idx = r0 + 1 + added
+    let grew = inserted.len() >= b - a
+    let by = if grew { inserted.len() - (b - a) } else { (b - a) - inserted.len() }
+    if by > 0 {
+        for i in suffix_idx..h.rows.len() {
+            if grew { h.rows[i].start += by } else { h.rows[i].start -= by }
+        }
+    }
+
+    // Splice the text itself into one newly allocated buffer.
+    let spliced = std.text.Builder.with_capacity(a + (n - b) + inserted.len())
+    spliced.push_str_range(h.text, 0, a)
+    spliced.push_str(inserted)
+    spliced.push_str_range(h.text, b, n - b)
+    h.text = std.text.Builder.finish(move spliced)
+
+    // Re-lex from the edited row. Once the state entering a surviving suffix row matches the state
+    // that was cached for it, that row and every row after it are still valid.
+    let r = r0
+    while r < h.rows.len() {
+        let (x, z) = row_bounds(h, r)
+        let st = h.rows[r].state
+        let spans: Vec<Span> = []
+        let end_state = lex_line(st, h.text[x..z], mut spans)
+        h.rows[r].spans = move spans
+        h.lexed += 1
+        if r + 1 < h.rows.len() {
+            if r + 1 >= suffix_idx && end_state == h.rows[r + 1].state { break }
+            h.rows[r + 1].state = end_state
+        }
+        r += 1
+    }
+    true
+}
+
+/// Fill `out` with the absolute spans of rows `[first, last)`, clamped to the document. Spans are
+/// ordered by row and position within the row. Returns how many were appended. `out` is cleared
+/// first, so a Vec kept across frames is reused without allocating.
+pub fn Highlight.viewport(h: Highlight, first: u64, last: u64, mut out: Vec<Span>) -> u64 {
+    out.clear()
+    let nr = h.rows.len()
+    let lo = if first > nr { nr } else { first }
+    let hi = if last > nr { nr } else { last }
+    let count: u64 = 0
+    for r in lo..hi {
+        let base = h.rows[r].start
+        for sp in h.rows[r].spans {
+            out.push(Span { start: base + sp.start, end: base + sp.end, tone: sp.tone })
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn discard_row(mut rows: Vec<Row>, i: u64) {
+    try { let _ = rows.remove(i)? } catch { std.NotFound { .. } => () }
+}
+
+priv fn insert_row(mut rows: Vec<Row>, i: u64, move row: Row) {
+    try { rows.insert(i, move row)? } catch { std.NotFound { .. } => () }
+}
+
+priv fn row_bounds(h: Highlight, r: u64) -> (u64, u64) {
+    let start = h.rows[r].start
+    let raw = if r + 1 < h.rows.len() { h.rows[r + 1].start - 1 } else { h.text.len() }
+    let end = if raw > start && h.text.byte(raw - 1) == 13u8 { raw - 1 } else { raw }
+    (start, end)
+}
+
+priv fn push(mut out: Vec<Span>, start: u64, end: u64, tone: Tone) {
+    if end > start { out.push(Span { start, end, tone }) }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool { is_ident_start(b) || is_digit(b) }
+
+priv fn is_upper(b: u8) -> bool { b >= 65u8 && b <= 90u8 }
+
+priv fn is_operator(b: u8) -> bool {
+    match b {
+        43u8 | 45u8 | 42u8 | 47u8 | 37u8 | 61u8 | 60u8 | 62u8 | 33u8 | 38u8 | 124u8
+        | 94u8 | 126u8 | 63u8 | 58u8 | 46u8 | 44u8 | 59u8 | 40u8 | 41u8 | 91u8 | 93u8
+        | 123u8 | 125u8 | 64u8 => true
+        _ => false
+    }
+}
+
+priv fn is_keyword(w: str) -> bool {
+    w == "Package" || w == "namespace" || w == "pub" || w == "priv"
+        || w == "fn" || w == "let" || w == "mut" || w == "move"
+        || w == "if" || w == "else" || w == "match" || w == "for" || w == "in"
+        || w == "while" || w == "loop" || w == "break" || w == "continue" || w == "return"
+        || w == "struct" || w == "enum" || w == "impl" || w == "trait" || w == "type"
+        || w == "const" || w == "test" || w == "needs" || w == "fails" || w == "provide"
+        || w == "from" || w == "where" || w == "requires" || w == "ensures"
+        || w == "is" || w == "try" || w == "catch" || w == "fail"
+        || w == "defer" || w == "errdefer" || w == "fork" || w == "linear" || w == "shareable"
+        || w == "true" || w == "false" || w == "self"
+}
+
+priv fn is_type_word(w: str) -> bool {
+    w == "u8" || w == "u16" || w == "u32" || w == "u64" || w == "u128" || w == "usize"
+        || w == "i8" || w == "i16" || w == "i32" || w == "i64" || w == "i128" || w == "isize"
+        || w == "f16" || w == "f32" || w == "f64" || w == "bool" || w == "str" || w == "char"
+        || w == "void" || w == "unit"
+}
+
+priv fn matches_at(s: str, at: u64, word: str) -> bool {
+    if at + word.len() > s.len() { return false }
+    for k in 0..word.len() {
+        if s.byte(at + k) != word.byte(k) { return false }
+    }
+    true
+}
+
+/// Consume a Blood numeric suffix such as `u8`, `u64`, `usize`, `i32` or `f64`, leaving other
+/// identifiers alone so `1let` lexes as `1` then `let`.
+priv fn scan_suffix(line: str, at: u64) -> u64 {
+    let n = line.len()
+    let i = at
+    if i >= n { return i }
+    let b = line.byte(i)
+    if b == 117u8 {
+        if matches_at(line, i, "usize") { return i + 5 }
+        if i + 1 < n && is_digit(line.byte(i + 1)) {
+            i += 2
+            while i < n && (is_digit(line.byte(i)) || line.byte(i) == 95u8) { i += 1 }
+            return i
+        }
+    } else if b == 105u8 {
+        if matches_at(line, i, "isize") { return i + 5 }
+        if i + 1 < n && is_digit(line.byte(i + 1)) {
+            i += 2
+            while i < n && (is_digit(line.byte(i)) || line.byte(i) == 95u8) { i += 1 }
+            return i
+        }
+    } else if b == 102u8 {
+        if i + 1 < n && is_digit(line.byte(i + 1)) {
+            i += 2
+            while i < n && (is_digit(line.byte(i)) || line.byte(i) == 95u8) { i += 1 }
+            return i
+        }
+    }
+    at
+}
+
+priv fn scan_number(line: str, start: u64) -> u64 {
+    let n = line.len()
+    let i = start
+    let first = line.byte(i)
+    let radix = first == 48u8 && i + 1 < n
+        && match line.byte(i + 1) {
+            120u8 | 88u8 | 98u8 | 66u8 | 111u8 | 79u8 => true
+            _ => false
+        }
+    if radix {
+        let kind = line.byte(i + 1)
+        i += 2
+        while i < n {
+            let c = line.byte(i)
+            let ok = if kind == 120u8 || kind == 88u8 {
+                is_digit(c) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+            } else if kind == 98u8 || kind == 66u8 {
+                c == 48u8 || c == 49u8
+            } else {
+                c >= 48u8 && c <= 55u8
+            }
+            if !ok && c != 95u8 { break }
+            i += 1
+        }
+        return scan_suffix(line, i)
+    }
+    while i < n && (is_digit(line.byte(i)) || line.byte(i) == 95u8) { i += 1 }
+    if i + 1 < n && line.byte(i) == 46u8 && is_digit(line.byte(i + 1)) {
+        i += 1
+        while i < n && (is_digit(line.byte(i)) || line.byte(i) == 95u8) { i += 1 }
+    }
+    if i < n && (line.byte(i) == 101u8 || line.byte(i) == 69u8) {
+        let k = i + 1
+        if k < n && (line.byte(k) == 43u8 || line.byte(k) == 45u8) { k += 1 }
+        if k < n && is_digit(line.byte(k)) {
+            i = k
+            while i < n && (is_digit(line.byte(i)) || line.byte(i) == 95u8) { i += 1 }
+        }
+    }
+    scan_suffix(line, i)
+}
+
+/// Lex one row (without its line ending), starting in `state`, and return the state for the next
+/// row. Emits spans with offsets relative to the row.
+priv fn lex_line(state: State, line: str, mut out: Vec<Span>) -> State {
+    let n = line.len()
+    let block = state.block
+    let in_str = state.string
+    let i: u64 = 0
+    let mark: u64 = 0
+    while i < n {
+        if block > 0u32 {
+            if i + 1 < n && line.byte(i) == 47u8 && line.byte(i + 1) == 42u8 {
+                block += 1
+                i += 2
+            } else if i + 1 < n && line.byte(i) == 42u8 && line.byte(i + 1) == 47u8 {
+                block -= 1
+                i += 2
+                if block == 0u32 {
+                    push(mut out, mark, i, .Comment)
+                    mark = i
+                }
+            } else { i += 1 }
+            continue
+        }
+        if in_str {
+            let b = line.byte(i)
+            if b == 92u8 {
+                if i + 1 < n { i += 2 } else { i += 1 }
+            } else if b == 34u8 {
+                i += 1
+                in_str = false
+                push(mut out, mark, i, .StringLit)
+            } else { i += 1 }
+            continue
+        }
+        let c = line.byte(i)
+        if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 || c == 11u8 || c == 12u8 {
+            i += 1
+            continue
+        }
+        if c == 47u8 && i + 1 < n && line.byte(i + 1) == 47u8 {
+            push(mut out, i, n, .Comment)
+            i = n
+            continue
+        }
+        if c == 47u8 && i + 1 < n && line.byte(i + 1) == 42u8 {
+            mark = i
+            block = 1u32
+            i += 2
+            continue
+        }
+        if c == 34u8 {
+            mark = i
+            in_str = true
+            i += 1
+            continue
+        }
+        if c == 39u8 {
+            // Character literal: escapes keep the closing quote from ending it.
+            let j = i + 1
+            while j < n {
+                let b = line.byte(j)
+                if b == 92u8 {
+                    if j + 1 < n { j += 2 } else { j += 1 }
+                } else if b == 39u8 {
+                    j += 1
+                    break
+                } else { j += 1 }
+            }
+            push(mut out, i, j, .StringLit)
+            i = j
+            continue
+        }
+        if is_digit(c) {
+            let j = scan_number(line, i)
+            push(mut out, i, j, .Number)
+            i = j
+            continue
+        }
+        if is_ident_start(c) {
+            let j = i + 1
+            while j < n && is_ident_cont(line.byte(j)) { j += 1 }
+            let w = line[i..j]
+            if is_keyword(w) { push(mut out, i, j, .Keyword) }
+            else if is_type_word(w) || is_upper(c) { push(mut out, i, j, .Type) }
+            i = j
+            continue
+        }
+        if is_operator(c) {
+            let j = i + 1
+            while j < n && is_operator(line.byte(j)) {
+                if line.byte(j) == 47u8 && j + 1 < n
+                    && (line.byte(j + 1) == 47u8 || line.byte(j + 1) == 42u8) { break }
+                j += 1
+            }
+            push(mut out, i, j, .Operator)
+            i = j
+            continue
+        }
+        i += 1
+    }
+    if block > 0u32 && mark < n { push(mut out, mark, n, .Comment) }
+    if in_str && mark < n { push(mut out, mark, n, .StringLit) }
+    State { block, string: in_str }
+}

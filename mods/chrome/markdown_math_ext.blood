@@ -1,0 +1,854 @@
+/// Markdown Math: pure, headless port of VS Code 1.151.0 `extensions/markdown-math`.
+///
+/// Sources:
+///   extensions/markdown-math/src/extension.ts      (markdown.math.enabled / macros, plugin options)
+///   extensions/markdown-math/notebook/katex.ts    (bare LaTeX extraction, notebook KaTeX options)
+///   extensions/markdown-math/package.json/.nls.json (configuration defaults and descriptions)
+///   src/vs/workbench/contrib/markdown/common/markedKatexExtension.ts
+///       (inline/block delimiter regex, `$$`/`$` rules, raw fallback escaping)
+///   src/vs/workbench/contrib/markdown/browser/markedKatexSupport.ts (class/attribute names)
+///   @vscode/markdown-it-katex rules for `$...$`, `$$...$$`, fenced math blocks, code spans and
+///   escaped dollars.
+///
+/// Everything is owned data and byte-indexed text scanning: no DOM, window, clipboard, KaTeX
+/// runtime or global state. Rendering is represented by pure token/extraction structs so the
+/// delimiter, macro and configuration rules can be tested without a browser.
+namespace aorta.chrome
+
+// ---------------------------------------------------------------------------
+// Constants and configuration
+// ---------------------------------------------------------------------------
+
+pub const MARKDOWN_MATH_SETTING: str = "markdown.math"
+pub const MARKDOWN_MATH_ENABLED_SETTING: str = "markdown.math.enabled"
+pub const MARKDOWN_MATH_MACROS_SETTING: str = "markdown.math.macros"
+
+pub const MARKDOWN_MATH_ENABLED_DESCRIPTION: str = "Enable/disable rendering math in the built-in Markdown preview."
+pub const MARKDOWN_MATH_MACROS_DESCRIPTION: str = "A collection of custom macros. Each macro is a key-value pair where the key is a new command name and the value is the expansion of the macro."
+
+/// Name of the KaTeX wrapper class emitted by the marked extension.
+pub const KATEX_CONTAINER_CLASS_NAME: str = "vscode-katex-container"
+/// Attribute carrying the original LaTeX source; `$` is encoded as `&#36;`.
+pub const KATEX_CONTAINER_LATEX_ATTRIBUTE_NAME: str = "data-latex"
+pub const MATH_FENCE_INFO: str = "math"
+pub const KATEX_ERROR_CLASS: str = "katex-error"
+pub const KATEX_BLOCK_CLASS: str = "katex-block"
+
+/// A single `markdown.math.macros` entry: command name (normally including the leading `\`) and
+/// its expansion.
+@derive(Eq, Show)
+pub struct MarkdownMathMacro {
+    pub name: str = ""
+    pub expansion: str = ""
+}
+
+/// Values read from `markdown.math.enabled` and `markdown.math.macros`.
+@derive(Eq, Show)
+pub struct MarkdownMathConfig {
+    pub enabled: bool = true
+    pub macros: Vec<MarkdownMathMacro> = []
+}
+
+/// Options passed to the markdown-it KaTeX plugin. `extendMarkdownIt` builds these from the
+/// configuration; a reset rule restores `macros` from the settings snapshot before each render.
+@derive(Eq, Show)
+pub struct MarkdownMathPluginOptions {
+    pub enabled: bool = true
+    pub enable_fenced_blocks: bool = true
+    pub enable_bare_blocks: bool = false
+    pub global_group: bool = false
+    pub macros: Vec<MarkdownMathMacro> = []
+}
+
+/// The default configuration contributed by package.json: enabled = true, macros = {}.
+pub fn markdown_math_default_config() -> MarkdownMathConfig {
+    MarkdownMathConfig { enabled: true, macros: [] }
+}
+
+/// Build a configuration from optional setting values. `None` mirrors `config.get(key, default)`.
+pub fn markdown_math_config_from(enabled: Option<bool>, macros: Option<Vec<MarkdownMathMacro>>) -> MarkdownMathConfig {
+    let on = match enabled { .Some(v) => v, .None => true }
+    match macros {
+        .Some(list) => MarkdownMathConfig { enabled: on, macros: list.clone() },
+        .None => MarkdownMathConfig { enabled: on, macros: [] },
+    }
+}
+
+/// `config.get<boolean>('math.enabled', true)`.
+pub fn markdown_math_is_enabled(config: MarkdownMathConfig) -> bool {
+    config.enabled
+}
+
+/// `config.get<{ [key: string]: string }>('math.macros', {})` as an owned snapshot.
+pub fn markdown_math_settings_macros(config: MarkdownMathConfig) -> Vec<MarkdownMathMacro> {
+    config.macros.clone()
+}
+
+/// `e.affectsConfiguration('markdown.math')`: the key itself or any child setting.
+pub fn markdown_math_affects_configuration(changed_key: str) -> bool {
+    if changed_key == MARKDOWN_MATH_SETTING { return true }
+    let prefix = std.text.concat(MARKDOWN_MATH_SETTING, ".")
+    if changed_key.len() <= prefix.len() { return false }
+    changed_key[0u64..prefix.len()] == prefix
+}
+
+/// Look up a macro by its stored key. A leading backslash is accepted on either side so both
+/// `"\\RR"` and `"RR"` resolve to the same expansion.
+pub fn markdown_math_macro_lookup(macros: Vec<MarkdownMathMacro>, name: str) -> Option<str> {
+    let bare = if !name.is_empty() && name.byte(0u64) == 92u8 { name[1u64..name.len()].clone() } else { name.clone() }
+    let with_slash = std.text.concat("\\", bare.clone())
+    for i in 0..macros.len() {
+        let key = macros[i].name.clone()
+        let key_bare = if !key.is_empty() && key.byte(0u64) == 92u8 { key[1u64..key.len()].clone() } else { key.clone() }
+        if key == name || key == with_slash || key_bare == bare {
+            return .Some(macros[i].expansion.clone())
+        }
+    }
+    .None
+}
+
+/// `options.macros = { ...settingsMacros }` for the upstream `reset-katex-macros` core rule.
+/// Returns a fresh snapshot so parse-time `\def` additions never leak into the next document.
+pub fn markdown_math_reset_macros(config: MarkdownMathConfig) -> Vec<MarkdownMathMacro> {
+    config.macros.clone()
+}
+
+/// Options from `extension.ts`: `enableFencedBlocks: true`, `globalGroup: true`, macros copied
+/// from settings. The plugin is only used when `markdown.math.enabled` is true.
+pub fn markdown_math_extension_options(config: MarkdownMathConfig) -> MarkdownMathPluginOptions {
+    if !config.enabled {
+        return MarkdownMathPluginOptions {
+            enabled: false
+            enable_fenced_blocks: false
+            enable_bare_blocks: false
+            global_group: false
+            macros: []
+        }
+    }
+    MarkdownMathPluginOptions {
+        enabled: true
+        enable_fenced_blocks: true
+        enable_bare_blocks: false
+        global_group: true
+        macros: markdown_math_reset_macros(config)
+    }
+}
+
+/// Options used by the notebook renderer in `notebook/katex.ts`.
+pub fn markdown_math_notebook_options() -> MarkdownMathPluginOptions {
+    MarkdownMathPluginOptions {
+        enabled: true
+        enable_fenced_blocks: true
+        enable_bare_blocks: true
+        global_group: true
+        macros: []
+    }
+}
+
+/// Whether `extendMarkdownIt` should call `md.use(katex, options)`.
+pub fn markdown_math_plugin_enabled(config: MarkdownMathConfig) -> bool {
+    markdown_math_is_enabled(config)
+}
+
+// ---------------------------------------------------------------------------
+// Delimiter model
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum MathKind {
+    Inline
+    Display
+}
+
+@derive(Copy, Eq, Show)
+pub enum MathBlockStyle {
+    Dollar
+    Fenced
+}
+
+/// One recognized math token. `start..end` is the raw span in the source, `content_start` and
+/// `content_end` delimit the LaTeX body, and `text` is the trimmed body (as markdown-it's
+/// `token.content.trim()`), `raw` is the full source spelling.
+@derive(Eq, Show)
+pub struct MathSpan {
+    pub kind: MathKind = .Inline
+    pub block: bool = false
+    pub style: MathBlockStyle = .Dollar
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub content_start: u64 = 0
+    pub content_end: u64 = 0
+    pub raw: str = ""
+    pub text: str = ""
+}
+
+/// A pure token in the markdown-it token stream: matches the fields produced by the inline and
+/// block rules (`type`, `raw`, `text`, `displayMode`).
+@derive(Eq, Show)
+pub struct MathToken {
+    pub token_type: str = ""
+    pub raw: str = ""
+    pub text: str = ""
+    pub display_mode: bool = false
+    pub block: bool = false
+}
+
+/// Category for the delimiter scanner's event list. Code spans/fences and escaped dollars are
+/// reported so tests can assert that math inside them was skipped.
+@derive(Copy, Eq, Show)
+pub enum MathScanKind {
+    InlineMath
+    DisplayMath
+    BlockMath
+    FencedMath
+    EscapedDollar
+    CodeSpan
+    CodeFence
+}
+
+@derive(Copy, Eq, Show)
+pub struct MathScanItem {
+    pub kind: MathScanKind = .InlineMath
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Small byte helpers
+// ---------------------------------------------------------------------------
+
+fn mdmath_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+fn mdmath_is_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+pub fn markdown_math_is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn mdmath_is_alpha_or_at(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 64u8
+}
+
+fn mdmath_slice(s: str, from: u64, to: u64) -> str {
+    if from >= to || to > s.len() { return "" }
+    s[from..to].clone()
+}
+
+/// Number of backslashes immediately before `at`; odd means the byte at `at` is escaped.
+pub fn markdown_math_backslash_run(s: str, at: u64) -> u64 {
+    if at > s.len() { return 0 }
+    let n: u64 = 0
+    let i = at
+    while i > 0 && s.byte(i - 1u64) == 92u8 {
+        n += 1
+        i -= 1u64
+    }
+    n
+}
+
+pub fn markdown_math_is_escaped(s: str, at: u64) -> bool {
+    markdown_math_backslash_run(s, at) % 2u64 == 1u64
+}
+
+/// Line start offset containing `at`.
+pub fn markdown_math_line_start(s: str, at: u64) -> u64 {
+    let i = if at > s.len() { s.len() } else { at }
+    while i > 0 && s.byte(i - 1u64) != 10u8 { i -= 1u64 }
+    i
+}
+
+/// End offset of the line containing `at`, excluding the newline.
+pub fn markdown_math_line_end(s: str, at: u64) -> u64 {
+    let i = if at > s.len() { s.len() } else { at }
+    while i < s.len() && s.byte(i) != 10u8 && s.byte(i) != 13u8 { i += 1u64 }
+    i
+}
+
+fn mdmath_trim(s: str) -> str {
+    let a: u64 = 0
+    let b: u64 = s.len()
+    while a < b && mdmath_is_space(s.byte(a)) { a += 1u64 }
+    while b > a && mdmath_is_space(s.byte(b - 1u64)) { b -= 1u64 }
+    mdmath_slice(s, a, b)
+}
+
+// ---------------------------------------------------------------------------
+// Inline delimiter rule (`$...$` and `$$...$$`)
+// ---------------------------------------------------------------------------
+
+fn mdmath_closing_boundary_ok(s: str, after: u64) -> bool {
+    if after >= s.len() { return true }
+    !markdown_math_is_ascii_alnum(s.byte(after))
+}
+
+/// Anchored inline rule, equivalent to the marked extension's `mathInlineRegExp`:
+///   `(?<![a-zA-Z0-9])(?<dollars>\${1,2})(?!\.|\(["'])((?:\\.|[^\\\n])*?(?:\\.|[^\\\n\$]))\k<dollars>(?![a-zA-Z0-9])`
+/// and the markdown-it math inline rule (single `$` = inline, `$$` = display). Escaped dollars
+/// and code spans are skipped by the scanner before this is called; `pos` must point at an
+/// unescaped `$` not preceded by an ASCII letter/digit.
+pub fn markdown_math_inline_at(source: str, pos: u64) -> Option<MathSpan> {
+    let n = source.len()
+    if pos >= n || source.byte(pos) != 36u8 { return .None }
+    if markdown_math_is_escaped(source, pos) { return .None }
+    if pos > 0 && markdown_math_is_ascii_alnum(source.byte(pos - 1u64)) { return .None }
+
+    let count: u64 = if pos + 1u64 < n && source.byte(pos + 1u64) == 36u8 { 2u64 } else { 1u64 }
+    let after = pos + count
+    if after >= n { return .None }
+
+    // Opening delimiters followed by `.` or `("`/`('` are rejected (protects `$.ajax` and
+    // `$("...")`/`$('...')` jQuery selectors).
+    let first = source.byte(after)
+    if first == 46u8 { return .None }
+    if first == 40u8 && after + 1u64 < n {
+        let q = source.byte(after + 1u64)
+        if q == 34u8 || q == 39u8 { return .None }
+    }
+
+    let j = after
+    while j < n {
+        let b = source.byte(j)
+        if b == 92u8 {
+            // `\\.` with the dot not matching a line terminator.
+            if j + 1u64 >= n || source.byte(j + 1u64) == 10u8 || source.byte(j + 1u64) == 13u8 {
+                return .None
+            }
+            j += 2u64
+            continue
+        }
+        if b == 10u8 || b == 13u8 {
+            return .None
+        }
+        if b == 36u8 {
+            if count == 1u64 {
+                if j > after && mdmath_closing_boundary_ok(source, j + 1u64) {
+                    return .Some(mdmath_make_span(source, .Inline, false, .Dollar, pos, j + 1u64, after, j))
+                }
+                return .None
+            }
+            // Display delimiter inside an inline run requires two adjacent dollars.
+            if j + 1u64 < n && source.byte(j + 1u64) == 36u8 {
+                if j > after && mdmath_closing_boundary_ok(source, j + 2u64) {
+                    let kind: MathKind = .Display
+                    return .Some(mdmath_make_span(source, kind, false, .Dollar, pos, j + 2u64, after, j))
+                }
+                return .None
+            }
+            return .None
+        }
+        j += 1u64
+    }
+    .None
+}
+
+fn mdmath_make_span(source: str, kind: MathKind, block: bool, style: MathBlockStyle, start: u64, end: u64, content_start: u64, content_end: u64) -> MathSpan {
+    let raw = mdmath_slice(source, start, end)
+    let body = mdmath_trim(mdmath_slice(source, content_start, content_end))
+    MathSpan {
+        kind
+        block
+        style
+        start
+        end
+        content_start
+        content_end
+        raw
+        text: body
+    }
+}
+
+/// Find the next inline/display token beginning at or after `from`, skipping escaped dollars,
+/// code spans and fenced code. Block math is not considered by this helper.
+pub fn markdown_math_find_inline(source: str, from: u64) -> Option<MathSpan> {
+    let n = source.len()
+    let i = if from > n { n } else { from }
+    while i < n {
+        let c = source.byte(i)
+        if c == 92u8 {
+            if i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+            continue
+        }
+        if c == 96u8 {
+            let run: u64 = 0
+            while i + run < n && source.byte(i + run) == 96u8 { run += 1u64 }
+            match mdmath_find_backtick_close(source, i + run, run) {
+                .Some(close) => { i = close + run; continue }
+                .None => { i += run; continue }
+            }
+        }
+        if c == 36u8 {
+            match markdown_math_inline_at(source, i) {
+                .Some(span) => return .Some(span),
+                .None => { i += 1u64; continue }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Fenced code and math blocks (` ```math ` / `~~~math`)
+// ---------------------------------------------------------------------------
+
+fn mdmath_find_backtick_close(s: str, from: u64, run_len: u64) -> Option<u64> {
+    let n = s.len()
+    let i = from
+    while i < n {
+        if s.byte(i) == 96u8 {
+            let start = i
+            let m: u64 = 0
+            while i < n && s.byte(i) == 96u8 { i += 1u64; m += 1u64 }
+            if m == run_len {
+                return .Some(start)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+fn mdmath_first_word(info: str) -> str {
+    let t = mdmath_trim(info)
+    let e: u64 = 0
+    while e < t.len() && !mdmath_is_space(t.byte(e)) { e += 1u64 }
+    mdmath_slice(t, 0u64, e)
+}
+
+fn mdmath_fence_close(source: str, from_line: u64, marker: u8, open_count: u64) -> Option<(u64, u64)> {
+    let n = source.len()
+    if from_line >= n { return .None }
+    let line = from_line
+    while line < n {
+        let line_end = markdown_math_line_end(source, line)
+        let p = line
+        let indent: u64 = 0
+        while p < line_end && source.byte(p) == 32u8 && indent < 3u64 { p += 1u64; indent += 1u64 }
+        if p < line_end && source.byte(p) == marker {
+            let probe = p
+            let count: u64 = 0
+            while p < line_end && source.byte(p) == marker { p += 1u64; count += 1u64 }
+            if count >= open_count {
+                let rest = p
+                while rest < line_end && mdmath_is_space(source.byte(rest)) { rest += 1u64 }
+                if rest == line_end {
+                    let _ = probe
+                    return .Some((line, line_end))
+                }
+            }
+        }
+        // Advance to the next line (LF or CRLF).
+        line = line_end
+        if line < n && source.byte(line) == 13u8 { line += 1u64 }
+        if line < n && source.byte(line) == 10u8 { line += 1u64 }
+    }
+    .None
+}
+
+/// Result of matching a line-start fence or `$$` block.
+@derive(Eq, Show)
+struct MdMathBlockMatch {
+    span: MathSpan
+    is_math: bool
+    advance: u64
+}
+
+fn mdmath_parse_fence(source: str, marker_pos: u64, marker: u8, open_count: u64, line_end: u64) -> MdMathBlockMatch {
+    let info_start = marker_pos + open_count
+    let info = mdmath_slice(source, info_start, line_end)
+    let is_math = mdmath_first_word(info) == MATH_FENCE_INFO
+
+    let content_start = line_end
+    if content_start < source.len() && source.byte(content_start) == 13u8 { content_start += 1u64 }
+    if content_start < source.len() && source.byte(content_start) == 10u8 { content_start += 1u64 }
+
+    match mdmath_fence_close(source, content_start, marker, open_count) {
+        .Some(pair) => {
+            let (close_start, close_end) = pair
+            let span = mdmath_make_span(source, .Display, true, .Fenced, marker_pos, close_end, content_start, close_start)
+            MdMathBlockMatch { span, is_math, advance: close_end }
+        }
+        .None => {
+            let span = mdmath_make_span(source, .Display, true, .Fenced, marker_pos, source.len(), content_start, source.len())
+            MdMathBlockMatch { span, is_math, advance: source.len() }
+        }
+    }
+}
+
+fn mdmath_parse_dollar_block(source: str, marker_pos: u64) -> Option<MathSpan> {
+    let n = source.len()
+    if marker_pos + 1u64 >= n || source.byte(marker_pos) != 36u8 || source.byte(marker_pos + 1u64) != 36u8 {
+        return .None
+    }
+    let body_start = marker_pos + 2u64
+    let j = body_start
+    while j < n {
+        let b = source.byte(j)
+        if b == 92u8 {
+            if j + 1u64 < n { j += 2u64 } else { return .None }
+            continue
+        }
+        if b == 36u8 && j + 1u64 < n && source.byte(j + 1u64) == 36u8 && !markdown_math_is_escaped(source, j) {
+            let content = mdmath_trim(mdmath_slice(source, body_start, j))
+            if !content.is_empty() {
+                return .Some(mdmath_make_span(source, .Display, true, .Dollar, marker_pos, j + 2u64, body_start, j))
+            }
+            // Empty `$$$$`: skip it and look for a later closing pair.
+            j += 2u64
+            continue
+        }
+        j += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Whole-document scanner
+// ---------------------------------------------------------------------------
+
+fn mdmath_space_before_on_line(source: str, marker_pos: u64, line_start: u64) -> bool {
+    let i = line_start
+    while i < marker_pos {
+        if !mdmath_is_hspace(source.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Extract every math token from markdown source. Skips escaped dollars (`\$`), inline code
+/// spans (matching backtick run length), non-math fenced code blocks, and recognizes `$$` blocks
+/// and ```` ```math ```` / `~~~math` fenced math blocks. The source is returned in document
+/// order.
+pub fn markdown_math_extract(source: str) -> Vec<MathSpan> {
+    let out: Vec<MathSpan> = []
+    let n = source.len()
+    let i: u64 = 0
+    while i < n {
+        let c = source.byte(i)
+        let line_start = markdown_math_line_start(source, i)
+        let at_line_start = i == line_start
+
+        if at_line_start {
+            let p = line_start
+            let indent: u64 = 0
+            while p < n && source.byte(p) == 32u8 && indent < 3u64 { p += 1u64; indent += 1u64 }
+            if p < n && (source.byte(p) == 96u8 || source.byte(p) == 126u8) {
+                let marker = source.byte(p)
+                let run: u64 = 0
+                while p + run < n && source.byte(p + run) == marker { run += 1u64 }
+                if run >= 3u64 {
+                    let line_end = markdown_math_line_end(source, p)
+                    let m = mdmath_parse_fence(source, p, marker, run, line_end)
+                    if m.is_math {
+                        out.push(m.span)
+                    }
+                    i = m.advance
+                    if i < n {
+                        if source.byte(i) == 13u8 { i += 1u64 }
+                        if i < n && source.byte(i) == 10u8 { i += 1u64 }
+                    }
+                    continue
+                }
+            }
+            if p + 1u64 < n && source.byte(p) == 36u8 && source.byte(p + 1u64) == 36u8 && mdmath_space_before_on_line(source, p, line_start) {
+                match mdmath_parse_dollar_block(source, p) {
+                    .Some(span) => {
+                        i = span.end
+                        if i < n {
+                            if source.byte(i) == 13u8 { i += 1u64 }
+                            if i < n && source.byte(i) == 10u8 { i += 1u64 }
+                        }
+                        out.push(span)
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+        }
+
+        if c == 92u8 {
+            if i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+            continue
+        }
+        if c == 96u8 {
+            let run: u64 = 0
+            while i + run < n && source.byte(i + run) == 96u8 { run += 1u64 }
+            match mdmath_find_backtick_close(source, i + run, run) {
+                .Some(close) => { i = close + run; continue }
+                .None => { i += run; continue }
+            }
+        }
+        if c == 36u8 {
+            match markdown_math_inline_at(source, i) {
+                .Some(span) => {
+                    i = span.end
+                    out.push(span)
+                    continue
+                }
+                .None => { i += 1u64; continue }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Only block-level math tokens (`$$` blocks and fenced `math` blocks).
+pub fn markdown_math_extract_blocks(source: str) -> Vec<MathSpan> {
+    let all = markdown_math_extract(source)
+    let blocks: Vec<MathSpan> = []
+    for i in 0..all.len() {
+        if all[i].block {
+            blocks.push(MathSpan {
+                kind: all[i].kind
+                block: all[i].block
+                style: all[i].style
+                start: all[i].start
+                end: all[i].end
+                content_start: all[i].content_start
+                content_end: all[i].content_end
+                raw: all[i].raw.clone()
+                text: all[i].text.clone()
+            })
+        }
+    }
+    blocks
+}
+
+/// Diagnostic event stream: reports math tokens plus the escaped dollars, code spans and code
+/// fences that caused later dollar signs to be skipped.
+pub fn markdown_math_scan(source: str) -> Vec<MathScanItem> {
+    let items: Vec<MathScanItem> = []
+    let n = source.len()
+    let i: u64 = 0
+    while i < n {
+        let c = source.byte(i)
+        let line_start = markdown_math_line_start(source, i)
+        if i == line_start {
+            let p = line_start
+            let indent: u64 = 0
+            while p < n && source.byte(p) == 32u8 && indent < 3u64 { p += 1u64; indent += 1u64 }
+            if p < n && (source.byte(p) == 96u8 || source.byte(p) == 126u8) {
+                let marker = source.byte(p)
+                let run: u64 = 0
+                while p + run < n && source.byte(p + run) == marker { run += 1u64 }
+                if run >= 3u64 {
+                    let line_end = markdown_math_line_end(source, p)
+                    // Report an evidence fence even if the opening line is indented.
+                    let m = mdmath_parse_fence(source, p, marker, run, line_end)
+                    items.push(MathScanItem { kind: if m.is_math { .FencedMath } else { .CodeFence }, start: p, end: m.advance })
+                    i = m.advance
+                    if i < n {
+                        if source.byte(i) == 13u8 { i += 1u64 }
+                        if i < n && source.byte(i) == 10u8 { i += 1u64 }
+                    }
+                    continue
+                }
+            }
+            if p + 1u64 < n && source.byte(p) == 36u8 && source.byte(p + 1u64) == 36u8 && mdmath_space_before_on_line(source, p, line_start) {
+                match mdmath_parse_dollar_block(source, p) {
+                    .Some(span) => {
+                        items.push(MathScanItem { kind: .BlockMath, start: span.start, end: span.end })
+                        i = span.end
+                        if i < n {
+                            if source.byte(i) == 13u8 { i += 1u64 }
+                            if i < n && source.byte(i) == 10u8 { i += 1u64 }
+                        }
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if c == 92u8 {
+            if i + 1u64 < n {
+                if source.byte(i + 1u64) == 36u8 {
+                    items.push(MathScanItem { kind: .EscapedDollar, start: i, end: i + 2u64 })
+                }
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if c == 96u8 {
+            let run: u64 = 0
+            while i + run < n && source.byte(i + run) == 96u8 { run += 1u64 }
+            match mdmath_find_backtick_close(source, i + run, run) {
+                .Some(close) => {
+                    items.push(MathScanItem { kind: .CodeSpan, start: i, end: close + run })
+                    i = close + run
+                    continue
+                }
+                .None => { i += run; continue }
+            }
+        }
+        if c == 36u8 {
+            match markdown_math_inline_at(source, i) {
+                .Some(span) => {
+                    let k: MathScanKind = if span.kind == .Display { .DisplayMath } else { .InlineMath }
+                    items.push(MathScanItem { kind: k, start: span.start, end: span.end })
+                    i = span.end
+                    continue
+                }
+                .None => { i += 1u64; continue }
+            }
+        }
+        i += 1u64
+    }
+    items
+}
+
+pub fn markdown_math_contains_math(source: str) -> bool {
+    !markdown_math_extract(source).is_empty()
+}
+
+/// Count of extracted math tokens.
+pub fn markdown_math_count(source: str) -> u64 {
+    markdown_math_extract(source).len()
+}
+
+/// Convert an extracted span into the markdown-it-style token representation.
+pub fn markdown_math_token(span: MathSpan) -> MathToken {
+    let token_type = if span.block {
+        if span.style == .Fenced { "math_block_fence".clone() } else { "math_block".clone() }
+    } else if span.kind == .Display {
+        "math_inline_double".clone()
+    } else {
+        "math_inline".clone()
+    }
+    MathToken {
+        token_type
+        raw: span.raw.clone()
+        text: span.text.clone()
+        display_mode: span.kind == .Display
+        block: span.block
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw / fallback escaping
+// ---------------------------------------------------------------------------
+
+/// `escape(token.raw)` from strings.ts used when KaTeX fails: the raw `$...$`/`$$...$$` is shown
+/// as literal text (never as HTML). UTF-8 bytes are preserved; only `& < > " '` change.
+pub fn markdown_math_escape_html(source: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < source.len() {
+        let b = source.byte(i)
+        if b == 38u8 { out.push("&amp;"); i += 1u64 }
+        else if b == 60u8 { out.push("&lt;"); i += 1u64 }
+        else if b == 62u8 { out.push("&gt;"); i += 1u64 }
+        else if b == 34u8 { out.push("&quot;"); i += 1u64 }
+        else if b == 39u8 { out.push("&#39;"); i += 1u64 }
+        else {
+            // Copy one UTF-8 scalar (or one byte when malformed) unchanged.
+            let e = i + 1u64
+            if b >= 240u8 { e = i + 4u64 }
+            else if b >= 224u8 { e = i + 3u64 }
+            else if b >= 192u8 { e = i + 2u64 }
+            if e > source.len() { e = source.len() }
+            out.push(source[i..e].clone())
+            i = e
+        }
+    }
+    out
+}
+
+/// The `data-latex` attribute value encoding from the marked renderer: HTML-attribute-encode the
+/// LaTeX source and encode `$` as `&#36;` so theme icon post-processing cannot inject tags.
+pub fn markdown_math_latex_attribute(latex: str) -> str {
+    let escaped = markdown_math_escape_html(latex)
+    std.text.replace(escaped, "$$", "&#36;")
+}
+
+// ---------------------------------------------------------------------------
+// Bare LaTeX (`text/latex` notebook output)
+// ---------------------------------------------------------------------------
+
+/// `isStandaloneLeftRightPair` from `notebook/katex.ts`: a single outer `\left ... \right`
+/// pair with no prose after the closing delimiter, no unescaped `$`, and no `\verb`.
+pub fn markdown_math_is_standalone_left_right_pair(source: str) -> bool {
+    let n = source.len()
+    let i: u64 = 0
+    let first = true
+    let depth: u64 = 1u64
+    let has_closing = false
+    let started = false
+    while i < n {
+        let b = source.byte(i)
+        if mdmath_is_space(b) {
+            i += 1u64
+            continue
+        }
+        // Tokenize like `/\\(?:[a-zA-Z@]+|.)|%[^\n]*|\S/gs`.
+        let token_end = i
+        if b == 92u8 {
+            if i + 1u64 < n && mdmath_is_alpha_or_at(source.byte(i + 1u64)) {
+                token_end = i + 2u64
+                while token_end < n && mdmath_is_alpha_or_at(source.byte(token_end)) { token_end += 1u64 }
+            } else if i + 1u64 < n {
+                token_end = i + 2u64
+            } else {
+                token_end = i + 1u64
+            }
+        } else if b == 37u8 {
+            token_end = i + 1u64
+            while token_end < n && source.byte(token_end) != 10u8 { token_end += 1u64 }
+        } else {
+            token_end = i + 1u64
+        }
+        let token = source[i..token_end].clone()
+        i = token_end
+
+        if first {
+            first = false
+            started = true
+            if token != "\\left" { return false }
+            continue
+        }
+        if !token.is_empty() && token.byte(0u64) == 37u8 {
+            continue
+        }
+        if has_closing || token == "$$" || token == "\\verb" {
+            return false
+        }
+        if depth == 0u64 {
+            has_closing = true
+        } else if token == "\\left" {
+            depth += 1u64
+        } else if token == "\\right" {
+            depth -= 1u64
+        }
+    }
+    started && has_closing
+}
+
+/// `renderBareLatex` only handles `source.trim()` when it is a standalone `\left ... \right`
+/// pair. Returns the trimmed LaTeX source, or `None` when markdown rendering should be used.
+pub fn markdown_math_bare_latex_source(source: str) -> Option<str> {
+    let trimmed = mdmath_trim(source)
+    if !markdown_math_is_standalone_left_right_pair(trimmed) { return .None }
+    .Some(trimmed)
+}
+
+/// Success wrapper for `renderBareLatex`: `<p>{KaTeX html}</p>\n`. The caller supplies the
+/// already-rendered KaTeX HTML (parsing/validation happens in KaTeX); `None` means fall back to
+/// markdown-it rendering.
+pub fn markdown_math_bare_latex_html(source: str, rendered_html: str) -> Option<str> {
+    match markdown_math_bare_latex_source(source) {
+        .Some(_) => {
+            let out = "<p>"
+            out.push(rendered_html)
+            out.push("</p>\n")
+            .Some(out)
+        }
+        .None => .None,
+    }
+}

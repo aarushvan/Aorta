@@ -1,0 +1,676 @@
+/// Workspace file links: detection in editor text at a position or on a line, and safe resolution
+/// against a workspace root. Ctrl+click at a byte position gives a target with an absolute path
+/// and optional 1-based line and column.
+///
+/// The parser is pure: it scans a line (or a whole text) for link candidates and splits an
+/// optional `:line` or `:line:column` suffix. The resolver is separate: `lexical` does the
+/// normalization and root-containment checks without touching the disk, and `resolve` adds the
+/// existence check and a canonical-path containment check.
+namespace aorta.pathlinks
+
+/// How a link was written in the text.
+@derive(Eq, Copy)
+pub enum LinkForm {
+    /// A bare token such as `src/main.blood:12`, optionally wrapped in `(...)`.
+    Bare,
+    /// Inside matching `"..."`, `'...'` or `` `...` ``; the only way a bare path can contain spaces.
+    Quoted,
+    /// The destination of `[label](destination)`; spaces and an optional `#L12` fragment allowed.
+    Markdown,
+}
+
+/// One detected link. `start` and `end` are byte offsets into the text (or line) that was
+/// parsed; the range is half-open, covers the path and its `:line:column` suffix, and excludes
+/// surrounding quotes, brackets and parentheses. `path` is the path text as written, without the
+/// suffix. `line` and `column` are 1-based when present.
+@derive(Eq)
+pub struct Link {
+    pub start: u64
+    pub end: u64
+    pub path: str
+    pub line: Option<u64> = .None
+    pub column: Option<u64> = .None
+    pub form: LinkForm = .Bare
+}
+
+/// The resolved destination. `path` is absolute and lexically normalized; `line` and `column`
+/// are 1-based source values, `.None` when the link had no suffix.
+@derive(Eq)
+pub struct Target {
+    pub path: str
+    pub line: Option<u64> = .None
+    pub column: Option<u64> = .None
+}
+
+/// Why a link could not be resolved.
+@derive(Eq, Copy)
+pub enum LinkError {
+    /// Not a usable path at all (empty, illegal characters, relative root, URL).
+    Bad,
+    /// Normalizes outside the workspace root, or a link/junction canonicalizes outside it.
+    OutsideRoot,
+    /// Inside the root, but no such file exists.
+    Missing,
+    /// The path names a folder, not a file.
+    NotFile,
+}
+
+/// What a Ctrl+click should do. `Open` carries the jump target; the other variants are plain
+/// no-op reasons the app can ignore or show faintly.
+@derive(Eq)
+pub enum OpenResult {
+    Open { target: Target },
+    /// The position is not on a link.
+    NoLink,
+    /// The position is on a link, but its path is not a usable file path.
+    Invalid { raw: str },
+    /// The link escapes the workspace root.
+    Outside { raw: str },
+    /// The file does not exist under the root.
+    Missing { raw: str },
+    /// The path is an existing folder.
+    NotFile { raw: str },
+}
+
+/// Hover state the app may keep in `S` of `ui.app.Runner.next`: the link under the pointer, if
+/// any. Plain owned data, so it satisfies `std.Storable`.
+pub struct State {
+    pub hover: Option<Link> = .None
+}
+
+priv struct Part {
+    path: str
+    line: Option<u64>
+    column: Option<u64>
+}
+
+// ---------------------------------------------------------------------------------------------
+// Character helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 13u8 }
+
+priv fn is_sep(b: u8) -> bool { b == 47u8 || b == 92u8 }
+
+priv fn find_byte(s: str, from: u64, want: u8) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == want { return i }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn rfind_byte(s: str, want: u8) -> u64 {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == want { return i }
+    }
+    s.len()
+}
+
+priv fn find2(s: str, from: u64, a: u8, b: u8) -> u64 {
+    let i = from
+    while i + 1 < s.len() {
+        if s.byte(i) == a && s.byte(i + 1) == b { return i }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn is_open_punct(b: u8) -> bool {
+    b == 40u8 || b == 91u8 || b == 123u8 || b == 60u8 || b == 34u8 || b == 39u8 || b == 96u8
+}
+
+priv fn is_close_punct(b: u8) -> bool {
+    b == 41u8 || b == 93u8 || b == 125u8 || b == 62u8 || b == 34u8 || b == 39u8 || b == 96u8
+        || b == 44u8 || b == 59u8 || b == 33u8 || b == 63u8 || b == 46u8 || b == 58u8
+}
+
+/// Value of a non-empty run of ASCII digits of at most 9 digits; `.None` otherwise.
+priv fn digits_value(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0 || n > 9 { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if !is_digit(b) { return .None }
+        v = v * 10 + (b - 48u8).to_u64()
+        i += 1
+    }
+    .Some(v)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure parsing
+// ---------------------------------------------------------------------------------------------
+
+/// If `s` ends in `:<positive digits>`, return the prefix and the number. `.None` when there is
+/// no such suffix or the number is zero or overflows.
+priv fn take_number(s: str) -> Option<(str, u64)> {
+    let end = s.len()
+    let i = end
+    while i > 0 && is_digit(s.byte(i - 1)) { i -= 1 }
+    if i == end || i == 0 { return .None }
+    if s.byte(i - 1) != 58u8 { return .None }
+    let num = digits_value(s[i..end])
+    if num is .None { return .None }
+    let .Some(n) = num else { return .None }
+    if n == 0 { return .None }
+    let rest = i - 1
+    if rest == 0 { return .None }
+    .Some((s[0..rest].clone(), n))
+}
+
+/// Split `:line` and `:line:column` suffixes from the right. Both are 1-based; a zero suffix is
+/// not a suffix at all.
+priv fn split_suffix(raw: str) -> (str, Option<u64>, Option<u64>) {
+    let first = take_number(raw)
+    if first is .None { return (raw.clone(), .None, .None) }
+    let .Some((rest, n1)) = first else { return (raw.clone(), .None, .None) }
+    let second = take_number(rest)
+    if second is .Some(pair) {
+        let .Some((rest2, n2)) = second else { return (rest, .Some(n1), .None) }
+        return (rest2, .Some(n2), .Some(n1))
+    }
+    (rest, .Some(n1), .None)
+}
+
+/// Markdown fragments `#L12` and `#L12-L20`: strip them and return the line number (1-based).
+priv fn strip_hash_line(raw: str) -> (str, Option<u64>) {
+    let n = raw.len()
+    let h = rfind_byte(raw, 35u8)
+    if h == n || h == 0 { return (raw.clone(), .None) }
+    let t = h + 1
+    if t >= n { return (raw.clone(), .None) }
+    let c = raw.byte(t)
+    if c != 76u8 && c != 108u8 { return (raw.clone(), .None) }
+    let d = t + 1
+    let e = d
+    while e < n && is_digit(raw.byte(e)) { e += 1 }
+    if e == d { return (raw.clone(), .None) }
+    let num = digits_value(raw[d..e])
+    if num is .None { return (raw.clone(), .None) }
+    let .Some(ln) = num else { return (raw.clone(), .None) }
+    if ln == 0 { return (raw.clone(), .None) }
+    if e < n {
+        if raw.byte(e) != 45u8 { return (raw.clone(), .None) }
+        let r = e + 1
+        if r >= n { return (raw.clone(), .None) }
+        let c2 = raw.byte(r)
+        if c2 != 76u8 && c2 != 108u8 { return (raw.clone(), .None) }
+        let d2 = r + 1
+        let e2 = d2
+        while e2 < n && is_digit(raw.byte(e2)) { e2 += 1 }
+        if e2 == d2 || e2 != n { return (raw.clone(), .None) }
+    }
+    (raw[0..h].clone(), .Some(ln))
+}
+
+/// Whether `p` can be a file-link path. `spaces_ok` allows blanks inside; `anchored` rejects an
+/// unquoted inner text whose leading words look like prose (`(see src/a.blood)` is not a link).
+priv fn valid_path(p: str, spaces_ok: bool, anchored: bool) -> bool {
+    let n = p.len()
+    if n == 0 || n > 4096 { return false }
+    if p == "." || p == ".." { return false }
+    let first = p.byte(0)
+    let last = p.byte(n - 1)
+    if is_sep(last) { return false }
+    if last == 46u8 || last == 58u8 || last == 44u8 || last == 59u8 { return false }
+    let drive = n >= 2 && is_alpha(first) && p.byte(1) == 58u8
+    let sep_seen = false
+    let dot_seen = false
+    let first_space = n
+    let i: u64 = 0
+    while i < n {
+        let b = p.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 124u8 || b == 63u8 || b == 42u8
+            || b == 96u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8
+        {
+            return false
+        }
+        if b == 32u8 || b == 9u8 {
+            if !spaces_ok { return false }
+            if first_space == n { first_space = i }
+        } else if b == 58u8 {
+            if !(drive && i == 1) { return false }
+        } else if is_sep(b) {
+            sep_seen = true
+        } else if b == 46u8 {
+            dot_seen = true
+        }
+        i += 1
+    }
+    if first == 32u8 || first == 9u8 { return false }
+    if !sep_seen && !dot_seen { return false }
+    if !sep_seen {
+        // A bare name with no separator only counts when its extension looks like one
+        // (`README.md`, `.env`), so numeric literals such as `1.2` are not link candidates.
+        let d = rfind_byte(p, 46u8)
+        let tail = p[d + 1..n]
+        if tail.len() == 0 || tail.len() > 16 { return false }
+        let has_alpha = false
+        let k: u64 = 0
+        while k < tail.len() {
+            let c = tail.byte(k)
+            if is_alpha(c) { has_alpha = true } else if !is_digit(c) && c != 95u8 && c != 45u8 { return false }
+            k += 1
+        }
+        if !has_alpha { return false }
+    }
+    if anchored && first_space < n {
+        let lead_ok = first == 46u8 || is_sep(first) || drive
+        if !lead_ok {
+            let j: u64 = 0
+            let found = false
+            while j < first_space {
+                let c = p.byte(j)
+                if is_sep(c) || c == 46u8 { found = true; break }
+                j += 1
+            }
+            if !found { return false }
+        }
+    }
+    true
+}
+
+priv fn parse_part(raw: str, spaces_ok: bool, anchored: bool, hash_line: bool) -> Option<Part> {
+    let split = split_suffix(raw)
+    let path = split.0
+    let line_opt = split.1
+    let column_opt = split.2
+    let final_path = path
+    let final_line = line_opt
+    if hash_line && final_line is .None {
+        let stripped = strip_hash_line(final_path)
+        if stripped.1 is .Some(ln) {
+            final_path = stripped.0
+            final_line = .Some(ln)
+        }
+    }
+    if !valid_path(final_path, spaces_ok, anchored) { return .None }
+    .Some(Part { path: final_path, line: final_line, column: column_opt })
+}
+
+/// Markdown `[label](destination)` starting at `[` at index `i`. On success pushes the
+/// destination as a `Markdown` link and returns `(true, index after ')')`.
+priv fn markdown_at(line: str, i: u64, mut out: Vec<Link>) -> (bool, u64) {
+    let n = line.len()
+    let p = find2(line, i + 1, 93u8, 40u8)
+    if p >= n { return (false, i) }
+    let k = find_byte(line, p + 2, 41u8)
+    if k >= n { return (false, i) }
+    let a = p + 2
+    let e = k
+    while a < e && is_space(line.byte(a)) { a += 1 }
+    while e > a && is_space(line.byte(e - 1)) { e -= 1 }
+    if e > a && line.byte(a) == 60u8 && line.byte(e - 1) == 62u8 {
+        a += 1
+        e -= 1
+    }
+    if e <= a { return (false, i) }
+    let part_opt = parse_part(line[a..e], true, false, true)
+    if part_opt is .Some(part) {
+        out.push(Link {
+            start: a, end: e, path: part.path, line: part.line, column: part.column, form: .Markdown
+        })
+        return (true, k + 1)
+    }
+    (false, i)
+}
+
+/// Quoted path starting at quote `q` at index `i`. On success pushes a `Quoted` link and returns
+/// `(true, index after closing quote)`.
+priv fn quoted_at(line: str, i: u64, q: u8, mut out: Vec<Link>) -> (bool, u64) {
+    let j = find_byte(line, i + 1, q)
+    if j >= line.len() { return (false, i) }
+    let a = i + 1
+    let e = j
+    while a < e && is_space(line.byte(a)) { a += 1 }
+    while e > a && is_space(line.byte(e - 1)) { e -= 1 }
+    if e <= a { return (false, i) }
+    let part_opt = parse_part(line[a..e], true, false, false)
+    if part_opt is .Some(part) {
+        out.push(Link {
+            start: a, end: e, path: part.path, line: part.line, column: part.column, form: .Quoted
+        })
+        return (true, j + 1)
+    }
+    (false, i)
+}
+
+/// All links on one line, without its line terminator. Offsets are relative to `line`.
+pub fn links_in_line(line: str) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if is_space(b) {
+            i += 1
+            continue
+        }
+        if b == 91u8 {
+            let done = markdown_at(line, i, mut out)
+            if done.0 { i = done.1; continue }
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            let done = quoted_at(line, i, b, mut out)
+            if done.0 { i = done.1; continue }
+            i += 1
+            continue
+        }
+        if b == 40u8 {
+            let k = find_byte(line, i + 1, 41u8)
+            if k < n {
+                let a = i + 1
+                let e = k
+                while a < e && is_space(line.byte(a)) { a += 1 }
+                while e > a && is_space(line.byte(e - 1)) { e -= 1 }
+                if e > a {
+                    let part_opt = parse_part(line[a..e], true, true, false)
+                    if part_opt is .Some(part) {
+                        out.push(Link {
+                            start: a, end: e, path: part.path, line: part.line, column: part.column, form: .Bare
+                        })
+                        i = k + 1
+                        continue
+                    }
+                }
+            }
+        }
+        // Bare token: run of non-space bytes, with wrapper punctuation trimmed.
+        let j = i
+        while j < n && !is_space(line.byte(j)) { j += 1 }
+        let a = i
+        while a < j && is_open_punct(line.byte(a)) { a += 1 }
+        let e = j
+        while e > a && is_close_punct(line.byte(e - 1)) { e -= 1 }
+        if e > a {
+            let part_opt = parse_part(line[a..e], false, false, false)
+            if part_opt is .Some(part) {
+                out.push(Link {
+                    start: a, end: e, path: part.path, line: part.line, column: part.column, form: .Bare
+                })
+            }
+        }
+        i = j
+    }
+    out
+}
+
+/// All links in a whole text. `start` and `end` are byte offsets into `text`; each link lies on
+/// one line. `\n` and `\r\n` line endings are both handled.
+pub fn links_in(text: str) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i <= n {
+        let j = find_byte(text, i, 10u8)
+        let le = j
+        if le > i && text.byte(le - 1) == 13u8 { le -= 1 }
+        if le > i {
+            let found = links_in_line(text[i..le])
+            for l in move found {
+                out.push(Link {
+                    start: l.start + i, end: l.end + i, path: l.path, line: l.line,
+                    column: l.column, form: l.form
+                })
+            }
+        }
+        if j >= n { break }
+        i = j + 1
+    }
+    out
+}
+
+/// The link on `line` whose span contains byte offset `col`, or `.None`.
+pub fn link_on_line(line: str, col: u64) -> Option<Link> {
+    let found = links_in_line(line)
+    for l in move found {
+        if col >= l.start && col < l.end { return .Some(l) }
+    }
+    .None
+}
+
+/// The link on the line containing byte offset `at` of `text` whose span contains `at`, or
+/// `.None`. The span is half-open, so a caret just after a link does not hit it.
+pub fn link_at(text: str, at: u64) -> Option<Link> {
+    let n = text.len()
+    if at >= n { return .None }
+    if text.byte(at) == 10u8 || text.byte(at) == 13u8 { return .None }
+    let ls = at
+    while ls > 0 && text.byte(ls - 1) != 10u8 { ls -= 1 }
+    let le = at
+    while le < n && text.byte(le) != 10u8 { le += 1 }
+    if le > ls && text.byte(le - 1) == 13u8 { le -= 1 }
+    let found = links_in_line(text[ls..le])
+    for l in move found {
+        if at >= l.start + ls && at < l.end + ls {
+            return .Some(Link {
+                start: l.start + ls, end: l.end + ls, path: l.path, line: l.line,
+                column: l.column, form: l.form
+            })
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Resolution
+// ---------------------------------------------------------------------------------------------
+
+/// Lexical resolution of `raw` against `root`: normalize, join when relative, and require the
+/// result to be strictly inside the root. No filesystem access; `root` must be absolute.
+pub fn lexical(root: str, raw: str) -> Result<str, LinkError> {
+    let flavor = std.path.host_flavor()
+    let r0 = root.trim()
+    if r0.len() == 0 { return .Err(LinkError.Bad) }
+    let root_n = std.path.normalize_in(flavor, r0)
+    if !std.path.is_abs_in(flavor, root_n) { return .Err(LinkError.Bad) }
+    let p = raw.trim()
+    let n = p.len()
+    if n == 0 || n > 4096 { return .Err(LinkError.Bad) }
+    if p.contains("://") { return .Err(LinkError.Bad) }
+    let drive = n >= 2 && is_alpha(p.byte(0)) && p.byte(1) == 58u8
+    let i: u64 = 0
+    while i < n {
+        let b = p.byte(i)
+        if b < 32u8 || b == 127u8 { return .Err(LinkError.Bad) }
+        if b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 124u8 || b == 63u8 || b == 42u8
+            || b == 96u8
+        {
+            return .Err(LinkError.Bad)
+        }
+        // A colon is only allowed as the drive marker `C:`; this refuses alternate data streams
+        // and other colon tricks that could point at data outside the link's apparent file.
+        if b == 58u8 && !(drive && i == 1) { return .Err(LinkError.Bad) }
+        i += 1
+    }
+    let cand = if std.path.is_abs_in(flavor, p) {
+        std.path.normalize_in(flavor, p)
+    } else {
+        std.path.normalize_in(flavor, std.path.join_in(flavor, root_n, p))
+    }
+    if !std.path.is_under_in(flavor, cand, root_n) { return .Err(LinkError.OutsideRoot) }
+    .Ok(cand)
+}
+
+/// Resolve `raw` against `root` and check the filesystem. Fails `OutsideRoot` for lexical escapes
+/// and for existing links/junctions whose canonical path leaves the root, `Missing` when the file
+/// does not exist, and `NotFile` for folders. Returns the normalized absolute path.
+pub fn resolve(root: str, raw: str) -> Result<str, LinkError> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let cand = lexical(root, raw)?
+    let root_n = std.path.normalize_in(flavor, root.trim())
+    let present = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+    if !present { return .Err(LinkError.Missing) }
+    let real = try { std.path.resolve(cand)? } catch { std.sys.IoError { .. } => "" }
+    let real_root = try { std.path.resolve(root_n)? } catch { std.sys.IoError { .. } => "" }
+    if real.len() == 0 || real_root.len() == 0 { return .Err(LinkError.Missing) }
+    if !std.path.is_under_in(flavor, real, real_root) { return .Err(LinkError.OutsideRoot) }
+    let kind: std.sys.FileKind = try {
+        std.sys.Fs.stat(cand)?.kind
+    } catch {
+        std.sys.IoError { .. } => std.sys.FileKind.Other
+    }
+    if kind is .Dir { return .Err(LinkError.NotFile) }
+    .Ok(cand)
+}
+
+/// Resolve a detected link into a jump target. `link.line` and `link.column` pass through as
+/// 1-based values.
+pub fn resolve_link(root: str, link: Link) -> Result<Target, LinkError> needs { std.sys.Fs } {
+    let path = resolve(root, link.path)?
+    .Ok(Target { path, line: link.line, column: link.column })
+}
+
+/// Try to open a detected link: resolve it and return `.Open { target }` or a plain no-op reason.
+pub fn open_link(root: str, link: Link) -> OpenResult needs { std.sys.Fs } {
+    let raw = link.path.clone()
+    let line = link.line
+    let column = link.column
+    let hit = resolve(root, raw)
+    match hit {
+        .Ok(path) => .Open { target: Target { path, line, column } },
+        .Err(e) => match e {
+            .Bad => .Invalid { raw },
+            .OutsideRoot => .Outside { raw },
+            .Missing => .Missing { raw },
+            .NotFile => .NotFile { raw },
+        },
+    }
+}
+
+/// The Ctrl+click entry point: hit-test byte offset `at` in `text`, then resolve the link it is
+/// on. Returns `.NoLink` when the position is not on a link.
+pub fn open_at(root: str, text: str, at: u64) -> OpenResult needs { std.sys.Fs } {
+    let hit = link_at(text, at)
+    match hit {
+        .Some(link) => open_link(root, link),
+        .None => .NoLink,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Result and state helpers
+// ---------------------------------------------------------------------------------------------
+
+pub fn OpenResult.opened(r: OpenResult) -> bool {
+    match r {
+        .Open { .. } => true,
+        _ => false,
+    }
+}
+
+/// The jump target of an `Open` result, if it opened.
+pub fn OpenResult.target(r: OpenResult) -> Option<Target> {
+    match r {
+        .Open { target } => .Some(target.clone()),
+        _ => .None,
+    }
+}
+
+/// A short label for the result; the app may show it in a status line when nothing opened.
+pub fn OpenResult.message(r: OpenResult) -> str {
+    match r {
+        .Open { .. } => "Open",
+        .NoLink => "No link",
+        .Invalid { .. } => "Not a file link",
+        .Outside { .. } => "Link leaves the workspace",
+        .Missing { .. } => "File not found",
+        .NotFile { .. } => "That is a folder",
+    }
+}
+
+/// Raw link text a failed result refers to.
+pub fn OpenResult.raw(r: OpenResult) -> str {
+    match r {
+        .Invalid { raw } => raw.clone(),
+        .Outside { raw } => raw.clone(),
+        .Missing { raw } => raw.clone(),
+        .NotFile { raw } => raw.clone(),
+        .Open { target } => target.path.clone(),
+        .NoLink => "",
+    }
+}
+
+pub fn LinkError.text(e: LinkError) -> str {
+    match e {
+        .Bad => "Not a file link",
+        .OutsideRoot => "Link leaves the workspace",
+        .Missing => "File not found",
+        .NotFile => "That is a folder",
+    }
+}
+
+/// 1-based line, or `fallback` when the link had none.
+pub fn Target.line_or(t: Target, fallback: u64) -> u64 {
+    match t.line {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+/// 0-based line index for editors and jump lists; 0 when the link named no line.
+pub fn Target.line0(t: Target) -> u64 {
+    match t.line {
+        .Some(n) => if n > 0 { n - 1 } else { 0 },
+        .None => 0,
+    }
+}
+
+/// 0-based column index for editors; 0 when the link named no column.
+pub fn Target.col0(t: Target) -> u64 {
+    match t.column {
+        .Some(n) => if n > 0 { n - 1 } else { 0 },
+        .None => 0,
+    }
+}
+
+/// `path`, then `:line` and `:column` when present.
+pub fn Target.label(t: Target) -> str {
+    let out = t.path.clone()
+    match t.line {
+        .Some(n) => {
+            out.push(":")
+            std.text.push_u64(mut out, n)
+            match t.column {
+                .Some(c) => {
+                    out.push(":")
+                    std.text.push_u64(mut out, c)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn State.new() -> State { State { hover: .None } }
+
+/// Update the hovered link for pointer position `at` (`.None` when the pointer leaves the
+/// text). Returns the link now highlighted, if any.
+pub fn State.hover_at(mut s: State, text: str, at: Option<u64>) -> Option<Link> {
+    let found: Option<Link> = match at {
+        .Some(p) => link_at(text, p),
+        .None => Option.None,
+    }
+    s.hover = found
+    match s.hover {
+        .Some(l) => .Some(l.clone()),
+        .None => .None,
+    }
+}
+
+pub fn State.clear(mut s: State) { s.hover = .None }

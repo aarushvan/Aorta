@@ -1,0 +1,1006 @@
+/// Hierarchical `.gitignore` matching: parse one file into ordered rules, stack files by the
+/// directory that holds them, resolve matches from the deepest file outwards, honor `!` negation,
+/// `**` globstar and trailing-slash directory rules, and refuse to re-include anything below an
+/// ignored directory. All values are owned plain data (`str`, `Vec`, numbers, booleans), so an
+/// `Ignore` fits in the app state `S` of `ui.app.Runner.next` (`std.Storable`).
+///
+/// Matching is ASCII case-insensitive (Windows semantics), paths use `/` or `\` as separators,
+/// and every path given to `Ignore` is relative to the folder whose `.gitignore` files were loaded.
+namespace aorta.ignore
+
+priv const MAX_IGNORE_BYTES: u64 = 4_194_304
+
+/// One non-empty, non-comment line from a `.gitignore` file.
+///
+/// `pattern` is the normalized match text: the leading `!` and the anchoring/trailing slashes have
+/// been removed, backslash escapes are kept, and `negated`, `dir_only` and `anchored` hold the
+/// flags that were taken out. `line` is the 1-based line number in the source text.
+pub struct Rule {
+    pub pattern: str
+    pub negated: bool = false
+    pub dir_only: bool = false
+    pub anchored: bool = false
+    pub line: u64 = 0
+    priv segments: Vec<str> = []
+}
+
+/// The parsed rules of one `.gitignore` file. `dir` is the directory holding it, relative to the
+/// ignore root (`""` for the root file itself), with `/` separators and no leading or trailing `/`.
+pub struct Layer {
+    pub dir: str
+    pub rules: Vec<Rule> = []
+    priv base: Vec<str> = []
+}
+
+/// A parsed set of `.gitignore` layers. `layers` keeps insertion order; `push_layer`/`set_layer`
+/// replace a layer with the same directory, which is how an edited file is refreshed.
+pub struct Ignore {
+    pub layers: Vec<Layer> = []
+}
+
+// ---- Small text helpers -------------------------------------------------------------------
+
+priv fn fold_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn fold_char(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+}
+
+priv fn next_char(s: str, j: u64) -> u64 {
+    let k = j + 1u64
+    while k < s.len() && (s.byte(k) & 0xC0u8) == 0x80u8 { k += 1u64 }
+    k
+}
+
+priv fn segment_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if fold_byte(a.byte(i)) != fold_byte(b.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Split a caller path or layer directory on `/` and `\`, dropping empty and `.` components.
+priv fn path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = path.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (path.byte(i) == 47u8 || path.byte(i) == 92u8) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && path.byte(i) != 47u8 && path.byte(i) != 92u8 { i += 1u64 }
+        let seg = path[start..i]
+        if !(seg.len() == 1u64 && seg.byte(0) == 46u8) {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+priv fn join_segments(segs: Vec<str>) -> str {
+    let out = std.text.Builder.with_capacity(16u64)
+    for i in 0..segs.len() {
+        if i > 0u64 { out.push_byte(47u8) }
+        out.push_str(segs[i])
+    }
+    out.finish()
+}
+
+/// Split a pattern on `/` and escaped `\/`. Backslash escapes on other characters stay in the
+/// segment text for `match_segment`. Empty segments from repeated slashes are dropped.
+priv fn pattern_segments(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = p.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n {
+            if p.byte(i) == 47u8 {
+                i += 1u64
+            } else if p.byte(i) == 92u8 && i + 1u64 < n && p.byte(i + 1u64) == 47u8 {
+                i += 2u64
+            } else {
+                break
+            }
+        }
+        if i >= n { break }
+        let start = i
+        while i < n {
+            let c = p.byte(i)
+            if c == 47u8 { break }
+            if c == 92u8 && i + 1u64 < n && p.byte(i + 1u64) == 47u8 { break }
+            if c == 92u8 && i + 1u64 < n {
+                i = next_char(p, i + 1u64)
+            } else {
+                i = next_char(p, i)
+            }
+        }
+        out.push(p[start..i].clone())
+    }
+    out
+}
+
+priv fn has_separator(p: str) -> bool {
+    let n = p.len()
+    let i: u64 = 0
+    while i < n {
+        let c = p.byte(i)
+        if c == 47u8 { return true }
+        if c == 92u8 && i + 1u64 < n && p.byte(i + 1u64) == 47u8 { return true }
+        if c == 92u8 && i + 1u64 < n {
+            i = next_char(p, i + 1u64)
+        } else {
+            i = next_char(p, i)
+        }
+    }
+    false
+}
+
+/// End offset after removing trailing spaces that are not escaped by an odd run of backslashes.
+priv fn trim_trailing_spaces(s: str, lo: u64, hi: u64) -> u64 {
+    let end = hi
+    while end > lo && s.byte(end - 1u64) == 32u8 {
+        let bs: u64 = 0
+        let k = end - 1u64
+        while k > lo && s.byte(k - 1u64) == 92u8 {
+            bs += 1u64
+            k -= 1u64
+        }
+        if bs % 2u64 == 1u64 { break }
+        end -= 1u64
+    }
+    end
+}
+
+// ---- Parsing ------------------------------------------------------------------------------
+
+/// Parse one `.gitignore` line. Returns `.None` for blank lines, `#` comments, and lines that
+/// have no pattern left after removing `!`, trailing slashes and leading slashes. A trailing
+/// `\r`, a UTF-8 BOM or newline must already have been removed by the caller.
+pub fn parse_line(raw: str, line_no: u64) -> Option<Rule> {
+    let n = raw.len()
+    let no_cr = if n > 0u64 && raw.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+    let end = trim_trailing_spaces(raw, 0u64, no_cr)
+    if end == 0u64 { return .None }
+    // A `#` is a comment only in the first byte; leading spaces make it a pattern.
+    if raw.byte(0u64) == 35u8 { return .None }
+
+    let negated = raw.byte(0u64) == 33u8
+    let start: u64 = if negated { 1u64 } else { 0u64 }
+    if start >= end { return .None }
+
+    let dir_only = raw.byte(end - 1u64) == 47u8
+    let e = end
+    while e > start && raw.byte(e - 1u64) == 47u8 { e -= 1u64 }
+    if e <= start { return .None }
+
+    let s = start
+    let leading = raw.byte(s) == 47u8
+    while s < e && raw.byte(s) == 47u8 { s += 1u64 }
+    if s >= e { return .None }
+
+    let pat = raw[s..e].clone()
+    let anchored = leading || has_separator(pat)
+    let segments = pattern_segments(pat)
+    if segments.len() == 0u64 { return .None }
+
+    .Some(Rule {
+        pattern: pat,
+        negated: negated,
+        dir_only: dir_only,
+        anchored: anchored,
+        line: line_no,
+        segments: segments,
+    })
+}
+
+/// Parse the full text of one `.gitignore` file into rules in file order. A UTF-8 BOM, LF, CRLF
+/// and CR-only line endings and a missing final newline are accepted. A line that is only invalid
+/// syntax is still a pattern here; the matcher treats unmatched `[` and a trailing `\` literally.
+pub fn parse_rules(text: str) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    let n = text.len()
+    let begin: u64 = if n >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let i: u64 = begin
+    let line_no: u64 = 1u64
+    while i < n {
+        let start = i
+        let j = i
+        while j < n && text.byte(j) != 10u8 && text.byte(j) != 13u8 { j += 1u64 }
+        match parse_line(text[start..j], line_no) {
+            .Some(rule) => out.push(rule),
+            .None => {}
+        }
+        if j >= n { break }
+        if text.byte(j) == 13u8 && j + 1u64 < n && text.byte(j + 1u64) == 10u8 {
+            i = j + 2u64
+        } else {
+            i = j + 1u64
+        }
+        line_no += 1u64
+    }
+    out
+}
+
+/// Parse the `.gitignore` text that belongs to directory `dir` (relative to the ignore root).
+/// `dir` is normalized to `/` separators with `.`/empty parts and slashes around it removed.
+pub fn Layer.parse(dir: str, text: str) -> Layer {
+    let base = path_segments(dir)
+    let norm = join_segments(base)
+    let rules = parse_rules(text)
+    Layer { dir: norm, rules: rules, base: base }
+}
+
+// ---- Character and segment matching -------------------------------------------------------
+
+/// A character inside `[...]`, with its escape resolved and ASCII case folded.
+priv fn class_char(p: str, q: u64, close: u64) -> (u32, u64) {
+    if p.byte(q) == 92u8 && q + 1u64 < close {
+        let d = std.text.decode_char(p, q + 1u64)
+        (fold_char(d.c), q + 1u64 + d.len)
+    } else {
+        let d = std.text.decode_char(p, q)
+        (fold_char(d.c), q + d.len)
+    }
+}
+
+/// Match a `[...]` class starting at `p[pi]` against an already folded character. Returns
+/// `(matched, pattern index after the class)`. An unterminated class is a literal `[`.
+priv fn match_class(p: str, pi: u64, ch: u32) -> (bool, u64) {
+    let plen = p.len()
+    let start = pi + 1u64
+    if start >= plen { return (ch == 91u32, pi + 1u64) }
+    let k = start
+    let neg = p.byte(k) == 33u8 || p.byte(k) == 94u8
+    if neg { k += 1u64 }
+    // A `]` directly after `[` or `[!` is a literal member; the next `]` closes the class.
+    let q = k
+    let close: u64 = 0
+    let closed = false
+    while q < plen {
+        let c = p.byte(q)
+        if c == 92u8 && q + 1u64 < plen {
+            q = next_char(p, q + 1u64)
+        } else if c == 93u8 && q > k {
+            close = q
+            closed = true
+            break
+        } else {
+            q = next_char(p, q)
+        }
+    }
+    if !closed { return (ch == 91u32, pi + 1u64) }
+
+    let hit = false
+    let q2: u64 = k
+    while q2 < close {
+        let (lo, after_lo) = class_char(p, q2, close)
+        if after_lo < close && p.byte(after_lo) == 45u8 && after_lo + 1u64 < close {
+            let (hi, after_hi) = class_char(p, after_lo + 1u64, close)
+            if ch >= lo && ch <= hi { hit = true }
+            q2 = after_hi
+        } else {
+            if ch == lo { hit = true }
+            q2 = after_lo
+        }
+    }
+    let ok = if neg { !hit } else { hit }
+    (ok, close + 1u64)
+}
+
+/// Match one non-`*` pattern atom at `p[pi]` against a folded character. Returns `(matched, next
+/// pattern index)`.
+priv fn match_atom(p: str, pi: u64, ch: u32) -> (bool, u64) {
+    let plen = p.len()
+    let c = p.byte(pi)
+    if c == 63u8 { return (true, pi + 1u64) }
+    if c == 91u8 { return match_class(p, pi, ch) }
+    if c == 92u8 {
+        if pi + 1u64 >= plen { return (ch == 92u32, pi + 1u64) }
+        let d = std.text.decode_char(p, pi + 1u64)
+        return (fold_char(d.c) == ch, pi + 1u64 + d.len)
+    }
+    let d = std.text.decode_char(p, pi)
+    (fold_char(d.c) == ch, pi + d.len)
+}
+
+/// Match one path segment against one compiled pattern segment. `*` matches any run inside the
+/// segment, `?` one character, `[...]` a class, `\` escapes the next character, and `**` here is
+/// just consecutive `*` (the standalone `**` segment is handled by `match_segments`). Iterative
+/// with one backtrack point, so cost stays bounded and no recursion is needed.
+priv fn match_segment(p: str, s: str) -> bool {
+    let plen = p.len()
+    let slen = s.len()
+    let pi: u64 = 0
+    let si: u64 = 0
+    let star_pi: u64 = 0
+    let star_si: u64 = 0
+    let has_star = false
+    loop {
+        if si >= slen {
+            let q = pi
+            while q < plen && p.byte(q) == 42u8 { q += 1u64 }
+            return q >= plen
+        }
+        if pi < plen {
+            let c = p.byte(pi)
+            if c == 42u8 {
+                let q = pi
+                while q < plen && p.byte(q) == 42u8 { q += 1u64 }
+                has_star = true
+                star_pi = q
+                star_si = si
+                pi = q
+                continue
+            }
+            let d = std.text.decode_char(s, si)
+            let (ok, next_pi) = match_atom(p, pi, fold_char(d.c))
+            if ok {
+                pi = next_pi
+                si += d.len
+                continue
+            }
+        }
+        if has_star && star_si < slen {
+            let d = std.text.decode_char(s, star_si)
+            star_si += d.len
+            si = star_si
+            pi = star_pi
+        } else {
+            return false
+        }
+    }
+}
+
+priv fn is_globstar(seg: str) -> bool {
+    seg.len() == 2u64 && seg.byte(0u64) == 42u8 && seg.byte(1u64) == 42u8
+}
+
+/// Match compiled pattern segments against whole path segments `path[start..count]`.
+/// A leading or middle `**` segment matches zero or more path segments; a trailing `**` matches
+/// one or more, so `abc/**` matches everything inside `abc` but not `abc` itself. Any other run
+/// of stars is an ordinary `*` inside one segment (for example `docs/**.md` stays in `docs`).
+priv fn match_segments(pat: [str], path: [str], start: u64, count: u64) -> bool {
+    let m = pat.len()
+    let n = count - start
+    let pi: u64 = 0
+    let qi: u64 = 0
+    let star_pi: u64 = 0
+    let star_qi: u64 = 0
+    let has_star = false
+    while qi < n {
+        if pi < m {
+            if is_globstar(pat[pi]) {
+                if pi + 1u64 == m {
+                    // Trailing `/**`: one or more remaining segments (qi < n here).
+                    return true
+                }
+                has_star = true
+                star_pi = pi + 1u64
+                star_qi = qi
+                pi += 1u64
+                continue
+            }
+            if match_segment(pat[pi], path[start + qi]) {
+                pi += 1u64
+                qi += 1u64
+                continue
+            }
+        }
+        if has_star && star_qi < n {
+            star_qi += 1u64
+            qi = star_qi
+            pi = star_pi
+        } else {
+            return false
+        }
+    }
+    pi == m
+}
+
+/// Whether `rule` matches `path[start..count]`, where `start` is the length of the directory that
+/// holds the rule's `.gitignore`. `is_dir` is whether the candidate itself is a directory.
+priv fn rule_matches(rule: Rule, path: [str], start: u64, count: u64, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir { return false }
+    if count <= start { return false }
+    if !rule.anchored {
+        // A pattern with no slash matches the last component at any depth below the layer.
+        let last = path[count - 1u64]
+        return match_segment(rule.segments[0u64], last)
+    }
+    match_segments(rule.segments, path, start, count)
+}
+
+/// Folded equality of a layer's base segments and the first `count` path segments.
+priv fn prefix_matches(base: [str], path: [str], count: u64) -> bool {
+    if base.len() != count { return false }
+    for i in 0..count {
+        if !segment_eq(base[i], path[i]) { return false }
+    }
+    true
+}
+
+/// Evaluate the candidate `segs[0..count]` against the layers without walking its ancestors.
+/// Deeper `.gitignore` files win over shallower ones, and within one file the last matching rule
+/// wins. Returns true only when that deciding rule is not negated.
+priv fn direct_ignored(ig: Ignore, segs: [str], count: u64, is_dir: bool) -> bool {
+    // A layer at `k` base segments applies only when it is a strict ancestor: k <= count - 1.
+    let depth = count
+    while depth > 0u64 {
+        let k = depth - 1u64
+        let li = ig.layers.len()
+        while li > 0u64 {
+            li -= 1u64
+            if ig.layers[li].base.len() == k && prefix_matches(ig.layers[li].base, segs, k) {
+                let ri = ig.layers[li].rules.len()
+                while ri > 0u64 {
+                    ri -= 1u64
+                    if rule_matches(ig.layers[li].rules[ri], segs, k, count, is_dir) {
+                        return !ig.layers[li].rules[ri].negated
+                    }
+                }
+            }
+        }
+        depth = k
+    }
+    false
+}
+
+// ---- Public query API ---------------------------------------------------------------------
+
+/// An ignore set with no layers.
+pub fn Ignore.empty() -> Ignore { Ignore {} }
+
+/// Store a parsed layer. A layer for the same directory (compared ASCII case-insensitively,
+/// like Windows paths) is replaced in place, so refreshing one `.gitignore` never leaves stale
+/// rules behind.
+pub fn Ignore.push_layer(mut ig: Ignore, move layer: Layer) {
+    let i: u64 = 0
+    while i < ig.layers.len() {
+        if same_base(ig.layers[i].base, layer.base) {
+            ig.layers[i] = move layer
+            return
+        }
+        i += 1u64
+    }
+    ig.layers.push(move layer)
+}
+
+priv fn same_base(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !segment_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+/// Parse `text` as the `.gitignore` of directory `dir` and store it, replacing any earlier layer
+/// for that directory. `dir` is relative to the ignore root (`""` for the root file).
+pub fn Ignore.set_layer(mut ig: Ignore, dir: str, text: str) {
+    ig.push_layer(Layer.parse(dir, text))
+}
+
+/// Whether `rel_path` is ignored. `is_dir` says whether the path itself is a directory.
+///
+/// Every ancestor directory is tested first as a directory: when one is ignored it is pruned, so
+/// `is_ignored` returns true for the directory and everything below it, even when a deeper
+/// `.gitignore` or a later negation would otherwise re-include a child. An ignored directory is
+/// never un-ignored by rules in a `.gitignore` that lives inside it, and a `.gitignore` never
+/// applies to the directory that holds it.
+pub fn Ignore.is_ignored(ig: Ignore, rel_path: str, is_dir: bool) -> bool {
+    if ig.layers.len() == 0u64 { return false }
+    let segs = path_segments(rel_path)
+    let n = segs.len()
+    if n == 0u64 { return false }
+    let i: u64 = 1u64
+    while i < n {
+        if direct_ignored(ig, segs, i, true) { return true }
+        i += 1u64
+    }
+    direct_ignored(ig, segs, n, is_dir)
+}
+
+/// The inverse of `is_ignored`: true when the path should be shown or indexed.
+pub fn Ignore.allows(ig: Ignore, rel_path: str, is_dir: bool) -> bool {
+    !ig.is_ignored(rel_path, is_dir)
+}
+
+/// Whether a walker may list and descend into `rel_dir`: false when the directory itself is
+/// ignored (directory pruning). The root `""` is always descendable.
+pub fn Ignore.can_descend(ig: Ignore, rel_dir: str) -> bool {
+    !ig.is_ignored(rel_dir, true)
+}
+
+// ---- Filesystem loading -------------------------------------------------------------------
+
+/// Read `root/rel_dir/.gitignore` and parse it as the layer for `rel_dir` (relative to `root`).
+/// Returns `.None` for missing, unreadable, non-regular, linked, binary or invalid UTF-8
+/// inputs, and for files larger than 4 MiB.
+pub fn load_layer(root: str, rel_dir: str) -> Option<Layer> needs { std.sys.Fs } {
+    let norm = join_segments(path_segments(rel_dir))
+    let dir_abs = if norm.is_empty() { root.clone() } else { std.path.join(root, norm) }
+    let file = std.path.join(dir_abs, ".gitignore")
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(file, MAX_IGNORE_BYTES)? } catch { _ => return .None }
+    if std.bytes.find_byte_opt(bytes.view_of(), 0u8).is_some() { return .None }
+    let text = try { bytes.into_str()? } catch { _ => return .None }
+    .Some(Layer.parse(norm, text))
+}
+
+/// Load the root `.gitignore` and every reachable nested `.gitignore` under `root`.
+///
+/// Directories are pruned exactly as `can_descend` says: an ignored directory is neither read for
+/// its `.gitignore` nor searched further, so ignored trees cost one lookup per directory at the
+/// level where they are cut off. `.git` directories and symbolic links/junctions are never
+/// descended into. Missing or unreadable folders and `.gitignore` files are skipped quietly;
+/// this never fails and never writes. It reads synchronously, so call it from a worker/task for
+/// large trees rather than on the UI thread.
+pub fn Ignore.load(root: str) -> Ignore needs { std.sys.Fs } {
+    let ig = Ignore.empty()
+    let pending: Vec<str> = [""]
+    while pending.len() > 0u64 {
+        let next: Option<str> = try {
+            .Some(pending.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(rel_dir) = next else { break }
+        match load_layer(root, rel_dir) {
+            .Some(layer) => ig.push_layer(layer),
+            .None => {}
+        }
+        let dir_abs = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+        let entries = try {
+            std.sys.Fs.list(dir_abs)?
+        } catch {
+            std.sys.IoError { .. } => []
+        }
+        for k in 0..entries.len() {
+            if entries[k].kind != .Dir { continue }
+            let name = entries[k].name.clone()
+            if is_git_dir_name(name) { continue }
+            let child = if rel_dir.is_empty() {
+                name
+            } else {
+                std.text.concat(std.text.concat(rel_dir, "/"), name)
+            }
+            if ig.can_descend(child) {
+                pending.push(child)
+            }
+        }
+    }
+    ig
+}
+
+priv fn is_git_dir_name(name: str) -> bool {
+    name.len() == 4u64 && name.byte(0u64) == 46u8 && fold_byte(name.byte(1u64)) == 103u8
+        && fold_byte(name.byte(2u64)) == 105u8 && fold_byte(name.byte(3u64)) == 116u8
+}
+
+// ---- Tests --------------------------------------------------------------------------------
+
+priv fn ignores(text: str, path: str, is_dir: bool) -> bool {
+    let ig = Ignore.empty()
+    ig.set_layer("", text)
+    ig.is_ignored(path, is_dir)
+}
+
+priv fn names_of(rules: Vec<Rule>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rules { out.push(r.pattern.clone()) }
+    out
+}
+
+test "ignore basic names, anchoring and trailing-slash directory rules" {
+    // Unanchored patterns match a basename at any depth and both files and directories.
+    let ig = Ignore.empty()
+    ig.set_layer("", "*.log\nnode_modules\n/build\ndoc/frotz/\n")
+    assert ig.is_ignored("a.log", false)
+    assert ig.is_ignored("src/deep/a.log", false)
+    assert ig.is_ignored("node_modules", true)
+    assert ig.is_ignored("src/node_modules", true)
+    assert ig.is_ignored("src/node_modules/pkg.json", false)
+    // `/build` is anchored to the root only, and matches a file or a directory.
+    assert ig.is_ignored("build", true)
+    assert ig.is_ignored("build/out.txt", false)
+    assert !ig.is_ignored("src/build", true)
+    assert !ig.is_ignored("src/build/out.txt", false)
+    // `doc/frotz/` is anchored and directory-only: a file named frotz is not ignored.
+    assert ig.is_ignored("doc/frotz", true)
+    assert ig.is_ignored("doc/frotz/a.txt", false)
+    assert !ig.is_ignored("a/doc/frotz", true)
+    assert !ignores("doc/frotz/\n", "doc/frotz", false)
+    // An anchored single file name.
+    assert ignores("/root.txt\n", "root.txt", false)
+    assert !ignores("/root.txt\n", "sub/root.txt", false)
+    // A slash in the middle anchors too.
+    assert ignores("a/b.txt\n", "a/b.txt", false)
+    assert !ignores("a/b.txt\n", "x/a/b.txt", false)
+    // An unanchored directory pattern works at any depth.
+    assert ignores("build/\n", "src/build", true)
+    assert ignores("build/\n", "src/build/a.txt", false)
+    assert !ignores("build/\n", "src/build", false)
+    // A leading `./` is not special in gitignore: it is an anchored literal dot component.
+    assert !ignores("./a.txt\n", "a.txt", false)
+    // Empty paths and the root are never ignored.
+    assert !ignores("*\n", "", true)
+    assert !ignores("*\n", ".", false)
+    assert !ignores("*\n", "/", true)
+    // Both separators are accepted in caller paths.
+    assert ignores("src/*.log\n", "src\\a.log", false)
+    assert ignores("/a/b\n", "a\\b", false)
+}
+
+test "ignore parses comments, blanks, negation markers, trailing spaces and line endings" {
+    let text = "\u{feff}# comment\r\n\r\n   # not a comment\n*.log   \n\\#hash.txt\n\\!bang.txt\n!!not-comment\n!keep.log\n\\ escaped-space.txt   \nplain.exe\\ \nname with trailing\\  \n"
+    let rules = parse_rules(text)
+    // "# not a comment" is a pattern with a leading space, not a comment.
+    let pats = names_of(rules)
+    assert pats.len() == 9u64
+    assert pats[0] == "   # not a comment" && rules[0].line == 3u64
+    assert pats[1] == "*.log" && !rules[1].negated
+    assert pats[2] == "\\#hash.txt"
+    assert pats[3] == "\\!bang.txt" && !rules[3].negated
+    assert pats[4] == "!not-comment" && rules[4].negated
+    assert pats[5] == "keep.log" && rules[5].negated
+    assert pats[6] == "\\ escaped-space.txt"
+    assert pats[7] == "plain.exe\\ "
+    assert pats[8] == "name with trailing\\ "
+    // The rules match literally what the escapes say.
+    let ig = Ignore.empty()
+    ig.set_layer("", text)
+    assert ig.is_ignored("a.log", false)
+    assert !ig.is_ignored("keep.log", false)
+    assert ig.is_ignored("#hash.txt", false)
+    assert ig.is_ignored("!bang.txt", false)
+    assert !ig.is_ignored("!not-comment", false)
+    assert !ig.is_ignored("# comment", false)
+    assert ig.is_ignored("   # not a comment", false)
+    assert ig.is_ignored(" escaped-space.txt", false)
+    assert ig.is_ignored("plain.exe ", false)
+    assert ig.is_ignored("name with trailing ", false)
+    assert !ig.is_ignored("plain.exe", false)
+    // Lines with nothing left after markers are skipped.
+    assert parse_rules("!\n/\n///\n!   \n").len() == 0u64
+    assert parse_rules("").len() == 0u64
+    assert parse_rules("last-line-no-newline").len() == 1u64
+    // CR-only text also splits lines.
+    let cr = parse_rules("a\rb\r#c")
+    assert cr.len() == 2u64 && cr[1].pattern == "b"
+}
+
+test "ignore negation uses the last matching rule and still prunes ignored parents" {
+    let ig = Ignore.empty()
+    ig.set_layer("", "*.log\n!keep.log\n!important!.txt\n")
+    assert ig.is_ignored("a.log", false)
+    assert !ig.is_ignored("keep.log", false)
+    assert !ig.is_ignored("deep/keep.log", false)
+    assert !ig.is_ignored("deep/keep.log.bak", false)
+    assert !ig.is_ignored("important!.txt", false)
+    // Order matters in both directions.
+    assert ignores("!keep.log\n*.log\n", "keep.log", false)
+    assert ignores("!keep.log\n*.log\n", "other.log", false)
+    assert ignores("*.tmp\n!a.tmp\n*.tmp\n", "a.tmp", false)
+    assert !ignores("*.tmp\n!a.tmp\n", "a.tmp", false)
+    assert !ignores("!*.log\n", "a.log", false)
+    // A negation for a child cannot rescue it from an ignored parent directory.
+    assert ignores("build/\n!build/keep.txt\n", "build/keep.txt", false)
+    assert ignores("build\n!build/keep.txt\n", "build/keep.txt", false)
+    assert !ignores("build/\n!build/\n", "build", true)
+    assert ignores("build/\n!build/\nbuild/\n", "build", true)
+    // Ignoring a directory's direct children keeps the directory itself traversable, so a
+    // direct child can be re-included; a deeper descendant under an ignored subdirectory cannot.
+    assert !ignores("build/*\n!build/keep.txt\n", "build/keep.txt", false)
+    assert ignores("build/*\n!build/keep.txt\n", "build/other.txt", false)
+    assert !ignores("build/**\n!build/keep.txt\n", "build/keep.txt", false)
+    assert ignores("build/**\n!build/sub/keep.txt\n", "build/sub/keep.txt", false)
+    // Re-including a directory itself works when only its parent's contents were ignored.
+    assert !ignores("build/*\n!build/keep/\n", "build/keep/a.txt", false)
+}
+
+test "ignore globstar matches directories at zero, many or trailing depth" {
+    // Leading `**/` matches zero or more directories.
+    let ig = Ignore.empty()
+    ig.set_layer("", "**/foo\n**/foo/bar\n")
+    assert ig.is_ignored("foo", true)
+    assert ig.is_ignored("a/foo", true)
+    assert ig.is_ignored("a/b/foo", true)
+    assert ig.is_ignored("a/b/foo/x.txt", false)
+    assert ig.is_ignored("foo/bar", true)
+    assert ig.is_ignored("a/foo/bar", true)
+    assert ig.is_ignored("a/b/foo/bar", true)
+    assert !ig.is_ignored("a/bar", false)
+    assert !ig.is_ignored("a/foobar", false)
+    assert ignores("**/foo\n", "a/foo", true)
+    assert ignores("**/foo\n", "foo", true)
+
+    // Middle `**/` spans zero or more directories.
+    let mid = Ignore.empty()
+    mid.set_layer("", "a/**/b\n")
+    assert mid.is_ignored("a/b", false)
+    assert mid.is_ignored("a/x/b", false)
+    assert mid.is_ignored("a/x/y/b", false)
+    assert !mid.is_ignored("a/xb", false)
+    assert !mid.is_ignored("x/a/b", false)
+    // A directory that matches `a/**/b` is itself ignored, so everything below it is pruned.
+    assert mid.is_ignored("a/x/b/c", false)
+    assert !mid.can_descend("a/x/b")
+    assert mid.can_descend("a/x") && mid.can_descend("a/x/bc")
+    assert !mid.is_ignored("a/x/bc", false)
+    assert !ignores("a/*/b\n", "a/b", false)
+    assert ignores("a/*/b\n", "a/x/b", false)
+    assert !ignores("a/*/b\n", "a/x/y/b", false)
+    assert ignores("**/a.json\n", "a.json", false)
+    assert ignores("**/a.json\n", "x/y/a.json", false)
+
+    // Trailing `/**` matches everything inside, not the directory itself.
+    let trail = Ignore.empty()
+    trail.set_layer("", "abc/**\n")
+    assert !trail.is_ignored("abc", true)
+    assert trail.is_ignored("abc/x", false)
+    assert trail.is_ignored("abc/x/y", false)
+    assert !trail.is_ignored("xabc/x", false)
+    assert !trail.is_ignored("x/abc/y", false)
+    assert trail.can_descend("abc")
+    assert !trail.can_descend("abc/sub")
+
+    // Other runs of stars are ordinary `*` inside one segment and do not cross `/`.
+    assert ignores("docs/**.md\n", "docs/a.md", false)
+    assert !ignores("docs/**.md\n", "docs/a/b.md", false)
+    assert ignores("a/**b\n", "a/xb", false)
+    assert !ignores("a/**b\n", "a/x/b", false)
+    assert ignores("foo/***\n", "foo/x", false)
+    // `foo/***` matches the directory `foo/x` too, so its contents are pruned transitively.
+    assert ignores("foo/***\n", "foo/x/y", false)
+    assert !ignores("foo/***\n", "x/foo/y", false)
+    assert !ignores("a/**b\n", "a/x/yb", false)
+    assert ignores("a/**b.txt\n", "a/xxb.txt", false)
+    // Bare `**` as a whole pattern matches everything.
+    assert ignores("**\n", "a", false)
+    assert ignores("**\n", "a/b/c", false)
+    assert ignores("/**\n", "a/b", false)
+    // Zero segments for leading and middle, one or more for trailing, with several globstars.
+    let many = Ignore.empty()
+    many.set_layer("", "**/a/**/b/**\n")
+    assert !many.is_ignored("a/b", true)
+    assert many.is_ignored("a/b/x", false)
+    assert many.is_ignored("q/a/r/b/s/t", false)
+    assert !many.is_ignored("q/a/r/b", false)
+}
+
+test "ignore question marks, classes, escapes and case folding" {
+    assert ignores("file?.txt\n", "file1.txt", false)
+    assert ignores("file?.txt\n", "file\u{00e9}.txt", false)
+    assert !ignores("file?.txt\n", "file12.txt", false)
+    assert !ignores("file?.txt\n", "file.txt", false)
+    assert ignores("[abc].txt\n", "a.txt", false)
+    assert ignores("[abc].txt\n", "C.TXT", false)
+    assert !ignores("[abc].txt\n", "d.txt", false)
+    assert ignores("[!abc].txt\n", "d.txt", false)
+    assert !ignores("[!abc].txt\n", "a.txt", false)
+    assert ignores("[^abc].txt\n", "D.txt", false)
+    assert ignores("[a-z0-9].txt\n", "M.txt", false)
+    assert ignores("[a-z].txt\n", "M.txt", false)
+    assert ignores("[-a].txt\n", "-.txt", false)
+    assert ignores("[]a].txt\n", "].txt", false)
+    assert ignores("[]a].txt\n", "a.txt", false)
+    assert !ignores("[]a].txt\n", "b.txt", false)
+    assert ignores("[!]]x\n", "ax", false)
+    assert !ignores("[!]]x\n", "]x", false)
+    // An unterminated class is a literal `[`.
+    assert ignores("[abc.txt\n", "[abc.txt", false)
+    assert !ignores("[abc.txt\n", "a.txt", false)
+    // Backslash escapes make glob characters and backslash literal.
+    assert ignores("\\*.txt\n", "*.txt", false)
+    assert !ignores("\\*.txt\n", "a.txt", false)
+    assert ignores("\\?.txt\n", "?.txt", false)
+    assert ignores("\\[x\\].txt\n", "[x].txt", false)
+    assert ignores("\\a.txt\n", "a.txt", false)
+    assert !ignores("\\*.txt\n", "\\a.txt", false)
+    // Star and question marks are ASCII case-insensitive; non-ASCII bytes compare exactly.
+    assert ignores("*.LOG\n", "readme.log", false)
+    assert ignores("README.md\n", "readme.md", false)
+    assert ignores("caf\u{00e9}.txt\n", "caf\u{00e9}.txt", false)
+    assert !ignores("caf\u{00e9}.txt\n", "caf\u{00c9}.txt", false)
+    // Star still works after non-ASCII text.
+    assert ignores("caf\u{00e9}*.txt\n", "caf\u{00e9}2.txt", false)
+}
+
+test "ignore layers are hierarchical with deeper files winning" {
+    let ig = Ignore.empty()
+    ig.set_layer("", "*.log\n/root-only.txt\nsub/*.tmp\n")
+    ig.set_layer("sub", "!*.log\n/local.txt\n")
+    // The nested file re-includes log files anywhere below it, including deeper folders.
+    assert ig.is_ignored("a.log", false)
+    assert !ig.is_ignored("sub/a.log", false)
+    assert !ig.is_ignored("sub/deep/a.log", false)
+    // Parent rules that the nested file does not override still apply below it.
+    assert ig.is_ignored("sub/x.tmp", false)
+    assert !ig.is_ignored("x.tmp", false)
+    // Anchored patterns in the nested file are relative to `sub`, not to the root.
+    assert ig.is_ignored("sub/local.txt", false)
+    assert !ig.is_ignored("local.txt", false)
+    assert !ig.is_ignored("sub/deep/local.txt", false)
+    // A rule in the nested file restricts files that the root would allow.
+    ig.set_layer("sub/deep", "*.md\n")
+    assert !ig.is_ignored("a.md", false)
+    assert ig.is_ignored("sub/deep/a.md", false)
+    assert !ig.is_ignored("sub/a.md", false)
+    // A deeper layer with no matching rule falls through to its parent layer.
+    let fall = Ignore.empty()
+    fall.set_layer("", "*.tmp\n!other.tmp\n")
+    fall.set_layer("sub", "!other.tmp\n")
+    assert fall.is_ignored("sub/x.tmp", false)
+    assert !fall.is_ignored("sub/other.tmp", false)
+    // Unanchored patterns in a nested layer apply to the nested directory's contents at any depth,
+    // but never to the nested directory itself.
+    let own = Ignore.empty()
+    own.set_layer("", "sub/\n")
+    own.set_layer("sub", "!sub/\n!*\n")
+    assert own.is_ignored("sub", true)
+    assert own.is_ignored("sub/a.txt", false)
+    assert !own.can_descend("sub")
+    // Loading/inserting a deeper layer has no dependency on insertion order.
+    let (a, b) = (Ignore.empty(), Ignore.empty())
+    a.set_layer("", "*.log\n")
+    a.set_layer("sub", "!*.log\n")
+    b.set_layer("sub", "!*.log\n")
+    b.set_layer("", "*.log\n")
+    assert a.is_ignored("sub/x.log", false) == b.is_ignored("sub/x.log", false)
+    assert !a.is_ignored("sub/x.log", false)
+    // Nested anchors use `/` relative to the layer even when the layer directory has backslashes.
+    let sep = Ignore.empty()
+    sep.set_layer("src\\lib", "/only.txt\n")
+    assert sep.is_ignored("src/lib/only.txt", false)
+    assert !sep.is_ignored("src/lib/deep/only.txt", false)
+    assert sep.layers[0].dir == "src/lib"
+}
+
+test "ignore hidden layers inside ignored directories cannot re-include" {
+    // Even if a layer for the ignored directory exists in the set (for example a cached load),
+    // the pruned ancestor decides first.
+    let ig = Ignore.empty()
+    ig.set_layer("", "build/\n")
+    ig.set_layer("build", "!*\n")
+    assert ig.is_ignored("build", true)
+    assert ig.is_ignored("build/a.txt", false)
+    assert ig.is_ignored("build/deep/a.txt", false)
+    assert !ig.allows("build/a.txt", false)
+    assert ig.allows("src/a.txt", false)
+    // Negations from the root cannot see into the pruned directory either.
+    let nested = Ignore.empty()
+    nested.set_layer("", "cache/*\n!cache/sub/\n")
+    nested.set_layer("cache/sub", "!*\n")
+    assert !nested.is_ignored("cache/sub", true)
+    assert !nested.is_ignored("cache/sub/a.txt", false)
+    assert nested.is_ignored("cache/other", true)
+    // Pruning applies to files at every depth under an ignored directory.
+    let deep = Ignore.empty()
+    deep.set_layer("", "out/\n")
+    assert deep.is_ignored("out/a/b/c.txt", false)
+    assert !deep.can_descend("out")
+    assert deep.can_descend("out2")
+    assert deep.can_descend("")
+    // A replacement layer for the same directory replaces its rules instead of appending.
+    let replace = Ignore.empty()
+    replace.set_layer("", "*.log\n")
+    assert replace.is_ignored("a.log", false)
+    replace.set_layer("", "*.txt\n")
+    assert !replace.is_ignored("a.log", false)
+    assert replace.is_ignored("a.txt", false)
+    assert replace.layers.len() == 1u64
+    replace.set_layer(".", "*.md\n")
+    assert replace.layers.len() == 1u64 && replace.layers[0].dir == ""
+    assert replace.is_ignored("a.md", false)
+}
+
+test "ignore.load reads root and nested files and prunes ignored directories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-ignore")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text(std.path.join(root, ".gitignore"), "*.log\n!keep.log\nbuild/\n")?
+        std.sys.write_text(std.path.join(root, "a.log"), "x")?
+        std.sys.write_text(std.path.join(root, "keep.log"), "x")?
+        std.sys.write_text(std.path.join(root, "src.txt"), "x")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "build/deep"))?
+        std.sys.write_text(std.path.join(root, "build/.gitignore"), "!*\n")?
+        std.sys.write_text(std.path.join(root, "build/out.txt"), "x")?
+        std.sys.write_text(std.path.join(root, "build/deep/note.txt"), "x")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "src/skip"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "src/deep"))?
+        std.sys.write_text(std.path.join(root, "src/.gitignore"), "!*.log\n*.tmp\nskip/\n")?
+        std.sys.write_text(std.path.join(root, "src/x.log"), "x")?
+        std.sys.write_text(std.path.join(root, "src/x.tmp"), "x")?
+        std.sys.write_text(std.path.join(root, "src/deep/y.log"), "x")?
+        std.sys.write_text(std.path.join(root, "src/deep/y.tmp"), "x")?
+        std.sys.write_text(std.path.join(root, "src/deep/.gitignore"), "# nothing here\n")?
+        std.sys.write_text(std.path.join(root, "src/skip/.gitignore"), "!*\n")?
+        std.sys.write_text(std.path.join(root, "src/skip/a.txt"), "x")?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.write_text(std.path.join(root, ".git/.gitignore"), "!*\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "docs"))?
+        std.sys.write_text(std.path.join(root, "docs/.gitignore"), "\u{feff}# docs\n*.draft\n")?
+        std.sys.write_text(std.path.join(root, "docs/guide.draft"), "x")?
+
+        let ig = Ignore.load(root)
+        // The root layer and the reachable nested layers were loaded; pruned and .git dirs were not.
+        let dirs: Vec<str> = []
+        for layer in ig.layers { dirs.push(layer.dir.clone()) }
+        assert dirs.contains("") && dirs.contains("src") && dirs.contains("src/deep") && dirs.contains("docs")
+        assert !dirs.contains("build") && !dirs.contains("src/skip") && !dirs.contains(".git")
+
+        assert ig.is_ignored("a.log", false)
+        assert !ig.is_ignored("keep.log", false)
+        assert !ig.is_ignored("src.txt", false)
+        // `build/` prunes the whole tree, including its own `!*` .gitignore and negation below it.
+        assert ig.is_ignored("build", true) && !ig.can_descend("build")
+        assert ig.is_ignored("build/out.txt", false)
+        assert ig.is_ignored("build/deep/note.txt", false)
+        // `!*.log` in src wins over the root `*.log`; `*.tmp` ignores tmp files at every depth.
+        assert !ig.is_ignored("src/x.log", false)
+        assert !ig.is_ignored("src/deep/y.log", false)
+        assert ig.is_ignored("src/x.tmp", false)
+        assert ig.is_ignored("src/deep/y.tmp", false)
+        // `skip/` in src prunes src/skip; its `!*` file was not loaded.
+        assert ig.is_ignored("src/skip", true) && !ig.can_descend("src/skip")
+        assert ig.is_ignored("src/skip/a.txt", false)
+        // The BOM and comment on the first line of docs/.gitignore parse cleanly.
+        assert ig.is_ignored("docs/guide.draft", false)
+        assert !ig.is_ignored("docs/guide.md", false)
+        // A missing directory gives an empty ignore set without failing.
+        let missing = Ignore.load(std.path.join(root, "does-not-exist"))
+        assert missing.layers.len() == 0u64
+        assert load_layer(root, "docs") is .Some(layer) && layer.dir == "docs"
+        assert load_layer(root, "missing") is .None
+        // Nothing was modified on disk.
+        assert std.sys.Fs.read_text(std.path.join(root, "build/.gitignore"))? == "!*\n"
+    }
+}
+
+test "ignore.load_layer reads a file fresh and ignores invalid UTF-8" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-ignore-layer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "a/b"))?
+        std.sys.write_text(std.path.join(root, "a/b/.gitignore"), "*.bak\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "bad"))?
+        let bad_bytes: Vec<u8> = [0xFFu8, 0xFEu8, 0x00u8]
+        std.sys.Fs.write(std.path.join(root, "bad/.gitignore"), bad_bytes)?
+
+        let layer = load_layer(root, "a/b") ?? Layer.parse("", "")
+        assert layer.dir == "a/b" && layer.rules.len() == 1u64 && layer.rules[0].pattern == "*.bak"
+        let ig = Ignore.empty()
+        ig.push_layer(layer)
+        assert ig.is_ignored("a/b/x.bak", false)
+        assert !ig.is_ignored("a/x.bak", false)
+        assert load_layer(root, "bad") is .None
+        assert load_layer(root, "a") is .None
+    }
+}
+
+test "ignore.load_layer skips oversized and NUL-containing files without using their rules" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-ignore-bounded")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let file = std.path.join(root, ".gitignore")
+        std.sys.Fs.write(file, b"*.log\n\x00")?
+        assert load_layer(root, "").is_none()
+        let large = std.bytes.Bytes.with_capacity(MAX_IGNORE_BYTES + 1)
+        large.push_str("*.log\n")
+        while large.len() <= MAX_IGNORE_BYTES { large.push_byte(32u8) }
+        std.sys.Fs.write(file, large.into_vec())?
+        assert load_layer(root, "").is_none()
+        std.sys.write_text(file, "*.log\n")?
+        assert load_layer(root, "").is_some()
+    }
+}

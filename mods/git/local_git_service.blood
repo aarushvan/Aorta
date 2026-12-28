@@ -1,0 +1,557 @@
+/// Local Git operations shared with the desktop worker, ported from VS Code 1.151.0
+/// `src/vs/platform/git/common/gitObjectId.ts`, `common/localGitService.ts` and
+/// `node/localGitService.ts` (Copyright (c) Microsoft Corporation, MIT License).
+///
+/// Upstream mapping:
+///   isGitObjectId(value)                         -> is_git_object_id(value)
+///   LocalGitService.clone                        -> LocalGitService.clone_repo
+///   LocalGitService.pull                         -> LocalGitService.pull
+///   LocalGitService.checkout                     -> LocalGitService.checkout
+///   LocalGitService.checkoutCommit               -> LocalGitService.checkout_commit
+///   LocalGitService.revParse                     -> LocalGitService.rev_parse
+///   LocalGitService.getRemoteUrl                 -> LocalGitService.get_remote_url
+///   LocalGitService.fetch                        -> LocalGitService.fetch
+///   LocalGitService.revListCount                 -> LocalGitService.rev_list_count
+///   LocalGitService.cancel                       -> LocalGitService.cancel
+/// The injected Node `execFile` becomes the `GitExec` service, so the same expectation scripts
+/// as upstream drive `LocalGitService`; `SystemGitExec` runs the local `git` program.
+namespace aorta.git
+
+/// Returns whether `value` is a full Git object ID: 40 hex characters for SHA-1 or 64 for SHA-256.
+pub fn is_git_object_id(value: str) -> bool {
+    if value.len != 40u64 && value.len != 64u64 { return false }
+    for i in 0..value.len {
+        let c = value.byte(i)
+        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !hex { return false }
+    }
+    true
+}
+
+/// Alias matching the upstream helper name for callers searching by source name.
+pub fn isGitObjectId(value: str) -> bool { is_git_object_id(value) }
+
+/// One authentication header scoped to `url` by Git config environment variables.
+@derive(Eq, Show)
+pub struct GitAuth {
+    url: str = ""
+    authorization_header: str = ""
+}
+
+/// Network options shared by clone, fetch, pull and getRemoteUrl.
+@derive(Eq, Show)
+pub struct GitNetworkOptions {
+    authentication: Option<GitAuth> = .None
+    log_errors: bool = true
+}
+
+/// Options for pull.
+@derive(Eq, Show)
+pub struct GitPullOptions {
+    authentication: Option<GitAuth> = .None
+    log_errors: bool = true
+    allow_hard_reset_on_divergence: bool = false
+    skip_detached_head: bool = false
+}
+
+/// An error from a Git child process, or from a check in this service.
+@derive(Eq, Show)
+pub struct GitExecError {
+    message: str = ""
+    stderr: str = ""
+    stack: str = ""
+    code: i32 = 0
+    cancelled: bool = false
+}
+
+/// What one Git child process produced.
+@derive(Eq, Show)
+pub struct GitExecOutcome {
+    stdout: str = ""
+    stderr: str = ""
+    error: Option<GitExecError> = .None
+}
+
+/// One request to launch `git` (never a shell).
+pub struct GitExecRequest {
+    op: str = ""
+    program: str = "git"
+    args: Vec<str> = []
+    cwd: Option<str> = .None
+    env: Option<Vec<(str, str)>> = .None
+}
+
+/// Runs one Git command; the default layer launches the real program, tests provide a scripted layer.
+pub shareable service GitExec default SystemGitExec {
+    fn run(req: GitExecRequest) -> GitExecOutcome fails { std.sys.IoError };
+    fn cancel(op: str) {}
+    fn is_cancelled(op: str) -> bool { false }
+}
+
+/// Runs the local `git` executable through `std.sys.Process`.
+pub layer SystemGitExec: GitExec needs { std.sys.Process } {
+    fn run(req: GitExecRequest) -> GitExecOutcome fails { std.sys.IoError } {
+        let cmd = std.sys.command(req.program)
+        for a in req.args { cmd.args.push(a.clone()) }
+        if req.cwd is .Some(dir) { cmd.cwd = dir.clone() }
+        if req.env is .Some(pairs) {
+            let entries: Vec<str> = Vec.with_capacity(pairs.len())
+            for pair in pairs { entries.push("${pair.0}=${pair.1}") }
+            cmd.env = .Some(entries)
+        }
+        let out = std.sys.Process.run_status(cmd)?
+        let code: i32 = match out.status {
+            .Code { code } => code.to_i32()
+            .Signal { number } => 128i32 + number.to_i32()
+            .Unknown => 255i32
+        }
+        if code == 0i32 {
+            return GitExecOutcome { stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+        }
+        let message = if !out.stderr.trim().is_empty() { out.stderr.trim().clone() }
+            else if !out.stdout.trim().is_empty() { out.stdout.trim().clone() }
+            else { "Command failed: git ${join_args(req.args.clone())}" }
+        GitExecOutcome {
+            stdout: out.stdout.clone()
+            stderr: out.stderr.clone()
+            error: .Some(GitExecError { message, stderr: out.stderr.clone(), code, cancelled: out.timed_out })
+        }
+    }
+}
+
+priv fn ascii_lower(s: str) -> str { std.text.ascii_lower_str(s) }
+priv fn ascii_upper(s: str) -> str { std.text.ascii_upper_str(s) }
+
+/// Case-insensitive lookup in a list of environment pairs.
+priv fn env_lookup(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    let want = ascii_upper(name)
+    for pair in pairs {
+        if ascii_upper(pair.0) == want { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn env_key_name(pairs: Vec<(str, str)>, upper_name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in pairs {
+        if ascii_upper(pair.0) == upper_name { found = .Some(pair.0.clone()) }
+    }
+    found
+}
+
+priv fn is_extra_header_key(key: str) -> bool {
+    let low = ascii_lower(key)
+    if !low.starts_with("http.") || !low.ends_with(".extraheader") { return false }
+    low.len() > 17u64
+}
+
+priv fn is_config_index_key(upper: str) -> bool {
+    let rest = if upper.starts_with("GIT_CONFIG_KEY_") { upper[15..upper.len()].clone() }
+        else if upper.starts_with("GIT_CONFIG_VALUE_") { upper[17..upper.len()].clone() }
+        else { return false }
+    if rest.is_empty() { return false }
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn leading_int(s: str) -> Option<u64> {
+    let trimmed = s.trim_start()
+    if trimmed.is_empty() { return .None }
+    let n = 0u64
+    let digits = 0u64
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < '0' || c > '9' { break }
+        let digit = (c - '0').to_u64()
+        // Saturate instead of overflowing on a pathological digit run.
+        if n > (18446744073709551615u64 - digit) / 10u64 { return .Some(18446744073709551615u64) }
+        n = n * 10u64 + digit
+        digits += 1u64
+    }
+    if digits == 0u64 { .None } else { .Some(n) }
+}
+
+/// `_getEnvironment`: build the child environment for an authenticated request from `base`.
+/// Preserves non-extraHeader indexed Git config, removes tracing and config-override variables
+/// case-insensitively, pins Trace2 off, and appends the scoped credential header.
+pub fn local_git_environment(base: Vec<(str, str)>, auth: GitAuth) -> Vec<(str, str)> {
+    let inherited: Vec<(str, str)> = []
+    let count_name = env_key_name(base, "GIT_CONFIG_COUNT")
+    if count_name is .Some(key_name) {
+        let count_text = env_lookup(base, key_name).unwrap_or("")
+        if leading_int(count_text) is .Some(count) {
+            // Real environments have only a handful of indexed entries; cap a hostile count so a
+            // malformed value cannot spin or allocate for hours.
+            let limit = if count > 10_000u64 { 10_000u64 } else { count }
+            let at = 0u64
+            while at < limit {
+                let key_name = env_key_name(base, "GIT_CONFIG_KEY_${at}")
+                let value_name = env_key_name(base, "GIT_CONFIG_VALUE_${at}")
+                if key_name is .Some(kn) && value_name is .Some(vn) {
+                    let key = env_lookup(base, kn)
+                    let value = env_lookup(base, vn)
+                    if key is .Some(k) && value is .Some(v) && !is_extra_header_key(k) {
+                        inherited.push((k.clone(), v.clone()))
+                    }
+                }
+                at += 1u64
+            }
+        }
+    }
+
+    let kept: Vec<(str, str)> = []
+    for pair in base {
+        let up = ascii_upper(pair.0)
+        let drop = up.starts_with("GIT_TRACE")
+            || up == "GIT_CURL_VERBOSE"
+            || up == "GIT_CONFIG_PARAMETERS"
+            || up == "GIT_CONFIG_COUNT"
+            || is_config_index_key(up)
+        if !drop { kept.push((pair.0.clone(), pair.1.clone())) }
+    }
+    kept.push(("GIT_TRACE2".clone(), "0".clone()))
+    kept.push(("GIT_TRACE2_EVENT".clone(), "0".clone()))
+    kept.push(("GIT_TRACE2_PERF".clone(), "0".clone()))
+    kept.push(("GIT_TRACE_REDACT".clone(), "1".clone()))
+
+    let index = 0u64
+    for entry in inherited {
+        kept.push(("GIT_CONFIG_KEY_${index}".clone(), entry.0.clone()))
+        kept.push(("GIT_CONFIG_VALUE_${index}".clone(), entry.1.clone()))
+        index += 1u64
+    }
+    kept.push(("GIT_CONFIG_COUNT".clone(), "${index + 2u64}".clone()))
+    let header_key = "http.${auth.url}.extraHeader"
+    kept.push(("GIT_CONFIG_KEY_${index}".clone(), header_key.clone()))
+    kept.push(("GIT_CONFIG_VALUE_${index}".clone(), "".clone()))
+    kept.push(("GIT_CONFIG_KEY_${index + 1u64}".clone(), header_key.clone()))
+    kept.push(("GIT_CONFIG_VALUE_${index + 1u64}".clone(), auth.authorization_header.clone()))
+    kept
+}
+
+/// The credential value after `Authorization: <scheme> ` (regex `^Authorization:\s*\S+\s+`).
+priv fn strip_authorization_prefix(header: str) -> Option<str> {
+    let low = ascii_lower(header)
+    if !low.starts_with("authorization:") { return .None }
+    let at = 14u64 // "authorization:" is 14 bytes
+    if at > header.len() { return .None }
+    let i = at
+    while i < header.len() {
+        let c = header.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { i += 1u64 } else { break }
+    }
+    let token_start = i
+    while i < header.len() {
+        let c = header.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+        i += 1u64
+    }
+    if i >= header.len() || i == token_start { return .None }
+    while i < header.len() {
+        let c = header.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { i += 1u64 } else { break }
+    }
+    if i >= header.len() { return .None }
+    .Some(header[i..header.len()].clone())
+}
+
+/// Redact the authorization header and its bare credential from an error's message, stderr and stack.
+pub fn redact_git_error(raw: GitExecError, header: Option<str>) -> GitExecError {
+    let out = raw.clone()
+    if header is .Some(h) && !h.is_empty() {
+        let secrets: Vec<str> = [h.clone()]
+        if strip_authorization_prefix(h) is .Some(bare) && !bare.is_empty() && bare != h {
+            secrets.push(bare)
+        }
+        for secret in secrets {
+            out.message = std.text.replace(out.message, secret, "[redacted]")
+            out.stderr = std.text.replace(out.stderr, secret, "[redacted]")
+            out.stack = std.text.replace(out.stack, secret, "[redacted]")
+        }
+    }
+    out
+}
+
+priv fn parse_git_version(version: str) -> Option<(u64, u64)> {
+    if !version.starts_with("git version ") { return .None }
+    let rest = version[12..version.len()].clone()
+    let dot = match (try { Option<u64>.Some(rest.find_from(".", 0u64)?) } catch { _ => Option<u64>.None }) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let major = leading_int(rest)
+    let minor = leading_int(rest[dot + 1u64..rest.len()].clone())
+    if major is .Some(ma) && minor is .Some(mi) { .Some((ma.clone(), mi.clone())) } else { .None }
+}
+
+/// Whether a pull error is a fast-forward failure that retrying after fetch may fix.
+pub fn is_fast_forward_pull_failure(err: GitExecError) -> bool {
+    if err.code != 128i32 { return false }
+    let details = ascii_lower("${err.stderr}\n${err.message}")
+    details.contains("not possible to fast-forward") || details.contains("non-fast-forward")
+}
+
+/// Entries in a private log; the service records trace, warning and error lines here.
+pub struct LocalGitService {
+    supports_auth_env: bool = false
+    next_op: u64 = 0
+    traces: Vec<str> = []
+    warnings: Vec<str> = []
+    errors: Vec<str> = []
+}
+
+pub fn LocalGitService.new() -> LocalGitService { LocalGitService {} }
+
+fn LocalGitService.next_id(mut s: LocalGitService) -> str {
+    let id = "op-${s.next_op}"
+    s.next_op += 1u64
+    id
+}
+
+priv fn cancelled_error() -> GitExecError {
+    GitExecError { message: "Canceled".clone(), cancelled: true }
+}
+
+priv fn failed_error(message: str) -> GitExecError {
+    GitExecError { message: message.clone() }
+}
+
+priv fn join_args(args: Vec<str>) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(args[i].clone())
+    }
+    out
+}
+
+priv fn LocalGitService.exec_raw(mut s: LocalGitService, op: str, args: Vec<str>, cwd: Option<str>, options: GitNetworkOptions) -> Result<str, GitExecError> needs { GitExec, std.sys.Env } {
+    if GitExec.is_cancelled(op) { return Result.Err(cancelled_error()) }
+    let env: Option<Vec<(str, str)>> = if options.authentication is .Some(auth) {
+        .Some(local_git_environment(std.sys.Env.vars(), auth.clone()))
+    } else { .None }
+    let req = GitExecRequest { op: op.clone(), args: args.clone(), cwd: cwd.clone(), env }
+    let dir_text = match cwd { .Some(d) => " (cwd: $d)".clone(), .None => "".clone() }
+    s.traces.push("[LocalGitService] git ${join_args(args.clone())}${dir_text}")
+    let outcome = try { GitExec.run(req)? } catch { e => return Result.Err(GitExecError { message: e.kind.message(), stderr: "" }) }
+    if GitExec.is_cancelled(op) { return Result.Err(cancelled_error()) }
+    if outcome.error is .Some(raw_err) {
+        if raw_err.cancelled { return Result.Err(cancelled_error()) }
+        let err = raw_err.clone()
+        if err.stderr.is_empty() && !outcome.stderr.is_empty() { err.stderr = outcome.stderr.clone() }
+        let header: Option<str> = match options.authentication {
+            .Some(auth) => .Some(auth.authorization_header.clone())
+            .None => .None
+        }
+        let redacted = redact_git_error(err, header)
+        if options.log_errors {
+            let first = if args.is_empty() { "".clone() } else { args[0].clone() }
+            s.errors.push("[LocalGitService] git ${first} failed: ${redacted.message} ${redacted.stderr}")
+        }
+        return Result.Err(redacted)
+    }
+    Result.Ok(outcome.stdout.clone())
+}
+
+priv fn LocalGitService.exec(mut s: LocalGitService, op: str, args: Vec<str>, cwd: Option<str>, options: GitNetworkOptions) -> str needs { GitExec, std.sys.Env } fails { GitExecError } {
+    match s.exec_raw(op, args, cwd, options) {
+        .Ok(text) => text
+        .Err(e) => fail e
+    }
+}
+
+priv fn LocalGitService.ensure_auth_version(mut s: LocalGitService, op: str) -> Result<(), GitExecError> needs { GitExec, std.sys.Env } {
+    if s.supports_auth_env { return Result.Ok(()) }
+    let version = match s.exec_raw(op, ["--version"], .None, GitNetworkOptions {}) {
+        .Ok(v) => v
+        .Err(e) => return Result.Err(e)
+    }
+    let ok = match parse_git_version(version) {
+        .Some((major, minor)) => major > 2u64 || (major == 2u64 && minor >= 31u64)
+        .None => false
+    }
+    if !ok {
+        return Result.Err(failed_error("VS Code GitHub authentication requires Git 2.31 or later. Update Git and retry."))
+    }
+    s.supports_auth_env = true
+    Result.Ok(())
+}
+
+priv fn LocalGitService.exec_net(mut s: LocalGitService, op: str, args: Vec<str>, cwd: Option<str>, options: GitNetworkOptions) -> str needs { GitExec, std.sys.Env } fails { GitExecError } {
+    if options.authentication is .Some(_) && !s.supports_auth_env {
+        match s.ensure_auth_version(op) {
+            .Ok(_) => {}
+            .Err(e) => fail e
+        }
+        if GitExec.is_cancelled(op) { fail cancelled_error() }
+    }
+    s.exec(op, args, cwd, options)?
+}
+
+/// Clone `clone_url` into `target_path`, depth 1. A full commit ID in `ref` is fetched shallowly
+/// and checked out detached; failure after the clone removes `target_path`.
+pub fn LocalGitService.clone_repo(mut s: LocalGitService, op: str, clone_url: str, target_path: str, ref_name: Option<str>, options: GitNetworkOptions = GitNetworkOptions {}) needs { GitExec, std.sys.Env, std.sys.Fs } fails { GitExecError } {
+    let args: Vec<str> = ["clone", "--depth", "1"]
+    let trimmed = match ref_name {
+        .Some(r) => r.trim().clone()
+        .None => "".clone()
+    }
+    let normalized = ascii_lower(trimmed)
+    let pinned: Option<str> = if !normalized.is_empty() && is_git_object_id(normalized) { .Some(normalized.clone()) } else { .None }
+    if pinned is .Some(_) {
+        args.push("--no-checkout")
+    } else if !trimmed.is_empty() {
+        args.push("--branch")
+        args.push(trimmed.clone())
+    }
+    args.push("--")
+    args.push(clone_url.clone())
+    args.push(target_path.clone())
+    let _ = s.exec_net(op, args, .None, options.clone())?
+
+    if pinned is .Some(commit) {
+        let outcome: Option<GitExecError> = .None
+        let fetch_res: Result<str, GitExecError> = try {
+            Result.Ok(s.exec_net(op, ["fetch", "--depth", "1", "origin", commit.clone()], .Some(target_path.clone()), options.clone())?)
+        } catch { e => Result.Err(e) }
+        if fetch_res is .Err(e) { outcome = .Some(e.clone()) }
+        if outcome is .None {
+            let co_res: Result<(), GitExecError> = try {
+                s.checkout_commit(op, target_path.clone(), commit.clone())?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+            if co_res is .Err(e) { outcome = .Some(e.clone()) }
+        }
+        if outcome is .Some(original) {
+            let cleanup_failed = false
+            let cleanup_res: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.remove_tree(target_path.clone())?
+                Result.Ok(())
+            } catch { e => Result.Err(e) }
+            if cleanup_res is .Err(_) { cleanup_failed = true }
+            if cleanup_failed {
+                fail failed_error("Failed to prepare and clean up the plugin repository at '$target_path'.")
+            }
+            fail original.clone()
+        }
+    }
+}
+
+priv fn LocalGitService.rev_list_count_opt(mut s: LocalGitService, op: str, repo_path: str, from_ref: str, to_ref: str) -> Result<Option<u64>, GitExecError> needs { GitExec, std.sys.Env } {
+    let result = match s.exec_raw(op, ["rev-list", "--count", "${from_ref}..${to_ref}"], .Some(repo_path.clone()), GitNetworkOptions {}) {
+        .Ok(r) => r
+        .Err(e) => return Result.Err(e)
+    }
+    let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(result.trim())?) } catch { _ => Option.None }
+    if parsed is .None {
+        s.warnings.push("[LocalGitService] Failed to parse rev-list count for ${from_ref}..${to_ref} in ${repo_path}: ${result}")
+        return Result.Ok(.None)
+    }
+    Result.Ok(parsed)
+}
+
+priv fn LocalGitService.safe_hard_reset_target(mut s: LocalGitService, op: str, repo_path: str) -> Result<Option<str>, GitExecError> needs { GitExec, std.sys.Env } {
+    let status = match s.exec_raw(op, ["status", "--porcelain"], .Some(repo_path.clone()), GitNetworkOptions {}) {
+        .Ok(x) => x
+        .Err(e) => return Result.Err(e)
+    }
+    if !status.trim().is_empty() { return Result.Ok(.None) }
+    let upstream = match s.exec_raw(op, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], .Some(repo_path.clone()), GitNetworkOptions {}) {
+        .Ok(x) => x.trim().clone()
+        .Err(_) => return Result.Ok(.None)
+    }
+    let behind = match s.rev_list_count_opt(op, repo_path.clone(), "HEAD", "@{u}") {
+        .Ok(Some(n)) => n
+        .Ok(None) => return Result.Ok(.None)
+        .Err(e) => return Result.Err(e.clone())
+    }
+    let ahead = match s.rev_list_count_opt(op, repo_path.clone(), "@{u}", "HEAD") {
+        .Ok(Some(n)) => n
+        .Ok(None) => return Result.Ok(.None)
+        .Err(e) => return Result.Err(e.clone())
+    }
+    if ahead == 0u64 || behind == 0u64 { return Result.Ok(.None) }
+    Result.Ok(.Some(upstream))
+}
+
+/// Pull with `--ff-only`, retrying once after `fetch --prune`; diverged history is hard-reset
+/// to the upstream only when `allow_hard_reset_on_divergence` is set and the tree is clean.
+pub fn LocalGitService.pull(mut s: LocalGitService, op: str, repo_path: str, options: GitPullOptions = GitPullOptions {}) -> bool needs { GitExec, std.sys.Env } fails { GitExecError } {
+    let net = GitNetworkOptions { authentication: options.authentication.clone(), log_errors: options.log_errors }
+    if options.skip_detached_head {
+        let branch = s.exec(op, ["rev-parse", "--abbrev-ref", "HEAD"], .Some(repo_path.clone()), GitNetworkOptions {})?
+        if branch.trim() == "HEAD" { return false }
+    }
+    let before = s.exec(op, ["rev-parse", "HEAD"], .Some(repo_path.clone()), GitNetworkOptions {})?.trim().clone()
+    let first = s.exec_raw(op, ["pull", "--ff-only"], .Some(repo_path.clone()), net.clone())
+    if first is .Err(err) {
+        if !is_fast_forward_pull_failure(err) { fail err }
+        s.warnings.push("[LocalGitService] Fast-forward pull failed for ${repo_path}: ${err.message}. Retrying after fetch.")
+        let _ = s.exec(op, ["fetch", "--prune"], .Some(repo_path.clone()), net.clone())?
+        let second = s.exec_raw(op, ["pull", "--ff-only"], .Some(repo_path.clone()), net.clone())
+        if second is .Err(retry_err) {
+            if !is_fast_forward_pull_failure(retry_err) { fail retry_err }
+            if !options.allow_hard_reset_on_divergence { fail retry_err }
+            let target = match s.safe_hard_reset_target(op, repo_path.clone()) {
+                .Ok(t) => t
+                .Err(e) => fail e
+            }
+            if target is .None { fail retry_err }
+            let upstream = target.unwrap_or("")
+            s.warnings.push("[LocalGitService] Pull retries exhausted for ${repo_path}. Performing hard reset to ${upstream}.")
+            let _ = s.exec(op, ["reset", "--hard", upstream], .Some(repo_path.clone()), GitNetworkOptions {})?
+        }
+    }
+    let after = s.exec(op, ["rev-parse", "HEAD"], .Some(repo_path.clone()), GitNetworkOptions {})?.trim().clone()
+    before != after
+}
+
+pub fn LocalGitService.checkout(mut s: LocalGitService, op: str, repo_path: str, treeish: str, detached: bool = false) needs { GitExec, std.sys.Env } fails { GitExecError } {
+    let args: Vec<str> = ["checkout"]
+    if detached { args.push("--detach") }
+    args.push(treeish.clone())
+    let _ = s.exec(op, args, .Some(repo_path.clone()), GitNetworkOptions {})?
+}
+
+pub fn LocalGitService.checkout_commit(mut s: LocalGitService, op: str, repo_path: str, commit: str) needs { GitExec, std.sys.Env } fails { GitExecError } {
+    let expected = ascii_lower(commit.trim())
+    if !is_git_object_id(expected) {
+        fail failed_error("Pinned plugin commit '${commit}' is not a full commit hash.")
+    }
+    let resolved = ascii_lower(s.exec(op, ["rev-parse", "${expected}^{commit}"], .Some(repo_path.clone()), GitNetworkOptions {})?.trim())
+    if resolved != expected {
+        fail failed_error("Pinned plugin commit '${commit}' resolved to a different commit '${resolved}'.")
+    }
+    let _ = s.exec(op, ["checkout", "--detach", resolved.clone()], .Some(repo_path.clone()), GitNetworkOptions {})?
+    let checked = ascii_lower(s.exec(op, ["rev-parse", "HEAD"], .Some(repo_path.clone()), GitNetworkOptions {})?.trim())
+    if checked != expected {
+        fail failed_error("Pinned plugin commit '${commit}' was not checked out. The repository is at commit '${checked}'.")
+    }
+}
+
+pub fn LocalGitService.rev_parse(mut s: LocalGitService, repo_path: str, ref_name: str) -> str needs { GitExec, std.sys.Env } fails { GitExecError } {
+    let op = s.next_id()
+    s.exec(op, ["rev-parse", ref_name.clone()], .Some(repo_path.clone()), GitNetworkOptions {})?.trim().clone()
+}
+
+pub fn LocalGitService.get_remote_url(mut s: LocalGitService, op: str, repo_path: str, options: GitNetworkOptions = GitNetworkOptions {}) -> str needs { GitExec, std.sys.Env } fails { GitExecError } {
+    s.exec_net(op, ["remote", "get-url", "origin"], .Some(repo_path.clone()), options)?.trim().clone()
+}
+
+pub fn LocalGitService.fetch(mut s: LocalGitService, op: str, repo_path: str, options: GitNetworkOptions = GitNetworkOptions {}) needs { GitExec, std.sys.Env } fails { GitExecError } {
+    let _ = s.exec_net(op, ["fetch"], .Some(repo_path.clone()), options)?
+}
+
+pub fn LocalGitService.rev_list_count(mut s: LocalGitService, repo_path: str, from_ref: str, to_ref: str) -> u64 needs { GitExec, std.sys.Env } fails { GitExecError } {
+    let op = s.next_id()
+    let result = s.exec(op, ["rev-list", "--count", "${from_ref}..${to_ref}"], .Some(repo_path.clone()), GitNetworkOptions {})?
+    std.num.parse_u64(result.trim()) ?? 0u64
+}
+
+pub fn LocalGitService.cancel(mut s: LocalGitService, op: str) needs { GitExec } {
+    let _ = s
+    GitExec.cancel(op)
+}

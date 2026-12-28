@@ -1,0 +1,1817 @@
+/// Explorer tree logic: lazy on-disk directories, visible-row flattening, compact folders,
+/// selection, drag and drop, clipboard, inline edit state, Open Editors and type-to-find.
+///
+/// Pure state and filesystem reads only: no window, drawing or app types. All mutations of the
+/// disk (create, rename, move, duplicate, recycle) are done by the app adapter through
+/// `aorta.files`; this package only reads directories and reports what the adapter should do.
+namespace aorta.explorer;
+
+pub const MAX_ENTRIES: u64 = 10_000;
+pub const TYPE_TIMEOUT_MS: u64 = 800;
+pub const DRAG_THRESHOLD: f32 = 4.0;
+
+@derive(Copy, Eq)
+pub enum RowKind { Root, Dir, File, OpenHeader, Editor, Input }
+
+@derive(Copy, Eq)
+pub enum NewKind { File, Folder }
+
+@derive(Copy, Eq)
+pub enum EditKind { None, Rename, NewFile, NewFolder }
+
+/// What Enter or a double click asks the adapter to do.
+pub enum Act {
+    None
+    OpenFile { path: str }
+    ActivateEditor { id: u64 }
+}
+
+/// One directory entry as the explorer shows it.
+pub struct Entry {
+    pub name: str
+    pub path: str
+    pub dir: bool
+    pub hidden: bool
+}
+
+/// The cached, sorted listing of one directory. Only directories the user opened are loaded.
+pub struct DirCache {
+    pub path: str
+    pub loaded: bool = false
+    pub error: str = ""
+    pub entries: Vec<Entry> = []
+    pub truncated: bool = false
+    pub total: u64 = 0
+}
+
+/// One visible row. `key` identifies the row for selection; for folders it is the deepest folder
+/// of a compact chain (`top` is the first one), for files it is the path, for Open Editors rows
+/// it is `@open` or `@ed:<id>`, and for an inline input row it is `@input`.
+pub struct Row {
+    pub kind: RowKind
+    pub key: str
+    pub path: str
+    pub name: str
+    pub depth: u64
+    pub expanded: bool = false
+    pub top: str = ""
+    pub editor: u64 = 0
+    pub dirty: bool = false
+    pub active: bool = false
+    pub preview: bool = false
+    pub input: bool = false
+    /// Compact folder chain from `top` to `path` (empty for a plain row).
+    pub parts: Vec<str> = []
+}
+
+/// One open tab as shown in the Open Editors section.
+pub struct EditorItem {
+    pub id: u64
+    pub name: str
+    pub path: str = ""
+    pub dirty: bool = false
+    pub active: bool = false
+    pub preview: bool = false
+}
+
+/// Where an inline rename / new file / new folder input goes.
+pub struct Edit {
+    pub kind: EditKind = .None
+    pub path: str = ""
+    pub dir: str = ""
+}
+
+/// Pointer drag in progress (or pressed and not yet moved past the threshold).
+pub struct DragState {
+    pub pending: bool = false
+    pub active: bool = false
+    pub key: str = ""
+    pub start_x: f32 = 0.0
+    pub start_y: f32 = 0.0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub drop_row: str = ""
+    pub drop_dir: str = ""
+    pub drop_name: str = ""
+}
+
+/// A move the user asked for by dropping rows on a folder; the adapter asks before moving.
+pub struct DropReq {
+    pub sources: Vec<str>
+    pub dest: str
+    pub dest_name: str
+}
+
+pub struct Explorer {
+    pub root: str = ""
+    pub dirs: Vec<DirCache> = []
+    pub expanded: Vec<str> = []
+    pub rows: Vec<Row> = []
+    pub pos: Map<str, u64> = Map.new<str, u64>()
+    pub selected: Vec<str> = []
+    pub anchor: Option<str> = .None
+    pub focus: Option<str> = .None
+    pub editors: Vec<EditorItem> = []
+    pub open_expanded: bool = true
+    pub compact: bool = true
+    pub hide_ignored: bool = false
+    pub scroll_top: f32 = 0.0
+    pub clip: Vec<str> = []
+    pub clip_cut: bool = false
+    pub edit: Edit = Edit {}
+    pub drag: DragState = DragState {}
+    pub type_query: str = ""
+    pub type_active: bool = false
+    pub type_at_ms: u64 = 0
+    pub pending_dirs: Vec<str> = []
+    /// Active folder index inside a compact row, keyed by the row key (deepest folder).
+    pub compact_part: Map<str, u64> = Map.new<str, u64>()
+    pub rev: u64 = 0
+    pub error: str = ""
+}
+
+// ---- Path helpers (native paths, case-insensitive Explorer keys) ----
+
+priv fn explorer_windows_path(path: str) -> bool {
+    if path.starts_with("\\") || path.starts_with("//") { return true }
+    if path.starts_with("/") { return false }
+    if path.len() >= 2u64 && path.byte(1u64) == 58u8 { return true }
+    std.os.target() is .Windows
+}
+
+priv fn explorer_separator(b: u8) -> bool { b == 47u8 || b == 92u8 }
+
+pub fn norm_path(path: str) -> str {
+    let p = if explorer_windows_path(path) { path.replace("/", "\\") } else { path.replace("\\", "/") }
+    let n = p.len()
+    while n > 1u64 && explorer_separator(p.byte(n - 1u64)) {
+        if n == 3u64 && p.byte(1u64) == 58u8 { break }
+        n -= 1u64
+    }
+    if n == p.len() { return p }
+    p[0..n].clone()
+}
+
+pub fn path_key(path: str) -> str {
+    std.text.lower(norm_path(path))
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    let d = norm_path(dir)
+    let win = explorer_windows_path(d)
+    let child = if win { name.replace("/", "\\") } else { name.replace("\\", "/") }
+    if d.is_empty() || explorer_separator(d.byte(d.len() - 1u64)) { return "${d}${child}" }
+    if win { "${d}\\${child}" } else { "${d}/${child}" }
+}
+
+pub fn parent_path(path: str) -> str {
+    let p = norm_path(path)
+    let i = p.len()
+    while i > 0u64 && !explorer_separator(p.byte(i - 1u64)) { i -= 1u64 }
+    if i == 0u64 { return "" }
+    if i == 1u64 || (i == 3u64 && p.byte(1u64) == 58u8) { return p[0..i].clone() }
+    p[0..i - 1u64].clone()
+}
+
+pub fn leaf_name(path: str) -> str {
+    let p = norm_path(path)
+    let i = p.len()
+    while i > 0u64 && !explorer_separator(p.byte(i - 1u64)) { i -= 1u64 }
+    p[i..p.len()].clone()
+}
+
+pub fn display_name(path: str) -> str {
+    let leaf = leaf_name(path)
+    if leaf.is_empty() { norm_path(path) } else { leaf }
+}
+
+/// True when `path` is `root` or inside it (case-insensitive, either separator).
+pub fn is_within(root: str, path: str) -> bool {
+    let rk = path_key(root)
+    let pk = path_key(path)
+    if rk.is_empty() { return false }
+    if pk == rk { return true }
+    if explorer_separator(rk.byte(rk.len() - 1u64)) { return pk.len() > rk.len() && pk.starts_with(rk) }
+    pk.len() > rk.len() + 1u64 && pk.starts_with(rk) && explorer_separator(pk.byte(rk.len()))
+}
+
+/// True when `path` is strictly inside `root`.
+pub fn is_under(root: str, path: str) -> bool {
+    path_key(root) != path_key(path) && is_within(root, path)
+}
+
+/// `path` relative to `root` with `/` separators ("" for the root itself).
+pub fn rel_between(root: str, path: str) -> str {
+    if !is_under(root, path) { return "" }
+    let p = norm_path(path)
+    let start = relative_start(root, p)
+    p[start..p.len()].clone().replace("\\", "/")
+}
+
+// Count separators to locate the prefix in the original spelling. Unicode lowercasing can
+// change its byte length.
+priv fn relative_start(root: str, path: str) -> u64 {
+    let r = norm_path(root)
+    let remaining: u64 = 0u64
+    for b in std.bytes.of_str(r) {
+        if explorer_separator(b) { remaining += 1u64 }
+    }
+    if !explorer_separator(r.byte(r.len() - 1u64)) { remaining += 1u64 }
+    let i: u64 = 0u64
+    while i < path.len() && remaining > 0u64 {
+        if explorer_separator(path.byte(i)) { remaining -= 1u64 }
+        i += 1u64
+    }
+    i
+}
+
+/// Appends the child path after replacing the prefix `old` with `new`.
+pub fn remap_key(key: str, old: str, new: str) -> Option<str> {
+    if !is_within(old, key) { return .None }
+    let n = norm_path(new)
+    if path_key(key) == path_key(old) { return .Some(n) }
+    let norm = norm_path(key)
+    let from = relative_start(old, norm)
+    .Some(join_path(n, norm[from..norm.len()]))
+}
+
+priv fn editor_key(id: u64) -> str { "@ed:${id}" }
+
+// ---- Construction and directory loading ----
+
+pub fn Explorer.new() -> Explorer { Explorer {} }
+
+pub fn Explorer.is_open(e: Explorer) -> bool { !e.root.is_empty() }
+
+pub fn Explorer.root_error(e: Explorer) -> str { e.error.clone() }
+
+priv fn find_dir(e: Explorer, path: str) -> Option<u64> {
+    let k = path_key(path)
+    for i in 0..e.dirs.len() {
+        if path_key(e.dirs[i].path) == k { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Explorer.put_dir(mut e: Explorer, move cache: DirCache) {
+    let k = path_key(cache.path)
+    for i in 0..e.dirs.len() {
+        if path_key(e.dirs[i].path) == k {
+            e.dirs[i] = move cache
+            return
+        }
+    }
+    e.dirs.push(move cache)
+}
+
+/// Lists `dir` (one level) into the cache, honoring `.gitignore` layers when `hide_ignored` is on.
+pub fn Explorer.load_dir(mut e: Explorer, dir: str) needs { std.sys.Fs } {
+    let d = norm_path(dir)
+    let root = e.root.clone()
+    let rel = if path_key(root) == path_key(d) { "" } else { rel_between(root, d) }
+    let use_ignore = e.hide_ignored
+    let rules = aorta.ignore.Ignore.empty()
+    if use_ignore {
+        if aorta.ignore.load_layer(root.clone(), "") is .Some(layer) { rules.push_layer(move layer) }
+        let i: u64 = 1u64
+        while i <= rel.len() {
+            if i == rel.len() || rel.byte(i) == 47u8 {
+                if aorta.ignore.load_layer(root.clone(), rel[0..i]) is .Some(layer) { rules.push_layer(move layer) }
+            }
+            i += 1u64
+        }
+    }
+    let listing = try { aorta.explorer_list(d.clone(), MAX_ENTRIES)? } catch { _ => {
+        e.put_dir(DirCache { path: d.clone(), loaded: true, error: "Could not read this folder.".clone() })
+        return
+    } }
+    let total = listing.total
+    let all = listing.entries.len()
+    let entries: Vec<Entry> = Vec.with_capacity(all)
+    let warning: str = ""
+    for item in move listing.entries {
+        if item.name == ".git" { continue }
+        // A literal POSIX backslash would alias another path in the Explorer.
+        if item.name.contains("\\") {
+            warning = "Skipped entries with a backslash in their name."
+            continue
+        }
+        let is_dir = item.kind == .Directory
+        let rel_file = if rel.is_empty() { item.name.clone() } else { "${rel}/${item.name}" }
+        if use_ignore && rules.is_ignored(rel_file, is_dir) { continue }
+        let path = join_path(d.clone(), item.name.clone())
+        entries.push(Entry { name: item.name.clone(), path: path, dir: is_dir, hidden: item.hidden })
+    }
+    e.put_dir(DirCache {
+        path: d.clone(), loaded: true, entries: move entries, error: warning, truncated: total > all, total: total
+    })
+}
+
+pub fn Explorer.is_expanded(e: Explorer, path: str) -> bool {
+    let k = path_key(path)
+    for p in e.expanded { if path_key(p) == k { return true } }
+    false
+}
+
+priv fn set_expanded(mut e: Explorer, path: str, on: bool) {
+    let k = path_key(path)
+    let found: Option<u64> = .None
+    for i in 0..e.expanded.len() { if path_key(e.expanded[i]) == k { found = .Some(i) } }
+    if on {
+        if found is .None { e.expanded.push(norm_path(path)) }
+    } else if found is .Some(at) {
+        let next: Vec<str> = []
+        for i in 0..e.expanded.len() { if i != at { next.push(e.expanded[i].clone()) } }
+        e.expanded = move next
+    }
+}
+
+/// Opens a folder: resets the tree, loads only the root directory, selects nothing.
+pub fn Explorer.open(mut e: Explorer, root: str) needs { std.sys.Fs } {
+    let r = if root.is_empty() { "" } else { norm_path(root) }
+    e.root = r.clone()
+    e.dirs.clear()
+    e.rows.clear()
+    e.pos.clear()
+    e.expanded.clear()
+    e.selected.clear()
+    e.anchor = .None
+    e.focus = .None
+    e.open_expanded = true
+    e.clip.clear()
+    e.clip_cut = false
+    e.edit = Edit {}
+    e.drag = DragState {}
+    e.type_query = ""
+    e.type_active = false
+    e.type_at_ms = 0
+    e.scroll_top = 0.0
+    e.pending_dirs.clear()
+    e.error = ""
+    if !r.is_empty() {
+        e.expanded.push(r.clone())
+        e.load_dir(r.clone())
+        if e.dirs.len() > 0u64 && !e.dirs[0].error.is_empty() { e.error = e.dirs[0].error.clone() }
+    }
+    e.rebuild()
+}
+
+/// Reloads the root and every expanded directory from disk, keeping expansion and editors.
+pub fn Explorer.reload_open(mut e: Explorer) needs { std.sys.Fs } {
+    let root = e.root.clone()
+    if root.is_empty() { return }
+    e.load_dir(root.clone())
+    let exp = e.expanded.clone()
+    for p in exp {
+        if path_key(p) != path_key(root) && is_within(root.clone(), p) { e.load_dir(p) }
+    }
+    if e.dirs.len() > 0u64 { e.error = "" }
+}
+
+/// Drops every cached listing, then reloads the root and expanded folders. Used after file
+/// operations and by Refresh and Settings changes.
+pub fn Explorer.reload(mut e: Explorer) needs { std.sys.Fs } {
+    e.clear_missing_expanded()
+    e.dirs.clear()
+    e.reload_open()
+    e.rebuild()
+}
+
+priv fn cache_exists(e: Explorer, path: str) -> bool { find_dir(e, path) is .Some }
+
+/// Removes expanded entries whose parent chain is gone from disk or whose cache failed.
+priv fn Explorer.clear_missing_expanded(mut e: Explorer) {
+    let keep: Vec<str> = []
+    for p in e.expanded {
+        if path_key(p) == path_key(e.root) { keep.push(p.clone()); continue }
+        if is_within(e.root, p) && cache_exists(e, p) { keep.push(p.clone()) }
+    }
+    e.expanded = move keep
+}
+
+/// Reloads exactly the requested directories (if they are loaded or open) and rebuilds once.
+priv fn Explorer.reload_dirs(mut e: Explorer, dirs: Vec<str>) -> bool needs { std.sys.Fs } {
+    let changed = false
+    let root_k = path_key(e.root)
+    for d in dirs {
+        let k = path_key(d)
+        if k == root_k || cache_exists(e, d) || e.is_expanded(d.clone()) {
+            e.load_dir(d)
+            changed = true
+        }
+    }
+    if changed { e.rebuild() }
+    changed
+}
+
+// ---- Flattening ----
+
+priv struct Builder {
+    rows: Vec<Row> = []
+}
+
+priv fn emit_children(e: Explorer, dir: str, depth: u64, mut rows: Builder) {
+    let .Some(di) = find_dir(e, dir.clone()) else { return }
+    if e.edit.kind is .NewFile | .NewFolder {
+        if path_key(e.edit.dir) == path_key(dir) {
+            let label = if e.edit.kind is .NewFile { "New file" } else { "New folder" }
+            rows.rows.push(Row { kind: .Input, key: "@input".clone(), path: e.edit.dir.clone(), name: label, depth: depth, input: true })
+        }
+    }
+    let count = e.dirs[di].entries.len()
+    for k in 0..count {
+        let name = e.dirs[di].entries[k].name.clone()
+        let path = e.dirs[di].entries[k].path.clone()
+        let is_dir = e.dirs[di].entries[k].dir
+        if is_dir {
+            let top = path.clone()
+            let cur = path.clone()
+            let label = name.clone()
+            let parts: Vec<str> = [path.clone()]
+            let editing = e.edit.kind is .Rename && path_key(e.edit.path) == path_key(cur)
+            if e.compact {
+                while e.is_expanded(cur.clone()) {
+                    let .Some(ci) = find_dir(e, cur.clone()) else { break }
+                    if e.dirs[ci].entries.len() != 1u64 { break }
+                    if !e.dirs[ci].entries[0].dir { break }
+                    let child_name = e.dirs[ci].entries[0].name.clone()
+                    let child_path = e.dirs[ci].entries[0].path.clone()
+                    cur = child_path.clone()
+                    label = "${label}/${child_name}"
+                    parts.push(child_path.clone())
+                    if e.edit.kind is .Rename && path_key(e.edit.path) == path_key(cur) { editing = true }
+                }
+            }
+            if editing {
+                rows.rows.push(Row { kind: .Input, key: "@input".clone(), path: e.edit.path.clone(), name: leaf_name(e.edit.path), depth: depth, top: top.clone(), input: true })
+            } else {
+                let open = e.is_expanded(cur.clone())
+                rows.rows.push(Row { kind: .Dir, key: cur.clone(), path: cur.clone(), name: label.clone(), depth: depth, expanded: open, top: top.clone(), parts: move parts })
+                if open { emit_children(e, cur.clone(), depth + 1u64, mut rows) }
+            }
+        } else if e.edit.kind is .Rename && path_key(e.edit.path) == path_key(path) {
+            rows.rows.push(Row { kind: .Input, key: "@input".clone(), path: path.clone(), name: name.clone(), depth: depth, input: true })
+        } else {
+            rows.rows.push(Row { kind: .File, key: path.clone(), path: path.clone(), name: name.clone(), depth: depth })
+        }
+    }
+}
+
+priv fn build_rows(e: Explorer) -> Builder {
+    let b = Builder {}
+    if e.root.is_empty() { return b }
+    if e.open_expanded {
+        b.rows.push(Row { kind: .OpenHeader, key: "@open".clone(), path: "".clone(), name: "Open Editors".clone(), depth: 0u64, expanded: true })
+        for ed in e.editors {
+            b.rows.push(Row {
+                kind: .Editor, key: editor_key(ed.id), path: ed.path.clone(), name: ed.name.clone(), depth: 1u64
+                editor: ed.id, dirty: ed.dirty, active: ed.active, preview: ed.preview
+            })
+        }
+    } else {
+        b.rows.push(Row { kind: .OpenHeader, key: "@open".clone(), path: "".clone(), name: "Open Editors".clone(), depth: 0u64, expanded: false })
+    }
+    let root_open = e.root_expanded()
+    b.rows.push(Row { kind: .Root, key: e.root.clone(), path: e.root.clone(), name: display_name(e.root.clone()), depth: 0u64, expanded: root_open })
+    if root_open { emit_children(e, e.root.clone(), 1u64, mut b) }
+    b
+}
+
+/// Rebuilds the visible rows from the caches and expansion state and updates the row index.
+pub fn Explorer.rebuild(mut e: Explorer) {
+    let built = build_rows(e)
+    e.rows = move built.rows
+    e.pos.clear()
+    for i in 0..e.rows.len() {
+        e.pos.put(e.rows[i].key.clone(), i)
+    }
+    e.rev += 1u64
+    e.absorb_compact_keys()
+    e.prune_selection()
+}
+
+/// A folder inside a compact row is that row: selected, focused and anchor keys move to the row key.
+priv fn Explorer.absorb_compact_keys(mut e: Explorer) {
+    let sel: Vec<str> = []
+    for i in 0..e.selected.len() {
+        let k = e.selected[i].clone()
+        if e.pos.contains_str(k.clone()) { sel.push(k) } else { sel.push(compact_row_of(e, k)) }
+    }
+    e.selected = move sel
+    if e.anchor is .Some(a) { if !e.pos.contains_str(a.clone()) { e.anchor = .Some(compact_row_of(e, a.clone())) } }
+    if e.focus is .Some(f) { if !e.pos.contains_str(f.clone()) { e.focus = .Some(compact_row_of(e, f.clone())) } }
+}
+
+priv fn compact_row_of(e: Explorer, key: str) -> str {
+    for i in 0..e.rows.len() {
+        let r = e.rows[i]
+        if r.kind is .Dir && !r.top.is_empty() && is_within(r.top.clone(), key.clone()) && is_within(key.clone(), r.path.clone()) {
+            return r.key.clone()
+        }
+    }
+    key.clone()
+}
+
+priv fn Explorer.prune_selection(mut e: Explorer) {
+    // Selections hidden in a collapsed folder stay (explorerView.test.ts: replacing a selection
+    // hidden in a collapsed folder). Only rows that no longer belong to the tree are dropped.
+    let keep: Vec<str> = []
+    for i in 0..e.selected.len() {
+        let k = e.selected[i].clone()
+        if e.pos.contains_str(k.clone()) || (!k.starts_with("@") && is_within(e.root.clone(), k.clone())) { keep.push(k) }
+    }
+    e.selected = move keep
+    if e.anchor is .Some(a) { if !e.pos.contains_str(a.clone()) && (a.starts_with("@") || !is_within(e.root.clone(), a)) { e.anchor = .None } }
+    if e.focus is .Some(f) { if !e.pos.contains_str(f.clone()) && (f.starts_with("@") || !is_within(e.root.clone(), f)) { e.focus = .None } }
+}
+
+pub fn Explorer.root_expanded(e: Explorer) -> bool { e.is_expanded(e.root.clone()) }
+
+pub fn Explorer.row_pos(e: Explorer, key: str) -> Option<u64> { e.pos.get_cloned_str(key) }
+
+/// Row position of a file or pointer path (not Open Editors rows).
+pub fn Explorer.row_for_path(e: Explorer, path: str) -> Option<u64> {
+    let k = path_key(path)
+    for i in 0..e.rows.len() {
+        let r = e.rows[i]
+        if r.kind is .Dir | .File | .Root {
+            if path_key(r.path) == k { return .Some(i) }
+        }
+    }
+    .None
+}
+
+pub fn Explorer.focus_row(e: Explorer) -> Option<Row> {
+    if e.focus is .Some(k) {
+        if e.row_pos(k.clone()) is .Some(i) { return .Some(e.rows[i].clone()) }
+    }
+    .None
+}
+
+// ---- Open Editors ----
+
+priv fn editors_equal(a: Vec<EditorItem>, b: Vec<EditorItem>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].id != b[i].id || a[i].name != b[i].name || a[i].path != b[i].path { return false }
+        if a[i].dirty != b[i].dirty || a[i].active != b[i].active || a[i].preview != b[i].preview { return false }
+    }
+    true
+}
+
+/// Replaces the Open Editors list; rebuilds only when something visible changed.
+pub fn Explorer.set_editors(mut e: Explorer, move editors: Vec<EditorItem>) -> bool {
+    if editors_equal(e.editors, editors) { return false }
+    e.editors = move editors
+    e.rebuild()
+    true
+}
+
+pub fn Explorer.editor_count(e: Explorer) -> u64 { e.editors.len() }
+
+// ---- Selection and navigation ----
+
+pub fn Explorer.clear_typeahead(mut e: Explorer) {
+    e.type_query = ""
+    e.type_active = false
+}
+
+priv fn is_fs_kind(k: RowKind) -> bool { k is .Dir | .File }
+
+/// Active folder index of a compact row (0..parts.len()-1); the last folder by default.
+pub fn Explorer.part_index(e: Explorer, key: str) -> u64 {
+    let .Some(at) = e.row_pos(key.clone()) else { return 0u64 }
+    let r = e.rows[at]
+    if r.parts.len() <= 1u64 { return 0u64 }
+    let idx = e.compact_part.get_cloned_str(key.clone()) ?? (r.parts.len() - 1u64)
+    if idx < r.parts.len() { idx } else { r.parts.len() - 1u64 }
+}
+
+/// Folder that commands act on for the focused row: the active part of a compact row, else its path.
+pub fn Explorer.focused_path(e: Explorer) -> str {
+    let .Some(row) = e.focus_row() else { return "".clone() }
+    focused_row_path(e, row.clone())
+}
+
+priv fn focused_row_path(e: Explorer, row: Row) -> str {
+    if row.kind is .Dir && row.parts.len() > 1u64 {
+        let idx = e.compact_part.get_cloned_str(row.key.clone()) ?? (row.parts.len() - 1u64)
+        if idx < row.parts.len() { return row.parts[idx].clone() }
+    }
+    row.path.clone()
+}
+
+pub fn Explorer.selected_paths(e: Explorer) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..e.selected.len() {
+        let key = e.selected[i].clone()
+        if e.row_pos(key.clone()) is .Some(at) {
+            let r = e.rows[at]
+            if r.kind is .Dir | .File {
+                let p = if e.focus == .Some(key.clone()) { focused_row_path(e, r.clone()) } else { r.path.clone() }
+                if !vec_has(out.view_of(), p.clone()) { out.push(p) }
+            }
+        }
+    }
+    out
+}
+
+pub fn Explorer.is_selected(e: Explorer, key: str) -> bool { vec_has(e.selected.view_of(), key) }
+
+pub fn Explorer.is_focused_row(e: Explorer, key: str) -> bool {
+    match e.focus.clone() { .Some(f) => f == key, .None => false }
+}
+
+pub fn Explorer.is_cut(e: Explorer, path: str) -> bool {
+    e.clip_cut && vec_has(e.clip.view_of(), path)
+}
+
+pub fn Explorer.selected_count(e: Explorer) -> u64 {
+    let n: u64 = 0
+    for i in 0..e.selected.len() {
+        if e.row_pos(e.selected[i].clone()) is .Some(at) {
+            if is_fs_kind(e.rows[at].kind) { n += 1u64 }
+        }
+    }
+    n
+}
+
+/// Selects one row without extending (clears any other selection).
+pub fn Explorer.select_only(mut e: Explorer, key: str) {
+    e.selected.clear()
+    e.selected.push(key.clone())
+    e.anchor = .Some(key.clone())
+    e.focus = .Some(key.clone())
+    e.drag = DragState {}
+}
+
+pub fn Explorer.clear_selection(mut e: Explorer) {
+    e.selected.clear()
+    e.anchor = .None
+    e.focus = .None
+    e.drag = DragState {}
+    e.clear_typeahead()
+}
+
+/// Click selection with VS Code's modifier rules. Editor, root and header rows only ever select
+/// themselves.
+pub fn Explorer.click(mut e: Explorer, key: str, ctrl: bool, shift: bool) -> bool {
+    e.clear_typeahead()
+    let .Some(at) = e.row_pos(key.clone()) else { return false }
+    let row = e.rows[at]
+    if row.kind is .Editor | .Root | .OpenHeader | .Input {
+        e.selected.clear()
+        e.selected.push(key.clone())
+        e.anchor = .Some(key.clone())
+        e.focus = .Some(key.clone())
+        return false
+    }
+    if shift {
+        if e.anchor is .Some(a) {
+            if e.row_pos(a.clone()) is .Some(from) {
+                let lo = if from < at { from } else { at }
+                let hi = if from < at { at } else { from }
+                let next: Vec<str> = []
+                for i in lo..hi + 1u64 {
+                    if is_fs_kind(e.rows[i].kind) {
+                        let k = e.rows[i].key.clone()
+                        if !vec_has(next.view_of(), k.clone()) { next.push(k) }
+                    }
+                }
+                e.selected = move next
+                e.anchor = .Some(a.clone())
+                e.focus = .Some(key.clone())
+                return false
+            }
+        }
+    } else if ctrl {
+        if vec_has(e.selected.view_of(), key.clone()) {
+            e.selected = vec_without(move e.selected, key.clone())
+        } else {
+            e.selected.push(key.clone())
+        }
+        e.anchor = .Some(key.clone())
+        e.focus = .Some(key.clone())
+        return true
+    }
+    e.selected.clear()
+    e.selected.push(key.clone())
+    e.anchor = .Some(key.clone())
+    e.focus = .Some(key.clone())
+    false
+}
+
+/// True when the row is already part of a multi-selection (a plain press keeps the selection
+/// until release so the whole group can be dragged).
+pub fn Explorer.in_multi(e: Explorer, key: str) -> bool {
+    e.selected.len() > 1u64 && vec_has(e.selected.view_of(), key)
+}
+
+/// listCommands.ts `list.selectAll` on a tree: the shown rows under the parent of the focused row
+/// (or of the selection's first), with the parent itself when they were all selected already.
+pub fn Explorer.select_all(mut e: Explorer) {
+    e.clear_typeahead()
+    let focus_selected = match e.focus.clone() {
+        .Some(k) => vec_has(e.selected.view_of(), k),
+        .None => false,
+    }
+    let start_key: Option<str> = match e.focus.clone() {
+        .Some(k) if e.selected.is_empty() || !focus_selected => .Some(k),
+        _ => if e.selected.len() > 0u64 { Option<str>.Some(e.selected[0].clone()) } else { Option<str>.None },
+    }
+    let .Some(start) = start_key else { return }
+    let .Some(start_at) = e.row_pos(start) else { return }
+    let start_depth = e.rows[start_at].depth
+    let scope: Option<u64> = .None
+    let i = start_at
+    while i > 0u64 {
+        i -= 1u64
+        if e.rows[i].depth < start_depth {
+            // only a folder row (Dir or Root) is a scope
+            if e.rows[i].kind is .Dir | .Root { scope = .Some(i) }
+            break
+        }
+    }
+    let first = match scope { .Some(s) => s + 1u64, .None => 0u64 }
+    let depth = match scope { .Some(s) => e.rows[s].depth, .None => 0u64 }
+    let next: Vec<str> = []
+    let k = first
+    while k < e.rows.len() {
+        if e.rows[k].depth <= depth { break }
+        if e.rows[k].kind is .Dir | .File { next.push(e.rows[k].key.clone()) }
+        k += 1u64
+    }
+    let same = scope is .Some(_) && e.selected.len() == next.len()
+    if scope is .Some(s) {
+        if same {
+            let parent_row = e.rows[s]
+            if parent_row.kind is .Dir | .Root {
+                let with_parent: Vec<str> = []
+                with_parent.push(parent_row.key.clone())
+                for x in next { with_parent.push(x.clone()) }
+                e.selected = move with_parent
+                return
+            }
+        }
+    }
+    e.selected = move next
+}
+
+/// `list.toggleSelection`: Ctrl+Shift+Enter toggles the focused row in the selection.
+pub fn Explorer.toggle_focused(mut e: Explorer) -> bool {
+    let .Some(k) = e.focus.clone() else { return false }
+    let .Some(at) = e.row_pos(k.clone()) else { return false }
+    if !is_fs_kind(e.rows[at].kind) { return false }
+    if vec_has(e.selected.view_of(), k.clone()) {
+        e.selected = vec_without(move e.selected, k.clone())
+    } else {
+        e.selected.push(k.clone())
+    }
+    true
+}
+
+/// listCommands.ts `expandMultiSelection` for a tree, after Shift+Arrow moved the focus from
+/// `previous` to `focus`: an unselected `previous` starts a new selection, else moving back into
+/// the selection drops `previous`, else `focus` joins.
+priv fn expand_multi_selection(mut e: Explorer, previous: Option<str>, focus: str) {
+    if previous is .Some(p) {
+        if !vec_has(e.selected.view_of(), p.clone()) {
+            let fresh: Vec<str> = []
+            fresh.push(p.clone())
+            if p != focus { fresh.push(focus.clone()) }
+            e.selected = move fresh
+            return
+        }
+        if vec_has(e.selected.view_of(), focus.clone()) {
+            e.selected = vec_without(move e.selected, p.clone())
+            return
+        }
+    }
+    if !vec_has(e.selected.view_of(), focus.clone()) { e.selected.push(focus.clone()) }
+}
+
+/// Arrow Up/Down and Page Up/Down: plain moves focus and anchor only (listCommands.ts `navigate`),
+/// Shift grows or shrinks the selection from the previously focused row.
+pub fn Explorer.step(mut e: Explorer, down: bool, count: u64, shift: bool, ctrl: bool) -> bool {
+    if e.rows.is_empty() { return false }
+    e.clear_typeahead()
+    let last = e.rows.len() - 1u64
+    let cur: Option<u64> = match e.focus.clone() {
+        .Some(k) => e.row_pos(k),
+        .None => Option<u64>.None,
+    }
+    let target = match cur {
+        .Some(i) => if down { add_clamped(i, count, last) } else { sub_clamped(i, count) },
+        .None => if down { 0u64 } else { last },
+    }
+    let new_key = e.rows[target].key.clone()
+    if shift && !ctrl {
+        // list.expandSelectionDown / Up: expand from the previously focused row.
+        if cur != .Some(target) {
+            expand_multi_selection(mut e, e.focus.clone(), new_key.clone())
+            e.focus = .Some(new_key)
+        }
+        return true
+    }
+    // list.focusDown / Up / PageDown / PageUp: focus and anchor move, selection stays.
+    e.focus = .Some(new_key.clone())
+    e.anchor = .Some(new_key)
+    true
+}
+
+/// Home / End: focus and anchor move to the first or last row, selection stays.
+pub fn Explorer.jump(mut e: Explorer, end: bool, shift: bool, ctrl: bool) -> bool {
+    if e.rows.is_empty() { return false }
+    e.clear_typeahead()
+    // Compressed folder navigation (fileCommands.ts FIRST/LAST_COMPRESSED_FOLDER): Home/End move
+    // between the parts of the focused compact row before falling back to the list ends.
+    if e.focus is .Some(k) {
+        if e.row_pos(k.clone()) is .Some(at) {
+            let r = e.rows[at]
+            if r.kind is .Dir && r.parts.len() > 1u64 {
+                e.compact_part.put(k.clone(), if end { r.parts.len() - 1u64 } else { 0u64 })
+                return true
+            }
+        }
+    }
+    let target = if end { e.rows.len() - 1u64 } else { 0u64 }
+    let new_key = e.rows[target].key.clone()
+    e.focus = .Some(new_key.clone())
+    e.anchor = .Some(new_key)
+    true
+}
+
+/// listWidget.ts `focusNextPage` / `focusPreviousPage`: the last (first) row of the page, else
+/// scrolling one page on. Returns true when the focus or scroll position changed.
+pub fn Explorer.page(mut e: Explorer, down: bool, shift: bool, row_h: f32, view_h: f32) -> bool {
+    if e.rows.is_empty() || row_h <= 0.0 { return false }
+    let count = e.rows.len()
+    let max_top = e.max_scroll(row_h, view_h)
+    let edge = if down {
+        let at = page_index_at(e.scroll_top + view_h, row_h, count)
+        if at > 0u64 { at - 1u64 } else { 0u64 }
+    } else if e.scroll_top <= 0.0 {
+        0u64
+    } else {
+        let at = page_index_at(e.scroll_top - 1.0, row_h, count) + 1u64
+        if at > count - 1u64 { count - 1u64 } else { at }
+    };
+    let focus_at = match e.focus.clone() { .Some(k) => e.row_pos(k), .None => Option<u64>.None }
+    let on_page = match focus_at {
+        .None => true,
+        .Some(f) => if down { edge > f } else { f >= edge },
+    };
+    let target: u64 = 0u64
+    let top: f32 = e.scroll_top
+    if focus_at != .Some(edge) && on_page {
+        target = edge
+    } else {
+        let before = if down && focus_at is .Some(f) && edge > f { view_h - row_h } else { view_h }
+        let next = if down { e.scroll_top + before } else { e.scroll_top - before }
+        top = if next < 0.0 { 0.0 } else if next > max_top { max_top } else { next }
+        if top == e.scroll_top { return false }
+        e.scroll_top = top
+        target = if down {
+            let at = page_index_at(top + view_h, row_h, count)
+            if at > 0u64 { at - 1u64 } else { 0u64 }
+        } else if top <= 0.0 {
+            0u64
+        } else {
+            let at = page_index_at(top - 1.0, row_h, count) + 1u64
+            if at > count - 1u64 { count - 1u64 } else { at }
+        }
+    }
+    let new_key = e.rows[target].key.clone()
+    if shift {
+        if focus_at != .Some(target) {
+            expand_multi_selection(mut e, e.focus.clone(), new_key.clone())
+            e.focus = .Some(new_key)
+        }
+    } else {
+        e.focus = .Some(new_key.clone())
+        e.anchor = .Some(new_key)
+    }
+    true
+}
+
+priv fn page_index_at(y: f32, row_h: f32, count: u64) -> u64 {
+    if y < 0.0 { return 0u64 }
+    let i = (y / row_h).to_u64()
+    if i > count { count } else { i }
+}
+
+priv fn add_clamped(a: u64, n: u64, max: u64) -> u64 {
+    let r = a + n
+    if r > max { max } else { r }
+}
+
+priv fn sub_clamped(a: u64, n: u64) -> u64 { if n >= a { 0u64 } else { a - n } }
+
+priv fn vec_has(v: [str], x: str) -> bool {
+    for i in 0..v.len() { if v[i] == x { return true } }
+    false
+}
+
+priv fn vec_without(move v: Vec<str>, x: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v[i] != x { out.push(v[i].clone()) } }
+    out
+}
+
+// ---- Expanding, collapsing and opening ----
+
+/// Opens `path` and every single-folder step below it in a compact chain (reading each once).
+pub fn Explorer.open_dir(mut e: Explorer, path: str) needs { std.sys.Fs } {
+    let cur = norm_path(path)
+    if cur.is_empty() { return }
+    let guard: u64 = 0
+    loop {
+        if guard > 64u64 { break }
+        guard += 1u64
+        let was = e.is_expanded(cur.clone())
+        set_expanded(mut e, cur.clone(), true)
+        if !was || !cache_exists(e, cur.clone()) { e.load_dir(cur.clone()) }
+        if !e.compact { break }
+        let .Some(ci) = find_dir(e, cur.clone()) else { break }
+        if e.dirs[ci].entries.len() != 1u64 || !e.dirs[ci].entries[0].dir { break }
+        cur = e.dirs[ci].entries[0].path.clone()
+    }
+}
+
+/// A collapsed compact row stays compact: only the deepest folder's expansion is cleared.
+priv fn Explorer.close_dir(mut e: Explorer, path: str) {
+    set_expanded(mut e, path, false)
+}
+
+/// Toggles a folder, the workspace root, or the Open Editors section, loading what it opens.
+pub fn Explorer.toggle_key(mut e: Explorer, key: str) needs { std.sys.Fs } {
+    let .Some(at) = e.row_pos(key.clone()) else { return }
+    let row = e.rows[at]
+    match row.kind {
+        .OpenHeader => {
+            e.open_expanded = !e.open_expanded
+            e.rebuild()
+        }
+        .Root => {
+            if e.root_expanded() {
+                set_expanded(mut e, e.root.clone(), false)
+            } else {
+                e.open_dir(e.root.clone())
+            }
+            e.rebuild()
+        }
+        .Dir => {
+            if row.expanded {
+                e.close_dir(row.path.clone())
+            } else if !row.top.is_empty() {
+                e.open_dir(row.top.clone())
+            } else {
+                e.open_dir(row.path.clone())
+            }
+            e.rebuild()
+        }
+        _ => ()
+    }
+}
+
+/// Expands a folder (Right arrow) or moves into its first child when already expanded.
+pub fn Explorer.expand(mut e: Explorer, key: str) -> bool needs { std.sys.Fs } {
+    let .Some(at) = e.row_pos(key.clone()) else { return false }
+    let row = e.rows[at]
+    if row.kind is .OpenHeader {
+        if !e.open_expanded { e.toggle_key(key); return true }
+        if at + 1u64 < e.rows.len() && e.rows[at + 1u64].kind is .Editor { return e.focus_to_index(at + 1u64) }
+        return false
+    }
+    if row.kind is .Dir | .Root {
+        // Right moves to the next folder inside a compact row before expanding / entering children.
+        if row.kind is .Dir && row.parts.len() > 1u64 {
+            let idx = e.part_index(key.clone())
+            if idx + 1u64 < row.parts.len() {
+                e.compact_part.put(key.clone(), idx + 1u64)
+                return true
+            }
+        }
+        if !row.expanded {
+            if row.kind is .Root { e.open_dir(e.root.clone()); e.rebuild() } else { e.toggle_key(key) }
+            return true
+        }
+        if at + 1u64 < e.rows.len() && e.rows[at + 1u64].depth > row.depth { return e.focus_to_index(at + 1u64) }
+    }
+    false
+}
+
+/// Collapses a folder (Left arrow), or moves to the parent row when already collapsed or on a file.
+pub fn Explorer.collapse(mut e: Explorer, key: str) -> bool needs { std.sys.Fs } {
+    let .Some(at) = e.row_pos(key.clone()) else { return false }
+    let row = e.rows[at]
+    if row.kind is .Dir | .Root {
+        // Left moves to the previous folder inside a compact row before collapsing / going to the parent.
+        if row.kind is .Dir && row.parts.len() > 1u64 {
+            let idx = e.part_index(key.clone())
+            if idx > 0u64 {
+                e.compact_part.put(key.clone(), idx - 1u64)
+                return true
+            }
+        }
+        if row.expanded {
+            if row.kind is .Root { set_expanded(mut e, e.root.clone(), false); e.rebuild() } else { e.toggle_key(key) }
+            return true
+        }
+    }
+    if row.kind is .OpenHeader {
+        if e.open_expanded { e.toggle_key(key) }
+        return true
+    }
+    if row.depth == 0u64 { return false }
+    let want = row.depth - 1u64
+    let i = at
+    while i > 0u64 {
+        i -= 1u64
+        if e.rows[i].depth <= want { return e.focus_to_index(i) }
+    }
+    false
+}
+
+/// listCommands.ts `navigate`: setFocus then setAnchor; the selection does not change.
+priv fn Explorer.focus_to_index(mut e: Explorer, at: u64) -> bool {
+    let key = e.rows[at].key.clone()
+    e.focus = .Some(key.clone())
+    e.anchor = .Some(key)
+    true
+}
+
+priv fn Explorer.move_to_index(mut e: Explorer, at: u64) -> bool {
+    let key = e.rows[at].key.clone()
+    e.selected.clear()
+    e.selected.push(key.clone())
+    e.anchor = .Some(key.clone())
+    e.focus = .Some(key.clone())
+    true
+}
+
+/// Enter / double click: opens files and toggles folders and editors.
+pub fn Explorer.activate_focus(mut e: Explorer) -> Act needs { std.sys.Fs } {
+    // listCommands.ts `selectElement`: a folder or section toggles, the focused row becomes the
+    // selection and the anchor, and a file opens pinned.
+    let .Some(row) = e.focus_row() else { return .None }
+    match row.kind {
+        .File => {
+            e.selected.clear()
+            e.selected.push(row.key.clone())
+            e.anchor = .Some(row.key.clone())
+            .OpenFile { path: row.path.clone() }
+        }
+        .Editor => {
+            e.selected.clear()
+            e.selected.push(row.key.clone())
+            e.anchor = .Some(row.key.clone())
+            .ActivateEditor { id: row.editor }
+        }
+        .Dir | .Root | .OpenHeader => {
+            e.toggle_key(row.key.clone())
+            e.selected.clear()
+            e.selected.push(row.key.clone())
+            e.anchor = .Some(row.key.clone())
+            if e.row_pos(row.key.clone()) is .None { e.selected.clear(); e.anchor = .None }
+            .None
+        }
+        .Input => .None
+    }
+}
+
+/// Space (`list.toggleExpand`): a folder or section toggles in place; anything else selects the
+/// focused row and opens a file as a preview while keeping the focus.
+pub fn Explorer.space_focus(mut e: Explorer) -> Act needs { std.sys.Fs } {
+    let .Some(row) = e.focus_row() else { return .None }
+    match row.kind {
+        .Dir | .Root | .OpenHeader => { e.toggle_key(row.key.clone()); .None }
+        .File => {
+            e.selected.clear()
+            e.selected.push(row.key.clone())
+            e.anchor = .Some(row.key.clone())
+            .OpenFile { path: row.path.clone() }
+        }
+        .Editor => {
+            e.selected.clear()
+            e.selected.push(row.key.clone())
+            e.anchor = .Some(row.key.clone())
+            .ActivateEditor { id: row.editor }
+        }
+        .Input => .None
+    }
+}
+
+/// Collapses every folder, including the workspace root. Open Editors stays as it is.
+pub fn Explorer.collapse_all(mut e: Explorer) {
+    e.expanded.clear()
+    e.scroll_top = 0.0
+    e.edit = Edit {}
+    e.drag = DragState {}
+    e.clear_typeahead()
+    e.rebuild()
+}
+
+// ---- Scrolling ----
+
+pub fn Explorer.content_height(e: Explorer, row_h: f32) -> f32 { e.rows.len().to_f32() * row_h }
+
+pub fn Explorer.max_scroll(e: Explorer, row_h: f32, view_h: f32) -> f32 {
+    let m = e.content_height(row_h) - view_h
+    if m > 0.0 { m } else { 0.0 }
+}
+
+pub fn Explorer.scroll_by(mut e: Explorer, dy: f32, row_h: f32, view_h: f32) {
+    let most = e.max_scroll(row_h, view_h)
+    e.scroll_top += dy
+    if e.scroll_top > most { e.scroll_top = most }
+    if e.scroll_top < 0.0 { e.scroll_top = 0.0 }
+}
+
+pub fn Explorer.scroll_to(mut e: Explorer, at: u64, row_h: f32, view_h: f32) {
+    let top = at.to_f32() * row_h
+    let bottom = top + row_h
+    if top < e.scroll_top { e.scroll_top = top }
+    if bottom > e.scroll_top + view_h { e.scroll_top = bottom - view_h }
+    let most = e.max_scroll(row_h, view_h)
+    if e.scroll_top > most { e.scroll_top = most }
+    if e.scroll_top < 0.0 { e.scroll_top = 0.0 }
+}
+
+pub fn Explorer.ensure_visible(mut e: Explorer, at: u64, row_h: f32, view_h: f32) {
+    let top = at.to_f32() * row_h
+    let bottom = top + row_h
+    if top < e.scroll_top { e.scroll_top = top }
+    if bottom > e.scroll_top + view_h { e.scroll_top = bottom - view_h }
+    let most = e.max_scroll(row_h, view_h)
+    if e.scroll_top > most { e.scroll_top = most }
+    if e.scroll_top < 0.0 { e.scroll_top = 0.0 }
+}
+
+pub fn Explorer.scroll_focus(mut e: Explorer, row_h: f32, view_h: f32) {
+    if e.focus is .Some(k) {
+        if e.row_pos(k) is .Some(at) { e.ensure_visible(at, row_h, view_h) }
+    }
+}
+
+/// Row index under a y coordinate relative to the rows area, if any.
+pub fn Explorer.row_at(e: Explorer, y: f32, row_h: f32) -> Option<u64> {
+    let yy = y + e.scroll_top
+    if yy < 0.0 || row_h <= 0.0 { return .None }
+    let at = (yy / row_h).to_u64()
+    if at < e.rows.len() { .Some(at) } else { .None }
+}
+
+// ---- Reveal active file ----
+
+/// Expands the folders leading to `path`, selects it when found and returns true.
+pub fn Explorer.reveal(mut e: Explorer, path: str) -> bool needs { std.sys.Fs } {
+    if e.root.is_empty() { return false }
+    let p = norm_path(path)
+    if !is_under(e.root.clone(), p.clone()) { return false }
+    let root = e.root.clone()
+    if !e.root_expanded() { e.open_dir(root.clone()) }
+    let rel = rel_between(root.clone(), p.clone())
+    if rel.is_empty() { return false }
+    let parts = rel.split("/")
+    let cur = root.clone()
+    for k in 0..parts.len() - 1u64 {
+        let want = parts[k]
+        if !cache_exists(e, cur.clone()) { e.load_dir(cur.clone()) }
+        let .Some(di) = find_dir(e, cur.clone()) else { return false }
+        let next = ""
+        let found = false
+        for ent in e.dirs[di].entries {
+            if ent.dir && std.text.lower(ent.name.clone()) == std.text.lower(want.clone()) {
+                next = ent.path.clone()
+                found = true
+                break
+            }
+        }
+        if !found { e.rebuild(); return false }
+        set_expanded(mut e, next.clone(), true)
+        if !cache_exists(e, next.clone()) { e.load_dir(next.clone()) }
+        cur = next.clone()
+    }
+    if !cache_exists(e, cur.clone()) { e.load_dir(cur.clone()) }
+    let last = parts[parts.len() - 1u64]
+    let .Some(di) = find_dir(e, cur.clone()) else { e.rebuild(); return false }
+    let target = ""
+    let found = false
+    for ent in e.dirs[di].entries {
+        if std.text.lower(ent.name.clone()) == std.text.lower(last.clone()) {
+            target = ent.path.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        e.rebuild()
+        return false
+    }
+    e.edit = Edit {}
+    e.rebuild()
+    if e.row_pos(target.clone()) is .Some(_) {
+        e.selected.clear()
+        e.selected.push(target.clone())
+        e.anchor = .Some(target.clone())
+        e.focus = .Some(target)
+        e.clear_typeahead()
+        return true
+    }
+    false
+}
+
+// ---- Type-to-find (listWidget.ts TypeNavigationController) ----
+
+priv fn label_of(row: Row) -> str {
+    // keyboardNavigationLabelProvider: the name, or the joined names of a compressed row; an
+    // editable row has no label and always matches.
+    if row.input { return "" }
+    row.name.clone()
+}
+
+/// matchesPrefix: case-insensitive prefix check on the label.
+priv fn matches_prefix(word: str, label: str) -> bool {
+    let l = std.text.lower(label)
+    l.starts_with(word)
+}
+
+/// matchesFuzzy2 (subsequence): returns the matched span length when every character of `word`
+/// appears in `label` in order; 0 when it does not match. Only single runs count (no consecutive
+/// matches beyond one word segment), matching the list's use for type navigation.
+priv fn fuzzy_span(word: str, label: str) -> u64 {
+    if word.is_empty() { return 0u64 }
+    let w = std.text.lower(word)
+    let l = std.text.lower(label)
+    let wi = 0u64
+    let first = 0u64
+    let last = 0u64
+    let i = 0u64
+    while i < l.len() && wi < w.len() {
+        if l.byte(i) == w.byte(wi) {
+            if wi == 0u64 { first = i }
+            last = i
+            wi += 1u64
+        }
+        i += 1u64
+    }
+    if wi == w.len() { last - first + 1u64 } else { 0u64 }
+}
+
+/// Index of the first row matching the type-ahead word, starting at `start` and wrapping once.
+/// `delta` is 1 on the first character (starts at the row after the focus) and 0 while typing.
+priv fn find_type_match(e: Explorer, start: u64, delta: u64) -> Option<u64> {
+    let n = e.rows.len()
+    if n == 0u64 { return .None }
+    let q = e.type_query.clone()
+    let i = 0u64
+    while i < n {
+        let at = (start + i + delta) % n
+        let row = e.rows[at]
+        if is_fs_kind(row.kind) {
+            let label = label_of(row)
+            if matches_prefix(q.clone(), label.clone()) { return .Some(at) }
+            let span = fuzzy_span(q.clone(), label)
+            if span > 1u64 && q.len() > 1u64 { return .Some(at) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Types characters into the type-ahead. The first character (after 800 ms idle) searches from
+/// the row after the focus; further characters refine from the focused row. Focus and anchor
+/// move to the match; the selection stays, as in listWidget.ts TypeNavigationController.
+pub fn Explorer.type_text(mut e: Explorer, text: str, now_ms: u64) -> bool {
+    if text.is_empty() { return false }
+    let was_idle = !e.type_active || now_ms < e.type_at_ms || now_ms - e.type_at_ms > TYPE_TIMEOUT_MS
+    if was_idle { e.type_query = "" }
+    e.type_active = true
+    e.type_at_ms = now_ms
+    e.type_query = "${e.type_query}${std.text.lower(text.clone())}"
+    let start = match e.focus.clone() { .Some(k) => e.row_pos(k) ?? 0u64, .None => 0u64 }
+    let delta = if was_idle { 1u64 } else { 0u64 }
+    if find_type_match(e, start, delta) is .Some(at) {
+        let key = e.rows[at].key.clone()
+        e.focus = .Some(key.clone())
+        e.anchor = .Some(key)
+        return true
+    }
+    false
+}
+
+pub fn Explorer.type_backspace(mut e: Explorer, now_ms: u64) -> bool {
+    if !e.type_active { return false }
+    if now_ms < e.type_at_ms || now_ms - e.type_at_ms > TYPE_TIMEOUT_MS {
+        e.clear_typeahead()
+        return true
+    }
+    let q = e.type_query.clone()
+    e.type_query = "".clone()
+    let n = q.len()
+    while n > 0u64 {
+        n -= 1u64
+        let c = q.byte(n)
+        if (c & 0xC0u8) != 0x80u8 { break }
+    }
+    e.type_query = q[0..n].clone()
+    e.type_at_ms = now_ms
+    if e.type_query.is_empty() { e.type_active = false; return true }
+    let start = match e.focus.clone() { .Some(k) => e.row_pos(k) ?? 0u64, .None => 0u64 }
+    if find_type_match(e, start, 0u64) is .Some(at) {
+        let key = e.rows[at].key.clone()
+        e.focus = .Some(key.clone())
+        e.anchor = .Some(key)
+    }
+    true
+}
+
+/// Escape: list.clear clears the selection (if more than one row is selected, or one row in active
+/// selection-navigation lists), and the focus too when at most one row was selected.
+pub fn Explorer.clear_key(mut e: Explorer) -> bool {
+    if e.type_active { e.clear_typeahead(); return true }
+    if e.selected.is_empty() && e.focus is .None { return false }
+    if e.selected.len() <= 1u64 { e.focus = .None }
+    e.selected.clear()
+    e.anchor = .None
+    e.drag = DragState {}
+    true
+}
+
+// ---- Clipboard and paste target ----
+
+pub fn Explorer.copy_selection(mut e: Explorer, cut: bool) -> u64 {
+    let paths = e.selected_paths()
+    if paths.is_empty() { return 0u64 }
+    e.clip = dedupe_paths(paths)
+    e.clip_cut = cut
+    e.clip.len()
+}
+
+pub fn Explorer.clear_clip(mut e: Explorer) {
+    e.clip.clear()
+    e.clip_cut = false
+}
+
+pub fn Explorer.can_paste(e: Explorer) -> bool { !e.clip.is_empty() }
+
+/// Folder that receives pasted items: the focused folder, or the folder of the focused file.
+pub fn Explorer.paste_target(e: Explorer) -> str {
+    if e.root.is_empty() { return "" }
+    let root = e.root.clone()
+    if e.focus is .Some(k) {
+        if e.row_pos(k) is .Some(at) {
+            let row = e.rows[at]
+            let candidate = match row.kind {
+                .Dir => if row.parts.len() > 1u64 { focused_row_path(e, row.clone()) } else { row.path.clone() },
+                .Root => root.clone(),
+                .File => parent_path(row.path.clone()),
+                .Editor => if !row.path.is_empty() { parent_path(row.path.clone()) } else { root.clone() },
+                .Input => if !e.edit.dir.is_empty() { e.edit.dir.clone() } else { root.clone() },
+                .OpenHeader => root.clone(),
+            }
+            if is_within(root.clone(), candidate.clone()) && cache_or_dir(e, candidate.clone()) { return candidate }
+        }
+    }
+    root
+}
+
+priv fn cache_or_dir(e: Explorer, path: str) -> bool {
+    if path_key(path) == path_key(e.root) { return true }
+    if cache_exists(e, path) { return true }
+    // A folder row exists only if its parent listed it, so a visible Dir row is always real.
+    for i in 0..e.rows.len() { if e.rows[i].kind is .Dir && path_key(e.rows[i].path) == path_key(path) { return true } }
+    false
+}
+
+// ---- Inline edits: new file, new folder, rename ----
+
+/// Folder where a new file/folder goes: the focused folder, or the parent of the focused file.
+pub fn Explorer.new_target(e: Explorer) -> str {
+    if e.root.is_empty() { return "" }
+    let root = e.root.clone()
+    let t = e.paste_target()
+    if t.is_empty() { root } else { t }
+}
+
+/// Loads every ancestor of `dir` and opens it, so new items and reveals can show up.
+pub fn Explorer.ensure_open_dir(mut e: Explorer, dir: str) needs { std.sys.Fs } {
+    let root = e.root.clone()
+    let d = norm_path(dir)
+    if !is_within(root.clone(), d.clone()) { return }
+    if !e.root_expanded() { e.open_dir(root.clone()) }
+    let rel = rel_between(root.clone(), d.clone())
+    let cur = root.clone()
+    if !cache_exists(e, cur.clone()) { e.load_dir(cur.clone()) }
+    if rel.is_empty() {
+        set_expanded(mut e, cur.clone(), true)
+        if !cache_exists(e, cur.clone()) { e.load_dir(cur.clone()) }
+        return
+    }
+    let parts = rel.split("/")
+    for k in 0..parts.len() {
+        let want = parts[k]
+        set_expanded(mut e, cur.clone(), true)
+        if !cache_exists(e, cur.clone()) { e.load_dir(cur.clone()) }
+        let .Some(di) = find_dir(e, cur.clone()) else { break }
+        let next = ""
+        let found = false
+        for ent in e.dirs[di].entries {
+            if ent.dir && std.text.lower(ent.name.clone()) == std.text.lower(want.clone()) {
+                next = ent.path.clone()
+                found = true
+                break
+            }
+        }
+        if !found { break }
+        cur = next.clone()
+    }
+    set_expanded(mut e, cur.clone(), true)
+    if !cache_exists(e, cur.clone()) { e.load_dir(cur.clone()) }
+}
+
+/// Starts the inline "new file" / "new folder" row at the top of the target folder's children.
+/// Returns the target folder, or "" when no folder is open.
+pub fn Explorer.begin_new(mut e: Explorer, kind: NewKind) -> str needs { std.sys.Fs } {
+    if e.root.is_empty() { return "" }
+    let target = e.new_target()
+    e.ensure_open_dir(target.clone())
+    e.load_dir(target.clone())
+    e.edit = Edit {
+        kind: if kind is .File { .NewFile } else { .NewFolder }
+        path: ""
+        dir: target.clone()
+    }
+    e.drag = DragState {}
+    e.clear_typeahead()
+    e.rebuild()
+    if e.row_pos("@input".clone()) is .Some(_) {
+        e.selected.clear()
+        e.selected.push("@input".clone())
+        e.anchor = .Some("@input".clone())
+        e.focus = .Some("@input".clone())
+    }
+    target
+}
+
+/// Starts an inline rename in place of the focused (or given) file or folder row.
+pub fn Explorer.begin_rename(mut e: Explorer, key: str) -> bool needs { std.sys.Fs } {
+    e.clear_typeahead()
+    let .Some(at) = e.row_pos(key.clone()) else { return false }
+    let row = e.rows[at]
+    if !is_fs_kind(row.kind) { return false }
+    e.edit = Edit { kind: .Rename, path: row.path.clone(), dir: parent_path(row.path.clone()) }
+    e.drag = DragState {}
+    e.rebuild()
+    if e.row_pos("@input".clone()) is .Some(_) {
+        e.selected.clear()
+        e.selected.push("@input".clone())
+        e.anchor = .Some("@input".clone())
+        e.focus = .Some("@input".clone())
+        return true
+    }
+    false
+}
+
+/// Abandons an inline edit and selects what was being renamed (or its folder for a new item).
+pub fn Explorer.cancel_edit(mut e: Explorer) {
+    let kind = e.edit.kind
+    let path = e.edit.path.clone()
+    let dir = e.edit.dir.clone()
+    e.edit = Edit {}
+    e.rebuild()
+    if kind is .Rename {
+        if e.row_for_path(path.clone()) is .Some(at) { let _ = e.move_to_index(at) }
+    } else if kind is .NewFile | .NewFolder {
+        if e.row_for_path(dir.clone()) is .Some(at) { let _ = e.move_to_index(at) }
+    }
+}
+
+/// Clears edit state after the adapter created or renamed something (before reloading).
+pub fn Explorer.end_edit(mut e: Explorer) {
+    e.edit = Edit {}
+}
+
+/// After a new item exists on disk: reload its folder, expand its path, select and reveal it.
+pub fn Explorer.created(mut e: Explorer, path: str) needs { std.sys.Fs } {
+    e.edit = Edit {}
+    let p = norm_path(path)
+    let parent = parent_path(p.clone())
+    if !parent.is_empty() && is_within(e.root.clone(), parent.clone()) {
+        e.ensure_open_dir(parent.clone())
+        e.load_dir(parent.clone())
+    }
+    e.rebuild()
+    if e.row_for_path(p.clone()) is .Some(at) {
+        let _ = e.move_to_index(at)
+    }
+    let _ = parent
+}
+
+/// After a rename on disk: remaps state, drops stale caches, reloads open folders and selects it.
+pub fn Explorer.renamed(mut e: Explorer, old: str, new: str) needs { std.sys.Fs } {
+    e.edit = Edit {}
+    e.remap_paths(old, new)
+    e.dirs.clear()
+    e.reload_open()
+    e.rebuild()
+    let n = norm_path(new)
+    if e.row_for_path(n.clone()) is .Some(at) { let _ = e.move_to_index(at) }
+}
+
+/// After a move on disk: remaps expansion/selection and reloads the folders that stay open.
+pub fn Explorer.moved(mut e: Explorer, old: str, new: str) needs { std.sys.Fs } {
+    e.edit = Edit {}
+    e.remap_paths(old, new)
+    e.dirs.clear()
+    e.reload_open()
+    e.rebuild()
+    let n = norm_path(new)
+    if e.row_for_path(n.clone()) is .Some(at) { let _ = e.move_to_index(at) }
+}
+
+/// Remaps path-keyed state (expanded folders, selection, focus, clipboard, drag) from old to new.
+pub fn Explorer.remap_paths(mut e: Explorer, old: str, new: str) {
+    let exp: Vec<str> = []
+    for p in e.expanded {
+        if remap_key(p.clone(), old.clone(), new.clone()) is .Some(m) { exp.push(m) } else { exp.push(p.clone()) }
+    }
+    e.expanded = move exp
+    e.selected = remap_list(move e.selected, old.clone(), new.clone())
+    e.anchor = remap_opt(e.anchor.clone(), old.clone(), new.clone())
+    e.focus = remap_opt(e.focus.clone(), old.clone(), new.clone())
+    e.clip = remap_list(move e.clip, old.clone(), new.clone())
+    if !e.edit.path.is_empty() { e.edit.path = remap_key(e.edit.path.clone(), old.clone(), new.clone()) ?? e.edit.path.clone() }
+    if !e.edit.dir.is_empty() { e.edit.dir = remap_key(e.edit.dir.clone(), old.clone(), new.clone()) ?? e.edit.dir.clone() }
+    if e.drag.pending || e.drag.active {
+        e.drag.key = remap_key(e.drag.key.clone(), old.clone(), new.clone()) ?? e.drag.key.clone()
+        if !e.drag.drop_row.is_empty() { e.drag.drop_row = remap_key(e.drag.drop_row.clone(), old.clone(), new.clone()) ?? "" }
+        if !e.drag.drop_dir.is_empty() { e.drag.drop_dir = remap_key(e.drag.drop_dir.clone(), old.clone(), new.clone()) ?? "" }
+    }
+}
+
+priv fn remap_list(move v: Vec<str>, old: str, new: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        if remap_key(v[i].clone(), old.clone(), new.clone()) is .Some(m) { out.push(m) } else { out.push(v[i].clone()) }
+    }
+    out
+}
+
+priv fn remap_opt(v: Option<str>, old: str, new: str) -> Option<str> {
+    let .Some(x) = v else { return .None }
+    let xc = x.clone()
+    match remap_key(xc.clone(), old, new) { .Some(m) => .Some(m), .None => .Some(xc) }
+}
+
+/// After items went to the Recycle Bin: forget them and select the nearest remaining row.
+pub fn Explorer.deleted(mut e: Explorer, paths: Vec<str>) needs { std.sys.Fs } {
+    e.edit = Edit {}
+    let old_at: Option<u64> = .None
+    if e.focus is .Some(k) { old_at = e.row_pos(k) }
+    for p in paths {
+        e.forget_path(p.clone())
+        let d = norm_path(p)
+        let sub: Vec<str> = []
+        for x in e.expanded { if is_within(d.clone(), x) { } else { sub.push(x.clone()) } }
+        e.expanded = move sub
+        let clip: Vec<str> = []
+        for x in e.clip { if is_within(d.clone(), x) { } else { clip.push(x.clone()) } }
+        e.clip = move clip
+    }
+    e.dirs.clear()
+    e.reload_open()
+    e.rebuild()
+    if e.rows.is_empty() { return }
+    let start = match old_at { .Some(i) => if i < e.rows.len() { i } else { e.rows.len() - 1u64 }, .None => return }
+    let chosen: Option<u64> = .None
+    for i in start..e.rows.len() {
+        if is_fs_kind(e.rows[i].kind) || e.rows[i].kind is .Root { chosen = .Some(i); break }
+    }
+    if chosen is .None {
+        let i = start
+        while i > 0u64 {
+            i -= 1u64
+            if is_fs_kind(e.rows[i].kind) || e.rows[i].kind is .Root { chosen = .Some(i); break }
+        }
+    }
+    if chosen is .Some(at) { let _ = e.move_to_index(at) }
+}
+
+priv fn Explorer.forget_path(mut e: Explorer, path: str) {
+    let d = norm_path(path)
+    let sel: Vec<str> = []
+    for x in e.selected { if !is_within(d.clone(), x) { sel.push(x.clone()) } }
+    e.selected = move sel
+    if e.anchor is .Some(a) { if is_within(d.clone(), a) { e.anchor = .None } }
+    if e.focus is .Some(f) { if is_within(d.clone(), f) { e.focus = .None } }
+}
+
+/// Reloads open folders in place, keeping selection; called after paste and manual refresh.
+pub fn Explorer.refresh(mut e: Explorer) needs { std.sys.Fs } {
+    e.reload()
+}
+
+// ---- Drag and drop ----
+
+pub fn Explorer.drag_press(mut e: Explorer, key: str, x: f32, y: f32) {
+    let .Some(at) = e.row_pos(key.clone()) else { return }
+    if !is_fs_kind(e.rows[at].kind) { return }
+    e.drag = DragState { pending: true, key: key.clone(), start_x: x, start_y: y, x: x, y: y }
+}
+
+priv fn drag_sources(e: Explorer) -> Vec<str> {
+    if e.drag.key.is_empty() { return [] }
+    let k = e.drag.key.clone()
+    let .Some(at) = e.row_pos(k.clone()) else { return [] }
+    let dragged = e.rows[at]
+    if !is_fs_kind(dragged.kind) { return [] }
+    let raw: Vec<str> = []
+    if e.selected.len() > 1u64 && vec_has(e.selected.view_of(), k.clone()) {
+        raw = e.selected_paths()
+    } else {
+        raw.push(focused_row_path(e, dragged.clone()))
+    }
+    raw
+}
+
+priv fn filter_sources(sources: Vec<str>, dest: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for src in sources {
+        if path_key(parent_path(src.clone())) == path_key(dest.clone()) { continue }
+        if is_within(src.clone(), dest.clone()) { continue }
+        out.push(src.clone())
+    }
+    out
+}
+
+priv fn drag_set_target(mut e: Explorer, target_key: str) {
+    let drop_row = ""
+    let drop_dir = ""
+    let drop_name = ""
+    if !target_key.is_empty() {
+        if e.row_pos(target_key.clone()) is .Some(at) {
+            let under = e.rows[at]
+            let dest = match under.kind {
+                .Dir => if under.parts.len() > 1u64 { focused_row_path(e, under.clone()) } else { under.path.clone() },
+                .Root => e.root.clone(),
+                .File => parent_path(under.path.clone()),
+                .Editor => if !under.path.is_empty() { parent_path(under.path.clone()) } else { "" },
+                _ => "",
+            }
+            let name = match under.kind {
+                .Dir | .Root => under.name.clone(),
+                .File | .Editor => display_name(dest.clone()),
+                _ => "",
+            }
+            if !dest.is_empty() && is_within(e.root.clone(), dest.clone()) && under.kind is .Dir | .Root | .File | .Editor {
+                let valid = filter_sources(drag_sources(e), dest.clone())
+                if !valid.is_empty() {
+                    drop_row = under.key.clone()
+                    drop_dir = dest.clone()
+                    drop_name = name.clone()
+                }
+            }
+        }
+    }
+    e.drag.drop_row = drop_row
+    e.drag.drop_dir = drop_dir
+    e.drag.drop_name = drop_name
+}
+
+priv fn drag_arm(mut e: Explorer, x: f32, y: f32) -> bool {
+    if !e.drag.pending && !e.drag.active { return false }
+    e.drag.x = x
+    e.drag.y = y
+    if !e.drag.active {
+        let dx = x - e.drag.start_x
+        let dy = y - e.drag.start_y
+        if dx * dx + dy * dy >= DRAG_THRESHOLD * DRAG_THRESHOLD { e.drag.active = true } else { return false }
+    }
+    true
+}
+
+/// Updates the drag target from a row index layout position; starts dragging after the threshold.
+pub fn Explorer.drag_move(mut e: Explorer, x: f32, y: f32, row_h: f32) -> bool {
+    if !drag_arm(mut e, x, y) { return false }
+    let target = match e.row_at(y, row_h) { .Some(at) => e.rows[at].key.clone(), .None => "".clone() }
+    drag_set_target(mut e, target)
+    true
+}
+
+/// Updates the drag target from an explicit row key (the app's section layout supplies it).
+pub fn Explorer.drag_over_key(mut e: Explorer, x: f32, y: f32, key: str) -> bool {
+    if !drag_arm(mut e, x, y) { return false }
+    drag_set_target(mut e, key)
+    true
+}
+
+pub fn Explorer.is_dragged(e: Explorer, key: str) -> bool {
+    if !e.drag.active { return false }
+    let .Some(at) = e.row_pos(key.clone()) else { return false }
+    let row = e.rows[at]
+    if !is_fs_kind(row.kind) { return false }
+    let k = e.drag.key.clone()
+    if row.key == k { return true }
+    e.selected.len() > 1u64 && vec_has(e.selected.view_of(), k) && vec_has(e.selected.view_of(), key)
+}
+
+pub fn Explorer.is_drop_row(e: Explorer, key: str) -> bool {
+    e.drag.active && !e.drag.drop_row.is_empty() && e.drag.drop_row == key
+}
+
+/// Finishes a drag; returns the drop request when the pointer is over a valid destination.
+pub fn Explorer.drag_release(mut e: Explorer) -> Option<DropReq> {
+    let was = e.drag.active
+    let dest = e.drag.drop_dir.clone()
+    let name = e.drag.drop_name.clone()
+    let sources = if was && !dest.is_empty() { filter_sources(drag_sources(e), dest.clone()) } else { [] }
+    e.drag = DragState {}
+    if !was || dest.is_empty() || sources.is_empty() { return .None }
+    .Some(DropReq { sources: sources, dest: dest, dest_name: name })
+}
+
+pub fn Explorer.drag_cancel(mut e: Explorer) {
+    e.drag = DragState {}
+}
+
+// ---- Automatic updates from the disk watcher ----
+
+/// Records a watcher change under `path`. `removed` drops caches below it right away; the actual
+/// reload happens once in `flush_changes`.
+pub fn Explorer.note_tree(mut e: Explorer, path: str, removed: bool) {
+    if e.root.is_empty() { return }
+    let p = norm_path(path)
+    if !is_within(e.root.clone(), p.clone()) { return }
+    if removed {
+        // Drop caches and expansion inside a removed folder so a recreated folder starts fresh.
+        let dirs: Vec<DirCache> = []
+        for d in e.dirs {
+            if is_within(p.clone(), d.path.clone()) { continue }
+            dirs.push(d.clone())
+        }
+        e.dirs = move dirs
+        let exp: Vec<str> = []
+        for x in e.expanded { if !is_within(p.clone(), x) { exp.push(x.clone()) } }
+        e.expanded = move exp
+        let sel: Vec<str> = []
+        for x in e.selected { if !is_within(p.clone(), x) { sel.push(x.clone()) } }
+        e.selected = move sel
+        if e.anchor is .Some(a) { if is_within(p.clone(), a) { e.anchor = .None } }
+        if e.focus is .Some(f) { if is_within(p.clone(), f) { e.focus = .None } }
+    }
+    let parent = parent_path(p.clone())
+    if !parent.is_empty() && !vec_has(e.pending_dirs.view_of(), parent.clone()) { e.pending_dirs.push(parent) }
+    if !removed && !vec_has(e.pending_dirs.view_of(), p.clone()) { e.pending_dirs.push(p.clone()) }
+    if removed && is_under(e.root.clone(), p.clone()) {
+        // The parent is reloaded so the row disappears.
+    }
+}
+
+/// Reloads the directories named by watcher events (once each) and rebuilds if anything showed.
+pub fn Explorer.flush_changes(mut e: Explorer) -> bool needs { std.sys.Fs } {
+    if e.pending_dirs.is_empty() { return false }
+    let todo = std.mem.replace(mut e.pending_dirs, [])
+    let changed = e.reload_dirs(todo)
+    if changed { e.prune_selection() }
+    changed
+}
+
+/// Turns on/off hiding git-ignored files; reloads open folders when it changes.
+pub fn Explorer.set_hide_ignored(mut e: Explorer, hide: bool) needs { std.sys.Fs } {
+    if e.hide_ignored == hide { return }
+    e.hide_ignored = hide
+    if !e.root.is_empty() { e.reload() }
+}
+
+/// Turns compact folders on/off without reading the disk again.
+pub fn Explorer.set_compact(mut e: Explorer, on: bool) {
+    if e.compact == on { return }
+    e.compact = on
+    e.rebuild()
+}
+
+/// Replaces the cached listing of a folder without touching disk (for tests and previews).
+pub fn Explorer.seed_dir(mut e: Explorer, move cache: DirCache) {
+    e.put_dir(move cache)
+    e.rebuild()
+}
+
+priv fn dedupe_paths(paths: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = []
+    for p in paths { sorted.push(norm_path(p)) }
+    sorted.sort_by(|a: str, b: str| -> std.Ordering {
+        let la = a.len()
+        let lb = b.len()
+        if la != lb { return la.cmp(lb) }
+        a.cmp(b)
+    })
+    let out: Vec<str> = []
+    for p in sorted {
+        let covered = false
+        for k in out { if is_within(k.clone(), p.clone()) { covered = true; break } }
+        if !covered { out.push(p.clone()) }
+    }
+    out
+}

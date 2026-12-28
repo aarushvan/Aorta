@@ -1,0 +1,1168 @@
+/// VS Code 1.151.0 `platform/storage` port (common + headless in-memory backend).
+///
+/// Mirrors `src/vs/platform/storage/common/storage.ts` and `storageService.ts`:
+/// `StorageScope`, `StorageTarget`, `WillSaveStateReason`, `StorageValue`, `StorageEntry`,
+/// `AbstractStorageService` (event filtering/pausing, target metadata cache, `storeAll`,
+/// `keys`, `flush`, `optimize`, `isNew`, shared CAS, switch/migration helpers) and
+/// `InMemoryStorageService` (isolated application-shared/application/profile/workspace
+/// stores). Everything is plain owned data (`std.Storable`), no file system, IPC or timers.
+namespace aorta.outline
+
+pub const IS_NEW_KEY: str = "__$$__isNewStorageMarker"
+pub const TARGET_KEY: str = "__$$__targetStorageMarker"
+pub const DEFAULT_FLUSH_INTERVAL: u64 = 60000u64
+
+/// `StorageScope`: APPLICATION_SHARED(-2), APPLICATION(-1), PROFILE(0), WORKSPACE(1).
+@derive(Copy, Eq)
+pub enum StorageScope {
+    ApplicationShared,
+    Application,
+    Profile,
+    Workspace,
+}
+
+/// `StorageTarget`: USER(0), MACHINE(1).
+@derive(Copy, Eq)
+pub enum StorageTarget {
+    User,
+    Machine,
+}
+
+/// `WillSaveStateReason`: NONE(0), SHUTDOWN(1).
+@derive(Copy, Eq)
+pub enum WillSaveStateReason {
+    None,
+    Shutdown,
+}
+
+/// Stored value accepted by `store` / `store_all`; `Null` removes the key.
+pub enum StorageValue {
+    Str { value: str }
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Json { value: str }
+    Null
+}
+
+/// `IStorageEntry`: one entry for a bulk `store_all`.
+pub struct StorageEntry {
+    pub key: str
+    pub value: StorageValue
+    pub scope: StorageScope
+    pub target: StorageTarget
+}
+
+/// `IStorageValueChangeEvent`.
+@derive(Eq)
+pub struct StorageValueChangeEvent {
+    pub scope: StorageScope
+    pub key: str
+    pub target: Option<StorageTarget> = .None
+    pub external: bool = false
+}
+
+/// `IStorageTargetChangeEvent`.
+@derive(Copy, Eq)
+pub struct StorageTargetChangeEvent {
+    pub scope: StorageScope
+}
+
+/// `IWillSaveStateEvent`.
+@derive(Copy, Eq)
+pub struct WillSaveStateEvent {
+    pub reason: WillSaveStateReason
+}
+
+/// `compareAndSwapApplicationSharedValue` result.
+@derive(Eq)
+pub struct CasResult {
+    pub swapped: bool
+    pub current_value: Option<str> = .None
+}
+
+/// Minimal user-data profile descriptor (`IUserDataProfile` subset used by storage).
+@derive(Eq)
+pub struct StorageProfile {
+    pub id: str
+    pub is_default: bool = false
+    pub use_default_global_state: bool = false
+}
+
+pub fn StorageProfile.new(id: str, is_default: bool, use_default_global_state: bool) -> StorageProfile {
+    StorageProfile { id: id.clone(), is_default, use_default_global_state }
+}
+
+/// Union of `IAnyWorkspaceIdentifier | IUserDataProfile` for `hasScope`.
+@derive(Eq)
+pub enum StorageScopeId {
+    Profile { id: str }
+    Workspace { id: str }
+}
+
+/// Low-level per-scope in-memory key/value DB (mirrors `Storage` + `InMemoryStorageDatabase`).
+/// Values only change when set/delete actually modifies the map, matching `Storage.set/delete`.
+pub struct StorageDb {
+    priv items: Map<str, str> = Map.new<str, str>()
+    priv dirty: bool = false
+    priv closed: bool = false
+    priv flush_count: u64 = 0
+    priv optimize_count: u64 = 0
+    priv change_log: Vec<StorageRawChange> = []
+}
+
+priv struct StorageRawChange {
+    key: str
+    external: bool
+}
+
+pub fn new_storage_db() -> StorageDb {
+    StorageDb {}
+}
+
+pub fn StorageDb.len(db: StorageDb) -> u64 { db.items.len() }
+pub fn StorageDb.is_empty(db: StorageDb) -> bool { db.items.is_empty() }
+pub fn StorageDb.is_closed(db: StorageDb) -> bool { db.closed }
+pub fn StorageDb.has_pending_update(db: StorageDb) -> bool { db.dirty }
+pub fn StorageDb.flush_count(db: StorageDb) -> u64 { db.flush_count }
+pub fn StorageDb.optimize_count(db: StorageDb) -> u64 { db.optimize_count }
+
+pub fn StorageDb.keys(db: StorageDb) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in db.items.keys_view() { out.push(k.clone()) }
+    out
+}
+
+pub fn StorageDb.get(db: StorageDb, key: str) -> Option<str> {
+    db.items.lookup_str(key)
+}
+
+pub fn StorageDb.get_or(db: StorageDb, key: str, fallback: str) -> str {
+    db.items.lookup_str(key) ?? fallback
+}
+
+pub fn StorageDb.get_boolean(db: StorageDb, key: str) -> Option<bool> {
+    let .Some(v) = db.items.lookup_str(key) else { return .None }
+    .Some(v == "true")
+}
+
+pub fn StorageDb.get_number(db: StorageDb, key: str) -> Option<i64> {
+    let .Some(v) = db.items.lookup_str(key) else { return .None }
+    psto_parse_int_base10(v)
+}
+
+/// Copies all key/value pairs into a fresh map (used by switchData/migration snapshots).
+pub fn StorageDb.snapshot(db: StorageDb) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    for (k, v) in db.items.entries() { out.insert(k.clone(), v.clone()) }
+    out
+}
+
+pub fn StorageDb.set(mut db: StorageDb, key: str, value: str, external: bool) -> bool {
+    if db.closed { return false }
+    if db.items.lookup_str(key) == .Some(value.clone()) { return false }
+    db.items.insert(key.clone(), value.clone())
+    db.dirty = true
+    db.change_log.push(StorageRawChange { key: key.clone(), external })
+    true
+}
+
+pub fn StorageDb.delete(mut db: StorageDb, key: str, external: bool) -> bool {
+    if db.closed { return false }
+    if db.items.remove(key) is .None { return false }
+    db.dirty = true
+    db.change_log.push(StorageRawChange { key: key.clone(), external })
+    true
+}
+
+/// Drains raw key-change events recorded by the DB (mirrors `onDidChangeStorage`).
+pub fn StorageDb.take_changes(mut db: StorageDb) -> Vec<StorageValueChangeEvent> {
+    let out: Vec<StorageValueChangeEvent> = []
+    for c in db.change_log { out.push(StorageValueChangeEvent { scope: .Application, key: c.key.clone(), target: .None, external: c.external }) }
+    db.change_log = []
+    out
+}
+
+/// Mirrors `Storage.flush`: marks pending writes flushed and counts the flush.
+pub fn StorageDb.flush(mut db: StorageDb) -> bool {
+    if db.closed { return false }
+    db.dirty = false
+    db.flush_count += 1
+    true
+}
+
+/// Mirrors `Storage.optimize`: flushes then invokes the DB optimize step.
+pub fn StorageDb.optimize(mut db: StorageDb) -> bool {
+    if db.closed { return false }
+    let _ = db.flush()
+    db.optimize_count += 1
+    true
+}
+
+/// Mirrors `Storage.close`: flushes pending updates and rejects later writes.
+pub fn StorageDb.close(mut db: StorageDb) -> bool {
+    if db.closed { return false }
+    let _ = db.flush()
+    db.closed = true
+    true
+}
+
+// =============================================================================================
+// Key target metadata helpers (loadKeyTargets / JSON object encoding)
+
+/// `isProfileUsingDefaultStorage`: default profile or profile opting into default global state.
+pub fn is_profile_using_default_storage(profile: StorageProfile) -> bool {
+    profile.is_default || profile.use_default_global_state
+}
+
+pub fn storage_target_code(t: StorageTarget) -> i64 {
+    match t { .User => 0i64, .Machine => 1i64 }
+}
+
+pub fn storage_target_from_code(code: i64) -> Option<StorageTarget> {
+    if code == 0i64 { .Some(.User) } else if code == 1i64 { .Some(.Machine) } else { .None }
+}
+
+pub fn storage_scope_code(s: StorageScope) -> i64 {
+    match s {
+        .ApplicationShared => -2i64
+        .Application => -1i64
+        .Profile => 0i64
+        .Workspace => 1i64
+    }
+}
+
+/// Parses the `TARGET_KEY` JSON object marker (`{"key":0|1}`); malformed input yields empty.
+pub fn decode_key_targets(raw: Option<str>) -> Map<str, StorageTarget> {
+    let out: Map<str, StorageTarget> = Map.new<str, StorageTarget>()
+    let .Some(text) = raw else { return out }
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed == "{}" { return out }
+    let decoded: Option<Map<str, i64>> = try std.json.decode<Map<str, i64>>(trimmed)
+    if decoded is .Some(m) {
+        for (k, v) in m.entries() {
+            if storage_target_from_code(v) is .Some(t) { out.insert(k.clone(), t) }
+        }
+    }
+    out
+}
+
+/// Serializes key targets in VS Code's object format, insertion order preserved.
+pub fn encode_key_targets(m: Map<str, StorageTarget>) -> str {
+    let numeric: Map<str, i64> = Map.new<str, i64>()
+    for (k, t) in m.entries() { numeric.insert(k.clone(), storage_target_code(t)) }
+    if numeric.is_empty() { return "{}" }
+    std.json.encode(numeric)
+}
+
+/// `loadKeyTargets(storage)`: reads and decodes `TARGET_KEY` from a scope DB.
+pub fn load_key_targets(db: StorageDb) -> Map<str, StorageTarget> {
+    decode_key_targets(db.get(TARGET_KEY))
+}
+
+// =============================================================================================
+// Internal listener and emitter records
+
+priv struct ValueListener {
+    id: u64
+    scope: StorageScope
+    key_filter: Option<str> = .None
+    active: bool = true
+    events: Vec<StorageValueChangeEvent> = []
+}
+
+priv struct TargetListener {
+    id: u64
+    active: bool = true
+    events: Vec<StorageTargetChangeEvent> = []
+}
+
+priv struct WillSaveListener {
+    id: u64
+    active: bool = true
+    events: Vec<WillSaveStateEvent> = []
+}
+
+// =============================================================================================
+// AbstractStorageService
+
+/// Abstract base implementation shared by storage services: four scoped DBs, target tracking,
+/// pauseable emitters, listeners, flush/optimize, initialization and switch/migration hooks.
+pub struct AbstractStorageService {
+    priv application_shared: StorageDb = StorageDb {}
+    priv application: StorageDb = StorageDb {}
+    priv profile: StorageDb = StorageDb {}
+    priv workspace: StorageDb = StorageDb {}
+
+    /// When true, profile-scoped reads/writes share application storage (default profile).
+    priv share_profile_with_application: bool = false
+    priv profile_id: str = ""
+    priv workspace_id: str = ""
+
+    priv application_shared_targets: Option<Map<str, StorageTarget>> = .None
+    priv application_targets: Option<Map<str, StorageTarget>> = .None
+    priv profile_targets: Option<Map<str, StorageTarget>> = .None
+    priv workspace_targets: Option<Map<str, StorageTarget>> = .None
+
+    priv pause_depth: u64 = 0
+    priv paused_value_events: Vec<StorageValueChangeEvent> = []
+    priv paused_target_events: Vec<StorageTargetChangeEvent> = []
+
+    priv next_listener_id: u64 = 1
+    priv value_listeners: Vec<ValueListener> = []
+    priv target_listeners: Vec<TargetListener> = []
+    priv will_save_listeners: Vec<WillSaveListener> = []
+
+    priv initialized: bool = false
+    priv initialize_count: u64 = 0
+    priv flush_interval: u64 = DEFAULT_FLUSH_INTERVAL
+    priv flush_when_idle_enabled: bool = true
+    priv flush_count: u64 = 0
+    priv shutdown_flush_count: u64 = 0
+    priv optimize_count: u64 = 0
+    priv switch_count: u64 = 0
+
+    priv log_details_application: str = "inMemory (application)"
+    priv log_details_application_shared: str = "inMemory (application-shared)"
+    priv log_details_profile: str = "inMemory (profile)"
+    priv log_details_workspace: str = "inMemory (workspace)"
+}
+
+/// Fresh in-memory abstract service with four independent scopes.
+pub fn new_abstract_storage_service() -> AbstractStorageService {
+    AbstractStorageService {}
+}
+
+/// Scoped variant configured for a profile/workspace, honoring default-profile sharing.
+pub fn new_scoped_storage_service(profile: StorageProfile, workspace_id: str) -> AbstractStorageService {
+    AbstractStorageService {
+        share_profile_with_application: is_profile_using_default_storage(profile),
+        profile_id: profile.id.clone(),
+        workspace_id: workspace_id.clone(),
+    }
+}
+
+/// Maps logical scope to the physical DB/cache scope (profile may share application).
+priv fn psto_physical_scope(svc: AbstractStorageService, scope: StorageScope) -> StorageScope {
+    if scope is .Profile && svc.share_profile_with_application { .Application } else { scope }
+}
+
+priv fn psto_db_ref(svc: AbstractStorageService, scope: StorageScope) -> StorageDb {
+    match psto_physical_scope(svc, scope) {
+        .ApplicationShared => svc.application_shared.clone()
+        .Application => svc.application.clone()
+        .Profile => svc.profile.clone()
+        .Workspace => svc.workspace.clone()
+    }
+}
+
+priv fn psto_db_get(svc: AbstractStorageService, scope: StorageScope, key: str) -> Option<str> {
+    match psto_physical_scope(svc, scope) {
+        .ApplicationShared => svc.application_shared.get(key)
+        .Application => svc.application.get(key)
+        .Profile => svc.profile.get(key)
+        .Workspace => svc.workspace.get(key)
+    }
+}
+
+priv fn psto_db_set_raw(mut svc: AbstractStorageService, scope: StorageScope, key: str, value: str, external: bool) -> bool {
+    match psto_physical_scope(svc, scope) {
+        .ApplicationShared => svc.application_shared.set(key, value, external)
+        .Application => svc.application.set(key, value, external)
+        .Profile => svc.profile.set(key, value, external)
+        .Workspace => svc.workspace.set(key, value, external)
+    }
+}
+
+priv fn psto_db_delete_raw(mut svc: AbstractStorageService, scope: StorageScope, key: str, external: bool) -> bool {
+    match psto_physical_scope(svc, scope) {
+        .ApplicationShared => svc.application_shared.delete(key, external)
+        .Application => svc.application.delete(key, external)
+        .Profile => svc.profile.delete(key, external)
+        .Workspace => svc.workspace.delete(key, external)
+    }
+}
+
+priv fn psto_db_keys(svc: AbstractStorageService, scope: StorageScope) -> Vec<str> {
+    match psto_physical_scope(svc, scope) {
+        .ApplicationShared => svc.application_shared.keys()
+        .Application => svc.application.keys()
+        .Profile => svc.profile.keys()
+        .Workspace => svc.workspace.keys()
+    }
+}
+
+priv fn psto_db_snapshot(svc: AbstractStorageService, scope: StorageScope) -> Map<str, str> {
+    match psto_physical_scope(svc, scope) {
+        .ApplicationShared => svc.application_shared.snapshot()
+        .Application => svc.application.snapshot()
+        .Profile => svc.profile.snapshot()
+        .Workspace => svc.workspace.snapshot()
+    }
+}
+
+priv fn psto_value_to_str(value: StorageValue) -> Option<str> {
+    match value {
+        .Str { value } => .Some(value.clone())
+        .Bool { value } => .Some(if value { "true" } else { "false" })
+        .Int { value } => .Some("$value")
+        .Float { value } => .Some("$value")
+        .Json { value } => .Some(value.clone())
+        .Null => .None
+    }
+}
+
+/// JavaScript `parseInt(value, 10)` compatible integer parsing (prefix digits, sign allowed).
+priv fn psto_parse_int_base10(s: str) -> Option<i64> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { i += 1 } else { break }
+    }
+    if i >= n { return .None }
+    let neg = false
+    if s.byte(i) == 45u8 { neg = true; i += 1 } else if s.byte(i) == 43u8 { i += 1 }
+    if i >= n { return .None }
+    let first = s.byte(i)
+    if first < 48u8 || first > 57u8 { return .None }
+    let acc: i64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { break }
+        acc = acc * 10i64 + (c - 48u8).to_i64()
+        i += 1
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+priv fn psto_cached_targets(svc: AbstractStorageService, scope: StorageScope) -> Option<Map<str, StorageTarget>> {
+    match psto_physical_scope(svc, scope) {
+        .ApplicationShared => svc.application_shared_targets.clone()
+        .Application => svc.application_targets.clone()
+        .Profile => svc.profile_targets.clone()
+        .Workspace => svc.workspace_targets.clone()
+    }
+}
+
+priv fn psto_set_cached_targets(mut svc: AbstractStorageService, scope: StorageScope, m: Option<Map<str, StorageTarget>>) {
+    match psto_physical_scope(svc, scope) {
+        .ApplicationShared => { svc.application_shared_targets = m.clone() }
+        .Application => { svc.application_targets = m.clone() }
+        .Profile => { svc.profile_targets = m.clone() }
+        .Workspace => { svc.workspace_targets = m.clone() }
+    }
+}
+
+priv fn psto_get_targets(mut svc: AbstractStorageService, scope: StorageScope) -> Map<str, StorageTarget> {
+    if psto_cached_targets(svc, scope) is .Some(m) { return m }
+    let parsed = decode_key_targets(psto_db_get(svc, scope, TARGET_KEY))
+    psto_set_cached_targets(mut svc, scope, .Some(parsed.clone()))
+    parsed
+}
+
+priv fn psto_deliver_value(mut svc: AbstractStorageService, ev: StorageValueChangeEvent) {
+    for i in 0..svc.value_listeners.len() {
+        if !svc.value_listeners[i].active { continue }
+        if svc.value_listeners[i].scope != ev.scope { continue }
+        if svc.value_listeners[i].key_filter is .Some(fk) {
+            if fk != ev.key { continue }
+        }
+        svc.value_listeners[i].events.push(ev.clone())
+    }
+}
+
+priv fn psto_deliver_target(mut svc: AbstractStorageService, ev: StorageTargetChangeEvent) {
+    for i in 0..svc.target_listeners.len() {
+        if svc.target_listeners[i].active { svc.target_listeners[i].events.push(ev) }
+    }
+}
+
+priv fn psto_deliver_will_save(mut svc: AbstractStorageService, ev: WillSaveStateEvent) {
+    for i in 0..svc.will_save_listeners.len() {
+        if svc.will_save_listeners[i].active { svc.will_save_listeners[i].events.push(ev) }
+    }
+}
+
+priv fn psto_emit_did_change_value(mut svc: AbstractStorageService, scope: StorageScope, key: str, external: bool) {
+    if key == TARGET_KEY {
+        psto_set_cached_targets(mut svc, scope, .None)
+        let ev = StorageTargetChangeEvent { scope }
+        if svc.pause_depth > 0 {
+            svc.paused_target_events.push(ev)
+        } else {
+            psto_deliver_target(mut svc, ev)
+        }
+        return
+    }
+    let targets = psto_get_targets(mut svc, scope)
+    let ev = StorageValueChangeEvent { scope, key: key.clone(), target: targets.lookup_str(key), external }
+    if svc.pause_depth > 0 {
+        svc.paused_value_events.push(ev)
+    } else {
+        psto_deliver_value(mut svc, ev)
+    }
+}
+
+priv fn psto_pause(mut svc: AbstractStorageService) {
+    svc.pause_depth += 1
+}
+
+priv fn psto_resume(mut svc: AbstractStorageService) {
+    if svc.pause_depth == 0 { return }
+    svc.pause_depth -= 1
+    if svc.pause_depth == 0 {
+        let tevs = svc.paused_target_events.clone()
+        svc.paused_target_events = []
+        let vevs = svc.paused_value_events.clone()
+        svc.paused_value_events = []
+        for te in tevs { psto_deliver_target(mut svc, te) }
+        for ve in vevs { psto_deliver_value(mut svc, ve) }
+    }
+}
+
+priv fn psto_update_key_target(mut svc: AbstractStorageService, key: str, scope: StorageScope, target: Option<StorageTarget>, external: bool) {
+    let targets = psto_get_targets(mut svc, scope)
+    let changed = match target {
+        .Some(t) => {
+            if targets.lookup_str(key) == .Some(t) { false } else {
+                targets.insert(key.clone(), t)
+                true
+            }
+        }
+        .None => targets.remove(key) is .Some(_)
+    }
+    if changed {
+        psto_set_cached_targets(mut svc, scope, .Some(targets.clone()))
+        let encoded = encode_key_targets(targets)
+        if psto_db_set_raw(mut svc, scope, TARGET_KEY, encoded, external) {
+            psto_emit_did_change_value(mut svc, scope, TARGET_KEY, external)
+        }
+    }
+}
+
+// ---- Listeners (mirroring Event.filter / Emitter subscriptions) ----
+
+/// Subscribes to value changes in `scope`, optionally filtered to `key`; returns handle id.
+pub fn AbstractStorageService.on_did_change_value(mut svc: AbstractStorageService, scope: StorageScope, key: Option<str>) -> u64 {
+    let id = svc.next_listener_id
+    svc.next_listener_id += 1
+    svc.value_listeners.push(ValueListener { id, scope, key_filter: key.clone() })
+    id
+}
+
+pub fn AbstractStorageService.take_value_events(mut svc: AbstractStorageService, id: u64) -> Vec<StorageValueChangeEvent> {
+    for i in 0..svc.value_listeners.len() {
+        if svc.value_listeners[i].id == id {
+            let out = svc.value_listeners[i].events.clone()
+            svc.value_listeners[i].events = []
+            return out
+        }
+    }
+    []
+}
+
+pub fn AbstractStorageService.on_did_change_target(mut svc: AbstractStorageService) -> u64 {
+    let id = svc.next_listener_id
+    svc.next_listener_id += 1
+    svc.target_listeners.push(TargetListener { id })
+    id
+}
+
+pub fn AbstractStorageService.take_target_events(mut svc: AbstractStorageService, id: u64) -> Vec<StorageTargetChangeEvent> {
+    for i in 0..svc.target_listeners.len() {
+        if svc.target_listeners[i].id == id {
+            let out = svc.target_listeners[i].events.clone()
+            svc.target_listeners[i].events = []
+            return out
+        }
+    }
+    []
+}
+
+pub fn AbstractStorageService.on_will_save_state(mut svc: AbstractStorageService) -> u64 {
+    let id = svc.next_listener_id
+    svc.next_listener_id += 1
+    svc.will_save_listeners.push(WillSaveListener { id })
+    id
+}
+
+pub fn AbstractStorageService.take_will_save_events(mut svc: AbstractStorageService, id: u64) -> Vec<WillSaveStateEvent> {
+    for i in 0..svc.will_save_listeners.len() {
+        if svc.will_save_listeners[i].id == id {
+            let out = svc.will_save_listeners[i].events.clone()
+            svc.will_save_listeners[i].events = []
+            return out
+        }
+    }
+    []
+}
+
+/// Disposes any listener handle (value, target or will-save).
+pub fn AbstractStorageService.dispose_listener(mut svc: AbstractStorageService, id: u64) {
+    for i in 0..svc.value_listeners.len() {
+        if svc.value_listeners[i].id == id {
+            svc.value_listeners[i].active = false
+            svc.value_listeners[i].events = []
+        }
+    }
+    for i in 0..svc.target_listeners.len() {
+        if svc.target_listeners[i].id == id {
+            svc.target_listeners[i].active = false
+            svc.target_listeners[i].events = []
+        }
+    }
+    for i in 0..svc.will_save_listeners.len() {
+        if svc.will_save_listeners[i].id == id {
+            svc.will_save_listeners[i].active = false
+            svc.will_save_listeners[i].events = []
+        }
+    }
+}
+
+// ---- Reads ----
+
+pub fn AbstractStorageService.get(svc: AbstractStorageService, key: str, scope: StorageScope) -> Option<str> {
+    psto_db_get(svc, scope, key)
+}
+
+pub fn AbstractStorageService.get_or(svc: AbstractStorageService, key: str, scope: StorageScope, fallback: str) -> str {
+    psto_db_get(svc, scope, key) ?? fallback
+}
+
+pub fn AbstractStorageService.get_boolean(svc: AbstractStorageService, key: str, scope: StorageScope) -> Option<bool> {
+    let .Some(v) = psto_db_get(svc, scope, key) else { return .None }
+    .Some(v == "true")
+}
+
+pub fn AbstractStorageService.get_boolean_or(svc: AbstractStorageService, key: str, scope: StorageScope, fallback: bool) -> bool {
+    svc.get_boolean(key, scope) ?? fallback
+}
+
+pub fn AbstractStorageService.get_number(svc: AbstractStorageService, key: str, scope: StorageScope) -> Option<i64> {
+    let .Some(v) = psto_db_get(svc, scope, key) else { return .None }
+    psto_parse_int_base10(v)
+}
+
+pub fn AbstractStorageService.get_number_or(svc: AbstractStorageService, key: str, scope: StorageScope, fallback: i64) -> i64 {
+    svc.get_number(key, scope) ?? fallback
+}
+
+pub fn AbstractStorageService.get_object_json(svc: AbstractStorageService, key: str, scope: StorageScope) -> Option<str> {
+    psto_db_get(svc, scope, key)
+}
+
+pub fn AbstractStorageService.get_object_json_or(svc: AbstractStorageService, key: str, scope: StorageScope, fallback: str) -> str {
+    psto_db_get(svc, scope, key) ?? fallback
+}
+
+pub fn AbstractStorageService.get_object<T: std.Json>(svc: AbstractStorageService, key: str, scope: StorageScope) -> Option<T> {
+    let .Some(raw) = psto_db_get(svc, scope, key) else { return .None }
+    let decoded: Option<T> = try std.json.decode<T>(raw)
+    decoded
+}
+
+pub fn AbstractStorageService.get_object_or<T: std.Json>(svc: AbstractStorageService, key: str, scope: StorageScope, move fallback: T) -> T {
+    svc.get_object<T>(key, scope) ?? fallback
+}
+
+pub fn AbstractStorageService.read_application_shared_value(svc: AbstractStorageService, key: str) -> Option<str> {
+    svc.get(key, .ApplicationShared)
+}
+
+// ---- Writes ----
+
+pub fn AbstractStorageService.store(mut svc: AbstractStorageService, key: str, value: StorageValue, scope: StorageScope, target: StorageTarget) {
+    svc.store_ext(key, value, scope, target, false)
+}
+
+pub fn AbstractStorageService.store_ext(mut svc: AbstractStorageService, key: str, value: StorageValue, scope: StorageScope, target: StorageTarget, external: bool) {
+    let .Some(text) = psto_value_to_str(value) else {
+        svc.remove_ext(key, scope, external)
+        return
+    }
+    psto_pause(mut svc)
+    psto_update_key_target(mut svc, key.clone(), scope, .Some(target), external)
+    if psto_db_set_raw(mut svc, scope, key.clone(), text, external) {
+        psto_emit_did_change_value(mut svc, scope, key, external)
+    }
+    psto_resume(mut svc)
+}
+
+pub fn AbstractStorageService.store_str(mut svc: AbstractStorageService, key: str, value: str, scope: StorageScope, target: StorageTarget) {
+    svc.store(key, .Str { value: value.clone() }, scope, target)
+}
+
+pub fn AbstractStorageService.store_bool(mut svc: AbstractStorageService, key: str, value: bool, scope: StorageScope, target: StorageTarget) {
+    svc.store(key, .Bool { value }, scope, target)
+}
+
+pub fn AbstractStorageService.store_number(mut svc: AbstractStorageService, key: str, value: i64, scope: StorageScope, target: StorageTarget) {
+    svc.store(key, .Int { value }, scope, target)
+}
+
+pub fn AbstractStorageService.store_object<T: std.Json>(mut svc: AbstractStorageService, key: str, value: T, scope: StorageScope, target: StorageTarget) {
+    svc.store(key, .Json { value: std.json.encode(value) }, scope, target)
+}
+
+/// Bulk store: events are paused until every entry has been written, then emitted together.
+pub fn AbstractStorageService.store_all(mut svc: AbstractStorageService, entries: Vec<StorageEntry>, external: bool) {
+    psto_pause(mut svc)
+    for entry in entries {
+        svc.store_ext(entry.key, entry.value, entry.scope, entry.target, external)
+    }
+    psto_resume(mut svc)
+}
+
+pub fn AbstractStorageService.remove(mut svc: AbstractStorageService, key: str, scope: StorageScope) {
+    svc.remove_ext(key, scope, false)
+}
+
+pub fn AbstractStorageService.remove_ext(mut svc: AbstractStorageService, key: str, scope: StorageScope, external: bool) {
+    psto_pause(mut svc)
+    psto_update_key_target(mut svc, key.clone(), scope, .None, external)
+    if psto_db_delete_raw(mut svc, scope, key.clone(), external) {
+        psto_emit_did_change_value(mut svc, scope, key, external)
+    }
+    psto_resume(mut svc)
+}
+
+/// Atomically replaces the shared-scope value when it matches `expected`.
+pub fn AbstractStorageService.compare_and_swap_application_shared_value(
+    mut svc: AbstractStorageService, key: str, expected: Option<str>, new_value: str
+) -> CasResult {
+    let current = svc.get(key, .ApplicationShared)
+    if current != expected { return CasResult { swapped: false, current_value: current } }
+    svc.store(key.clone(), .Str { value: new_value.clone() }, .ApplicationShared, .Machine)
+    CasResult { swapped: true, current_value: .Some(new_value.clone()) }
+}
+
+/// Returns all keys in `scope`; with `target`, only keys whose tracked target matches.
+pub fn AbstractStorageService.keys(mut svc: AbstractStorageService, scope: StorageScope, target: Option<StorageTarget>) -> Vec<str> {
+    let .Some(want) = target else { return psto_db_keys(svc, scope) }
+    let out: Vec<str> = []
+    let targets = psto_get_targets(mut svc, scope)
+    for (k, t) in targets.entries() {
+        if t == want { out.push(k.clone()) }
+    }
+    out
+}
+
+// ---- Lifecycle, flush, optimize, log ----
+
+/// Idempotent initialization (mirrors `AbstractStorageService.initialize` caching its promise).
+pub fn AbstractStorageService.initialize(mut svc: AbstractStorageService) -> bool {
+    if svc.initialized { return false }
+    svc.initialized = true
+    svc.initialize_count += 1
+    // In-memory scopes have no external DB to load; nothing else to do.
+    true
+}
+
+pub fn AbstractStorageService.is_initialized(svc: AbstractStorageService) -> bool { svc.initialized }
+pub fn AbstractStorageService.initialize_count(svc: AbstractStorageService) -> u64 { svc.initialize_count }
+pub fn AbstractStorageService.flush_count(svc: AbstractStorageService) -> u64 { svc.flush_count }
+pub fn AbstractStorageService.shutdown_flush_count(svc: AbstractStorageService) -> u64 { svc.shutdown_flush_count }
+pub fn AbstractStorageService.optimize_count(svc: AbstractStorageService) -> u64 { svc.optimize_count }
+pub fn AbstractStorageService.switch_count(svc: AbstractStorageService) -> u64 { svc.switch_count }
+pub fn AbstractStorageService.flush_interval(svc: AbstractStorageService) -> u64 { svc.flush_interval }
+pub fn AbstractStorageService.set_flush_interval(mut svc: AbstractStorageService, interval: u64) { svc.flush_interval = interval }
+pub fn AbstractStorageService.should_flush_when_idle(svc: AbstractStorageService) -> bool { svc.flush_when_idle_enabled }
+pub fn AbstractStorageService.stop_flush_when_idle(mut svc: AbstractStorageService) { svc.flush_when_idle_enabled = false }
+
+pub fn AbstractStorageService.is_new(svc: AbstractStorageService, scope: StorageScope) -> bool {
+    svc.get_boolean(IS_NEW_KEY, scope) == .Some(true)
+}
+
+pub fn AbstractStorageService.has_pending_update(svc: AbstractStorageService) -> bool {
+    svc.application_shared.has_pending_update()
+        || svc.application.has_pending_update()
+        || svc.profile.has_pending_update()
+        || svc.workspace.has_pending_update()
+}
+
+/// Mirrors `AbstractStorageService.flush(reason)`: fires will-save, then flushes all four scopes.
+pub fn AbstractStorageService.flush(mut svc: AbstractStorageService, reason: WillSaveStateReason) -> u64 {
+    svc.flush_count += 1
+    if reason is .Shutdown { svc.shutdown_flush_count += 1 }
+    psto_deliver_will_save(mut svc, WillSaveStateEvent { reason })
+    let _ = svc.application_shared.flush()
+    let _ = svc.application.flush()
+    let _ = svc.profile.flush()
+    let _ = svc.workspace.flush()
+    svc.flush_count
+}
+
+/// Mirrors `AbstractStorageService.optimize(scope)`: flushes pending state, then optimizes scope.
+pub fn AbstractStorageService.optimize(mut svc: AbstractStorageService, scope: StorageScope) -> bool {
+    let _ = svc.flush(.None)
+    let ok = match psto_physical_scope(svc, scope) {
+        .ApplicationShared => svc.application_shared.optimize()
+        .Application => svc.application.optimize()
+        .Profile => svc.profile.optimize()
+        .Workspace => svc.workspace.optimize()
+    }
+    if ok { svc.optimize_count += 1 }
+    ok
+}
+
+/// Closes all scopes (mirrors `close()`: flush, mark read-only/reject further writes).
+pub fn AbstractStorageService.close(mut svc: AbstractStorageService) -> u64 {
+    let closed: u64 = 0
+    if svc.application_shared.close() { closed += 1 }
+    if svc.application.close() { closed += 1 }
+    if svc.profile.close() { closed += 1 }
+    if svc.workspace.close() { closed += 1 }
+    closed
+}
+
+/// Removes every key from one scope through the regular event/target update path.
+pub fn AbstractStorageService.clear_scope(mut svc: AbstractStorageService, scope: StorageScope) -> u64 {
+    let ks = psto_db_keys(svc, scope)
+    let removed: u64 = 0
+    for k in ks {
+        if psto_db_get(svc, scope, k) is .Some(_) {
+            svc.remove(k, scope)
+            removed += 1
+        }
+    }
+    removed
+}
+
+/// Removes values from every scope, returning how many keys were removed.
+pub fn AbstractStorageService.clear(mut svc: AbstractStorageService) -> u64 {
+    let scopes: Vec<StorageScope> = [.ApplicationShared, .Application, .Profile, .Workspace]
+    let removed: u64 = 0
+    for scope in scopes { removed += svc.clear_scope(scope) }
+    removed
+}
+
+/// Human-readable storage dump (headless replacement for `logStorage`/`console.table`).
+pub fn AbstractStorageService.log(mut svc: AbstractStorageService) -> str {
+    let out: Vec<str> = []
+    let scopes: Vec<StorageScope> = [.Application, .ApplicationShared, .Profile, .Workspace]
+    for scope in scopes {
+        let title = match scope {
+            .ApplicationShared => "application-shared"
+            .Application => "application"
+            .Profile => "profile"
+            .Workspace => "workspace"
+        }
+        let line = "Scope ${title}:"
+        let keys = psto_db_keys(svc, scope)
+        for k in keys {
+            let v = psto_db_get(svc, scope, k) ?? ""
+            line = "${line} ${k}=${v}"
+        }
+        out.push(line)
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn AbstractStorageService.log_details(svc: AbstractStorageService, scope: StorageScope) -> str {
+    match psto_physical_scope(svc, scope) {
+        .ApplicationShared => svc.log_details_application_shared.clone()
+        .Application => svc.log_details_application.clone()
+        .Profile => svc.log_details_profile.clone()
+        .Workspace => svc.log_details_workspace.clone()
+    }
+}
+
+// ---- Scope identity / switching / migration helpers ----
+
+pub fn AbstractStorageService.profile_id(svc: AbstractStorageService) -> str { svc.profile_id.clone() }
+pub fn AbstractStorageService.workspace_id(svc: AbstractStorageService) -> str { svc.workspace_id.clone() }
+pub fn AbstractStorageService.profile_shares_application(svc: AbstractStorageService) -> bool { svc.share_profile_with_application }
+
+pub fn AbstractStorageService.has_scope(svc: AbstractStorageService, id: StorageScopeId) -> bool {
+    match id {
+        .Profile { id } => svc.profile_id == id
+        .Workspace { id } => svc.workspace_id == id
+    }
+}
+
+/// `canSwitchProfile(from, to)`: false for same id or two profiles both using default storage.
+pub fn can_switch_profile(from: StorageProfile, to: StorageProfile) -> bool {
+    if from.id == to.id { return false }
+    if is_profile_using_default_storage(to) && is_profile_using_default_storage(from) { return false }
+    true
+}
+
+/// `switchData(oldStorage, newStorage, scope)`: emits external value-change events for keys
+/// whose value differs between the old and new snapshots, including keys only in the new one.
+pub fn AbstractStorageService.switch_data(mut svc: AbstractStorageService, old_items: Map<str, str>, new_items: Map<str, str>, scope: StorageScope) -> u64 {
+    let count: u64 = 0
+    psto_pause(mut svc)
+    let handled: Map<str, bool> = Map.new<str, bool>()
+    for (key, old_value) in old_items.entries() {
+        handled.insert(key.clone(), true)
+        let new_value = new_items.lookup_str(key)
+        if new_value != .Some(old_value.clone()) {
+            psto_emit_did_change_value(mut svc, scope, key.clone(), true)
+            count += 1
+        }
+    }
+    for (key, _) in new_items.entries() {
+        if handled.lookup_str(key) is .None {
+            psto_emit_did_change_value(mut svc, scope, key.clone(), true)
+            count += 1
+        }
+    }
+    psto_resume(mut svc)
+    count
+}
+
+/// Switches the active profile: rejects same id / both-default via `can_switch_profile`.
+/// With `preserve_data` the old profile values are copied into the new profile DB;
+/// otherwise the new profile starts empty. Emits external change events via `switch_data`.
+pub fn AbstractStorageService.switch_profile(mut svc: AbstractStorageService, to: StorageProfile, preserve_data: bool) -> bool {
+    let from = StorageProfile { id: svc.profile_id.clone(), is_default: svc.share_profile_with_application, use_default_global_state: false }
+    if !can_switch_profile(from, to) { return false }
+    // Emit will-save so clients can persist before switching.
+    psto_deliver_will_save(mut svc, WillSaveStateEvent { reason: .None })
+    let old_items = psto_db_snapshot(svc, .Profile)
+    let to_shared = is_profile_using_default_storage(to)
+    svc.profile_id = to.id.clone()
+    svc.share_profile_with_application = to_shared
+    if to_shared {
+        // New profile storage is application storage; old DB is closed/dropped.
+        svc.profile = StorageDb {}
+        svc.profile_targets = .None
+    } else {
+        let fresh = StorageDb {}
+        if preserve_data {
+            for (k, v) in old_items.entries() { let _ = fresh.set(k.clone(), v.clone(), true) }
+        }
+        svc.profile = fresh
+        svc.profile_targets = .None
+    }
+    let new_items = psto_db_snapshot(svc, .Profile)
+    let _ = svc.switch_data(old_items, new_items, .Profile)
+    svc.switch_count += 1
+    true
+}
+
+/// Switches the active workspace storage. `preserve_data` copies all old workspace keys
+/// into the new workspace DB; external change events are emitted through `switch_data`.
+pub fn AbstractStorageService.switch_workspace(mut svc: AbstractStorageService, to_workspace_id: str, preserve_data: bool) -> bool {
+    psto_deliver_will_save(mut svc, WillSaveStateEvent { reason: .None })
+    let old_items = psto_db_snapshot(svc, .Workspace)
+    let fresh = StorageDb {}
+    if preserve_data {
+        for (k, v) in old_items.entries() { let _ = fresh.set(k.clone(), v.clone(), true) }
+    }
+    svc.workspace = fresh
+    svc.workspace_id = to_workspace_id.clone()
+    svc.workspace_targets = .None
+    let new_items = psto_db_snapshot(svc, .Workspace)
+    let _ = svc.switch_data(old_items, new_items, .Workspace)
+    svc.switch_count += 1
+    true
+}
+
+/// Explicit data-migration helper: copies listed keys (values + target metadata) from
+/// `from` to `to`. Existing destination keys are preserved unless `overwrite` is true.
+/// Events are emitted as external changes. Returns number of migrated keys.
+pub fn AbstractStorageService.migrate_keys(
+    mut svc: AbstractStorageService, from: StorageScope, to: StorageScope, keys: Vec<str>, overwrite: bool
+) -> u64 {
+    let src_targets = psto_get_targets(mut svc, from)
+    let count: u64 = 0
+    for key in keys {
+        if key == TARGET_KEY || key == IS_NEW_KEY { continue }
+        let .Some(val) = psto_db_get(svc, from, key) else { continue }
+        if !overwrite && psto_db_get(svc, to, key) is .Some(_) { continue }
+        let target = src_targets.lookup_str(key) ?? .User
+        svc.store_ext(key.clone(), .Str { value: val.clone() }, to, target, true)
+        count += 1
+    }
+    count
+}
+
+/// Explicit data-migration helper: copies every non-marker key from `from` to `to`,
+/// preserving target metadata and emitting external change events.
+pub fn AbstractStorageService.migrate_scope(mut svc: AbstractStorageService, from: StorageScope, to: StorageScope, overwrite: bool) -> u64 {
+    if psto_physical_scope(svc, from) == psto_physical_scope(svc, to) { return 0 }
+    let keys = psto_db_keys(svc, from)
+    svc.migrate_keys(from, to, keys, overwrite)
+}
+
+// =============================================================================================
+// InMemoryStorageService
+
+/// `InMemoryStorageService`: four isolated in-memory scopes (`ApplicationShared`, `Application`,
+/// `Profile`, `Workspace`), no sharing between default profile and application, switch is a no-op
+/// in upstream and therefore remains available through the base helper but `hasScope` is false.
+pub struct InMemoryStorageService {
+    priv base: AbstractStorageService = AbstractStorageService {}
+}
+
+pub fn new_in_memory_storage_service() -> InMemoryStorageService {
+    let base = new_abstract_storage_service()
+    base.stop_flush_when_idle()
+    base.log_details_application = "inMemory (application)"
+    base.log_details_application_shared = "inMemory (application-shared)"
+    base.log_details_profile = "inMemory (profile)"
+    base.log_details_workspace = "inMemory (workspace)"
+    InMemoryStorageService { base }
+}
+
+pub fn InMemoryStorageService.base(svc: InMemoryStorageService) -> AbstractStorageService { svc.base.clone() }
+
+pub fn InMemoryStorageService.on_did_change_value(mut svc: InMemoryStorageService, scope: StorageScope, key: Option<str>) -> u64 {
+    svc.base.on_did_change_value(scope, key)
+}
+pub fn InMemoryStorageService.take_value_events(mut svc: InMemoryStorageService, id: u64) -> Vec<StorageValueChangeEvent> {
+    svc.base.take_value_events(id)
+}
+pub fn InMemoryStorageService.on_did_change_target(mut svc: InMemoryStorageService) -> u64 {
+    svc.base.on_did_change_target()
+}
+pub fn InMemoryStorageService.take_target_events(mut svc: InMemoryStorageService, id: u64) -> Vec<StorageTargetChangeEvent> {
+    svc.base.take_target_events(id)
+}
+pub fn InMemoryStorageService.on_will_save_state(mut svc: InMemoryStorageService) -> u64 {
+    svc.base.on_will_save_state()
+}
+pub fn InMemoryStorageService.take_will_save_events(mut svc: InMemoryStorageService, id: u64) -> Vec<WillSaveStateEvent> {
+    svc.base.take_will_save_events(id)
+}
+pub fn InMemoryStorageService.dispose_listener(mut svc: InMemoryStorageService, id: u64) {
+    svc.base.dispose_listener(id)
+}
+pub fn InMemoryStorageService.get(svc: InMemoryStorageService, key: str, scope: StorageScope) -> Option<str> {
+    svc.base.get(key, scope)
+}
+pub fn InMemoryStorageService.get_or(svc: InMemoryStorageService, key: str, scope: StorageScope, fallback: str) -> str {
+    svc.base.get_or(key, scope, fallback)
+}
+pub fn InMemoryStorageService.get_boolean(svc: InMemoryStorageService, key: str, scope: StorageScope) -> Option<bool> {
+    svc.base.get_boolean(key, scope)
+}
+pub fn InMemoryStorageService.get_boolean_or(svc: InMemoryStorageService, key: str, scope: StorageScope, fallback: bool) -> bool {
+    svc.base.get_boolean_or(key, scope, fallback)
+}
+pub fn InMemoryStorageService.get_number(svc: InMemoryStorageService, key: str, scope: StorageScope) -> Option<i64> {
+    svc.base.get_number(key, scope)
+}
+pub fn InMemoryStorageService.get_number_or(svc: InMemoryStorageService, key: str, scope: StorageScope, fallback: i64) -> i64 {
+    svc.base.get_number_or(key, scope, fallback)
+}
+pub fn InMemoryStorageService.get_object_json(svc: InMemoryStorageService, key: str, scope: StorageScope) -> Option<str> {
+    svc.base.get_object_json(key, scope)
+}
+pub fn InMemoryStorageService.get_object_json_or(svc: InMemoryStorageService, key: str, scope: StorageScope, fallback: str) -> str {
+    svc.base.get_object_json_or(key, scope, fallback)
+}
+pub fn InMemoryStorageService.get_object<T: std.Json>(svc: InMemoryStorageService, key: str, scope: StorageScope) -> Option<T> {
+    svc.base.get_object<T>(key, scope)
+}
+pub fn InMemoryStorageService.get_object_or<T: std.Json>(svc: InMemoryStorageService, key: str, scope: StorageScope, move fallback: T) -> T {
+    svc.base.get_object_or<T>(key, scope, fallback)
+}
+pub fn InMemoryStorageService.read_application_shared_value(svc: InMemoryStorageService, key: str) -> Option<str> {
+    svc.base.read_application_shared_value(key)
+}
+pub fn InMemoryStorageService.store(mut svc: InMemoryStorageService, key: str, value: StorageValue, scope: StorageScope, target: StorageTarget) {
+    svc.base.store(key, value, scope, target)
+}
+pub fn InMemoryStorageService.store_ext(mut svc: InMemoryStorageService, key: str, value: StorageValue, scope: StorageScope, target: StorageTarget, external: bool) {
+    svc.base.store_ext(key, value, scope, target, external)
+}
+pub fn InMemoryStorageService.store_str(mut svc: InMemoryStorageService, key: str, value: str, scope: StorageScope, target: StorageTarget) {
+    svc.base.store_str(key, value, scope, target)
+}
+pub fn InMemoryStorageService.store_bool(mut svc: InMemoryStorageService, key: str, value: bool, scope: StorageScope, target: StorageTarget) {
+    svc.base.store_bool(key, value, scope, target)
+}
+pub fn InMemoryStorageService.store_number(mut svc: InMemoryStorageService, key: str, value: i64, scope: StorageScope, target: StorageTarget) {
+    svc.base.store_number(key, value, scope, target)
+}
+pub fn InMemoryStorageService.store_object<T: std.Json>(mut svc: InMemoryStorageService, key: str, value: T, scope: StorageScope, target: StorageTarget) {
+    svc.base.store_object<T>(key, value, scope, target)
+}
+pub fn InMemoryStorageService.store_all(mut svc: InMemoryStorageService, entries: Vec<StorageEntry>, external: bool) {
+    svc.base.store_all(entries, external)
+}
+pub fn InMemoryStorageService.remove(mut svc: InMemoryStorageService, key: str, scope: StorageScope) {
+    svc.base.remove(key, scope)
+}
+pub fn InMemoryStorageService.remove_ext(mut svc: InMemoryStorageService, key: str, scope: StorageScope, external: bool) {
+    svc.base.remove_ext(key, scope, external)
+}
+pub fn InMemoryStorageService.compare_and_swap_application_shared_value(
+    mut svc: InMemoryStorageService, key: str, expected: Option<str>, new_value: str
+) -> CasResult {
+    svc.base.compare_and_swap_application_shared_value(key, expected, new_value)
+}
+pub fn InMemoryStorageService.keys(mut svc: InMemoryStorageService, scope: StorageScope, target: Option<StorageTarget>) -> Vec<str> {
+    svc.base.keys(scope, target)
+}
+pub fn InMemoryStorageService.initialize(mut svc: InMemoryStorageService) -> bool {
+    svc.base.initialize()
+}
+pub fn InMemoryStorageService.is_initialized(svc: InMemoryStorageService) -> bool { svc.base.is_initialized() }
+pub fn InMemoryStorageService.is_new(svc: InMemoryStorageService, scope: StorageScope) -> bool {
+    svc.base.is_new(scope)
+}
+pub fn InMemoryStorageService.has_pending_update(svc: InMemoryStorageService) -> bool {
+    svc.base.has_pending_update()
+}
+pub fn InMemoryStorageService.flush(mut svc: InMemoryStorageService, reason: WillSaveStateReason) -> u64 {
+    svc.base.flush(reason)
+}
+pub fn InMemoryStorageService.optimize(mut svc: InMemoryStorageService, scope: StorageScope) -> bool {
+    svc.base.optimize(scope)
+}
+pub fn InMemoryStorageService.close(mut svc: InMemoryStorageService) -> u64 {
+    svc.base.close()
+}
+pub fn InMemoryStorageService.clear_scope(mut svc: InMemoryStorageService, scope: StorageScope) -> u64 {
+    svc.base.clear_scope(scope)
+}
+pub fn InMemoryStorageService.clear(mut svc: InMemoryStorageService) -> u64 {
+    svc.base.clear()
+}
+pub fn InMemoryStorageService.log(mut svc: InMemoryStorageService) -> str {
+    svc.base.log()
+}
+pub fn InMemoryStorageService.has_scope(svc: InMemoryStorageService, id: StorageScopeId) -> bool {
+    let _ = svc
+    let _ = id
+    false
+}
+pub fn InMemoryStorageService.profile_id(svc: InMemoryStorageService) -> str { svc.base.profile_id() }
+pub fn InMemoryStorageService.workspace_id(svc: InMemoryStorageService) -> str { svc.base.workspace_id() }
+pub fn InMemoryStorageService.profile_shares_application(svc: InMemoryStorageService) -> bool { svc.base.profile_shares_application() }
+pub fn InMemoryStorageService.initialize_count(svc: InMemoryStorageService) -> u64 { svc.base.initialize_count() }
+pub fn InMemoryStorageService.flush_count(svc: InMemoryStorageService) -> u64 { svc.base.flush_count() }
+pub fn InMemoryStorageService.shutdown_flush_count(svc: InMemoryStorageService) -> u64 { svc.base.shutdown_flush_count() }
+pub fn InMemoryStorageService.optimize_count(svc: InMemoryStorageService) -> u64 { svc.base.optimize_count() }
+pub fn InMemoryStorageService.switch_count(svc: InMemoryStorageService) -> u64 { svc.base.switch_count() }
+pub fn InMemoryStorageService.flush_interval(svc: InMemoryStorageService) -> u64 { svc.base.flush_interval() }
+pub fn InMemoryStorageService.set_flush_interval(mut svc: InMemoryStorageService, interval: u64) { svc.base.set_flush_interval(interval) }
+pub fn InMemoryStorageService.should_flush_when_idle(svc: InMemoryStorageService) -> bool { svc.base.should_flush_when_idle() }
+pub fn InMemoryStorageService.stop_flush_when_idle(mut svc: InMemoryStorageService) { svc.base.stop_flush_when_idle() }
+pub fn InMemoryStorageService.log_details(svc: InMemoryStorageService, scope: StorageScope) -> str { svc.base.log_details(scope) }
+pub fn InMemoryStorageService.switch_profile(mut svc: InMemoryStorageService, to: StorageProfile, preserve_data: bool) -> bool {
+    // Upstream InMemory switchToProfile is a no-op; keep data stable and report no switch.
+    let _ = to
+    let _ = preserve_data
+    false
+}
+pub fn InMemoryStorageService.switch_workspace(mut svc: InMemoryStorageService, to_workspace_id: str, preserve_data: bool) -> bool {
+    let _ = to_workspace_id
+    let _ = preserve_data
+    false
+}
+pub fn InMemoryStorageService.migrate_keys(
+    mut svc: InMemoryStorageService, from: StorageScope, to: StorageScope, keys: Vec<str>, overwrite: bool
+) -> u64 {
+    svc.base.migrate_keys(from, to, keys, overwrite)
+}
+pub fn InMemoryStorageService.migrate_scope(mut svc: InMemoryStorageService, from: StorageScope, to: StorageScope, overwrite: bool) -> u64 {
+    svc.base.migrate_scope(from, to, overwrite)
+}
+pub fn InMemoryStorageService.switch_data(mut svc: InMemoryStorageService, old_items: Map<str, str>, new_items: Map<str, str>, scope: StorageScope) -> u64 {
+    svc.base.switch_data(old_items, new_items, scope)
+}

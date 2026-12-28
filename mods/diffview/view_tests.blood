@@ -1,0 +1,738 @@
+// Tests for the diff editor model, unchanged regions, revert, word spans, the conflict model,
+// the background worker and both views (headless draw). Cases follow RSCode's diff_editor.rs,
+// merge_editor/tests.rs and VS Code's hideUnchangedRegions / revert / merge-conflict behaviour.
+namespace aorta.diffview
+
+fn tvi(kind: FileKind, a: str, b: str) -> FileInfo {
+    FileInfo { original_name: a.clone(), modified_name: b.clone(), original_path: a.clone(), modified_path: b.clone(), kind }
+}
+
+fn tvi_same() -> FileInfo { tvi(.Modified, "f.blood", "f.blood") }
+
+fn numbered_lines(n: u64) -> str {
+    let out = ""
+    let i: u64 = 1u64
+    while i <= n {
+        out.push("line ")
+        std.text.push_u64(mut out, i)
+        out.push("\n")
+        i += 1u64
+    }
+    out
+}
+
+fn with_line_changed(n: u64, at: u64, replacement: str) -> str {
+    let out = ""
+    let i: u64 = 1u64
+    while i <= n {
+        if i == at { out.push(replacement) } else {
+            out.push("line ")
+            std.text.push_u64(mut out, i)
+        }
+        out.push("\n")
+        i += 1u64
+    }
+    out
+}
+
+fn option_is(t: Option<str>, want: str) -> bool {
+    match t {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Diff model
+
+test "diff view: rows align, changes are classified and next/previous follow goToDiff" {
+    let left = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\n"
+    let right = "a\nB\nc\nd\ne\nf\ng\nh\ni\nJ\nk\nnew\n"
+    let st = DiffView {}
+    st.load(tvi_same(), left, right, DiffOptions.standard())
+    assert st.change_count() == 3
+    // 12 original lines (the text ends with a newline, so the last model line is empty) and
+    // 13 modified lines: one added row for "new".
+    assert st.rows.len() == 13u64
+    // Row 0 same, row 1 changed (b -> B), row 9 changed (j -> J), last row added ("new").
+    assert st.rows[0].kind is .Same && st.rows[0].original == Option.Some(0u64) && st.rows[0].modified == Option.Some(0u64)
+    assert st.rows[1].kind is .Changed && st.rows[1].original == Option.Some(1u64) && st.rows[1].modified == Option.Some(1u64) && st.rows[1].change == Option.Some(0u64)
+    assert st.rows[9].kind is .Changed && st.rows[9].change == Option.Some(1u64)
+    assert st.rows[11].kind is .Added && st.rows[11].original is .None && st.rows[11].modified == Option.Some(11u64)
+    assert st.rows[12].kind is .Same && st.rows[12].original == Option.Some(11u64) && st.rows[12].modified == Option.Some(12u64)
+    assert st.change_kinds == [.Modify, .Modify, .Insert]
+    // Every original and modified line appears exactly once, in order.
+    let oi: u64 = 0
+    let mi: u64 = 0
+    for r in st.rows {
+        if r.original is .Some(o) { assert o == oi; oi += 1u64 }
+        if r.modified is .Some(m) { assert m == mi; mi += 1u64 }
+    }
+    assert oi == 12u64 && mi == 13u64
+
+    // Navigation starts on the first change; Next 1 -> 2 -> 3 -> wraps to 1; Prev wraps to last.
+    assert st.cursor_line == 2u64
+    assert diff_act(mut st, .NextChange, 20u64).notice == "Change 2 of 3"
+    assert st.cursor_line == 10u64
+    assert diff_act(mut st, .NextChange, 20u64).notice == "Change 3 of 3"
+    assert st.cursor_line == 12u64
+    assert st.modified_lines.len() == 13u64
+    // Cursor on change 3 (modified line 12): next has no change after it and wraps to the first.
+    assert diff_act(mut st, .NextChange, 20u64).notice == "Change 1 of 3"
+    assert st.cursor_line == 2u64
+    assert diff_act(mut st, .PreviousChange, 20u64).notice == "Change 3 of 3"
+    assert st.cursor_line == 12u64
+
+    // Cursor between changes: next is the first change after it, previous the last before it.
+    let _ = diff_act(mut st, .FocusLine { line: 5u64 }, 20u64)
+    assert st.cursor_line == 5u64
+    assert next_change_index(st) == Option.Some(1u64)
+    assert previous_change_index(st) == Option.Some(0u64)
+    let _ = diff_act(mut st, .FocusLine { line: 1u64 }, 20u64)
+    assert next_change_index(st) == Option.Some(0u64)
+    assert previous_change_index(st) == Option.Some(2u64)
+    // GoToChange selects and notices.
+    assert diff_act(mut st, .GoToChange { index: 1u64 }, 20u64).notice == "Change 2 of 3"
+    assert st.active_change == Option.Some(1u64)
+    assert diff_act(mut st, .GoToChange { index: 9u64 }, 20u64).notice == "No changes"
+
+    // Shortcuts: F7 next, Shift+F7 previous (VS Code accessibleDiffViewer next/prev).
+    assert key_action(.F { n: 7u8 }, ui.Mods {}) == Option.Some(DiffAction.NextChange)
+    assert key_action(.F { n: 7u8 }, ui.Mods { shift: true }) == Option.Some(DiffAction.PreviousChange)
+    assert key_action(.F { n: 8u8 }, ui.Mods {}) is .None
+    assert key_action(.Down, ui.Mods {}) is .None
+
+    // A file with no changes has no next/prev.
+    let same = DiffView {}
+    same.load(tvi_same(), left, left, DiffOptions.standard())
+    assert same.change_count() == 0u64
+    assert diff_act(mut same, .NextChange, 20u64).notice == "No changes"
+    assert diff_act(mut same, .PreviousChange, 20u64).notice == "No changes"
+}
+
+test "revert restores one change at a time, keeping CRLF, BOM and final-newline state" {
+    let left = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n"
+    let right = "l1\nX2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nX11\nl12\nadded\n"
+    let st = DiffView {}
+    st.load(tvi_same(), left, right, DiffOptions.standard())
+    assert st.change_count() == 3
+    // Middle change (line 11) first: only that line goes back.
+    let e1 = diff_act(mut st, .RevertChange { index: 1u64 }, 20u64)
+    assert option_is(e1.text, "l1\nX2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nadded\n")
+    assert st.change_count() == 2 && e1.rebuilt
+    assert st.active_change == Option.Some(1u64)   // still a change at index 1 ("added") and selected
+    // Revert the first remaining change (line 2).
+    let e2 = diff_act(mut st, .RevertChange { index: 0u64 }, 20u64)
+    assert option_is(e2.text, "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nadded\n")
+    assert st.change_count() == 1
+    // Revert the insertion; the view is identical to the original and has no changes left.
+    let e3 = diff_act(mut st, .RevertChange { index: 0u64 }, 20u64)
+    assert option_is(e3.text, left)
+    assert st.change_count() == 0
+    assert e3.notice == "Reverted change 1 of 1; no changes left"
+
+    // CRLF: reverting a middle line keeps CRLF on every line.
+    let cl = "one\r\ntwo old\r\nthree\r\nfour\r\n"
+    let cr = "one\r\ntwo new\r\nthree\r\nfour\r\n"
+    let cst = DiffView {}
+    cst.load(tvi_same(), cl, cr, DiffOptions.standard())
+    assert cst.change_count() == 1 && cst.original_eol == "\r\n"
+    let ce = diff_act(mut cst, .RevertChange { index: 0u64 }, 20u64)
+    assert option_is(ce.text, cl)
+
+    // CRLF vs LF only: no change at all (line endings compare equal).
+    let eol_only = DiffView {}
+    eol_only.load(tvi_same(), "a\r\nb\r\n", "a\nb\n", DiffOptions.standard())
+    assert eol_only.change_count() == 0
+    assert eol_only.rows.len() == 3u64
+
+    // Missing final newline: a change on the last line keeps it missing; the final-newline
+    // difference itself is one revertable change.
+    let nol = DiffView {}
+    nol.load(tvi_same(), "a\nb\nc", "a\nB\nc", DiffOptions.standard())
+    let ne = diff_act(mut nol, .RevertChange { index: 0u64 }, 20u64)
+    assert option_is(ne.text, "a\nb\nc")
+
+    let fin = DiffView {}
+    fin.load(tvi_same(), "a\nb\n", "a\nb", DiffOptions.standard())
+    assert fin.change_count() == 1
+    let fe = diff_act(mut fin, .RevertChange { index: 0u64 }, 20u64)
+    assert option_is(fe.text, "a\nb\n")
+
+    let unfin = DiffView {}
+    unfin.load(tvi_same(), "a\nb", "a\nb\n", DiffOptions.standard())
+    assert unfin.change_count() == 1
+    let ue = diff_act(mut unfin, .RevertChange { index: 0u64 }, 20u64)
+    assert option_is(ue.text, "a\nb")
+
+    // BOM of the modified file is kept when another line is reverted.
+    let bom = DiffView {}
+    bom.load(tvi_same(), "\u{feff}alpha\nbeta\n", "\u{feff}alpha\ngamma\n", DiffOptions.standard())
+    let be = diff_act(mut bom, .RevertChange { index: 0u64 }, 20u64)
+    assert option_is(be.text, "\u{feff}alpha\nbeta\n")
+
+    // Reverting a deleted file restores the original BOM and CRLF bytes exactly.
+    let gone = DiffView {}
+    gone.load(tvi(.Deleted, "old.blood", "old.blood"), "\u{feff}alpha\r\nbeta\r\n", "", DiffOptions.standard())
+    assert gone.change_count() == 1
+    let ge = diff_act(mut gone, .RevertChange { index: 0u64 }, 20u64)
+    assert option_is(ge.text, "\u{feff}alpha\r\nbeta\r\n")
+
+    // Reverting an added file removes its BOM with its lines.
+    let fresh = DiffView {}
+    fresh.load(tvi(.Added, "new.blood", "new.blood"), "", "\u{feff}only\n", DiffOptions.standard())
+    let fre = diff_act(mut fresh, .RevertChange { index: 0u64 }, 20u64)
+    assert option_is(fre.text, "")
+
+    // Out-of-range revert is refused and changes nothing.
+    let bad = DiffView {}
+    bad.load(tvi_same(), "a\n", "b\n", DiffOptions.standard())
+    let x = diff_act(mut bad, .RevertChange { index: 5u64 }, 20u64)
+    assert x.text is .None
+    assert bad.change_count() == 1
+}
+
+test "added, deleted and renamed files and very long lines" {
+    // Added file: original is the empty document, all new lines are on the modified side.
+    let added = DiffView {}
+    added.load(tvi(.Added, "new.blood", "new.blood"), "", "one\ntwo\nthree\n", DiffOptions.standard())
+    assert added.change_count() == 1
+    assert added.info.kind is .Added
+    assert diff_title(added) == "new.blood"
+    let adds: u64 = 0
+    for r in added.rows { if r.kind is .Added { adds += 1u64 } }
+    assert adds >= 2u64
+    let back = diff_act(mut added, .RevertChange { index: 0u64 }, 20u64)
+    assert option_is(back.text, "")
+    assert added.change_count() == 0
+
+    // Deleted file: every removed line is on the original side; reverting restores the text.
+    let deleted = DiffView {}
+    deleted.load(tvi(.Deleted, "old.blood", "old.blood"), "one\ntwo\nthree\n", "", DiffOptions.standard())
+    assert deleted.change_count() == 1
+    assert deleted.info.kind is .Deleted
+    let goes: u64 = 0
+    for r in deleted.rows { if r.kind is .Removed { goes += 1u64 } }
+    assert goes >= 3u64
+    let restored = diff_act(mut deleted, .RevertChange { index: 0u64 }, 20u64)
+    assert option_is(restored.text, "one\ntwo\nthree\n")
+
+    // Renamed file without edits: no changes, the title carries both names.
+    let renamed = DiffView {}
+    renamed.load(tvi(.Renamed, "lexer.blood", "lexer_scan.blood"), "same\nlines\n", "same\nlines\n", DiffOptions.standard())
+    assert renamed.change_count() == 0
+    assert renamed.info.kind is .Renamed
+    assert diff_title(renamed) == "lexer.blood \u{2192} lexer_scan.blood"
+    assert diff_kind_note(renamed).contains("Renamed")
+
+    // Very long lines: the diff stays exact inside the 30,000-byte line and only the visible
+    // slice is ever laid out for painting.
+    let long_a = "x"
+    let long_b = "x"
+    let i: u64 = 0
+    while i < 20000u64 {
+        long_a.push("y")
+        long_b.push("y")
+        i += 1u64
+    }
+    long_a.push(" END_A\n")
+    long_b.push(" END_B\n")
+    let big = DiffView {}
+    big.load(tvi_same(), long_a, long_b, DiffOptions.standard())
+    assert big.change_count() == 1
+    let row = big.rows[0]
+    assert row.kind is .Changed
+    let spans = row_char_spans(big, row)
+    assert spans.0.len() == 1u64 && spans.1.len() == 1u64
+    let bs_a = spans_to_bytes(long_a, spans.0.clone())
+    let bs_b = spans_to_bytes(long_b, spans.1.clone())
+    assert long_a[bs_a[0].start..bs_a[0].end] == "A"
+    assert long_b[bs_b[0].start..bs_b[0].end] == "B"
+    let shown = display_line(long_a, 80u64)
+    assert scalar_len(shown) == 80u64
+    // Reverting the word change leaves one clean long line.
+    let rev = diff_act(mut big, .RevertChange { index: 0u64 }, 20u64)
+    assert option_is(rev.text, long_a)
+}
+
+test "word-level spans cover whole words and empty changes are markers" {
+    let left = "let value = alpha + beta;\n"
+    let right = "let value = alpha + gamma;\n"
+    let st = DiffView {}
+    st.load(tvi_same(), left, right, DiffOptions.standard())
+    let row = st.rows[0]
+    assert row.kind is .Changed
+    let spans = row_char_spans(st, row)
+    let lb = spans_to_bytes(left, spans.0.clone())
+    let rb = spans_to_bytes(right, spans.1.clone())
+    assert lb.len() == 1u64 && rb.len() == 1u64
+    assert left[lb[0].start..lb[0].end] == "beta"
+    assert right[rb[0].start..rb[0].end] == "gamma"
+    // A pure insertion inside a line is an empty span at the insertion column on the original
+    // side and a non-empty span on the modified side; the empty span paints as a 3 px bar.
+    let il = "if b == 32u8 {\n"
+    let ir = "if b == 32u8 || b == 9u8 {\n"
+    let ins = DiffView {}
+    ins.load(tvi_same(), il, ir, DiffOptions.standard())
+    let irow = ins.rows[0]
+    let ispans = row_char_spans(ins, irow)
+    let saw_empty = false
+    for s in ispans.0.clone() {
+        if s.start == s.end { saw_empty = true }
+    }
+    assert saw_empty
+    assert !ispans.1.is_empty()
+    // Direct span rules: whole-line coverage suppresses the word highlight; a range ending at
+    // column 1 of a later line does not touch that line.
+    let whole = OffsetRange { start: 0u64, end: 4u64 }
+    assert span_covers_line(whole, "beta")
+    assert !span_covers_line(whole, "beta gamma")
+    let range1: Vec<RangeMapping> = [RangeMapping { original: Range.new(1, 2, 2, 1), modified: Range.new(1, 2, 2, 1) }]
+    assert inner_spans_on_line(range1, false, 2u64, 5u64).is_empty()
+    let range2: Vec<RangeMapping> = [RangeMapping { original: Range.new(1, 1, 1, 6), modified: Range.new(1, 1, 1, 6) }]
+    assert inner_spans_on_line(range2, false, 1u64, 5u64) == [OffsetRange { start: 0u64, end: 5u64 }]
+}
+
+test "hidden unchanged regions follow fromDiffs, show more, collapse and show all" {
+    // 30 lines, one word change at line 15.
+    let left = numbered_lines(30u64)
+    let right = with_line_changed(30u64, 15u64, "line fifteen")
+    let st = DiffView {}
+    st.hide_unchanged = true
+    st.load(tvi_same(), left, right, DiffOptions.standard())
+    assert st.change_count() == 1
+    // Leading run lines 1..14: at the start, so only its last 3 lines stay visible (context).
+    // Trailing run lines 16..30: at the end, its first 3 lines stay visible.
+    assert st.regions.len() == 2u64
+    assert st.regions[0].original_line == 1u64 && st.regions[0].line_count == 11u64
+    assert st.regions[0].hidden_original() == LineRange { start: 1, end: 12 }
+    assert st.regions[1].original_line == 19u64 && st.regions[1].line_count == 13u64
+    assert st.regions[1].hidden_modified() == LineRange { start: 19, end: 32 }
+    // Items: gap bar, visible rows 12..18 (7 rows), trailing gap bar.
+    assert st.items.len() == 9u64
+    assert st.items[0].kind is .Gap && st.items[0].index == 0u64
+    assert st.items[1].kind is .Row && st.rows[st.items[1].index].original == Option.Some(11u64)
+    assert st.items[8].kind is .Gap && st.items[8].index == 1u64
+    // showMoreBelow(20) on the leading region reveals all 11 lines.
+    let _ = diff_act(mut st, .RevealMoreBelow { ri: 0u64 }, 20u64)
+    assert st.regions[0].is_fully_revealed()
+    assert st.items.len() == 19u64 && st.items[0].kind is .Row
+    // Collapse all hides both regions again; ShowAllUnchanged shows every line.
+    let _ = diff_act(mut st, .CollapseAllUnchanged, 20u64)
+    assert !st.regions[0].is_fully_revealed() && !st.regions[1].is_fully_revealed()
+    assert st.items.len() == 9u64
+    let _ = diff_act(mut st, .ShowAllUnchanged, 20u64)
+    assert st.items.len() == 31u64
+    // RevealMoreAbove on the trailing region shows its last 20 lines (all 13).
+    let _ = diff_act(mut st, .CollapseAllUnchanged, 20u64)
+    let _ = diff_act(mut st, .RevealMoreAbove { ri: 1u64 }, 20u64)
+    assert st.regions[1].is_fully_revealed()
+    assert st.items.len() == 21u64
+    // Toggling the option off removes regions and bars; toggling it on collapses again.
+    let _ = diff_act(mut st, .ToggleHideUnchanged, 20u64)
+    assert !st.hide_unchanged && st.regions.is_empty() && st.items.len() == 31u64
+    let _ = diff_act(mut st, .ToggleHideUnchanged, 20u64)
+    assert st.hide_unchanged && st.regions.len() == 2u64 && st.items.len() == 9u64
+
+    // A file with no changes never shows a collapsed bar for the whole file.
+    let same = DiffView {}
+    same.hide_unchanged = true
+    same.load(tvi_same(), left, left, DiffOptions.standard())
+    assert same.regions.is_empty() && same.items.len() == 31u64
+
+    // Short runs (below min_context*2 + min_hidden) are never hidden.
+    let short = DiffView {}
+    short.hide_unchanged = true
+    short.load(tvi_same(), numbered_lines(8u64), with_line_changed(8u64, 5u64, "five"), DiffOptions.standard())
+    // Leading 4 lines (< 3+3) stay; trailing 3 lines stay.
+    assert short.regions.is_empty()
+}
+
+test "layout helpers: inline breakpoint, sash geometry, scrolling and slices" {
+    let st = DiffView {}
+    st.load(tvi_same(), numbered_lines(60u64), numbered_lines(60u64), DiffOptions.standard())
+    // VS Code: side by side when width > 900, inline when space is limited.
+    assert !st.inline_now(1280.0)
+    assert st.inline_now(900.0) && st.inline_now(620.0)
+    let forced = DiffView { force_inline: true }
+    assert forced.inline_now(1600.0)
+    let never = DiffView { inline_when_narrow: false }
+    assert !never.inline_now(500.0)
+    let only_inline = DiffView { render_side_by_side: false }
+    assert only_inline.inline_now(1600.0)
+
+    // Sash: default ratio 0.5 floored, each side at least 100 px unless the window is too small.
+    assert sash_left(Option.None, 1280.0) == 640.0
+    assert sash_left(Option.Some(0.25f32), 1200.0) == 300.0
+    assert sash_left(Option.Some(0.05f32), 1200.0) == 100.0
+    assert sash_left(Option.Some(0.95f32), 1200.0) == 1100.0
+    assert sash_left(Option.None, 160.0) == 80.0
+
+    // Scrolling clamps to the item list and is moved by wheel rows.
+    let long = DiffView {}
+    long.load(tvi_same(), with_line_changed(60u64, 30u64, "changed"), numbered_lines(60u64), DiffOptions.standard())
+    let total = long.items.len()
+    let e1 = diff_act(mut long, .ScrollBy { lines: 10i64, page: 20u64 }, 20u64)
+    assert long.top == 10u64 && e1.moved
+    let _ = diff_act(mut long, .ScrollBy { lines: -50i64, page: 20u64 }, 20u64)
+    assert long.top == 0u64
+    let _ = diff_act(mut long, .ScrollTo { item: 99999u64, page: 20u64 }, 20u64)
+    assert long.top == total - 1u64
+    let _ = diff_act(mut long, .ScrollTo { item: 0u64, page: 20u64 }, 20u64)
+    assert long.top == 0u64
+
+    // display_line expands tabs to 4-column stops, drops \r, and cuts at the column cap.
+    let shown = display_line("\tab\rcd", 6u64)
+    assert shown == "    ab"
+    assert display_line("abc\r", 10u64) == "abc"
+    assert x_col("\tab", 0u64, 10.0) == 0.0
+    assert x_col("\tab", 1u64, 10.0) == 40.0
+    assert x_col("\tab", 2u64, 10.0) == 50.0
+    assert x_col("\tab", 3u64, 10.0) == 60.0
+    assert x_col("\tab", 4u64, 10.0) == 60.0
+    assert x_col("\tab", 5u64, 10.0) == 60.0
+    // Measured cell grid: wide characters and emoji take two cells, tabs stop every four.
+    assert x_col("日本語", 1u64, 10.0) == 20.0
+    assert x_col("日本語", 3u64, 10.0) == 60.0
+    assert x_col("a😀b", 2u64, 10.0) == 30.0
+    assert x_col("a😀b", 3u64, 10.0) == 40.0
+    assert cluster_cells("日", 0u64) == 2u64
+    assert cluster_cells("\t", 1u64) == 3u64
+    assert cluster_cells("😀", 0u64) == 2u64
+    // A tab inside a word highlight keeps the span on screen cells.
+    assert display_line("\tif b", 5u64) == "    i"
+
+    // ToggleInline flips the forced inline flag; F7 etc. are the only keys mapped.
+    let toggled = DiffView {}
+    toggled.load(tvi_same(), "a\n", "b\n", DiffOptions.standard())
+    let _ = diff_act(mut toggled, .ToggleInline, 20u64)
+    assert toggled.force_inline && toggled.inline_now(1600.0)
+    let _ = diff_act(mut toggled, .ToggleInline, 20u64)
+    assert !toggled.force_inline
+    assert item_height(.Row, ROW_H) == ROW_H && item_height(.Gap, ROW_H) == HIDDEN_BAR_H
+}
+
+// ---------------------------------------------------------------------------------------------
+// Conflict view
+
+fn conflict_sample() -> str {
+    "top\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\nmid\n<<<<<<< HEAD\nA\n||||||| base\nB\n=======\nC\n>>>>>>> branch\nend"
+}
+
+test "conflict view: action rows, accept current, incoming and both, undo, navigation, compare" {
+    let text = conflict_sample()
+    let cv = ConflictView {}
+    ConflictView.load(mut cv, tvi(.Modified, "m.txt", "m.txt"), text.clone())
+    assert cv.ok && cv.total_conflicts == 2u64 && cv.unresolved == 2u64 && cv.resolved == 0u64
+    // Display: Context(top), Action(0), Current(ours), Incoming(theirs), Context(mid), Action(1),
+    // Current(A), Incoming(C), Context(end). The common ancestor (B) is hidden by default.
+    assert cv.lines.len() == 9u64
+    assert cv.lines[0].lane is .Context && cv.lines[0].text == "top"
+    assert cv.lines[1].lane is .Action && cv.lines[1].block == 0u64
+    assert cv.lines[2].lane is .Current && cv.lines[2].text == "ours"
+    assert cv.lines[3].lane is .Incoming && cv.lines[3].text == "theirs"
+    assert cv.lines[4].lane is .Context && cv.lines[4].text == "mid"
+    assert cv.lines[5].lane is .Action && cv.lines[5].block == 1u64
+    assert cv.lines[6].lane is .Current && cv.lines[6].text == "A"
+    assert cv.lines[7].lane is .Incoming && cv.lines[7].text == "C"
+    assert cv.lines[8].lane is .Context && cv.lines[8].text == "end"
+    // CodeLens titles as VS Code's merge-conflict provider.
+    assert LINK_CURRENT == "Accept Current Change" && LINK_INCOMING == "Accept Incoming Change"
+    assert LINK_BOTH == "Accept Both Changes" && LINK_COMPARE == "Compare Changes"
+    // The common ancestor appears when asked for.
+    let _ = conflict_act(mut cv, .ToggleBase, 20u64)
+    assert cv.lines.len() == 10u64 && cv.lines[7].lane is .Base && cv.lines[7].text == "B"
+    let _ = conflict_act(mut cv, .ToggleBase, 20u64)
+    assert cv.lines.len() == 9u64
+
+    // Accept Current Change on the first conflict.
+    let e1 = conflict_act(mut cv, .Accept { block: 0u64, choice: .Current }, 20u64)
+    assert e1.notice == "Resolved 1 of 2 conflicts; 1 left."
+    assert cv.resolved == 1u64 && cv.unresolved == 1u64
+    assert option_is(e1.text, "top\nours\nmid\n<<<<<<< HEAD\nA\n||||||| base\nB\n=======\nC\n>>>>>>> branch\nend")
+    // Block 0 is resolved: no action row above it, its accepted line is plain Resolved text.
+    assert cv.blocks[0].item_index == 1u64
+    assert cv.lines[1].lane is .Resolved && cv.lines[1].text == "ours"
+    assert cv.lines[2].lane is .Context && cv.lines[2].text == "mid"
+    assert cv.lines[3].lane is .Action && cv.lines[3].block == 1u64
+
+    // Accept Incoming Change on the second conflict: everything resolved.
+    let e2 = conflict_act(mut cv, .Accept { block: 1u64, choice: .Incoming }, 20u64)
+    assert e2.notice == "All conflicts resolved (2 of 2)."
+    assert cv.unresolved == 0u64 && cv.resolved == 2u64
+    assert option_is(e2.text, "top\nours\nmid\nC\nend")
+    assert cv.lines.len() == 5u64   // top, ours, mid, C, end: no action rows remain
+    let actions: u64 = 0
+    for l in cv.lines { if l.lane is .Action { actions += 1u64 } }
+    assert actions == 0u64
+
+    // Navigation with nothing unresolved reports the same notices as the extension.
+    assert conflict_act(mut cv, .NextConflict, 20u64).notice == "All conflicts resolved (2 of 2)."
+    assert conflict_act(mut cv, .PreviousConflict, 20u64).notice == "All conflicts resolved (2 of 2)."
+
+    // Undo restores the second conflict to markers and brings its action row back.
+    let e3 = conflict_act(mut cv, .Undo, 20u64)
+    assert cv.unresolved == 1u64 && cv.resolved == 1u64
+    assert option_is(e3.text, "top\nours\nmid\n<<<<<<< HEAD\nA\n||||||| base\nB\n=======\nC\n>>>>>>> branch\nend")
+    assert e3.notice == "Undid the last resolution."
+    assert cv.blocks[1].choice is .None
+
+    // Accept Both Changes writes current then incoming with nothing between them.
+    let e4 = conflict_act(mut cv, .Accept { block: 1u64, choice: .Both }, 20u64)
+    assert option_is(e4.text, "top\nours\nmid\nA\nC\nend")
+
+    // Accepting an unknown conflict does nothing; undo past the end is refused cleanly.
+    let cv_bad = ConflictView {}
+    ConflictView.load(mut cv_bad, tvi(.Modified, "m.txt", "m.txt"), text.clone())
+    let bad = conflict_act(mut cv_bad, .Accept { block: 9u64, choice: .Current }, 20u64)
+    assert bad.text is .None && cv_bad.unresolved == 2u64
+    assert conflict_act(mut cv_bad, .Undo, 20u64).notice == "Nothing to undo."
+
+    // Compare Changes: left has every conflict's current side, right its incoming side, and the
+    // title is "{file}: Current Changes ↔ Incoming Changes".
+    let cmp = conflict_act(mut cv_bad, .Compare { block: 0u64 }, 20u64)
+    match cmp.compare {
+        .Some(req) => {
+            assert req.title == "m.txt: Current Changes \u{2194} Incoming Changes"
+            assert req.left == "top\nours\nmid\nA\nend"
+            assert req.right == "top\ntheirs\nmid\nC\nend"
+            assert req.line == 2u64
+        }
+        .None => assert false
+    }
+}
+
+test "conflict view: navigation, base choice, malformed markers, CRLF and files without conflicts" {
+    let text = conflict_sample()
+    let cv = ConflictView {}
+    ConflictView.load(mut cv, tvi(.Modified, "m.txt", "m.txt"), text)
+    // Next conflict moves the cursor to conflict 1, then wraps to the first unresolved.
+    let n1 = conflict_act(mut cv, .NextConflict, 20u64)
+    assert n1.notice == "Conflict 1 of 2" && cv.active_conflict == Option.Some(0u64)
+    let n2 = conflict_act(mut cv, .NextConflict, 20u64)
+    assert n2.notice == "Conflict 2 of 2" && cv.active_conflict == Option.Some(1u64)
+    let p1 = conflict_act(mut cv, .PreviousConflict, 20u64)
+    assert p1.notice == "Conflict 1 of 2" && cv.active_conflict == Option.Some(0u64)
+    // Resolving conflict 0 skips it when navigating.
+    let _ = conflict_act(mut cv, .Accept { block: 0u64, choice: .Both }, 20u64)
+    assert cv.unresolved == 1u64
+    let p2 = conflict_act(mut cv, .PreviousConflict, 20u64)
+    assert p2.notice == "Conflict 2 of 2"
+    assert conflict_act(mut cv, .NextConflict, 20u64).notice == "Conflict 2 of 2"
+
+    // Text without markers is fine and has no conflicts.
+    let plain = ConflictView {}
+    ConflictView.load(mut plain, tvi(.Modified, "p.txt", "p.txt"), "just\ntext\n")
+    assert plain.ok && plain.total_conflicts == 0u64 && plain.lines.len() == 3u64
+    assert conflict_status(plain) == NO_CONFLICTS
+    assert conflict_act(mut plain, .NextConflict, 20u64).notice == NO_CONFLICTS
+
+    // Malformed markers: the buffer is not touched; the first fault is reported with its line.
+    let bad = ConflictView {}
+    ConflictView.load(mut bad, tvi(.Modified, "b.txt", "b.txt"), "<<<<<<< HEAD\nours\n>>>>>>> branch\n")
+    assert !bad.ok && bad.merge is .None && bad.blocks.is_empty()
+    assert bad.problem == "Conflict marker error at line 3: conflict has no separator before its end marker."
+    assert bad.lines.len() == 4u64   // raw lines (and the empty line after the final newline) as context
+    let bad_e = conflict_act(mut bad, .Accept { block: 0u64, choice: .Current }, 20u64)
+    assert bad_e.text is .None && bad_e.notice.contains("Conflict marker error at line 3")
+    assert compare_request(bad, 0u64) is .None
+    assert bad.text_now() == "<<<<<<< HEAD\nours\n>>>>>>> branch\n"
+
+    // CRLF conflict blocks keep CRLF when accepted and when compared.
+    let crlf = "head\r\n<<<<<<< HEAD\r\nours\r\n=======\r\ntheirs\r\n>>>>>>> branch\r\ntail\r\n"
+    let cw = ConflictView {}
+    ConflictView.load(mut cw, tvi(.Modified, "c.txt", "c.txt"), crlf)
+    assert cw.total_conflicts == 1u64 && cw.blocks[0].current_lines == ["ours"]
+    let ec = conflict_act(mut cw, .Accept { block: 0u64, choice: .Current }, 20u64)
+    assert option_is(ec.text, "head\r\nours\r\ntail\r\n")
+    // An empty current side accepted as current removes the whole block.
+    let empty_side = "a\n<<<<<<< HEAD\n=======\nincoming\n>>>>>>> b\nc\n"
+    let ew = ConflictView {}
+    ConflictView.load(mut ew, tvi(.Modified, "e.txt", "e.txt"), empty_side)
+    assert ew.blocks[0].current_lines.is_empty() && ew.blocks[0].incoming_lines == ["incoming"]
+    let ee = conflict_act(mut ew, .Accept { block: 0u64, choice: .Current }, 20u64)
+    assert option_is(ee.text, "a\nc\n")
+
+    // Scrolling the conflict list clamps.
+    let many = ConflictView {}
+    let k: u64 = 0
+    let body = ""
+    while k < 40u64 {
+        body.push("<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> b\n")
+        k += 1u64
+    }
+    let many_text = "start\n"
+    many_text.push(body)
+    ConflictView.load(mut many, tvi(.Modified, "many.txt", "many.txt"), many_text)
+    assert many.total_conflicts == 40u64
+    let _ = conflict_act(mut many, .ScrollBy { lines: 12i64, page: 20u64 }, 20u64)
+    assert many.top == 12u64
+    let _ = conflict_act(mut many, .ScrollBy { lines: -99i64, page: 20u64 }, 20u64)
+    assert many.top == 0u64
+    let _ = conflict_act(mut many, .ScrollTo { item: 99999u64, page: 20u64 }, 20u64)
+    assert many.top == many.lines.len() - 1u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Background worker
+
+test "background diff worker answers with the diff and its elapsed time; adopt keeps the view" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let jobs = std.sync.Channel.new<DiffJob>(8u64)
+            let replies = std.sync.Channel.new<DiffReply>(8u64)
+            let task = fork { serve(jobs, replies) }
+            let left = numbered_lines(400u64)
+            let right = with_line_changed(400u64, 200u64, "line two hundred")
+            assert submit(jobs, 7u64, left.clone(), right.clone(), DiffOptions.standard())
+            assert submit(jobs, 8u64, left.clone(), right.clone(), DiffOptions.standard())
+            let got: u64 = 0
+            let spins: u64 = 0
+            while got < 2u64 && spins < 4000u64 {
+                let batch: Vec<DiffReply> = []
+                if replies.drain(mut batch) > 0u64 {
+                    for reply in move batch {
+                        if reply.gen == 8u64 {
+                            assert reply.diff.changes.len() == 1u64
+                            let st = DiffView {}
+                            st.adopt(tvi_same(), left.clone(), right.clone(), DiffOptions.standard(), move reply.diff)
+                            assert st.change_count() == 1u64
+                            assert st.rows.len() == 401u64
+                            assert st.rows[199].kind is .Changed
+                        } else {
+                            assert reply.gen == 7u64 && reply.diff.changes.len() == 1u64
+                        }
+                        got += 1u64
+                    }
+                }
+                let pause = std.sync.WaitFlag.new()
+                let _ = pause.wait_timeout(1000000u64)
+                pause.close()
+                spins += 1u64
+            }
+            assert got == 2u64
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move task)
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move replies)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headless drawing
+
+enum TvMsg {
+    Diff { act: DiffAction }
+    Conflict { act: ConflictAction }
+}
+
+fn tv_draw_diff(s: DiffView, mut v: ui.View<TvMsg>) {
+    diff_view(mut v, s, Look.dark2026(), |move act| .Diff { act: move act })
+}
+
+fn tv_draw_conflict(cv: ConflictView, mut v: ui.View<TvMsg>) {
+    conflict_view(mut v, cv, Look.dark2026(), |move act| .Conflict { act: move act })
+}
+
+test "headless: diff and conflict views draw visible rows only and switch to inline below 900 px" {
+    // Side by side at 1280 x 760 with the sample-sized file.
+    let st = DiffView {}
+    st.load(tvi_same(), numbered_lines(80u64), with_line_changed(80u64, 40u64, "line forty"), DiffOptions.standard())
+    let w = ui.Scene.open<TvMsg>(256u64, 1280.0, 760.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(st, mut sh, text, tv_draw_diff)
+    let nodes = w.node_count()
+    assert nodes > 10u64 && nodes < 60u64
+    // Narrower than the 900 px breakpoint: inline view, still small node count.
+    let w2 = ui.Scene.open<TvMsg>(256u64, 820.0, 600.0)
+    let sh2 = ui.Window.headless(.Dark)
+    let _ = w2.step_with(st, mut sh2, text, tv_draw_diff)
+    assert w2.node_count() > 10u64 && w2.node_count() < 60u64
+    // Hidden unchanged regions, inline forced.
+    let hidden = DiffView { force_inline: true, hide_unchanged: true }
+    hidden.load(tvi_same(), numbered_lines(80u64), with_line_changed(80u64, 40u64, "line forty"), DiffOptions.standard())
+    assert hidden.items.len() < hidden.rows.len()
+    let w3 = ui.Scene.open<TvMsg>(256u64, 700.0, 500.0)
+    let sh3 = ui.Window.headless(.Dark)
+    let _ = w3.step_with(hidden, mut sh3, text, tv_draw_diff)
+    assert w3.node_count() > 10u64 && w3.node_count() < 60u64
+
+    // A 2,000-line diff: painted rows add no nodes, so the scene stays tiny.
+    let big = DiffView {}
+    big.load(tvi_same(), numbered_lines(2000u64), with_line_changed(2000u64, 800u64, "line eight hundred"), DiffOptions.standard())
+    let w4 = ui.Scene.open<TvMsg>(256u64, 1280.0, 760.0)
+    let sh4 = ui.Window.headless(.Dark)
+    let _ = w4.step_with(big, mut sh4, text, tv_draw_diff)
+    assert w4.node_count() > 10u64 && w4.node_count() < 60u64
+
+    // Conflict view: toolbar plus painted rows and CodeLens links.
+    let cv = ConflictView {}
+    ConflictView.load(mut cv, tvi(.Modified, "m.txt", "m.txt"), conflict_sample())
+    let w5 = ui.Scene.open<TvMsg>(256u64, 900.0, 600.0)
+    let sh5 = ui.Window.headless(.Dark)
+    let _ = w5.step_with(cv, mut sh5, text, tv_draw_conflict)
+    assert w5.node_count() > 8u64 && w5.node_count() < 40u64
+    // Malformed and empty conflict states draw too.
+    let bad = ConflictView {}
+    ConflictView.load(mut bad, tvi(.Modified, "b.txt", "b.txt"), "<<<<<<< HEAD\nours\n")
+    let w6 = ui.Scene.open<TvMsg>(256u64, 640.0, 320.0)
+    let sh6 = ui.Window.headless(.Dark)
+    let _ = w6.step_with(bad, mut sh6, text, tv_draw_conflict)
+    assert w6.node_count() > 4u64
+    let empty = ConflictView {}
+    ConflictView.load(mut empty, tvi(.Modified, "e.txt", "e.txt"), "no markers\n")
+    let w7 = ui.Scene.open<TvMsg>(256u64, 640.0, 320.0)
+    let sh7 = ui.Window.headless(.Dark)
+    let _ = w7.step_with(empty, mut sh7, text, tv_draw_conflict)
+    assert w7.node_count() > 4u64
+}
+
+struct ClickState {
+    diff: DiffView
+    acts: Vec<DiffAction> = []
+}
+
+fn click_draw(s: ClickState, mut v: ui.View<TvMsg>) {
+    v.row("root", ui.Box.fill()) { mut v =>
+        diff_view(mut v, s.diff, Look.dark2026(), |move act| .Diff { act: move act })
+    }
+}
+
+fn on_click(mut s: ClickState, move m: TvMsg, move cmds: ui.Cmds<TvMsg>) -> ui.Cmds<TvMsg> {
+    match move m {
+        .Diff { act } => s.acts.push(act)
+        _ => {}
+    }
+    cmds
+}
+
+test "headless: clicking the Next Change toolbar button emits the action and the model advances" {
+    // The toolbar buttons are real nodes: find diff-view -> diff-toolbar -> diff-next -> action.
+    let st = DiffView {}
+    st.load(tvi_same(), "a\nb\nc\nd\ne\nf\ng\nh\n", "a\nB\nc\nd\ne\nf\ng\nH\n", DiffOptions.standard())
+    let cs = ClickState { diff: st, acts: [] }
+    let w = ui.Scene.open<TvMsg>(256u64, 1000.0, 620.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(cs, mut sh, text, click_draw)
+    let id = ui.key("root").child("diff-view").child("diff-toolbar").child("diff-next")
+    match w.rect_of(id) {
+        .Some(r) => {
+            let cx = r.x + r.w * 0.5
+            let cy = r.y + r.h * 0.5
+            w.input_with(mut cs, .Move { x: cx, y: cy }, click_draw, on_click)
+            w.input_with(mut cs, .Down { x: cx, y: cy }, click_draw, on_click)
+            w.input_with(mut cs, .Up { x: cx, y: cy }, click_draw, on_click)
+            let saw_next = false
+            for a in cs.acts { if a is .NextChange { saw_next = true } }
+            assert saw_next
+            // Applying the emitted action advances: cursor starts on change 1 (line 2), Next selects 2.
+            let e = diff_act(mut cs.diff, .NextChange, 20u64)
+            assert e.notice == "Change 2 of 2" && cs.diff.cursor_line == 8u64
+            let _ = id
+        }
+        .None => assert false
+    }
+}

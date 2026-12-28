@@ -1,0 +1,3279 @@
+/// Ported from VS Code 1.151.0:
+///   src/vs/editor/common/core/wordCharacterClassifier.ts
+///   src/vs/editor/common/cursor/cursorWordOperations.ts
+///   src/vs/editor/contrib/wordOperations/browser/wordOperations.ts
+///   src/vs/editor/contrib/wordPartOperations/browser/wordPartOperations.ts
+///   src/vs/editor/common/core/wordHelper.ts (USUAL_WORD_SEPARATORS)
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// Word and subword navigation/deletion for the desktop editor's buffers. Positions follow
+/// VS Code: 1-based line and UTF-16 column, converted to UTF-8 byte offsets at the Buffer edge.
+namespace aorta.app
+
+pub const VSCODE_WORD_SEPARATORS: str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?"
+
+@derive(Copy, Eq)
+pub enum WordNav { Start, StartFast, End, Accessibility }
+
+@derive(Copy, Eq, Show)
+pub struct VPos {
+    pub line: u64
+    pub col: u64
+}
+
+@derive(Copy, Eq)
+pub struct VMove {
+    pub anchor: u64
+    pub caret: u64
+}
+
+@derive(Copy, Eq)
+priv enum WordType { None, Regular, Separator }
+
+@derive(Copy, Eq)
+priv enum WordClass { Regular, Whitespace, Separator }
+
+@derive(Copy, Eq)
+priv struct FoundWord {
+    start: u64
+    end: u64
+    word_type: WordType
+    next_class: WordClass
+}
+
+priv fn is_word_separator(cp: u32, seps: str) -> bool {
+    if cp > 127u32 { return false }
+    let b = cp.to_u8()
+    let i: u64 = 0
+    while i < seps.len() {
+        if seps.byte(i) == b { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn class_of(cp: u32, seps: str) -> WordClass {
+    if cp == 32u32 || cp == 9u32 { return .Whitespace }
+    if is_word_separator(cp, seps) { return .Separator }
+    .Regular
+}
+
+/// UTF-16 code units of one line, matching JavaScript string indexing.
+priv fn line_units(line: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char_bounded(line, i, n)
+        let cp: u32 = d.c
+        if cp >= 0x10000u32 {
+            let v = cp - 0x10000u32
+            out.push(0xD800u32 + (v >> 10u32))
+            out.push(0xDC00u32 + (v & 0x3FFu32))
+        } else {
+            out.push(cp)
+        }
+        if d.len == 0 { i += 1 } else { i += d.len }
+    }
+    out
+}
+
+/// Byte offset of a 1-based UTF-16 column in `line`, clamped to the line length.
+pub fn vscode_col_byte(line: str, col: u64) -> u64 {
+    if col <= 1u64 { return 0u64 }
+    let want = col - 1u64
+    let n = line.len()
+    let i: u64 = 0
+    let units: u64 = 0
+    while i < n {
+        let d = std.text.decode_char_bounded(line, i, n)
+        let cp: u32 = d.c
+        let w: u64 = if cp >= 0x10000u32 { 2u64 } else { 1u64 }
+        if units + w > want { return i }
+        units += w
+        if d.len == 0 { i += 1 } else { i += d.len }
+    }
+    n
+}
+
+/// 1-based UTF-16 column of byte offset `at` within `line`.
+pub fn vscode_byte_col(line: str, at: u64) -> u64 {
+    let n = if at > line.len() { line.len() } else { at }
+    let i: u64 = 0
+    let units: u64 = 0
+    while i < n {
+        let d = std.text.decode_char_bounded(line, i, n)
+        let cp: u32 = d.c
+        units += if cp >= 0x10000u32 { 2u64 } else { 1u64 }
+        if d.len == 0 { i += 1 } else { i += d.len }
+    }
+    units + 1u64
+}
+
+priv fn line_bounds(idx: aorta.LineIndex, text: str, line: u64) -> (u64, u64) {
+    let s = idx.line_start(line) ?? text.len()
+    let e = idx.line_end(text, line) ?? text.len()
+    (s, e)
+}
+
+pub fn vscode_pos_from_byte(text: str, at: u64) -> VPos {
+    let idx = aorta.LineIndex.new(text)
+    let n = text.len()
+    let p = if at > n { n } else { at }
+    let row = idx.row_of(p) ?? 0u64
+    let (s, e) = line_bounds(idx, text, row)
+    let stop = if p > e { e } else { p }
+    VPos { line: row + 1u64, col: vscode_byte_col(text[s..e], stop - s) }
+}
+
+pub fn vscode_pos_to_byte(text: str, p: VPos) -> u64 {
+    let idx = aorta.LineIndex.new(text)
+    let rows = idx.line_count()
+    let row = if p.line < 1u64 { 0u64 } else if p.line > rows { rows - 1u64 } else { p.line - 1u64 }
+    let (s, e) = line_bounds(idx, text, row)
+    s + vscode_col_byte(text[s..e], p.col)
+}
+
+priv fn clamp_pos(text: str, p: VPos) -> VPos {
+    let idx = aorta.LineIndex.new(text)
+    let rows = idx.line_count()
+    let row = if p.line < 1u64 { 0u64 } else if p.line > rows { rows - 1u64 } else { p.line - 1u64 }
+    let (s, e) = line_bounds(idx, text, row)
+    let max_col = line_units(text[s..e]).len() + 1u64
+    let col = if p.col < 1u64 { 1u64 } else if p.col > max_col { max_col } else { p.col }
+    VPos { line: row + 1u64, col: col }
+}
+
+priv fn pos_lt(a: VPos, b: VPos) -> bool {
+    a.line < b.line || (a.line == b.line && a.col < b.col)
+}
+
+priv fn pos_le(a: VPos, b: VPos) -> bool {
+    a.line < b.line || (a.line == b.line && a.col <= b.col)
+}
+
+priv fn find_end_of_word(units: Vec<u32>, word_type: WordType, start: u64, seps: str) -> u64 {
+    let len = units.len()
+    let i = start
+    while i < len {
+        let cls = class_of(units[i], seps)
+        if cls is .Whitespace { return i }
+        if word_type is .Regular && cls is .Separator { return i }
+        if word_type is .Separator && cls is .Regular { return i }
+        i += 1
+    }
+    len
+}
+
+priv fn find_start_of_word(units: Vec<u32>, word_type: WordType, start_index: u64, seps: str) -> u64 {
+    let ch = start_index
+    let running = true
+    while running {
+        let cls = class_of(units[ch], seps)
+        if cls is .Whitespace { return ch + 1u64 }
+        if word_type is .Regular && cls is .Separator { return ch + 1u64 }
+        if word_type is .Separator && cls is .Regular { return ch + 1u64 }
+        if ch == 0u64 { running = false } else { ch -= 1u64 }
+    }
+    0u64
+}
+
+/// `_doFindPreviousWordOnLine` from cursorWordOperations.ts (no Intl segmenter).
+priv fn find_prev_word(line: str, col: u64, seps: str = VSCODE_WORD_SEPARATORS) -> Option<FoundWord> {
+    let units = line_units(line)
+    let mut_type = WordType.None
+    if col >= 2u64 {
+        let mut_ch = col - 2u64
+        let running = true
+        while running {
+            let cls = class_of(units[mut_ch], seps)
+            match cls {
+                .Regular => {
+                    if mut_type is .Separator {
+                        let start = mut_ch + 1u64
+                        let end = find_end_of_word(units, mut_type, start, seps)
+                        return .Some(FoundWord { start: start, end: end, word_type: mut_type, next_class: cls })
+                    }
+                    mut_type = .Regular
+                }
+                .Separator => {
+                    if mut_type is .Regular {
+                        let start = mut_ch + 1u64
+                        let end = find_end_of_word(units, mut_type, start, seps)
+                        return .Some(FoundWord { start: start, end: end, word_type: mut_type, next_class: cls })
+                    }
+                    mut_type = .Separator
+                }
+                .Whitespace => {
+                    if !(mut_type is .None) {
+                        let start = mut_ch + 1u64
+                        let end = find_end_of_word(units, mut_type, start, seps)
+                        return .Some(FoundWord { start: start, end: end, word_type: mut_type, next_class: .Whitespace })
+                    }
+                }
+            }
+            if mut_ch == 0u64 { running = false } else { mut_ch -= 1u64 }
+        }
+    }
+    if !(mut_type is .None) {
+        let end = find_end_of_word(units, mut_type, 0u64, seps)
+        return .Some(FoundWord { start: 0u64, end: end, word_type: mut_type, next_class: .Whitespace })
+    }
+    .None
+}
+
+/// `_doFindNextWordOnLine` from cursorWordOperations.ts (no Intl segmenter).
+priv fn find_next_word(line: str, col: u64, seps: str = VSCODE_WORD_SEPARATORS) -> Option<FoundWord> {
+    let units = line_units(line)
+    let len = units.len()
+    let mut_type = WordType.None
+    let start_col = if col < 1u64 { 0u64 } else { col - 1u64 }
+    let mut_ch = start_col
+    while mut_ch < len {
+        let cls = class_of(units[mut_ch], seps)
+        match cls {
+            .Regular => {
+                if mut_type is .Separator {
+                    let start = if mut_ch == 0u64 { 0u64 } else { find_start_of_word(units, mut_type, mut_ch - 1u64, seps) }
+                    return .Some(FoundWord { start: start, end: mut_ch, word_type: mut_type, next_class: cls })
+                }
+                mut_type = .Regular
+            }
+            .Separator => {
+                if mut_type is .Regular {
+                    let start = if mut_ch == 0u64 { 0u64 } else { find_start_of_word(units, mut_type, mut_ch - 1u64, seps) }
+                    return .Some(FoundWord { start: start, end: mut_ch, word_type: mut_type, next_class: cls })
+                }
+                mut_type = .Separator
+            }
+            .Whitespace => {
+                if !(mut_type is .None) {
+                    let start = if mut_ch == 0u64 { 0u64 } else { find_start_of_word(units, mut_type, mut_ch - 1u64, seps) }
+                    return .Some(FoundWord { start: start, end: mut_ch, word_type: mut_type, next_class: .Whitespace })
+                }
+            }
+        }
+        mut_ch += 1u64
+    }
+    if !(mut_type is .None) {
+        let start = if len == 0u64 { 0u64 } else { find_start_of_word(units, mut_type, len - 1u64, seps) }
+        return .Some(FoundWord { start: start, end: len, word_type: mut_type, next_class: .Whitespace })
+    }
+    .None
+}
+
+priv fn line_str_at(text: str, line: u64) -> str {
+    let idx = aorta.LineIndex.new(text)
+    let rows = idx.line_count()
+    let row = if line < 1u64 { 0u64 } else if line > rows { rows - 1u64 } else { line - 1u64 }
+    let (s, e) = line_bounds(idx, text, row)
+    text[s..e].clone()
+}
+
+priv fn line_max_col(text: str, line: u64) -> u64 {
+    line_units(line_str_at(text, line)).len() + 1u64
+}
+
+/// MoveWordLeft / WordLeftCommand._move from cursorWordOperations.ts.
+pub fn vscode_move_word_left(text: str, position: VPos, nav: WordNav, has_multicursor: bool, seps: str = VSCODE_WORD_SEPARATORS) -> VPos {
+    let pos = clamp_pos(text, position)
+    let rows = aorta.LineIndex.new(text).line_count()
+    let mut_line = pos.line
+    let mut_col = pos.col
+    if mut_col == 1u64 && mut_line > 1u64 {
+        mut_line -= 1u64
+        mut_col = line_max_col(text, mut_line)
+    }
+    let line = line_str_at(text, mut_line)
+    let prev = find_prev_word(line, mut_col, seps)
+    if nav is .Start {
+        let c = match prev { .Some(w) => w.start + 1u64, .None => 1u64 }
+        return VPos { line: mut_line, col: c }
+    }
+    if nav is .StartFast {
+        if !has_multicursor {
+            if prev is .Some(w) {
+                if w.word_type is .Separator && w.end - w.start == 1u64 && w.next_class is .Regular {
+                    prev = find_prev_word(line, w.start + 1u64, seps)
+                }
+            }
+        }
+        let c = match prev { .Some(w) => w.start + 1u64, .None => 1u64 }
+        return VPos { line: mut_line, col: c }
+    }
+    if nav is .Accessibility {
+        let running = true
+        while running {
+            match prev {
+                .Some(w) => {
+                    if w.word_type is .Separator {
+                        prev = find_prev_word(line, w.start + 1u64, seps)
+                    } else {
+                        running = false
+                    }
+                }
+                .None => { running = false }
+            }
+        }
+        let c = match prev { .Some(w) => w.start + 1u64, .None => 1u64 }
+        return VPos { line: mut_line, col: c }
+    }
+    // WordEnd
+    match prev {
+        .Some(w) => {
+            if mut_col <= w.end + 1u64 {
+                prev = find_prev_word(line, w.start + 1u64, seps)
+            }
+        }
+        .None => ()
+    }
+    let c = match prev { .Some(w) => w.end + 1u64, .None => 1u64 }
+    VPos { line: mut_line, col: c }
+}
+
+/// MoveWordRight from cursorWordOperations.ts.
+pub fn vscode_move_word_right(text: str, position: VPos, nav: WordNav, seps: str = VSCODE_WORD_SEPARATORS) -> VPos {
+    let pos = clamp_pos(text, position)
+    let rows = aorta.LineIndex.new(text).line_count()
+    let mut_line = pos.line
+    let mut_col = pos.col
+    let moved_down = false
+    if mut_col == line_max_col(text, mut_line) && mut_line < rows {
+        moved_down = true
+        mut_line += 1u64
+        mut_col = 1u64
+    }
+    let line = line_str_at(text, mut_line)
+    let next = find_next_word(line, mut_col, seps)
+    if nav is .End {
+        if next is .Some(w) {
+            if w.word_type is .Separator && w.end - w.start == 1u64 && w.next_class is .Regular {
+                next = find_next_word(line, w.end + 1u64, seps)
+            }
+        }
+        let c = match next { .Some(w) => w.end + 1u64, .None => line_max_col(text, mut_line) }
+        return VPos { line: mut_line, col: c }
+    }
+    if nav is .Accessibility {
+        if moved_down { mut_col = 0u64 }
+        let running = true
+        while running {
+            match next {
+                .Some(w) => {
+                    if w.word_type is .Separator || w.start + 1u64 <= mut_col {
+                        next = find_next_word(line, w.end + 1u64, seps)
+                    } else {
+                        running = false
+                    }
+                }
+                .None => { running = false }
+            }
+        }
+        let c = match next { .Some(w) => w.start + 1u64, .None => line_max_col(text, mut_line) }
+        return VPos { line: mut_line, col: c }
+    }
+    // WordStart
+    if next is .Some(w) {
+        if !moved_down && mut_col >= w.start + 1u64 {
+            next = find_next_word(line, w.end + 1u64, seps)
+        }
+    }
+    let c = match next { .Some(w) => w.start + 1u64, .None => line_max_col(text, mut_line) }
+    VPos { line: mut_line, col: c }
+}
+
+/// `_moveWordPartLeft` from cursorWordOperations.ts (character-level boundaries).
+pub fn vscode_move_word_part_left(text: str, position: VPos) -> VPos {
+    let pos = clamp_pos(text, position)
+    let rows = aorta.LineIndex.new(text).line_count()
+    if pos.col == 1u64 {
+        if pos.line > 1u64 { return VPos { line: pos.line - 1u64, col: line_max_col(text, pos.line - 1u64) } }
+        return pos
+    }
+    let line = line_str_at(text, pos.line)
+    let units = line_units(line)
+    let max_col = units.len() + 1u64
+    let col = pos.col - 1u64
+    while col > 1u64 {
+        let left = units[col - 2u64]
+        let right = units[col - 1u64]
+        if left == 95u32 && right != 95u32 { return VPos { line: pos.line, col: col } }
+        if left == 45u32 && right != 45u32 { return VPos { line: pos.line, col: col } }
+        let left_lower_or_digit = (left >= 97u32 && left <= 122u32) || (left >= 48u32 && left <= 57u32)
+        let right_upper = right >= 65u32 && right <= 90u32
+        if left_lower_or_digit && right_upper { return VPos { line: pos.line, col: col } }
+        if left >= 65u32 && left <= 90u32 && right_upper {
+            if col + 1u64 < max_col {
+                let rr = units[col]
+                if (rr >= 97u32 && rr <= 122u32) || (rr >= 48u32 && rr <= 57u32) {
+                    return VPos { line: pos.line, col: col }
+                }
+            }
+        }
+        col -= 1u64
+    }
+    VPos { line: pos.line, col: 1u64 }
+}
+
+/// `_moveWordPartRight` from cursorWordOperations.ts.
+pub fn vscode_move_word_part_right(text: str, position: VPos) -> VPos {
+    let pos = clamp_pos(text, position)
+    let rows = aorta.LineIndex.new(text).line_count()
+    let line = line_str_at(text, pos.line)
+    let units = line_units(line)
+    let max_col = units.len() + 1u64
+    if pos.col == max_col {
+        if pos.line < rows { return VPos { line: pos.line + 1u64, col: 1u64 } }
+        return pos
+    }
+    let col = pos.col + 1u64
+    while col < max_col {
+        let left = units[col - 2u64]
+        let right = units[col - 1u64]
+        if left != 95u32 && right == 95u32 { return VPos { line: pos.line, col: col } }
+        if left != 45u32 && right == 45u32 { return VPos { line: pos.line, col: col } }
+        let left_lower_or_digit = (left >= 97u32 && left <= 122u32) || (left >= 48u32 && left <= 57u32)
+        let right_upper = right >= 65u32 && right <= 90u32
+        if left_lower_or_digit && right_upper { return VPos { line: pos.line, col: col } }
+        if left >= 65u32 && left <= 90u32 && right_upper {
+            if col + 1u64 < max_col {
+                let rr = units[col]
+                if (rr >= 97u32 && rr <= 122u32) || (rr >= 48u32 && rr <= 57u32) {
+                    return VPos { line: pos.line, col: col }
+                }
+            }
+        }
+        col += 1u64
+    }
+    VPos { line: pos.line, col: max_col }
+}
+
+/// WordPartOperations.moveWordPartLeft: farthest left of WordStart, WordEnd and the
+/// character-level subword boundary.
+pub fn vscode_move_wordpart_left(text: str, position: VPos, has_multicursor: bool, seps: str = VSCODE_WORD_SEPARATORS) -> VPos {
+    let a = vscode_move_word_left(text, position, .Start, has_multicursor, seps)
+    let b = vscode_move_word_left(text, position, .End, has_multicursor, seps)
+    let c = vscode_move_word_part_left(text, position)
+    let best = a
+    if pos_lt(best, b) { best = b }
+    if pos_lt(best, c) { best = c }
+    best
+}
+
+/// WordPartOperations.moveWordPartRight: earliest right of WordStart, WordEnd and the
+/// character-level subword boundary.
+pub fn vscode_move_wordpart_right(text: str, position: VPos, seps: str = VSCODE_WORD_SEPARATORS) -> VPos {
+    let a = vscode_move_word_right(text, position, .Start, seps)
+    let b = vscode_move_word_right(text, position, .End, seps)
+    let c = vscode_move_word_part_right(text, position)
+    let best = a
+    if pos_lt(b, best) { best = b }
+    if pos_lt(c, best) { best = c }
+    best
+}
+
+/// `_deleteWordLeftWhitespace`: whitespace run immediately before the caret on its line.
+priv fn delete_word_left_whitespace(text: str, pos: VPos) -> Option<(u64, u64)> {
+    // Returns byte offsets (start, end) on this line, end = caret.
+    let idx = aorta.LineIndex.new(text)
+    let row = pos.line - 1u64
+    let (s, e) = line_bounds(idx, text, row)
+    let line = text[s..e]
+    let caret_byte = vscode_col_byte(line, pos.col)
+    if caret_byte == 0u64 { return .None }
+    // lastNonWhitespaceIndex(line, caret_byte - 1): last index <= caret_byte-1 that is not space/tab.
+    let last: Option<u64> = .None
+    let i = caret_byte
+    let scanning = true
+    while i > 0u64 && scanning {
+        i -= 1u64
+        let b = line.byte(i)
+        if b != 32u8 && b != 9u8 {
+            last = .Some(i)
+            scanning = false
+        }
+    }
+    let start_index = caret_byte - 1u64
+    let last_plus1: u64 = match last { .Some(v) => v + 1u64, .None => 0u64 }
+    if last_plus1 < start_index {
+        // Range (lastNonWhitespace + 2, column) in 1-based columns: byte last_plus1 .. caret_byte.
+        return .Some((s + last_plus1, s + caret_byte))
+    }
+    .None
+}
+
+/// `_deleteWordRightWhitespace`: whitespace run starting at the caret on its line.
+priv fn delete_word_right_whitespace(text: str, pos: VPos) -> Option<(u64, u64)> {
+    let idx = aorta.LineIndex.new(text)
+    let row = pos.line - 1u64
+    let (s, e) = line_bounds(idx, text, row)
+    let line = text[s..e]
+    let caret_byte = vscode_col_byte(line, pos.col)
+    if caret_byte < line.len() && (line.byte(caret_byte) == 32u8 || line.byte(caret_byte) == 9u8) {
+        let i = caret_byte
+        while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+        return .Some((s + caret_byte, s + i))
+    }
+    .None
+}
+
+/// Auto-closing pair delete at a collapsed caret: removes both halves of an empty `()`,
+/// `[]`, `{}` or `''`/`""`/```` pair (autoClosingDelete: always, matching Aorta's existing
+/// pair delete).
+priv fn auto_pair_delete_span(text: str, at: u64) -> Option<(u64, u64)> {
+    if at == 0u64 || at >= text.len() { return .None }
+    let prev = at - 1u64
+    // Only ASCII one-byte openers can start a pair.
+    if text.byte(prev) < 128u8 {
+        let open = text.byte(prev)
+        if aorta.autopair_closer(open) is .Some(c) {
+            if text.byte(at) == c {
+                return .Some((prev, at + 1u64))
+            }
+        }
+    }
+    .None
+}
+
+/// Byte range deleted by a delete-word command with a selection. A non-empty selection is
+/// always deleted as a whole, whichever direction it was made in.
+pub fn vscode_delete_word_range(text: str, anchor: u64, caret: u64, back: bool, auto_pair: bool) -> Option<(u64, u64)> {
+    let n = text.len()
+    let a = if anchor > n { n } else { anchor }
+    let c = if caret > n { n } else { caret }
+    if a != c {
+        let lo = if a < c { a } else { c }
+        let hi = if a < c { c } else { a }
+        return .Some((lo, hi))
+    }
+    if back {
+        vscode_delete_word_left(text, c, true, auto_pair)
+    } else {
+        vscode_delete_word_right(text, c, true)
+    }
+}
+
+/// Move the caret/selection by one word (`back` = left). Mirrors MoveWordCommand._moveTo:
+/// selection mode keeps the anchor, otherwise the selection collapses at the moved caret.
+pub fn vscode_move_word(text: str, anchor: u64, caret: u64, back: bool, nav: WordNav, extend: bool, has_multicursor: bool, seps: str = VSCODE_WORD_SEPARATORS) -> VMove {
+    let start = vscode_pos_from_byte(text, caret)
+    let to = if back { vscode_move_word_left(text, start, nav, has_multicursor, seps) } else { vscode_move_word_right(text, start, nav, seps) }
+    let to_byte = vscode_pos_to_byte(text, to)
+    if extend {
+        VMove { anchor: anchor, caret: to_byte }
+    } else {
+        VMove { anchor: to_byte, caret: to_byte }
+    }
+}
+
+/// Move by one subword (`cursorWordPartLeft`/`cursorWordPartRight`).
+pub fn vscode_move_wordpart(text: str, anchor: u64, caret: u64, back: bool, extend: bool, has_multicursor: bool, seps: str = VSCODE_WORD_SEPARATORS) -> VMove {
+    let start = vscode_pos_from_byte(text, caret)
+    let to = if back { vscode_move_wordpart_left(text, start, has_multicursor, seps) } else { vscode_move_wordpart_right(text, start, seps) }
+    let to_byte = vscode_pos_to_byte(text, to)
+    if extend { VMove { anchor: anchor, caret: to_byte } } else { VMove { anchor: to_byte, caret: to_byte } }
+}
+
+/// The lines these commands can reach from the selection. A word motion or deletion stops on the
+/// next line with something on it, so 32 lines either way is far more than enough.
+priv fn Buffer.around_selection(b: Buffer) -> (u64, str) {
+    let (lo, hi) = b.sel()
+    b.near(lo, hi, 32)
+}
+
+/// Buffer integration: move one word/subword left or right.
+pub fn Buffer.vscode_sideways(mut b: Buffer, back: bool, part: bool, extend: bool) {
+    if b.multi is .Some(_) { b.cursor_record(); let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_word_move(cs, back, part, extend, VSCODE_WORD_SEPARATORS); return }
+    let has_multi = b.multi is .Some(_)
+    let (base, text) = b.around_selection()
+    let anchor = b.anchor - base
+    let caret = b.caret - base
+    let moved = if part {
+        vscode_move_wordpart(text, anchor, caret, back, extend, has_multi)
+    } else {
+        let nav = if back {
+            if has_multi { WordNav.StartFast } else { WordNav.StartFast }
+        } else {
+            WordNav.End
+        }
+        vscode_move_word(text, anchor, caret, back, nav, extend, has_multi)
+    }
+    b.anchor = base + moved.anchor
+    b.caret = base + moved.caret
+    b.goal = b.col_of(b.caret)
+    b.edit_op = 0
+}
+
+/// Buffer integration: Ctrl+Backspace / Ctrl+Delete (whitespace heuristics and auto-pair delete).
+pub fn Buffer.vscode_erase_word(mut b: Buffer, back: bool) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_erase_word(cs, back, VSCODE_WORD_SEPARATORS, false, false, false); return }
+    let (base, text) = b.around_selection()
+    let hit = if back {
+        // DeleteWordLeft = WordStart + whitespace heuristics.
+        vscode_delete_word_range(text, b.anchor - base, b.caret - base, true, true)
+    } else {
+        // DeleteWordRight = WordEnd + whitespace heuristics.
+        vscode_delete_word_range(text, b.anchor - base, b.caret - base, false, false)
+    }
+    if hit is .Some(range) {
+        let (lo, hi) = (base + range.0, base + range.1)
+        if lo != hi {
+            b.typing = false
+            b.undo_merge = false
+            let _ = b.replace(lo, hi, "")
+            b.anchor = lo
+            b.caret = lo
+            b.goal = b.col_of(lo)
+            b.edit_op = 0
+        }
+    }
+}
+
+pub fn Buffer.vscode_move_wordpart(mut b: Buffer, back: bool, extend: bool) {
+    b.vscode_sideways(back, true, extend)
+}
+
+/// SortLinesCommand: ids `editor.action.sortLinesAscending` / `editor.action.sortLinesDescending`
+/// (no default shortcuts). Selection range only; no single-line whole-document expansion.
+pub fn Buffer.sort_rows_command(mut b: Buffer, descending: bool) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_sort(cs, descending); return }
+    let (lo, hi) = b.sel()
+    let first = b.row_of(lo)
+    let end_row = b.row_of(hi)
+    if first < end_row && hi == b.starts[end_row] { end_row -= 1u64 }
+    if first >= end_row { return }
+    let options = aorta.sortlines.Options { order: if descending { .Descending } else { .Ascending } }
+    let result = aorta.sortlines.apply(b.full_text(), first, end_row + 1u64, options)
+    if !result.changed { return }
+    let anchor = b.anchor
+    let caret = b.caret
+    b.typing = false
+    let _ = b.become_text(result.text, anchor, caret)
+}
+
+pub fn Buffer.vscode_move_wordpart_with(mut b: Buffer, back: bool, extend: bool, seps: str) {
+    if b.multi is .Some(_) { b.cursor_record(); let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_word_move(cs, back, true, extend, seps); return }
+    let has_multi = b.multi is .Some(_)
+    let (base, text) = b.around_selection()
+    let moved = vscode_move_wordpart(text, b.anchor - base, b.caret - base, back, extend, has_multi, seps)
+    b.anchor = base + moved.anchor
+    b.caret = base + moved.caret
+    b.goal = b.col_of(b.caret)
+}
+
+pub fn Buffer.vscode_erase_wordpart(mut b: Buffer, back: bool) {
+    b.vscode_erase_wordpart_with(back, VSCODE_WORD_SEPARATORS)
+}
+
+/// DeleteWordPartLeft/Right with an explicit wordSeparators string.
+pub fn Buffer.vscode_erase_wordpart_with(mut b: Buffer, back: bool, seps: str) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_erase_word(cs, back, seps, true, false, false); return }
+    let (lo, hi) = b.sel()
+    if lo != hi {
+        b.typing = false
+        b.undo_merge = false
+        let _ = b.replace(lo, hi, "")
+        b.anchor = lo
+        b.caret = lo
+        b.goal = b.col_of(lo)
+        b.edit_op = 0
+        return
+    }
+    let (base, text) = b.around_selection()
+    let caret = b.caret - base
+    let start = vscode_pos_from_byte(text, caret)
+    let range: Option<(u64, u64)> = if back {
+        // WordPartOperations.deleteWordPartLeft: candidates sorted by end then start, take last.
+        let a = vscode_delete_word_range_typed(text, caret, true, .Start, false, seps)
+        let c = vscode_delete_word_range_typed(text, caret, true, .End, false, seps)
+        let p = vscode_move_word_part_left(text, start)
+        let d = (vscode_pos_to_byte(text, p), caret)
+        let best: Option<(u64, u64)> = .None
+        for cand in [a, c, .Some(d)] {
+            if cand is .Some(r) {
+                let (lo, hi) = r
+                if lo != hi {
+                    match best {
+                        .Some(cur) => {
+                            if hi > cur.1 || (hi == cur.1 && lo > cur.0) { best = .Some((lo, hi)) }
+                        }
+                        .None => best = .Some((lo, hi))
+                    }
+                }
+            }
+        }
+        best
+    } else {
+        // WordPartOperations.deleteWordPartRight: candidates sorted by start then end, take first.
+        let a = vscode_delete_word_range_typed(text, caret, false, .Start, false, seps)
+        let c = vscode_delete_word_range_typed(text, caret, false, .End, false, seps)
+        let p = vscode_move_word_part_right(text, start)
+        let d = (caret, vscode_pos_to_byte(text, p))
+        let best: Option<(u64, u64)> = .None
+        for cand in [a, c, .Some(d)] {
+            if cand is .Some(r) {
+                let (lo, hi) = r
+                if lo != hi {
+                    match best {
+                        .Some(cur) => {
+                            if lo < cur.0 || (lo == cur.0 && hi < cur.1) { best = .Some((lo, hi)) }
+                        }
+                        .None => best = .Some((lo, hi))
+                    }
+                }
+            }
+        }
+        best
+    }
+    if range is .Some(r) {
+        let (lo, hi) = (base + r.0, base + r.1)
+        if lo != hi {
+            b.typing = false
+            b.undo_merge = false
+            let _ = b.replace(lo, hi, "")
+            b.anchor = lo
+            b.caret = lo
+            b.goal = b.col_of(lo)
+            b.edit_op = 0
+        }
+    }
+}
+
+/// Delete range for a specific WordNavigationType (no whitespace heuristics, no auto pair).
+pub fn vscode_delete_word_range_typed(text: str, caret: u64, back: bool, nav: WordNav, auto_pair: bool, seps: str = VSCODE_WORD_SEPARATORS) -> Option<(u64, u64)> {
+    let pos = vscode_pos_from_byte(text, caret)
+    let n = text.len()
+    if back {
+        if auto_pair { if auto_pair_delete_span(text, caret) is .Some(hit) { return .Some(hit) } }
+        if pos.line == 1u64 && pos.col == 1u64 { return .None }
+        let line = line_str_at(text, pos.line)
+        let ln = pos.line
+        let col = 1u64
+        let prev = find_prev_word(line, pos.col, seps)
+        if nav is .Start {
+            match prev {
+                .Some(w) => { col = w.start + 1u64 }
+                .None => {
+                    if pos.col > 1u64 { col = 1u64 }
+                    else if pos.line > 1u64 { ln = pos.line - 1u64; col = line_max_col(text, ln) }
+                    else { return .None }
+                }
+            }
+        } else {
+            let p = prev
+            match p {
+                .Some(w) => {
+                    if pos.col <= w.end + 1u64 { p = find_prev_word(line, w.start + 1u64, seps) }
+                    match p {
+                        .Some(w2) => { col = w2.end + 1u64 }
+                        .None => {
+                            if pos.col > 1u64 { col = 1u64 }
+                            else if pos.line > 1u64 { ln = pos.line - 1u64; col = line_max_col(text, ln) }
+                            else { return .None }
+                        }
+                    }
+                }
+                .None => {
+                    if pos.col > 1u64 { col = 1u64 }
+                    else if pos.line > 1u64 { ln = pos.line - 1u64; col = line_max_col(text, ln) }
+                    else { return .None }
+                }
+            }
+        }
+        let from = vscode_pos_to_byte(text, VPos { line: ln, col: col })
+        let lo = if from < caret { from } else { caret }
+        let hi = if from < caret { caret } else { from }
+        if lo == hi { return .None }
+        return .Some((lo, hi))
+    }
+    let rows = aorta.LineIndex.new(text).line_count()
+    let max_col = line_max_col(text, pos.line)
+    if pos.line == rows && pos.col == max_col { return .None }
+    let line = line_str_at(text, pos.line)
+    let ln = pos.line
+    let col = max_col
+    let next = find_next_word(line, pos.col, seps)
+    if nav is .End {
+        match next {
+            .Some(w) => { col = w.end + 1u64 }
+            .None => {
+                if pos.col < max_col || pos.line == rows { col = max_col }
+                else {
+                    ln = pos.line + 1u64
+                    let l2 = line_str_at(text, ln)
+                    match find_next_word(l2, 1u64, seps) {
+                        .Some(x) => { col = x.start + 1u64 }
+                        .None => { col = line_max_col(text, ln) }
+                    }
+                }
+            }
+        }
+        let _ = n
+    } else {
+        let nx = next
+        match nx {
+            .Some(w) => { if pos.col >= w.start + 1u64 { nx = find_next_word(line, w.end + 1u64, seps) } }
+            .None => ()
+        }
+        match nx {
+            .Some(w) => { col = w.start + 1u64 }
+            .None => {
+                if pos.col < max_col || pos.line == rows { col = max_col }
+                else {
+                    ln = pos.line + 1u64
+                    let l2 = line_str_at(text, ln)
+                    match find_next_word(l2, 1u64, seps) {
+                        .Some(x) => { col = x.start + 1u64 }
+                        .None => { col = line_max_col(text, ln) }
+                    }
+                }
+            }
+        }
+    }
+    let to = vscode_pos_to_byte(text, VPos { line: ln, col: col })
+    let lo = if caret < to { caret } else { to }
+    let hi = if caret < to { to } else { caret }
+    if lo == hi { return .None }
+    .Some((lo, hi))
+}
+
+/// `WordOperations.deleteWordLeft`: WordStart with whitespace heuristics.
+pub fn vscode_delete_word_left(text: str, caret: u64, heuristics: bool, auto_pair: bool, seps: str = VSCODE_WORD_SEPARATORS) -> Option<(u64, u64)> {
+    let pos = vscode_pos_from_byte(text, caret)
+    if text.len() == 0u64 { return .None }
+    if auto_pair { if auto_pair_delete_span(text, caret) is .Some(hit) { return .Some(hit) } }
+    if pos.line == 1u64 && pos.col == 1u64 { return .None }
+    if heuristics {
+        if delete_word_left_whitespace(text, pos) is .Some(hit) { return .Some(hit) }
+    }
+    vscode_delete_word_range_typed(text, caret, true, .Start, false, seps)
+}
+
+priv fn char_is_ws(units: Vec<u32>, index: u64) -> bool {
+    units[index] == 32u32 || units[index] == 9u32
+}
+
+priv fn col_range_bytes(text: str, line: u64, start_col: u64, end_col: u64) -> (u64, u64) {
+    let idx = aorta.LineIndex.new(text)
+    let (s, e) = line_bounds(idx, text, line - 1u64)
+    let line_str = text[s..e]
+    let lo = s + vscode_col_byte(line_str, start_col)
+    let hi = s + vscode_col_byte(line_str, end_col)
+    (lo, hi)
+}
+
+/// `WordOperations.deleteInsideWord` (deleteWordPart-style Delete Word): a byte range.
+pub fn vscode_delete_inside_word_range(text: str, anchor: u64, caret: u64, only_word: bool, seps: str = VSCODE_WORD_SEPARATORS) -> Option<(u64, u64)> {
+    let n = text.len()
+    let a = if anchor > n { n } else { anchor }
+    let c = if caret > n { n } else { caret }
+    if a != c {
+        let lo = if a < c { a } else { c }
+        let hi = if a < c { c } else { a }
+        return .Some((lo, hi))
+    }
+    let pos = vscode_pos_from_byte(text, c)
+    let rows = aorta.LineIndex.new(text).line_count()
+    let line = line_str_at(text, pos.line)
+    let units = line_units(line)
+    let len = units.len()
+    if len > 0u64 {
+        let left_index = if pos.col >= 2u64 { pos.col - 2u64 } else { 0u64 }
+        if char_is_ws(units, left_index) {
+            let right_index = if pos.col - 1u64 < len - 1u64 { pos.col - 1u64 } else { len - 1u64 }
+            if char_is_ws(units, right_index) {
+                let l = left_index
+                let r = right_index
+                while l > 0u64 && char_is_ws(units, l - 1u64) { l -= 1u64 }
+                while r + 1u64 < len && char_is_ws(units, r + 1u64) { r += 1u64 }
+                return .Some(col_range_bytes(text, pos.line, l + 1u64, r + 2u64))
+            }
+        }
+    }
+    if len == 0u64 {
+        if pos.line > 1u64 {
+            let from = vscode_pos_to_byte(text, VPos { line: pos.line - 1u64, col: line_max_col(text, pos.line - 1u64) })
+            return .Some((from, c))
+        }
+        if pos.line < rows {
+            let to = vscode_pos_to_byte(text, VPos { line: pos.line + 1u64, col: 1u64 })
+            return .Some((c, to))
+        }
+        return .None
+    }
+    let prev = find_prev_word(line, pos.col, seps)
+    let next = find_next_word(line, pos.col, seps)
+    match prev {
+        .Some(w) => {
+            if w.start + 1u64 <= pos.col && pos.col <= w.end + 1u64 {
+                return .Some(inside_word_expand(text, units, pos.line, pos.col, len, w, only_word))
+            }
+        }
+        .None => ()
+    }
+    match next {
+        .Some(w) => {
+            if w.start + 1u64 <= pos.col && pos.col <= w.end + 1u64 {
+                return .Some(inside_word_expand(text, units, pos.line, pos.col, len, w, only_word))
+            }
+        }
+        .None => ()
+    }
+    match (prev, next) {
+        (.Some(p), .Some(nx)) => return .Some(inside_word_make(text, pos.line, pos.col, p.end + 1u64, nx.start + 1u64)),
+        (.Some(p), .None) => return .Some(inside_word_make(text, pos.line, pos.col, p.start + 1u64, p.end + 1u64)),
+        (.None, .Some(nx)) => return .Some(inside_word_make(text, pos.line, pos.col, nx.start + 1u64, nx.end + 1u64)),
+        (.None, .None) => return .Some(inside_word_make(text, pos.line, pos.col, 1u64, len + 1u64)),
+    }
+}
+
+priv fn inside_word_make(text: str, line: u64, pos_col: u64, s_col: u64, e_col: u64) -> (u64, u64) {
+    let sc = if s_col < pos_col { s_col } else { pos_col }
+    let ec = if e_col > pos_col { e_col } else { pos_col }
+    col_range_bytes(text, line, sc, ec)
+}
+
+priv fn inside_word_expand(text: str, units: Vec<u32>, line: u64, pos_col: u64, len: u64, w: FoundWord, only_word: bool) -> (u64, u64) {
+    let sc = w.start + 1u64
+    let mut_ec = w.end + 1u64
+    let mut_sc = sc
+    if only_word { return inside_word_make(text, line, pos_col, mut_sc, mut_ec) }
+    let expanded_right = false
+    while mut_ec - 1u64 < len && char_is_ws(units, mut_ec - 1u64) {
+        expanded_right = true
+        mut_ec += 1u64
+    }
+    if !expanded_right {
+        while mut_sc > 1u64 && char_is_ws(units, mut_sc - 2u64) { mut_sc -= 1u64 }
+    }
+    inside_word_make(text, line, pos_col, mut_sc, mut_ec)
+}
+
+/// Apply Delete Word inside the buffer.
+pub fn Buffer.vscode_delete_inside_word(mut b: Buffer, only_word: bool) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_erase_word(cs, true, VSCODE_WORD_SEPARATORS, false, true, only_word); return }
+    let (base, text) = b.around_selection()
+    if vscode_delete_inside_word_range(text, b.anchor - base, b.caret - base, only_word) is .Some(r) {
+        let (lo, hi) = (base + r.0, base + r.1)
+        if lo != hi {
+            b.typing = false
+            b.undo_merge = false
+            let _ = b.replace(lo, hi, "")
+            b.anchor = lo
+            b.caret = lo
+            b.goal = b.col_of(lo)
+            b.edit_op = 0
+        }
+    }
+}
+
+/// `WordOperations.deleteWordRight`: WordEnd with whitespace heuristics.
+pub fn vscode_delete_word_right(text: str, caret: u64, heuristics: bool, seps: str = VSCODE_WORD_SEPARATORS) -> Option<(u64, u64)> {
+    let pos = vscode_pos_from_byte(text, caret)
+    if text.len() == 0u64 { return .None }
+    let rows = aorta.LineIndex.new(text).line_count()
+    let max_col = line_max_col(text, pos.line)
+    if pos.line == rows && pos.col == max_col { return .None }
+    if heuristics {
+        if delete_word_right_whitespace(text, pos) is .Some(hit) { return .Some(hit) }
+    }
+    vscode_delete_word_range_typed(text, caret, false, .End, false, seps)
+}
+
+/// CopyLinesCommand: ids `editor.action.copyLinesUpAction` (Alt+Shift+Up) and
+/// `editor.action.copyLinesDownAction` (Alt+Shift+Down). Ported from VS Code 1.151.0
+/// src/vs/editor/contrib/linesOperations/browser/copyLinesCommand.ts.
+pub fn Buffer.copy_lines(mut b: Buffer, up: bool) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_copy_lines(cs, up); return }
+    let (lo, hi) = b.sel()
+    let start_row = b.row_of(lo)
+    let end_raw = b.row_of(hi)
+    let mut_end_row = end_raw
+    if start_row < end_raw && hi == b.starts[end_raw] {
+        mut_end_row = end_raw - 1u64
+    }
+    let end_row = mut_end_row
+    let eol = aorta.newline_at(b.full_text(), b.starts[start_row])
+    let src: std.text.Builder = std.text.Builder.with_capacity(64)
+    let r = start_row
+    while r <= end_row {
+        if r > start_row { src.push_str(eol.clone()) }
+        let (a, z) = b.row_span(r)
+        src.push_str(b.slice(a, z))
+        r += 1u64
+    }
+    let source_text = src.finish()
+    let inserted = ""
+    let at: u64 = 0
+    let copy_count = end_row - start_row + 1u64
+    if !up {
+        at = b.starts[start_row]
+        inserted = source_text.clone()
+        inserted.push(eol.clone())
+    } else {
+        let (_, end_hi) = b.row_span(end_row)
+        at = end_hi
+        inserted = eol.clone()
+        inserted.push(source_text.clone())
+    }
+    // Tracked selection: copy down shifts both ends down by the copied line count; copy up
+    // leaves the selection where it is.
+    let old_a = vscode_pos_from_byte(b.full_text(), b.anchor)
+    let old_c = vscode_pos_from_byte(b.full_text(), b.caret)
+    let want_anchor = if up { old_a } else { VPos { line: old_a.line + copy_count, col: old_a.col } }
+    let want_caret = if up { old_c } else { VPos { line: old_c.line + copy_count, col: old_c.col } }
+    b.typing = false
+    b.undo_merge = false
+    if !b.replace(at, at, inserted) { return }
+    let na = vscode_pos_to_byte(b.full_text(), want_anchor)
+    let nc = vscode_pos_to_byte(b.full_text(), want_caret)
+    b.anchor = na
+    b.caret = nc
+    b.goal = b.col_of(b.caret)
+    b.edit_op = 0
+}
+
+/// DeleteLinesAction: id editor.action.deleteLines, shortcut Ctrl+Shift+K. Ported from VS Code 1.151.0
+/// linesOperations.ts (single selection; multi handled by vscode_multi_delete_lines).
+pub fn Buffer.delete_lines(mut b: Buffer) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_delete_lines(cs); return }
+    if b.rows() == 1u64 && b.len() == 0u64 { return }
+    let (lo, hi) = b.sel()
+    let start_row = b.row_of(lo)
+    let mut_end_row = b.row_of(hi)
+    if start_row < mut_end_row && hi == b.starts[mut_end_row] {
+        mut_end_row -= 1u64
+    }
+    let end_row = mut_end_row
+    // Position column is the selection's caret column (1-based UTF-16).
+    let caret_pos = vscode_pos_from_byte(b.full_text(), b.caret)
+    let position_col = caret_pos.col
+    let total_rows = b.rows()
+    let from: u64 = 0
+    let to: u64 = 0
+    let caret_row: u64 = start_row
+    if end_row + 1u64 < total_rows {
+        from = b.starts[start_row]
+        to = b.starts[end_row + 1u64]
+        caret_row = start_row
+    } else if start_row > 0u64 {
+        let (_, prev_hi) = b.row_span(start_row - 1u64)
+        from = prev_hi
+        to = b.len()
+        caret_row = start_row - 1u64
+    } else {
+        from = b.starts[start_row]
+        let (_, row_hi) = b.row_span(end_row)
+        to = row_hi
+        caret_row = start_row
+    }
+    b.typing = false
+    b.undo_merge = false
+    if !b.replace(from, to, "") { return }
+    let at = vscode_pos_to_byte(b.full_text(), VPos { line: caret_row + 1u64, col: position_col })
+    b.anchor = at
+    b.caret = at
+    b.goal = b.col_of(at)
+    b.edit_op = 0
+}
+
+/// InsertLineBeforeAction: id `editor.action.insertLineBefore`, shortcut Ctrl+Shift+Enter.
+/// Inserts a line break at the start of the caret's row and leaves the caret on the new empty row.
+pub fn Buffer.insert_line_before(mut b: Buffer) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_insert_line(cs, true); return }
+    let row = b.row_of(b.caret)
+    let at = b.starts[row]
+    let eol = aorta.newline_at(b.full_text(), at)
+    b.typing = false
+    b.undo_merge = false
+    if b.replace(at, at, eol) {
+        b.anchor = at
+        b.caret = at
+        b.goal = b.col_of(at)
+        b.edit_op = 0
+    }
+}
+
+/// InsertLineAfterAction: id editor.action.insertLineAfter, shortcut Ctrl+Enter. Inserts a line break at
+/// the end of the caret's row and leaves the caret on the new empty row below.
+pub fn Buffer.insert_line_after(mut b: Buffer) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_insert_line(cs, false); return }
+    let row = b.row_of(b.caret)
+    let (_, at) = b.row_span(row)
+    let eol = aorta.newline_at(b.full_text(), at)
+    let at2 = at + eol.len()
+    b.typing = false
+    b.undo_merge = false
+    if b.replace(at, at, eol) {
+        b.anchor = at2
+        b.caret = at2
+        b.goal = b.col_of(at2)
+        b.edit_op = 0
+    }
+}
+/// Keeps tracked auto-closed closer offsets valid across one splice/undo/redo delta.
+pub fn Buffer.vscode_after_edit(mut b: Buffer, at: u64, deleted: u64, inserted: u64) {
+    if b.auto_closed.is_empty() { return }
+    let out: Vec<u64> = []
+    let end_old = at + deleted
+    let delta = inserted
+    for off in b.auto_closed {
+        if off < at {
+            out.push(off)
+        } else if off >= end_old {
+            out.push(off - deleted + delta)
+        }
+    }
+    b.auto_closed = move out
+}
+
+pub fn Buffer.vscode_auto_closed_has(b: Buffer, at: u64) -> bool {
+    for off in b.auto_closed { if off == at { return true } }
+    false
+}
+
+pub fn Buffer.vscode_auto_closed_add(mut b: Buffer, at: u64) {
+    if !b.vscode_auto_closed_has(at) { b.auto_closed.push(at) }
+}
+
+pub fn Buffer.vscode_auto_closed_remove(mut b: Buffer, at: u64) {
+    let out: Vec<u64> = []
+    for off in b.auto_closed { if off != at { out.push(off) } }
+    b.auto_closed = move out
+}
+
+/// True when an odd run of backslashes precedes `at`.
+pub fn vscode_is_escaped(text: str, at: u64) -> bool {
+    let slashes: u64 = 0
+    let i = at
+    while i > 0 && text.byte(i - 1) == 92u8 {
+        slashes += 1
+        i -= 1u64
+    }
+    slashes % 2u64 == 1u64
+}
+
+/// EditOperationType values from VS Code cursorCommon.ts.
+pub const VOP_OTHER: u8 = 0
+pub const VOP_DEL_LEFT: u8 = 2
+pub const VOP_DEL_RIGHT: u8 = 3
+pub const VOP_TYPE_OTHER: u8 = 4
+pub const VOP_TYPE_FIRST_SPACE: u8 = 5
+pub const VOP_TYPE_CONSEC_SPACE: u8 = 6
+
+/// getTypingOperation from cursorTypeEditOperations.ts.
+pub fn vscode_typing_op(text: str, prev: u8) -> u8 {
+    if text == " " {
+        if prev == VOP_TYPE_FIRST_SPACE || prev == VOP_TYPE_CONSEC_SPACE { return VOP_TYPE_CONSEC_SPACE }
+        return VOP_TYPE_FIRST_SPACE
+    }
+    VOP_TYPE_OTHER
+}
+
+priv fn vscode_is_typing_op(op: u8) -> bool {
+    op == VOP_TYPE_OTHER || op == VOP_TYPE_FIRST_SPACE || op == VOP_TYPE_CONSEC_SPACE
+}
+
+priv fn vscode_normal_op(op: u8) -> u8 {
+    if op == VOP_TYPE_FIRST_SPACE || op == VOP_TYPE_CONSEC_SPACE { 7u8 } else { op }
+}
+
+/// shouldPushStackElementBetween from cursorTypeEditOperations.ts.
+pub fn vscode_should_push_between(prev: u8, next: u8) -> bool {
+    if vscode_is_typing_op(prev) && !vscode_is_typing_op(next) { return true }
+    if prev == VOP_TYPE_FIRST_SPACE { return false }
+    vscode_normal_op(prev) != vscode_normal_op(next)
+}
+
+/// Ported from VS Code 1.151.0
+///   src/vs/editor/contrib/comment/browser/lineCommentCommand.ts
+/// Copyright (c) Microsoft Corporation. MIT License.
+/// Line comment toggle/add/remove with configurable token, insertSpace and ignoreEmptyLines.
+/// `mode`: 0 = Toggle, 1 = ForceAdd, 2 = ForceRemove.
+/// Line preflight data corresponding to VS Code's ILinePreflightData.
+pub struct VCommentPreflightLine {
+    pub ignore: bool
+    pub comment_str: str
+    pub offset: u64
+    pub len: u64
+}
+
+pub struct VCommentPreflight {
+    pub supported: bool
+    pub should_remove: bool
+    pub lines: Vec<VCommentPreflightLine>
+}
+
+/// Insertion point corresponding to VS Code's IInsertionPoint.
+pub struct VCommentInsertionPoint {
+    pub ignore: bool
+    pub offset: u64
+}
+
+struct VCommentEdit {
+    start: u64
+    end: u64
+    text: str
+}
+
+priv fn vcomment_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Case-insensitive ASCII needle match of `token` at byte `offset` in `line`.
+priv fn vcomment_has_token_at(line: str, token: str, offset: u64) -> bool {
+    if offset + token.len() > line.len() { return false }
+    let i: u64 = 0
+    while i < token.len() {
+        if vcomment_ascii_lower(line.byte(offset + i)) != vcomment_ascii_lower(token.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn vcomment_first_non_ws(line: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b != 32u8 && b != 9u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn vcomment_next_visible(cur: u64, indent_size: u64, is_tab: bool) -> u64 {
+    if is_tab {
+        let sz = if indent_size == 0u64 { 1u64 } else { indent_size }
+        cur + (sz - (cur % sz))
+    } else {
+        cur + 1u64
+    }
+}
+
+priv fn vcomment_map_edit(p: u64, edit: VCommentEdit, is_start: bool, mode: u8) -> u64 {
+    if edit.start == edit.end {
+        let ins = edit.start
+        let len = edit.text.len()
+        if mode == 0u8 {
+            // NeverGrowsWhenTypingAtEdges
+            if is_start {
+                if ins <= p { return p + len }
+            } else {
+                if ins < p { return p + len }
+            }
+            return p
+        }
+        if mode == 1u8 {
+            // GrowsOnlyWhenTypingAfter
+            if ins <= p { return p + len }
+            return p
+        }
+        // GrowsOnlyWhenTypingBefore
+        if ins < p { return p + len }
+        return p
+    }
+    let dlen = edit.end - edit.start
+    if p <= edit.start { return p }
+    if p >= edit.end { return p - dlen }
+    edit.start
+}
+
+/// Port of LineCommentCommand._analyzeLines.
+/// `model_lines` holds every document line (0-based); `start_line` is 1-based.
+/// `no_indent` is the language's lineCommentNoIndent setting.
+pub fn vscode_comment_analyze_lines(mode: u8, insert_space: bool, model_lines: Vec<str>, lines: Vec<VCommentPreflightLine>, start_line: u64, ignore_empty: bool, no_indent: bool) -> VCommentPreflight {
+    let only_whitespace = true
+    let should_remove = mode != 1u8
+    let out: Vec<VCommentPreflightLine> = Vec.with_capacity(lines.len())
+    let i: u64 = 0
+    while i < lines.len() {
+        let new_ignore = lines[i].ignore
+        let new_offset = lines[i].offset
+        let new_len = lines[i].len
+        let cs = lines[i].comment_str.clone()
+        let row = start_line - 1u64 + i
+        let line = if row < model_lines.len() { model_lines[row].clone() } else { "" }
+        let first = vcomment_first_non_ws(line)
+        match first {
+            .None => {
+                new_ignore = ignore_empty
+                new_offset = if no_indent { 0u64 } else { line.len() }
+            }
+            .Some(fnw) => {
+                only_whitespace = false
+                let offset = if no_indent { 0u64 } else { fnw }
+                new_ignore = false
+                new_offset = offset
+                if should_remove && !vcomment_has_token_at(line, cs, offset) {
+                    if mode == 0u8 {
+                        should_remove = false
+                    } else if mode == 2u8 {
+                        new_ignore = true
+                    }
+                }
+                if should_remove && insert_space && cs.len() > 0u64 {
+                    if cs.byte(cs.len() - 1u64) != 32u8 {
+                        let end_off = fnw + new_len
+                        if end_off < line.len() && line.byte(end_off) == 32u8 {
+                            new_len += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        out.push(VCommentPreflightLine { ignore: new_ignore, comment_str: cs, offset: new_offset, len: new_len })
+        i += 1u64
+    }
+    if mode == 0u8 && only_whitespace {
+        should_remove = false
+        let j: u64 = 0
+        while j < out.len() {
+            out[j].ignore = false
+            j += 1u64
+        }
+    }
+    VCommentPreflight { supported: true, should_remove: should_remove, lines: out }
+}
+
+/// Port of LineCommentCommand._normalizeInsertionPoint.
+pub fn vscode_comment_normalize_insertion_point(model_lines: Vec<str>, lines: Vec<VCommentInsertionPoint>, start_line: u64, indent_size: u64) -> Vec<VCommentInsertionPoint> {
+    let sz = if indent_size == 0u64 { 1u64 } else { indent_size }
+    let min_visible: u64 = 0xFFFFFFFFu64
+    let i: u64 = 0
+    while i < lines.len() {
+        if !lines[i].ignore {
+            let row = start_line - 1u64 + i
+            if row < model_lines.len() {
+                let line = model_lines[row].clone()
+                let cur: u64 = 0
+                let j: u64 = 0
+                while cur < min_visible && j < lines[i].offset && j < line.len() {
+                    cur = vcomment_next_visible(cur, indent_size, line.byte(j) == 9u8)
+                    j += 1u64
+                }
+                if cur < min_visible { min_visible = cur }
+            }
+        }
+        i += 1u64
+    }
+    if min_visible == 0xFFFFFFFFu64 { min_visible = 0u64 }
+    let floor = (min_visible / sz) * sz
+    let out: Vec<VCommentInsertionPoint> = Vec.with_capacity(lines.len())
+    i = 0
+    while i < lines.len() {
+        let src_ignore = lines[i].ignore
+        let src_offset = lines[i].offset
+        let new_offset = src_offset
+        if !src_ignore {
+            let row = start_line - 1u64 + i
+            if row < model_lines.len() {
+                let line = model_lines[row].clone()
+                let cur: u64 = 0
+                let j: u64 = 0
+                while cur < floor && j < src_offset && j < line.len() {
+                    cur = vcomment_next_visible(cur, indent_size, line.byte(j) == 9u8)
+                    j += 1u64
+                }
+                if cur > floor { new_offset = if j > 0u64 { j - 1u64 } else { 0u64 } } else { new_offset = j }
+            }
+        }
+        out.push(VCommentInsertionPoint { ignore: src_ignore, offset: new_offset })
+        i += 1u64
+    }
+    out
+}
+
+pub fn vscode_line_comment(text: str, anchor: u64, caret: u64, token: str, mode: u8, insert_space: bool, ignore_empty: bool, indent_size: u64, no_indent: bool) -> (str, u64, u64) {
+    // Returns (new_text, new_anchor, new_caret). Unsupported tokens return unchanged.
+    if token.is_empty() { return (text.clone(), anchor, caret) }
+    let idx = aorta.LineIndex.new(text)
+    let rows = idx.line_count()
+    let a = if anchor > text.len() { text.len() } else { anchor }
+    let c = if caret > text.len() { text.len() } else { caret }
+    let pa = vscode_pos_from_byte(text, a)
+    let pc = vscode_pos_from_byte(text, c)
+    let lo_pos = if pa.line < pc.line || (pa.line == pc.line && pa.col <= pc.col) { pa } else { pc }
+    let hi_pos = if pa.line < pc.line || (pa.line == pc.line && pa.col <= pc.col) { pc } else { pa }
+    let start_row = lo_pos.line - 1u64
+    let end_row_raw = hi_pos.line - 1u64
+    let end_row = if start_row < end_row_raw && hi_pos.col == 1u64 { end_row_raw - 1u64 } else { end_row_raw }
+    let count = end_row - start_row + 1u64
+    let model_lines: Vec<str> = Vec.with_capacity(rows)
+    let mr: u64 = 0
+    while mr < rows {
+        let (s, e) = line_bounds(idx, text, mr)
+        model_lines.push(text[s..e].clone())
+        mr += 1u64
+    }
+    let preflight: Vec<VCommentPreflightLine> = Vec.with_capacity(count)
+    let row: u64 = start_row
+    while row <= end_row {
+        preflight.push(VCommentPreflightLine { ignore: false, comment_str: token.clone(), offset: 0u64, len: token.len() })
+        row += 1u64
+    }
+    let data = vscode_comment_analyze_lines(mode, insert_space, model_lines.clone(), preflight, start_row + 1u64, ignore_empty, no_indent)
+    let lines = data.lines
+    let should_remove = data.should_remove
+    let edits: Vec<VCommentEdit> = []
+    if should_remove {
+        let i: u64 = 0
+        while i < count {
+            if !lines[i].ignore {
+                let row_i = start_row + i
+                let (s, e) = line_bounds(idx, text, row_i)
+                let ds = s + lines[i].offset
+                let de_raw = ds + lines[i].len
+                let de = if de_raw > e { e } else { de_raw }
+                if de > ds { edits.push(VCommentEdit { start: ds, end: de, text: "" }) }
+            }
+            i += 1u64
+        }
+    } else {
+        let points: Vec<VCommentInsertionPoint> = Vec.with_capacity(count)
+        let i: u64 = 0
+        while i < count {
+            points.push(VCommentInsertionPoint { ignore: lines[i].ignore, offset: lines[i].offset })
+            i += 1u64
+        }
+        let normalized = vscode_comment_normalize_insertion_point(model_lines, points, start_row + 1u64, indent_size)
+        let suffix = if insert_space && token.byte(token.len() - 1u64) != 32u8 { " " } else { "" }
+        let inserted = token.clone()
+        inserted.push(suffix)
+        i = 0
+        while i < count {
+            if !normalized[i].ignore {
+                let row_i = start_row + i
+                let (s, _) = line_bounds(idx, text, row_i)
+                edits.push(VCommentEdit { start: s + normalized[i].offset, end: s + normalized[i].offset, text: inserted.clone() })
+            }
+            i += 1u64
+        }
+    }
+    if edits.is_empty() { return (text.clone(), anchor, caret) }
+    // Build the new text.
+    let out: std.text.Builder = std.text.Builder.with_capacity(text.len() + 64)
+    let pos: u64 = 0
+    for ed in edits {
+        if ed.start > pos { out.push_str(text[pos..ed.start]) }
+        out.push_str(ed.text)
+        pos = ed.end
+    }
+    if pos < text.len() { out.push_str(text[pos..text.len()]) }
+    let next = out.finish()
+    // deltaColumn: insertion exactly at the caret on a line ending at the caret.
+    let delta: u64 = 0
+    let (cs, ce) = line_bounds(idx, text, pc.line - 1u64)
+    let caret_line_len = ce - cs
+    let caret_line_off = c - cs
+    for ed in edits {
+        if ed.start == ed.end && ed.start == c && caret_line_off == caret_line_len {
+            delta = ed.text.len()
+        }
+    }
+    // Map both selection endpoints through the edits (descending positions).
+    let empty_sel = a == c
+    let caret_at_end = caret_line_off == caret_line_len
+    let mode_e = if empty_sel {
+        if caret_at_end { 2u8 } else { 1u8 }
+    } else { 0u8 }
+    let a_role_start = a <= c
+    let mut_a = a
+    let mut_c = c
+    let k = edits.len()
+    while k > 0u64 {
+        k -= 1u64
+        let ed = edits[k]
+        mut_a = vcomment_map_edit(mut_a, ed, a_role_start, mode_e)
+        mut_c = vcomment_map_edit(mut_c, ed, !a_role_start, mode_e)
+    }
+    if delta != 0u64 {
+        // Add delta columns to endpoints on the caret's line (source adds to both columns).
+        let new_pa = vscode_pos_from_byte(next, mut_a)
+        if new_pa.line == pc.line {
+            mut_a = vscode_pos_to_byte(next, VPos { line: new_pa.line, col: new_pa.col + delta })
+        }
+        let new_pc = vscode_pos_from_byte(next, mut_c)
+        if new_pc.line == pc.line {
+            mut_c = vscode_pos_to_byte(next, VPos { line: new_pc.line, col: new_pc.col + delta })
+        }
+    }
+    let _ = rows
+    (next, mut_a, mut_c)
+}
+
+/// Buffer integration: Ctrl+/ Toggle Line Comment using the VS Code line comment command.
+pub fn Buffer.vscode_toggle_line_comment(mut b: Buffer, token: str, mode: u8, insert_space: bool, ignore_empty: bool) {
+    let (next, na, nc) = vscode_line_comment(b.full_text(), b.anchor, b.caret, token, mode, insert_space, ignore_empty, b.indent_size, false)
+    if next == b.full_text() { return }
+    b.typing = false
+    b.undo_merge = false
+    let _ = b.become_text(next, na, nc)
+    b.anchor = na
+    b.caret = nc
+    b.goal = b.col_of(nc)
+    b.edit_op = 0
+}
+
+/// Ported from VS Code 1.151.0 src/vs/base/common/strings.ts (getLeftDeleteOffset,
+/// getOffsetBeforeLastEmojiComponent, isEmojiModifier, isEmojiImprecise) and
+/// src/vs/editor/common/cursor/cursorDeleteOperations.ts (getPositionAfterDeleteLeft).
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// Backspace deletes one emoji component (base + modifiers + optional preceding ZWJ) or one
+/// code point. Cursor movement still works on full grapheme clusters.
+priv fn vscode_prev_code_point(line: str, off: u64) -> (u32, u64) {
+    let i = off
+    while i > 0u64 && (line.byte(i - 1u64) & 192u8) == 128u8 { i -= 1u64 }
+    let lead = if i > 0u64 { i - 1u64 } else { 0u64 }
+    let b0 = line.byte(lead)
+    let cp: u32 = if b0 < 128u8 {
+        b0.to_u32()
+    } else if (b0 & 224u8) == 192u8 && lead + 1u64 < off {
+        ((b0 & 31u8).to_u32() << 6u32) + (line.byte(lead + 1u64) & 63u8).to_u32()
+    } else if (b0 & 240u8) == 224u8 && lead + 2u64 < off {
+        ((b0 & 15u8).to_u32() << 12u32) + ((line.byte(lead + 1u64) & 63u8).to_u32() << 6u32)
+            + (line.byte(lead + 2u64) & 63u8).to_u32()
+    } else if (b0 & 248u8) == 240u8 && lead + 3u64 < off {
+        ((b0 & 7u8).to_u32() << 18u32) + ((line.byte(lead + 1u64) & 63u8).to_u32() << 12u32)
+            + ((line.byte(lead + 2u64) & 63u8).to_u32() << 6u32) + (line.byte(lead + 3u64) & 63u8).to_u32()
+    } else {
+        0xFFFDu32
+    }
+    (cp, lead)
+}
+
+priv fn vscode_is_emoji_modifier(cp: u32) -> bool {
+    cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32
+}
+
+priv fn vscode_is_emoji_imprecise(cp: u32) -> bool {
+    (cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32) || cp == 8986u32 || cp == 8987u32 || cp == 9200u32
+        || cp == 9203u32 || (cp >= 9728u32 && cp <= 10175u32) || cp == 11088u32 || cp == 11093u32
+        || (cp >= 127744u32 && cp <= 128591u32) || (cp >= 128640u32 && cp <= 128764u32)
+        || (cp >= 128992u32 && cp <= 129008u32) || (cp >= 129280u32 && cp <= 129535u32)
+        || (cp >= 129648u32 && cp <= 129782u32)
+}
+
+priv fn vscode_before_last_emoji_component(line: str, initial: u64) -> Option<u64> {
+    let off = initial
+    let (cp0, o0) = vscode_prev_code_point(line, off)
+    let cp_val = cp0
+    let off_val = o0
+    let skipping = true
+    while skipping {
+        if vscode_is_emoji_modifier(cp_val) || cp_val == 0xFE0Fu32 || cp_val == 0x20E3u32 {
+            if off_val == 0u64 { return .None }
+            let (c2, o2) = vscode_prev_code_point(line, off_val)
+            cp_val = c2
+            off_val = o2
+        } else {
+            skipping = false
+        }
+    }
+    if !vscode_is_emoji_imprecise(cp_val) { return .None }
+    let result_offset = off_val
+    if result_offset > 0u64 {
+        let (zwj, zoff) = vscode_prev_code_point(line, result_offset)
+        if zwj == 0x200Du32 { return .Some(zoff) }
+    }
+    .Some(result_offset)
+}
+
+/// Offset in `line` after deleting left from `offset` (UTF-8 byte offset).
+pub fn vscode_left_delete_offset(line: str, offset: u64) -> u64 {
+    if offset == 0u64 { return 0u64 }
+    if vscode_before_last_emoji_component(line, offset) is .Some(hit) { return hit }
+    let (_, prev) = vscode_prev_code_point(line, offset)
+    prev
+}
+
+/// Byte offset the caret moves to when Backspace is pressed in `text` at byte `at`.
+pub fn vscode_delete_left_target(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let p = if at > n { n } else { at }
+    let idx = aorta.LineIndex.new(text)
+    let row = idx.row_of(p) ?? 0u64
+    let (s, e) = line_bounds(idx, text, row)
+    if p > s {
+        let line = text[s..e]
+        let off = if p > e { e - s } else { p - s }
+        return s + vscode_left_delete_offset(line, off)
+    }
+    if row > 0u64 {
+        let prev_row = row - 1u64
+        let (_, prev_e) = line_bounds(idx, text, prev_row)
+        return prev_e
+    }
+    p
+}
+
+/// Translated and modified from VS Code 1.151.0
+///   src/vs/editor/contrib/linesOperations/browser/linesOperations.ts (DeleteAllLeftAction,
+///   DeleteAllRightAction, DuplicateSelectionAction, ReverseLinesAction)
+///   src/vs/editor/contrib/indentation/browser/indentation.ts (IndentationToSpaces/TabsCommand)
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// Command ids and VS Code shortcuts (assigned by the key-table owner):
+///   deleteAllLeft          (macOS Cmd+Backspace)
+///   deleteAllRight         (macOS Ctrl+K / Cmd+Delete)
+///   editor.action.duplicateSelection (no default key)
+///   editor.action.reverseLines       (no default key)
+///   editor.action.indentationToSpaces (no default key)
+///   editor.action.indentationToTabs   (no default key)
+namespace aorta.app
+
+/// DeleteAllLeftAction (single selection): delete from the start of the first touched row to
+/// the selection end; a caret at column 1 joins with the previous row.
+pub fn Buffer.delete_all_left(mut b: Buffer) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_delete_all(cs, true); return }
+    let (lo, hi) = b.sel()
+    let row = b.row_of(lo)
+    let from: u64 = 0u64
+    let to: u64 = 0u64
+    if lo != hi {
+        from = b.starts[row]
+        to = hi
+    } else {
+        let (rs, _) = b.row_span(row)
+        if lo == rs {
+            if row == 0u64 { return }
+            let (_, prev_e) = b.row_span(row - 1u64)
+            from = prev_e
+            to = lo
+        } else {
+            from = rs
+            to = lo
+        }
+    }
+    if from >= to { return }
+    b.typing = false
+    b.undo_merge = false
+    if b.replace(from, to, "") {
+        b.anchor = from
+        b.caret = from
+        b.goal = b.col_of(from)
+        b.edit_op = 0
+    }
+}
+
+/// DeleteAllRightAction (single selection): delete from the caret/selection to the end of its
+/// row, joining with the next row when the caret is already at the row end; non-empty
+/// selections delete only the selected range.
+pub fn Buffer.delete_all_right(mut b: Buffer) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_delete_all(cs, false); return }
+    let (lo, hi) = b.sel()
+    let from: u64 = 0u64
+    let to: u64 = 0u64
+    if lo != hi {
+        from = lo
+        to = hi
+    } else {
+        let row = b.row_of(lo)
+        let (_, re) = b.row_span(row)
+        if lo >= re {
+            if row + 1u64 >= b.rows() { return }
+            from = lo
+            to = b.starts[row + 1u64]
+        } else {
+            from = lo
+            to = re
+        }
+    }
+    if from >= to { return }
+    b.typing = false
+    b.undo_merge = false
+    if b.replace(from, to, "") {
+        b.anchor = from
+        b.caret = from
+        b.goal = b.col_of(from)
+        b.edit_op = 0
+    }
+}
+
+/// DuplicateSelectionAction: an empty selection copies its line down; a non-empty selection
+/// inserts a copy after itself and selects the inserted copy.
+pub fn Buffer.duplicate_selection(mut b: Buffer) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_duplicate_selection(cs); return }
+    let (lo, hi) = b.sel()
+    if lo == hi {
+        b.copy_lines(false)
+        return
+    }
+    let dup = b.slice(lo, hi)
+    let n = dup.len()
+    b.typing = false
+    b.undo_merge = false
+    if b.replace(hi, hi, dup) {
+        b.anchor = hi
+        b.caret = hi + n
+        b.goal = b.col_of(b.caret)
+        b.edit_op = 0
+    }
+}
+
+priv fn vscode_line_u16_len(line: str) -> u64 {
+    let n = line.len()
+    let i: u64 = 0
+    let units: u64 = 0
+    while i < n {
+        let d = std.text.decode_char_bounded(line, i, n)
+        let cp: u32 = d.c
+        units += if cp >= 0x10000u32 { 2u64 } else { 1u64 }
+        if d.len == 0 { i += 1u64 } else { i += d.len }
+    }
+    units
+}
+
+priv fn reverse_map_line(line: u64, start1: u64, end1: u64) -> u64 {
+    if line <= end1 { end1 - line + start1 } else { line }
+}
+
+/// ReverseLinesAction (single selection): a single-line selection applies to the whole
+/// document; a selection ending at column 1 excludes that next row; an empty final row is
+/// excluded; selection endpoints map through the reversal while keeping their columns.
+pub fn Buffer.reverse_lines(mut b: Buffer) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_reverse(cs); return }
+    let text = b.full_text()
+    let rows = b.rows()
+    let pa = vscode_pos_from_byte(text, b.anchor)
+    let pc = vscode_pos_from_byte(text, b.caret)
+    let forward = pa.line < pc.line || (pa.line == pc.line && pa.col <= pc.col)
+    let sel_start = if forward { pa } else { pc }
+    let sel_end = if !forward { pa } else { pc }
+    let single_line = sel_start.line == sel_end.line
+    let start_row: u64 = 0u64
+    let end_row: u64 = 0u64
+    if single_line {
+        start_row = 0u64
+        end_row = rows - 1u64
+        let (s, e) = b.row_span(end_row)
+        let maxc = vscode_line_u16_len(text[s..e]) + 1u64
+        if start_row < end_row && maxc == 1u64 { end_row -= 1u64 }
+    } else {
+        start_row = sel_start.line - 1u64
+        end_row = sel_end.line - 1u64
+        if start_row < end_row && sel_end.col == 1u64 { end_row -= 1u64 }
+    }
+    if start_row < end_row && end_row + 1u64 == rows {
+        let (s, e) = b.row_span(end_row)
+        if e == s { end_row -= 1u64 }
+    }
+    if start_row >= end_row {
+        // A single-row document is already reversed (still keep the selection).
+        return
+    }
+    let from = b.starts[start_row]
+    let (_, to) = b.row_span(end_row)
+    let out: std.text.Builder = std.text.Builder.with_capacity(to - from + 16)
+    let eol = aorta.newline_at(text, from)
+    let r = end_row
+    let mut_r = end_row + 1u64
+    let finished = false
+    while !finished {
+        mut_r -= 1u64
+        let (a, z) = b.row_span(mut_r)
+        out.push_str(text[a..z])
+        if mut_r > start_row { out.push_str(eol.clone()) }
+        if mut_r == start_row { finished = true }
+    }
+    let replacement = out.finish()
+    let start1 = start_row + 1u64
+    let end1 = end_row + 1u64
+    // updateLineNumber from ReverseLinesAction
+    let new_start_line = reverse_map_line(sel_start.line, start1, end1)
+    let new_pos_line = reverse_map_line(pc.line, start1, end1)
+    b.typing = false
+    b.undo_merge = false
+    if !b.replace(from, to, replacement) { return }
+    let na = vscode_pos_to_byte(b.full_text(), VPos { line: new_start_line, col: sel_start.col })
+    let nc = vscode_pos_to_byte(b.full_text(), VPos { line: new_pos_line, col: pc.col })
+    b.anchor = na
+    b.caret = nc
+    b.goal = b.col_of(b.caret)
+    b.edit_op = 0
+}
+
+struct IndentRowInfo {
+    s: u64
+    raw_end: u64
+    old_indent: u64
+    new_len: u64
+    new_start: u64
+    has_content: bool
+}
+
+priv fn indentation_map_pos(p: u64, rows: Vec<IndentRowInfo>) -> u64 {
+    let n = rows.len()
+    let i: u64 = 0
+    while i < n {
+        let info = rows[i]
+        let is_last = i + 1u64 == n
+        if p >= info.s && (p < info.raw_end || is_last) {
+            if p <= info.s + info.old_indent {
+                if info.has_content {
+                    if p == info.s + info.old_indent { return info.new_start + info.new_len }
+                    return info.new_start + (p - info.s)
+                }
+                let off = p - info.s
+                return info.new_start + (if off > info.new_len { info.new_len } else { off })
+            }
+            return info.new_start + info.new_len + (p - (info.s + info.old_indent))
+        }
+        i += 1u64
+    }
+    p
+}
+
+/// IndentationToSpaces/TabsCommand from indentation.ts: rewrite the leading whitespace of
+/// every row in the document and map the selection through those replacements.
+pub fn Buffer.convert_indentation(mut b: Buffer, tab_size: u64, tabs_to_spaces: bool) {
+    let text = b.full_text()
+    if b.rows() == 1u64 && b.len() == 0u64 { return }
+    let rows = b.rows()
+    let sz = if tab_size == 0u64 { 1u64 } else { tab_size }
+    let spaces = " ".repeat(sz)
+    let old_a = b.anchor
+    let old_c = b.caret
+    let out: std.text.Builder = std.text.Builder.with_capacity(text.len() + 64)
+    let infos: Vec<IndentRowInfo> = Vec.with_capacity(rows)
+    let r: u64 = 0
+    while r < rows {
+        let (s, e) = b.row_span(r)
+        let line = text[s..e]
+        let indent_end = {
+            let k: u64 = 0
+            while k < line.len() && (line.byte(k) == 32u8 || line.byte(k) == 9u8) { k += 1u64 }
+            k
+        }
+        let has_content = indent_end < line.len()
+        let old_ind = line[0..indent_end]
+        let new_ind: str = if tabs_to_spaces {
+            let sb: std.text.Builder = std.text.Builder.with_capacity(indent_end + indent_end * sz)
+            let i: u64 = 0
+            while i < indent_end {
+                if old_ind.byte(i) == 9u8 { sb.push_str(spaces.clone()) } else { sb.push_byte(32u8) }
+                i += 1u64
+            }
+            sb.finish()
+        } else {
+            let sb: std.text.Builder = std.text.Builder.with_capacity(indent_end)
+            let i: u64 = 0
+            while i < indent_end {
+                if old_ind.byte(i) == 32u8 {
+                    let mut_j = i
+                    let matching = true
+                    while matching && mut_j < indent_end && mut_j - i < sz {
+                        if old_ind.byte(mut_j) != 32u8 { matching = false }
+                        mut_j += 1u64
+                    }
+                    if matching && mut_j - i == sz {
+                        sb.push_byte(9u8)
+                        i = mut_j
+                        continue
+                    }
+                }
+                sb.push_byte(old_ind.byte(i))
+                i += 1u64
+            }
+            sb.finish()
+        }
+        let row_new_start = out.len()
+        let new_len = new_ind.len()
+        out.push_str(new_ind.clone())
+        out.push_str(line[indent_end..line.len()])
+        let row_end_raw = if r + 1u64 < rows { b.starts[r + 1u64] } else { text.len() }
+        if e < row_end_raw { out.push_str(text[e..row_end_raw]) }
+        infos.push(IndentRowInfo { s: s, raw_end: row_end_raw, old_indent: indent_end, new_len: new_len, new_start: row_new_start, has_content: has_content })
+        r += 1u64
+    }
+    let next = out.finish()
+    if next == text { return }
+    if b.multi is .Some(cs) {
+        let all = aorta.cursors.Cursors.all(cs)
+        let anchors: Vec<u64> = []
+        let carets: Vec<u64> = []
+        for c in all {
+            anchors.push(indentation_map_pos(c.anchor, infos.clone()))
+            carets.push(indentation_map_pos(c.caret, infos.clone()))
+        }
+        b.commit_cursor_set(next, anchors, carets)
+        return
+    }
+    let na = indentation_map_pos(old_a, infos.clone())
+    let nc = indentation_map_pos(old_c, infos.clone())
+    b.typing = false
+    b.undo_merge = false
+    let _ = b.become_text(next, na, nc)
+    b.anchor = na
+    b.caret = nc
+    b.goal = b.col_of(b.caret)
+    b.edit_op = 0
+}
+
+struct BlockEdit {
+    start: u64
+    end: u64
+    text: str
+}
+
+priv fn block_find(line: str, tok: str, from: u64) -> Option<u64> {
+    let n = line.len()
+    if tok.is_empty() || n < tok.len() { return .None }
+    let start = if from > n { return .None } else { from }
+    let i = start
+    while i + tok.len() <= n {
+        if line[i..i + tok.len()] == tok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn block_rfind_le(line: str, tok: str, limit: u64) -> Option<u64> {
+    let n = line.len()
+    if tok.is_empty() || n < tok.len() { return .None }
+    let max_start = if limit > n - tok.len() { n - tok.len() } else { limit }
+    let best: Option<u64> = .None
+    let i: u64 = 0
+    let scanning = true
+    while scanning && i <= max_start {
+        if line[i..i + tok.len()] == tok {
+            best = .Some(i)
+        }
+        if i == max_start { scanning = false } else { i += 1u64 }
+    }
+    best
+}
+
+priv fn block_map(p: u64, edit: BlockEdit, is_start: bool) -> u64 {
+    if edit.start == edit.end {
+        let len = edit.text.len()
+        if is_start {
+            if edit.start <= p { return p + len }
+        } else {
+            if edit.start < p { return p + len }
+        }
+        return p
+    }
+    if p <= edit.start { return p }
+    if p >= edit.end { return p - (edit.end - edit.start) }
+    edit.start
+}
+
+/// BlockCommentCommand (single selection). Returns (new_text, new_anchor, new_caret).
+pub fn vscode_block_comment(text: str, anchor: u64, caret: u64, start_tok: str, end_tok: str, insert_space: bool) -> (str, u64, u64) {
+    if start_tok.is_empty() || end_tok.is_empty() { return (text.clone(), anchor, caret) }
+    let idx = aorta.LineIndex.new(text)
+    let a = if anchor > text.len() { text.len() } else { anchor }
+    let c = if caret > text.len() { text.len() } else { caret }
+    let pa = vscode_pos_from_byte(text, a)
+    let pc = vscode_pos_from_byte(text, c)
+    let forward = pa.line < pc.line || (pa.line == pc.line && pa.col <= pc.col)
+    let s_pos = if forward { pa } else { pc }
+    let e_pos = if forward { pc } else { pa }
+    let s_row = s_pos.line - 1u64
+    let e_row = e_pos.line - 1u64
+    let (ss, se) = line_bounds(idx, text, s_row)
+    let (es, ee) = line_bounds(idx, text, e_row)
+    let s_line = text[ss..se]
+    let e_line = text[es..ee]
+    // Columns in tests are ASCII bytes; convert columns to 0-based byte offsets.
+    let s_col_off = vscode_col_byte(s_line, s_pos.col)
+    let e_col_off = vscode_col_byte(e_line, e_pos.col)
+    let mut_start_idx = block_rfind_le(s_line, start_tok, s_col_off + start_tok.len())
+    let mut_end_idx = block_find(e_line, end_tok, if e_col_off >= end_tok.len() { e_col_off - end_tok.len() } else { 0u64 })
+    let has_start = mut_start_idx is .Some(_)
+    let has_end = mut_end_idx is .Some(_)
+    if has_start && has_end {
+        let st = mut_start_idx ?? 0u64
+        let en = mut_end_idx ?? 0u64
+        if s_row == e_row {
+            let between = s_line[st + start_tok.len()..en]
+            if block_find(between, end_tok, 0u64) is .Some(_) {
+                has_start = false
+                has_end = false
+            }
+        } else {
+            let after = s_line[st + start_tok.len()..s_line.len()]
+            let before = e_line[0..en]
+            if block_find(after, end_tok, 0u64) is .Some(_) || block_find(before, end_tok, 0u64) is .Some(_) {
+                has_start = false
+                has_end = false
+            }
+        }
+    }
+    let edits: Vec<BlockEdit> = []
+    let used_end = false
+    let empty_sel = a == c
+    let remove_sel = false
+    let remove_na: u64 = 0u64
+    let remove_nc: u64 = 0u64
+    if has_start && has_end {
+        let st_tok = start_tok.clone()
+        let en_tok = end_tok.clone()
+        let st = mut_start_idx ?? 0u64
+        let en = mut_end_idx ?? 0u64
+        if insert_space {
+            if st + st_tok.len() < s_line.len() && s_line.byte(st + st_tok.len()) == 32u8 {
+                st_tok.push(" ")
+            }
+            if en > 0u64 && e_line.byte(en - 1u64) == 32u8 {
+                let en_pre = " "
+                en_pre.push(en_tok.clone())
+                en_tok = en_pre
+                en -= 1u64
+            }
+        }
+        edits.push(BlockEdit { start: ss + st, end: ss + st + st_tok.len(), text: "" })
+        edits.push(BlockEdit { start: es + en, end: es + en + en_tok.len(), text: "" })
+        // BlockCommentCommand.computeCursorState after removing both tokens: the selection
+        // spans from where the start token began to where the end token began in the new text.
+        remove_sel = true
+        remove_na = ss + st
+        remove_nc = es + en - st_tok.len()
+    } else {
+        if empty_sel {
+            let ins = start_tok.clone()
+            ins.push("  ")
+            ins.push(end_tok.clone())
+            let at = if a < text.len() { a } else { text.len() }
+            edits.push(BlockEdit { start: at, end: at, text: ins })
+            used_end = true
+        } else {
+            let s_off = ss + s_col_off
+            let e_off = es + e_col_off
+            let start_text = start_tok.clone()
+            if insert_space { start_text.push(" ") }
+            let end_ins = if insert_space {
+                let t = " "
+                t.push(end_tok.clone())
+                t
+            } else { end_tok.clone() }
+            edits.push(BlockEdit { start: s_off, end: s_off, text: start_text })
+            edits.push(BlockEdit { start: e_off, end: e_off, text: end_ins })
+            used_end = true
+        }
+    }
+    if edits.is_empty() { return (text.clone(), anchor, caret) }
+    let out: std.text.Builder = std.text.Builder.with_capacity(text.len() + 32)
+    let pos: u64 = 0
+    for ed in edits {
+        if ed.start > pos { out.push_str(text[pos..ed.start]) }
+        out.push_str(ed.text)
+        pos = ed.end
+    }
+    if pos < text.len() { out.push_str(text[pos..text.len()]) }
+    let next = out.finish()
+    if remove_sel { return (next, remove_na, remove_nc) }
+    if empty_sel {
+        if used_end && edits.len() == 1u64 && edits[0].start == edits[0].end {
+            // Empty selection wrapped: caret lands after start token and one space.
+            let at = edits[0].start + start_tok.len() + 1u64
+            return (next, at, at)
+        }
+        // Empty selection uncommenting: collapse through the deletes.
+        let p = a
+        let k = edits.len()
+        let mut_i = k
+        while mut_i > 0u64 {
+            mut_i -= 1u64
+            p = block_map(p, edits[mut_i], true)
+        }
+        return (next, p, p)
+    }
+    let na = a
+    let nc = c
+    let norm_s = if forward { a } else { c }
+    let norm_e = if forward { c } else { a }
+    let ms = norm_s
+    let me = norm_e
+    let k = edits.len()
+    let mut_i = k
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        ms = block_map(ms, edits[mut_i], true)
+        me = block_map(me, edits[mut_i], false)
+    }
+    na = ms
+    nc = me
+    (next, na, nc)
+}
+
+/// BlockCommentAction: id editor.action.blockComment, shortcut Shift+Alt+A (Linux Ctrl+Shift+A).
+/// Multi-selection block comment is handled by vscode_multi_block_comment.
+pub fn Buffer.block_comment_with(mut b: Buffer, start_tok: str, end_tok: str, insert_space: bool) {
+    if b.multi is .Some(_) { let cs = match std.mem.replace(mut b.multi, .None) { .Some(x) => x, .None => aorta.cursors.cursors_new(b.full_text(), b.anchor, b.caret) }; b.vscode_multi_block_comment(cs, start_tok, end_tok, insert_space); return }
+    let (next, na, nc) = vscode_block_comment(b.full_text(), b.anchor, b.caret, start_tok, end_tok, insert_space)
+    if next == b.full_text() { return }
+    b.typing = false
+    b.undo_merge = false
+    let _ = b.become_text(next, na, nc)
+    b.anchor = na
+    b.caret = nc
+    b.goal = b.col_of(nc)
+    b.edit_op = 0
+}
+
+// ---- Step 1: multi-selection implementations and shared helpers ----
+
+pub struct VEdit {
+    pub start: u64
+    pub end: u64
+    pub text: str
+}
+
+@derive(Copy, Eq)
+pub struct VRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn v_edit_sort(edits: Vec<VEdit>) -> Vec<VEdit> {
+    let out: Vec<VEdit> = []
+    for e in edits {
+        out.push(VEdit { start: e.start, end: e.end, text: e.text.clone() })
+    }
+    let n = out.len()
+    let i: u64 = 1
+    while i < n {
+        let item = VEdit { start: out[i].start, end: out[i].end, text: out[i].text.clone() }
+        let j = i
+        while j > 0 && (out[j - 1].start > item.start || (out[j - 1].start == item.start && out[j - 1].end > item.end)) {
+            let ps = out[j - 1].start
+            let pe = out[j - 1].end
+            let pt = out[j - 1].text.clone()
+            out[j] = VEdit { start: ps, end: pe, text: pt }
+            j -= 1
+        }
+        out[j] = VEdit { start: item.start, end: item.end, text: item.text.clone() }
+        i += 1
+    }
+    out
+}
+
+pub fn v_range_sort(ranges: Vec<VRange>) -> Vec<VRange> {
+    let out: Vec<VRange> = []
+    for r in ranges { out.push(VRange { start: r.start, end: r.end }) }
+    let n = out.len()
+    let i: u64 = 1
+    while i < n {
+        let item = out[i]
+        let j = i
+        while j > 0 && (out[j - 1].start > item.start || (out[j - 1].start == item.start && out[j - 1].end > item.end)) {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = item
+        i += 1
+    }
+    out
+}
+
+/// Maps an old byte offset through sorted non-overlapping edits. A position inside a replaced
+/// range clamps to the inserted text length (VS Code tracked-edit mapping). Insertions at the
+/// position stay before the inserted text unless `insertion_after` is set.
+pub fn v_map_point(p: u64, edits: Vec<VEdit>, insertion_after: bool) -> u64 {
+    let del: u64 = 0
+    let ins: u64 = 0
+    for e in edits {
+        if p < e.start {
+            return (p - del) + ins
+        }
+        if e.start == e.end {
+            if p == e.start {
+                if insertion_after { ins += e.text.len() }
+                continue
+            }
+            ins += e.text.len()
+            continue
+        }
+        if p < e.end {
+            let off = p - e.start
+            let ilen = e.text.len()
+            let m = if off < ilen { off } else { ilen }
+            return (e.start - del) + ins + m
+        }
+        del += e.end - e.start
+        ins += e.text.len()
+    }
+    (p - del) + ins
+}
+
+pub fn v_apply_edits(text: str, edits: Vec<VEdit>) -> str {
+    if edits.is_empty() { return text.clone() }
+    let out: std.text.Builder = std.text.Builder.with_capacity(text.len() + 64)
+    let pos: u64 = 0
+    for e in edits {
+        if e.start > pos { out.push_str(text[pos..e.start]) }
+        out.push_str(e.text.clone())
+        pos = e.end
+    }
+    if pos < text.len() { out.push_str(text[pos..text.len()]) }
+    out.finish()
+}
+
+/// Adopts new text (one undo step) and the given cursor set, primary last.
+pub fn Buffer.commit_cursor_set(mut b: Buffer, next: str, anchors: Vec<u64>, carets: Vec<u64>) {
+    let old = b.full_text()
+
+    let n = anchors.len()
+    let last = if n == 0u64 { 0u64 } else { n - 1u64 }
+    if next != old {
+        b.typing = false
+        b.undo_merge = false
+        let _ = b.become_text(next, anchors[last], carets[last])
+        b.edit_op = 0
+    }
+    if n == 0u64 { return }
+    let text = b.full_text()
+    let cs = aorta.cursors.cursors_new(text, anchors[0], carets[0])
+    let i: u64 = 1
+    while i < n {
+        cs = aorta.cursors.cursors_add(text, cs, anchors[i], carets[i])
+        i += 1
+    }
+    let p = aorta.cursors.Cursors.primary(cs)
+    b.anchor = p.anchor
+    b.caret = p.caret
+    b.goal = p.goal
+    b.multi = if n > 1u64 { .Some(cs) } else { .None }
+    b.run_end = .None
+}
+
+priv fn v_range_intersects(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    if a_start > b_end || b_start > a_end { false } else { true }
+}
+
+priv fn v_merge_ranges(ranges: Vec<VRange>) -> Vec<VRange> {
+    let sorted = v_range_sort(ranges)
+    let out: Vec<VRange> = []
+    for r in sorted {
+        if out.is_empty() {
+            out.push(VRange { start: r.start, end: r.end })
+        } else {
+            let last = out.len() - 1
+            let cur = out[last]
+            if r.start <= cur.end {
+                let ne = if r.end > cur.end { r.end } else { cur.end }
+                out[last] = VRange { start: cur.start, end: ne }
+            } else {
+                out.push(VRange { start: r.start, end: r.end })
+            }
+        }
+    }
+    out
+}
+
+/// DeleteAllLeft/Right for several selections (linesOperations.ts AbstractDeleteAllToBoundaryAction).
+pub fn Buffer.vscode_multi_delete_all(mut b: Buffer, cs: aorta.cursors.Cursors, left: bool) {
+    let text = b.full_text()
+    let all = aorta.cursors.Cursors.all(cs)
+    let n = all.len()
+    if n == 0u64 { return }
+    let primary = all[n - 1]
+    let pa = primary.anchor
+    let pc = primary.caret
+    let plo = if pa < pc { pa } else { pc }
+    let phi = if pa < pc { pc } else { pa }
+    let rows = b.rows()
+    let ranges: Vec<VRange> = []
+    for c in all {
+        let lo = if c.anchor < c.caret { c.anchor } else { c.caret }
+        let hi = if c.anchor < c.caret { c.caret } else { c.anchor }
+        let row = b.row_of(lo)
+        let start: u64 = 0
+        let end: u64 = 0
+        if left {
+            if lo != hi {
+                start = b.starts[row]
+                end = hi
+            } else {
+                let (rs, _) = b.row_span(row)
+                if lo == rs {
+                    if row == 0u64 {
+                        start = lo
+                        end = lo
+                    } else {
+                        let (_, pe) = b.row_span(row - 1u64)
+                        start = pe
+                        end = lo
+                    }
+                } else {
+                    start = rs
+                    end = lo
+                }
+            }
+        } else {
+            if lo != hi {
+                start = lo
+                end = hi
+            } else {
+                let (_, re) = b.row_span(row)
+                if lo >= re {
+                    if row + 1u64 < rows {
+                        start = lo
+                        end = b.starts[row + 1u64]
+                    } else {
+                        start = lo
+                        end = lo
+                    }
+                } else {
+                    start = lo
+                    end = re
+                }
+            }
+        }
+        ranges.push(VRange { start: start, end: end })
+    }
+    let merged = v_merge_ranges(ranges)
+    let edits: Vec<VEdit> = []
+    for r in merged {
+        if r.end > r.start {
+            edits.push(VEdit { start: r.start, end: r.end, text: "" })
+        }
+    }
+    let next = v_apply_edits(text, edits.clone())
+    let anchors: Vec<u64> = []
+    let carets: Vec<u64> = []
+    let mut_primary: u64 = merged.len() - 1
+    let mut_i: u64 = 0
+    for r in merged {
+        let np = v_map_point(r.start, edits.clone(), false)
+        if mut_primary == merged.len() - 1 && v_range_intersects(r.start, r.end, plo, phi) {
+            mut_primary = mut_i
+        } else if mut_primary == merged.len() - 1 && mut_i == merged.len() - 1 && !v_range_intersects(r.start, r.end, plo, phi) {
+            // fallback kept below
+        }
+        anchors.push(np)
+        carets.push(np)
+        mut_i += 1
+    }
+    // Arrange primary last; preserve merged order for the rest.
+    let out_a: Vec<u64> = []
+    let out_c: Vec<u64> = []
+    let k: u64 = 0
+    while k < anchors.len() {
+        if k != mut_primary {
+            out_a.push(anchors[k])
+            out_c.push(carets[k])
+        }
+        k += 1
+    }
+    out_a.push(anchors[mut_primary])
+    out_c.push(carets[mut_primary])
+    b.typing = false
+    b.undo_merge = false
+    b.commit_cursor_set(next, out_a, out_c)
+}
+
+/// SortLinesAscending/Descending for several selections (linesOperations.ts AbstractSortLinesAction).
+pub fn Buffer.vscode_multi_sort(mut b: Buffer, cs: aorta.cursors.Cursors, descending: bool) {
+    let text = b.full_text()
+    let all = aorta.cursors.Cursors.all(cs)
+    let options = aorta.sortlines.Options { order: if descending { .Descending } else { .Ascending } }
+    let edits: Vec<VEdit> = []
+    for c in all {
+        let lo = if c.anchor < c.caret { c.anchor } else { c.caret }
+        let hi = if c.anchor < c.caret { c.caret } else { c.anchor }
+        let sr = b.row_of(lo)
+        let er0 = b.row_of(hi)
+        let er = er0
+        if lo != hi && er0 > sr && hi == b.starts[er0] {
+            er = er0 - 1u64
+        }
+        if sr >= er { return }
+        let result = aorta.sortlines.apply(text, sr, er + 1u64, options)
+        if !result.changed { return }
+        let ridx = aorta.LineIndex.new(result.text)
+        let (ns, _) = line_bounds(ridx, result.text, sr)
+        let (_, ne) = line_bounds(ridx, result.text, result.end - 1u64)
+        let from = b.starts[sr]
+        let (_, to) = b.row_span(er)
+        edits.push(VEdit { start: from, end: to, text: result.text[ns..ne].clone() })
+    }
+    if edits.is_empty() { return }
+    let sorted_edits = v_edit_sort(edits)
+    let next = v_apply_edits(text, sorted_edits.clone())
+    let anchors: Vec<u64> = []
+    let carets: Vec<u64> = []
+    for c in all {
+        anchors.push(v_map_point(c.anchor, sorted_edits.clone(), false))
+        carets.push(v_map_point(c.caret, sorted_edits.clone(), false))
+    }
+    b.commit_cursor_set(next, anchors, carets)
+}
+
+struct VDedupeSel {
+    sr: u64
+    unique: u64
+    del: u64
+}
+
+/// DeleteDuplicateLinesAction for several selections (linesOperations.ts).
+pub fn Buffer.vscode_multi_dedupe(mut b: Buffer, cs: aorta.cursors.Cursors) {
+    let text = b.full_text()
+    let rows = b.rows()
+    if rows == 1u64 && b.len() == 0u64 { return }
+    let all = aorta.cursors.Cursors.all(cs)
+    let details: Vec<VDedupeSel> = []
+    let edits: Vec<VEdit> = []
+    for c in all {
+        let lo = if c.anchor < c.caret { c.anchor } else { c.caret }
+        let hi = if c.anchor < c.caret { c.caret } else { c.anchor }
+        let sr = b.row_of(lo)
+        let er = b.row_of(hi)
+        let unique: Vec<str> = []
+        let r = sr
+        while r <= er {
+            let (rs, re) = b.row_span(r)
+            let line = text[rs..re]
+            let seen = false
+            for u in unique {
+                if u == line { seen = true }
+            }
+            if !seen { unique.push(line.clone()) }
+            r += 1u64
+        }
+        let eol = aorta.newline_at(text, b.starts[sr])
+        let joined: std.text.Builder = std.text.Builder.with_capacity(64)
+        let ui: u64 = 0
+        for u in unique {
+            if ui > 0u64 { joined.push_str(eol.clone()) }
+            joined.push_str(u)
+            ui += 1u64
+        }
+        let replacement = joined.finish()
+        let from = b.starts[sr]
+        let (_, to) = b.row_span(er)
+        if replacement != text[from..to] {
+            edits.push(VEdit { start: from, end: to, text: replacement })
+        }
+        details.push(VDedupeSel { sr: sr, unique: unique.len(), del: (er - sr + 1u64) - unique.len() })
+    }
+    let sorted_edits = v_edit_sort(edits)
+    let next = v_apply_edits(text, sorted_edits.clone())
+    let nidx = aorta.LineIndex.new(next)
+    let anchors: Vec<u64> = []
+    let carets: Vec<u64> = []
+    let k: u64 = 0
+    while k < details.len() {
+        let d = details[k]
+        let mut_removed: u64 = 0
+        let j: u64 = 0
+        while j < details.len() {
+            if details[j].sr < d.sr {
+                mut_removed += details[j].del
+            }
+            j += 1
+        }
+        let nr = d.sr - mut_removed
+        let ns = nidx.line_start(nr) ?? next.len()
+        let (_, ne) = line_bounds(nidx, next, nr + d.unique - 1u64)
+        anchors.push(ns)
+        carets.push(ne)
+        k += 1
+    }
+    b.commit_cursor_set(next, anchors, carets)
+}
+
+/// ReverseLinesAction for several selections (linesOperations.ts).
+pub fn Buffer.vscode_multi_reverse(mut b: Buffer, cs: aorta.cursors.Cursors) {
+    let text = b.full_text()
+    let all = aorta.cursors.Cursors.all(cs)
+    let rows = b.rows()
+    let edits: Vec<VEdit> = []
+    let r_start: Vec<u64> = []
+    let r_end: Vec<u64> = []
+    let new_anchor_pos: Vec<VPos> = []
+    let new_caret_pos: Vec<VPos> = []
+    for c in all {
+        let pa = vscode_pos_from_byte(text, c.anchor)
+        let pc = vscode_pos_from_byte(text, c.caret)
+        let forward = pa.line < pc.line || (pa.line == pc.line && pa.col <= pc.col)
+        let sel_start = if forward { pa } else { pc }
+        let sel_end = if forward { pc } else { pa }
+        let sr = sel_start.line - 1u64
+        let er = sel_end.line - 1u64
+        let mut_er = er
+        if sr < er && sel_end.col == 1u64 { mut_er = er - 1u64 }
+        if sr < mut_er && mut_er + 1u64 == rows {
+            let (s, e) = b.row_span(mut_er)
+            if e == s { mut_er -= 1u64 }
+        }
+        let from = b.starts[sr]
+        let (_, to) = b.row_span(mut_er)
+        let eol = aorta.newline_at(text, from)
+        if mut_er > sr {
+            let out: std.text.Builder = std.text.Builder.with_capacity(to - from + 16)
+            let mut_r = mut_er + 1u64
+            let finished = false
+            while !finished {
+                mut_r -= 1u64
+                let (a, z) = b.row_span(mut_r)
+                out.push_str(text[a..z])
+                if mut_r > sr { out.push_str(eol.clone()) }
+                if mut_r == sr { finished = true }
+            }
+            edits.push(VEdit { start: from, end: to, text: out.finish() })
+        }
+        r_start.push(sr)
+        r_end.push(mut_er)
+        let new_start_line = reverse_map_line(sel_start.line, sr + 1u64, mut_er + 1u64)
+        let new_pos_line = reverse_map_line(pc.line, sr + 1u64, mut_er + 1u64)
+        new_anchor_pos.push(VPos { line: new_start_line, col: sel_start.col })
+        new_caret_pos.push(VPos { line: new_pos_line, col: pc.col })
+    }
+    if edits.is_empty() { return }
+    let sorted_edits = v_edit_sort(edits)
+    let next = v_apply_edits(text, sorted_edits)
+    let anchors: Vec<u64> = []
+    let carets: Vec<u64> = []
+    let i: u64 = 0
+    while i < new_anchor_pos.len() {
+        anchors.push(vscode_pos_to_byte(next, new_anchor_pos[i]))
+        carets.push(vscode_pos_to_byte(next, new_caret_pos[i]))
+        i += 1u64
+    }
+    b.commit_cursor_set(next, anchors, carets)
+}
+
+/// BlockCommentAction for several selections: each selection toggles independently, top to
+/// bottom, in one undo step. Later cursors shift by earlier length changes.
+pub fn Buffer.vscode_multi_block_comment(mut b: Buffer, cs: aorta.cursors.Cursors, start_tok: str, end_tok: str, insert_space: bool) {
+    let all = aorta.cursors.Cursors.all(cs)
+    let n = all.len()
+    if n == 0u64 { return }
+    let order: Vec<u64> = []
+    let k: u64 = 0
+    while k < n {
+        order.push(k)
+        k += 1u64
+    }
+    // Bubble sort of indices by normalized selection start.
+    let p: u64 = 0
+    while p < n {
+        let q: u64 = 0
+        while q + 1u64 < n {
+            let ia = order[q]
+            let ib = order[q + 1u64]
+            let a0 = all[ia].anchor
+            let c0 = all[ia].caret
+            let sa = if a0 < c0 { a0 } else { c0 }
+            let b0 = all[ib].anchor
+            let d0 = all[ib].caret
+            let sb = if b0 < d0 { b0 } else { d0 }
+            if sa > sb {
+                order[q] = ib
+                order[q + 1u64] = ia
+            }
+            q += 1u64
+        }
+        p += 1u64
+    }
+    let anchors: Vec<u64> = []
+    let carets: Vec<u64> = []
+    let mut_i: u64 = 0
+    while mut_i < n {
+        anchors.push(0u64)
+        carets.push(0u64)
+        mut_i += 1u64
+    }
+    let text0 = b.full_text()
+    let mut_text = ""
+    let mut_done = false
+    let shift_add: u64 = 0
+    let shift_sub: u64 = 0
+    let pos_idx: u64 = 0
+    while pos_idx < n {
+        let idx = order[pos_idx]
+        let orig_a = all[idx].anchor
+        let orig_c = all[idx].caret
+        let cur_a = (orig_a + shift_add) - shift_sub
+        let cur_c = (orig_c + shift_add) - shift_sub
+        let cur_text = if !mut_done { text0.clone() } else { mut_text.clone() }
+        let (next, na, nc) = vscode_block_comment(cur_text, cur_a, cur_c, start_tok, end_tok, insert_space)
+        if next.len() > cur_text.len() {
+            shift_add += next.len() - cur_text.len()
+        } else if cur_text.len() > next.len() {
+            shift_sub += cur_text.len() - next.len()
+        }
+        mut_text = next
+        mut_done = true
+        anchors[idx] = na
+        carets[idx] = nc
+        pos_idx += 1u64
+    }
+    b.commit_cursor_set(mut_text, anchors, carets)
+}
+
+struct VDelOp {
+    start: u64
+    end: u64
+    col: u64
+}
+
+/// DeleteLinesAction for several selections (linesOperations.ts). Lines selected by adjacent
+/// cursors merge; each merged block deletes its following newline (or previous one at EOF).
+pub fn Buffer.vscode_multi_delete_lines(mut b: Buffer, cs: aorta.cursors.Cursors) {
+    if b.rows() == 1u64 && b.len() == 0u64 { return }
+    let text = b.full_text()
+    let all = aorta.cursors.Cursors.all(cs)
+    let total_rows = b.rows()
+    let ops: Vec<VDelOp> = []
+    for c in all {
+        let lo = if c.anchor < c.caret { c.anchor } else { c.caret }
+        let hi = if c.anchor < c.caret { c.caret } else { c.anchor }
+        let sr = b.row_of(lo)
+        let mut_er = b.row_of(hi)
+        if sr < mut_er && hi == b.starts[mut_er] { mut_er -= 1u64 }
+        let caret_pos = vscode_pos_from_byte(text, c.caret)
+        ops.push(VDelOp { start: sr, end: mut_er, col: caret_pos.col })
+    }
+    // Sort by start row then end row.
+    let n = ops.len()
+    let i: u64 = 1
+    while i < n {
+        let item = VDelOp { start: ops[i].start, end: ops[i].end, col: ops[i].col }
+        let j = i
+        while j > 0 && (ops[j - 1].start > item.start || (ops[j - 1].start == item.start && ops[j - 1].end > item.end)) {
+            ops[j] = VDelOp { start: ops[j - 1].start, end: ops[j - 1].end, col: ops[j - 1].col }
+            j -= 1
+        }
+        ops[j] = item
+        i += 1
+    }
+    // Merge adjacent/overlapping operations.
+    let merged: Vec<VDelOp> = []
+    let cur = VDelOp { start: ops[0].start, end: ops[0].end, col: ops[0].col }
+    let k: u64 = 1
+    while k < n {
+        if cur.end + 1u64 >= ops[k].start {
+            if ops[k].end > cur.end { cur.end = ops[k].end }
+        } else {
+            merged.push(VDelOp { start: cur.start, end: cur.end, col: cur.col })
+            cur.start = ops[k].start
+            cur.end = ops[k].end
+            cur.col = ops[k].col
+        }
+        k += 1
+    }
+    merged.push(VDelOp { start: cur.start, end: cur.end, col: cur.col })
+    let edits: Vec<VEdit> = []
+    let res_line: Vec<u64> = []
+    let res_col: Vec<u64> = []
+    let lines_deleted: u64 = 0
+    for op in merged {
+        let sr = op.start
+        let er = op.end
+        let from_line = sr
+        let from = b.starts[sr]
+        let (_, to_content) = b.row_span(er)
+        let to = to_content
+        let mut_sr = sr
+        let mut_er = er
+        let mut_from = from
+        let mut_to = to
+        if mut_er + 1u64 < total_rows {
+            mut_er += 1u64
+            mut_to = b.starts[mut_er]
+        } else if mut_sr > 0u64 {
+            mut_sr -= 1u64
+            let (_, prev_end) = b.row_span(mut_sr)
+            mut_from = prev_end
+        }
+        if mut_to > mut_from {
+            edits.push(VEdit { start: mut_from, end: mut_to, text: "" })
+        }
+        let target_row = mut_sr - lines_deleted
+        res_line.push(target_row)
+        res_col.push(op.col)
+        lines_deleted += (op.end - op.start) + 1u64
+        let _ = from_line
+    }
+    let sorted_edits = v_edit_sort(edits)
+    let next = v_apply_edits(text, sorted_edits)
+    let anchors: Vec<u64> = []
+    let carets: Vec<u64> = []
+    let z: u64 = 0
+    while z < res_line.len() {
+        let atbyte = vscode_pos_to_byte(next, VPos { line: res_line[z] + 1u64, col: res_col[z] })
+        anchors.push(atbyte)
+        carets.push(atbyte)
+        z += 1u64
+    }
+    b.commit_cursor_set(next, anchors, carets)
+}
+
+/// CopyLinesUp/Down for several selections (linesOperations.ts AbstractCopyLinesAction).
+pub fn Buffer.vscode_multi_copy_lines(mut b: Buffer, cs: aorta.cursors.Cursors, up: bool) {
+    let text = b.full_text()
+    let all = aorta.cursors.Cursors.all(cs)
+    let n = all.len()
+    if n == 0u64 { return }
+    let ignore: Vec<bool> = []
+    let mut_i: u64 = 0
+    while mut_i < n {
+        ignore.push(false)
+        mut_i += 1u64
+    }
+    // Sort indices by selection start.
+    let order: Vec<u64> = []
+    let q0: u64 = 0
+    while q0 < n { order.push(q0); q0 += 1u64 }
+    let p: u64 = 0
+    while p < n {
+        let q: u64 = 0
+        while q + 1u64 < n {
+            let ia = order[q]
+            let ib = order[q + 1u64]
+            let aa = all[ia].anchor
+            let ac = all[ia].caret
+            let sa = if aa < ac { aa } else { ac }
+            let ba = all[ib].anchor
+            let bc = all[ib].caret
+            let sb = if ba < bc { ba } else { bc }
+            if sa > sb {
+                order[q] = ib
+                order[q + 1u64] = ia
+            }
+            q += 1u64
+        }
+        p += 1u64
+    }
+    let r: u64 = 0
+    while r + 1u64 < n {
+        let prev_i = order[r]
+        let curr_i = order[r + 1u64]
+        let pa = all[prev_i].anchor
+        let pc = all[prev_i].caret
+        let plo = if pa < pc { pa } else { pc }
+        let phi = if pa < pc { pc } else { pa }
+        let ca = all[curr_i].anchor
+        let cc = all[curr_i].caret
+        let clo = if ca < cc { ca } else { cc }
+        let _ = plo
+        let prev_end_line = b.row_of(phi) + 1u64
+        let curr_start_line = b.row_of(clo) + 1u64
+        if prev_end_line == curr_start_line {
+            if prev_i < curr_i {
+                ignore[curr_i] = true
+            } else {
+                ignore[prev_i] = true
+                order[r + 1u64] = curr_i
+            }
+        }
+        r += 1u64
+    }
+    let edits: Vec<VEdit> = []
+    let k: u64 = 0
+    while k < n {
+        if !ignore[k] {
+            let c = all[k]
+            let lo = if c.anchor < c.caret { c.anchor } else { c.caret }
+            let hi = if c.anchor < c.caret { c.caret } else { c.anchor }
+            let sr = b.row_of(lo)
+            let er0 = b.row_of(hi)
+            let mut_er = er0
+            if sr < er0 && hi == b.starts[er0] { mut_er = er0 - 1u64 }
+            let eol = aorta.newline_at(text, b.starts[sr])
+            let src: std.text.Builder = std.text.Builder.with_capacity(64)
+            let row = sr
+            while row <= mut_er {
+                if row > sr { src.push_str(eol.clone()) }
+                let (a, z) = b.row_span(row)
+                src.push_str(text[a..z].clone())
+                row += 1u64
+            }
+            let source = src.finish()
+            let inserted = if !up {
+                let s = source.clone()
+                s.push(eol.clone())
+                s
+            } else {
+                let s = eol.clone()
+                s.push(source.clone())
+                s
+            }
+            let at = if !up { b.starts[sr] } else { b.row_span(mut_er).1 }
+            edits.push(VEdit { start: at, end: at, text: inserted })
+        }
+        k += 1u64
+    }
+    if edits.is_empty() { return }
+    let sorted_edits = v_edit_sort(edits)
+    let next = v_apply_edits(text, sorted_edits.clone())
+    let anchors: Vec<u64> = []
+    let carets: Vec<u64> = []
+    for c in all {
+        anchors.push(v_map_point(c.anchor, sorted_edits.clone(), !up))
+        carets.push(v_map_point(c.caret, sorted_edits.clone(), !up))
+    }
+    b.commit_cursor_set(next, anchors, carets)
+}
+
+/// DuplicateSelectionAction for several selections (linesOperations.ts): empty selections copy
+/// their line down; non-empty selections append a copy after themselves and select the copy.
+pub fn Buffer.vscode_multi_duplicate_selection(mut b: Buffer, cs: aorta.cursors.Cursors) {
+    let text = b.full_text()
+    let all = aorta.cursors.Cursors.all(cs)
+    let n = all.len()
+    if n == 0u64 { return }
+    let edits: Vec<VEdit> = []
+    let e_owner: Vec<u64> = []
+    let anchors: Vec<u64> = []
+    let carets: Vec<u64> = []
+    let i: u64 = 0
+    while i < n { anchors.push(0u64); carets.push(0u64); i += 1u64 }
+    let idx: u64 = 0
+    while idx < n {
+        let c = all[idx]
+        let lo = if c.anchor < c.caret { c.anchor } else { c.caret }
+        let hi = if c.anchor < c.caret { c.caret } else { c.anchor }
+        if lo == hi {
+            let sr = b.row_of(lo)
+            let eol = aorta.newline_at(text, b.starts[sr])
+            let (a, z) = b.row_span(sr)
+            let inserted = text[a..z].clone()
+            inserted.push(eol.clone())
+            edits.push(VEdit { start: b.starts[sr], end: b.starts[sr], text: inserted })
+            e_owner.push(idx)
+        } else {
+            let dup = text[lo..hi].clone()
+            let dup_len = dup.len()
+            edits.push(VEdit { start: hi, end: hi, text: dup })
+            e_owner.push(idx)
+            let _ = dup_len
+        }
+        idx += 1u64
+    }
+    let sorted_edits = v_edit_sort(edits)
+    let next = v_apply_edits(text, sorted_edits.clone())
+    let k: u64 = 0
+    while k < n {
+        let c = all[k]
+        let lo = if c.anchor < c.caret { c.anchor } else { c.caret }
+        let hi = if c.anchor < c.caret { c.caret } else { c.anchor }
+        if lo == hi {
+            let np = v_map_point(c.anchor, sorted_edits.clone(), true)
+            anchors[k] = np
+            carets[k] = np
+        } else {
+            // Anchor at the insertion point before our own copy; caret after it.
+            let mut_shift: u64 = 0
+            let mut_same: u64 = 0
+            let e: u64 = 0
+            while e < sorted_edits.len() {
+                let ed = sorted_edits[e]
+                if ed.start < hi { mut_shift += ed.text.len() }
+                e += 1u64
+            }
+            // Count earlier same-point insertions by owner order (edits list order aligned with
+            // insertion order per cursor index before sorting is not kept; use cursor index <= k).
+            let owner_pos: u64 = 0
+            let _ = mut_same
+            let _ = owner_pos
+            let base = hi + mut_shift
+            anchors[k] = base
+            carets[k] = base + (hi - lo)
+        }
+        k += 1u64
+    }
+    // For non-empty selections above, same-point insertions were already included in mut_shift
+    // because ed.start < hi excludes equal; only one insertion per hi normally.
+    let _ = e_owner
+    b.commit_cursor_set(next, anchors, carets)
+}
+
+/// InsertLineBeforeAction/InsertLineAfterAction for several cursors. One newline per row touched.
+pub fn Buffer.vscode_multi_insert_line(mut b: Buffer, cs: aorta.cursors.Cursors, before: bool) {
+    let text = b.full_text()
+    let all = aorta.cursors.Cursors.all(cs)
+    let n = all.len()
+    if n == 0u64 { return }
+    let rows_used: Vec<u64> = []
+    let row_owner: Vec<u64> = []
+    let eol0 = aorta.newline_at(text, 0u64)
+    let idx: u64 = 0
+    while idx < n {
+        let row = b.row_of(all[idx].caret)
+        let seen = false
+        for r in rows_used { if r == row { seen = true } }
+        if !seen {
+            rows_used.push(row)
+            row_owner.push(idx)
+        }
+        idx += 1u64
+    }
+    let edits: Vec<VEdit> = []
+    for row in rows_used {
+        let eol = aorta.newline_at(text, b.starts[row])
+        let at = if before { b.starts[row] } else { b.row_span(row).1 }
+        edits.push(VEdit { start: at, end: at, text: eol })
+    }
+    let sorted_edits = v_edit_sort(edits)
+    let next = v_apply_edits(text, sorted_edits.clone())
+    let anchors: Vec<u64> = []
+    let carets: Vec<u64> = []
+    let z: u64 = 0
+    while z < rows_used.len() {
+        let row = rows_used[z]
+        let eol = aorta.newline_at(text, b.starts[row])
+        let at = if before { b.starts[row] } else { b.row_span(row).1 }
+        let p = if before {
+            v_map_point(at, sorted_edits.clone(), false)
+        } else {
+            v_map_point(at, sorted_edits.clone(), true)
+        }
+        anchors.push(p)
+        carets.push(p)
+        z += 1u64
+    }
+    let _ = eol0
+    let _ = row_owner
+    let _ = n
+    b.commit_cursor_set(next, anchors, carets)
+}
+
+struct VMoveOp {
+    first: u64
+    last: u64
+    up: bool
+    can: bool
+}
+
+/// MoveLinesUp/Down for several cursors (linesOperations.ts AbstractMoveLinesAction).
+pub fn Buffer.vscode_multi_move_lines(mut b: Buffer, cs: aorta.cursors.Cursors, up: bool) {
+    let text = b.full_text()
+    let all = aorta.cursors.Cursors.all(cs)
+    let n = all.len()
+    let rows = b.rows()
+    if n == 0u64 || rows < 2u64 { return }
+    let len = text.len()
+    let ops: Vec<VMoveOp> = []
+    for c in all {
+        let lo = if c.anchor < c.caret { c.anchor } else { c.caret }
+        let hi = if c.anchor < c.caret { c.caret } else { c.anchor }
+        let first = b.row_of(lo)
+        let last = if lo < hi { b.row_of(hi - 1u64) } else { first }
+        let can = if up { first > 0u64 } else { last + 1u64 < rows }
+        ops.push(VMoveOp { first: first, last: last, up: up, can: can })
+    }
+    let order: Vec<u64> = []
+    let r0: u64 = 0
+    while r0 < rows { order.push(r0); r0 += 1u64 }
+    let changed = false
+    for op in ops {
+        if op.can {
+            let f = op.first
+            let l = op.last
+            if op.up {
+                let displaced = order[f - 1u64]
+                let k = f
+                while k <= l {
+                    order[k - 1u64] = order[k]
+                    k += 1u64
+                }
+                order[l] = displaced
+            } else {
+                let displaced = order[l + 1u64]
+                let mut_k = l + 1u64
+                while mut_k > f {
+                    order[mut_k] = order[mut_k - 1u64]
+                    mut_k -= 1u64
+                }
+                order[f] = displaced
+            }
+            changed = true
+        }
+    }
+    if !changed { return }
+    let out: std.text.Builder = std.text.Builder.with_capacity(len + 8)
+    let nr: u64 = 0
+    while nr < rows {
+        let old = order[nr]
+        let (a, z) = b.row_span(old)
+        out.push_str(text[a..z].clone())
+        let sep_from = b.row_span(nr).1
+        let sep_to = if nr + 1u64 < rows { b.starts[nr + 1u64] } else { len }
+        out.push_str(text[sep_from..sep_to].clone())
+        nr += 1u64
+    }
+    let next = out.finish()
+    let nidx = aorta.LineIndex.new(next)
+    let new_row_of_old: Vec<u64> = []
+    let q: u64 = 0
+    while q < rows { new_row_of_old.push(0u64); q += 1u64 }
+    let rr: u64 = 0
+    while rr < rows {
+        new_row_of_old[order[rr]] = rr
+        rr += 1u64
+    }
+    let anchors: Vec<u64> = []
+    let carets: Vec<u64> = []
+    for c in all {
+        let p1 = c.anchor
+        let orow = b.row_of(p1)
+        let ocol = p1 - b.starts[orow]
+        let nrow = new_row_of_old[orow]
+        let (ns, ne) = {
+            let lstart = nidx.line_start(nrow) ?? next.len()
+            let lend = nidx.line_end(next, nrow) ?? next.len()
+            (lstart, lend)
+        }
+        let content_len = ne - ns
+        let mapped = if ocol <= content_len {
+            ns + ocol
+        } else if nrow + 1u64 < rows {
+            nidx.line_start(nrow + 1u64) ?? next.len()
+        } else {
+            next.len()
+        }
+        let p2 = c.caret
+        let orow2 = b.row_of(p2)
+        let ocol2 = p2 - b.starts[orow2]
+        let nrow2 = new_row_of_old[orow2]
+        let (ns2, ne2) = {
+            let lstart = nidx.line_start(nrow2) ?? next.len()
+            let lend = nidx.line_end(next, nrow2) ?? next.len()
+            (lstart, lend)
+        }
+        let content_len2 = ne2 - ns2
+        let mapped2 = if ocol2 <= content_len2 {
+            ns2 + ocol2
+        } else if nrow2 + 1u64 < rows {
+            nidx.line_start(nrow2 + 1u64) ?? next.len()
+        } else {
+            next.len()
+        }
+        anchors.push(mapped)
+        carets.push(mapped2)
+    }
+    b.commit_cursor_set(next, anchors, carets)
+}
+
+// ---- Step 1: multi-selection word moves/deletes ----
+
+struct VDelHit {
+    lo: u64
+    hi: u64
+    has: bool
+}
+
+priv fn vscode_commit_cursor_deletions(mut b: Buffer, text: str, hits: Vec<VDelHit>) {
+    let ranges: Vec<VRange> = []
+    for h in hits {
+        if h.has && h.hi > h.lo {
+            ranges.push(VRange { start: h.lo, end: h.hi })
+        }
+    }
+    let merged = v_merge_ranges(ranges)
+    let edits: Vec<VEdit> = []
+    for r in merged {
+        edits.push(VEdit { start: r.start, end: r.end, text: "" })
+    }
+    let sorted_edits = v_edit_sort(edits)
+    let next = v_apply_edits(text, sorted_edits.clone())
+    let anchors: Vec<u64> = []
+    let carets: Vec<u64> = []
+    for h in hits {
+        let target = if h.has && h.hi > h.lo {
+            v_map_point(h.lo, sorted_edits.clone(), false)
+        } else {
+            v_map_point(h.lo, sorted_edits.clone(), false)
+        }
+        anchors.push(target)
+        carets.push(target)
+    }
+    b.commit_cursor_set(next, anchors, carets)
+}
+
+pub fn vscode_wordpart_delete_range(text: str, anchor: u64, caret: u64, back: bool, seps: str) -> Option<(u64, u64)> {
+    if anchor != caret {
+        let lo = if anchor < caret { anchor } else { caret }
+        let hi = if anchor < caret { caret } else { anchor }
+        return .Some((lo, hi))
+    }
+    let start = vscode_pos_from_byte(text, caret)
+    let range: Option<(u64, u64)> = if back {
+        let a = vscode_delete_word_range_typed(text, caret, true, .Start, false, seps)
+        let c = vscode_delete_word_range_typed(text, caret, true, .End, false, seps)
+        let p = vscode_move_word_part_left(text, start)
+        let d = (vscode_pos_to_byte(text, p), caret)
+        let best: Option<(u64, u64)> = .None
+        for cand in [a, c, .Some(d)] {
+            if cand is .Some(r) {
+                let (lo, hi) = r
+                if lo != hi {
+                    match best {
+                        .Some(cur) => {
+                            if hi > cur.1 || (hi == cur.1 && lo > cur.0) { best = .Some((lo, hi)) }
+                        }
+                        .None => best = .Some((lo, hi))
+                    }
+                }
+            }
+        }
+        best
+    } else {
+        let a = vscode_delete_word_range_typed(text, caret, false, .Start, false, seps)
+        let c = vscode_delete_word_range_typed(text, caret, false, .End, false, seps)
+        let p = vscode_move_word_part_right(text, start)
+        let d = (caret, vscode_pos_to_byte(text, p))
+        let best: Option<(u64, u64)> = .None
+        for cand in [a, c, .Some(d)] {
+            if cand is .Some(r) {
+                let (lo, hi) = r
+                if lo != hi {
+                    match best {
+                        .Some(cur) => {
+                            if lo < cur.0 || (lo == cur.0 && hi < cur.1) { best = .Some((lo, hi)) }
+                        }
+                        .None => best = .Some((lo, hi))
+                    }
+                }
+            }
+        }
+        best
+    }
+    range
+}
+
+pub fn Buffer.vscode_multi_erase_word(mut b: Buffer, cs: aorta.cursors.Cursors, back: bool, seps: str, part: bool, inside: bool, only_word: bool) {
+    let text = b.full_text()
+    let all = aorta.cursors.Cursors.all(cs)
+    let hits: Vec<VDelHit> = []
+    for c in all {
+        let lo = if c.anchor < c.caret { c.anchor } else { c.caret }
+        let hi = if c.anchor < c.caret { c.caret } else { c.anchor }
+        let hit = if inside {
+            vscode_delete_inside_word_range(text, c.anchor, c.caret, only_word)
+        } else if part {
+            vscode_wordpart_delete_range(text, c.anchor, c.caret, back, seps)
+        } else {
+            vscode_delete_word_range(text, c.anchor, c.caret, back, back)
+        }
+        match hit {
+            .Some(r) => {
+                let (a, z) = r
+                hits.push(VDelHit { lo: a, hi: z, has: true })
+            }
+            .None => {
+                let _ = lo
+                let _ = hi
+                hits.push(VDelHit { lo: c.caret, hi: c.caret, has: false })
+            }
+        }
+    }
+    b.typing = false
+    b.undo_merge = false
+    vscode_commit_cursor_deletions(mut b, text, hits)
+    b.edit_op = 0
+}
+
+pub fn Buffer.vscode_multi_word_move(mut b: Buffer, cs: aorta.cursors.Cursors, back: bool, part: bool, extend: bool, seps: str) {
+    let text = b.full_text()
+    let all = aorta.cursors.Cursors.all(cs)
+    let anchors: Vec<u64> = []
+    let carets: Vec<u64> = []
+    for c in all {
+        let mv = if part {
+            vscode_move_wordpart(text, c.anchor, c.caret, back, extend, true, seps)
+        } else {
+            let nav = if back { WordNav.StartFast } else { WordNav.End }
+            vscode_move_word(text, c.anchor, c.caret, back, nav, extend, true, seps)
+        }
+        anchors.push(mv.anchor)
+        carets.push(mv.caret)
+    }
+    b.commit_cursor_set(text, anchors, carets)
+}
+
+// ---- Step 1: cursorUndo / cursorRedo ----
+
+pub fn vcursor_encode(b: Buffer) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match b.multi {
+        .Some(cs) => {
+            let all = aorta.cursors.Cursors.all(cs)
+            out.push(all.len())
+            for c in all {
+                out.push(c.anchor)
+                out.push(c.caret)
+            }
+        }
+        .None => {
+            out.push(1u64)
+            out.push(b.anchor)
+            out.push(b.caret)
+        }
+    }
+    out
+}
+
+priv fn vcursor_encode_lists(anchors: Vec<u64>, carets: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(anchors.len())
+    let i: u64 = 0
+    while i < anchors.len() {
+        out.push(anchors[i])
+        out.push(carets[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn Buffer.cursor_record(mut b: Buffer) {
+    let cur = vcursor_encode(b)
+    if !b.cursor_undo.is_empty() {
+        let last = b.cursor_undo[b.cursor_undo.len() - 1].clone()
+        if last == cur { return }
+    }
+    b.cursor_undo.push(cur)
+    if b.cursor_undo.len() > 50u64 {
+        try { let _ = b.cursor_undo.remove(0)? } catch { _ => () }
+    }
+    b.cursor_redo.clear()
+}
+
+priv fn Buffer.cursor_apply_state(mut b: Buffer, state: Vec<u64>) {
+    if state.len() < 3u64 { return }
+    let count = state[0]
+    let text = b.full_text()
+    if count <= 1u64 {
+        b.multi = .None
+        b.anchor = state[1]
+        b.caret = state[2]
+        b.goal = b.col_of(b.caret)
+    } else {
+        let cs = aorta.cursors.cursors_new(text, state[1], state[2])
+        let i: u64 = 1
+        while i < count {
+            cs = aorta.cursors.cursors_add(text, cs, state[1 + i * 2u64], state[1 + i * 2u64 + 1u64])
+            i += 1u64
+        }
+        let p = aorta.cursors.Cursors.primary(cs)
+        b.anchor = p.anchor
+        b.caret = p.caret
+        b.goal = p.goal
+        b.multi = .Some(cs)
+    }
+    b.edit_op = 0
+    b.run_end = .None
+}
+
+/// CursorUndo: id `cursorUndo`, shortcut Ctrl+U (Cmd+U on macOS).
+pub fn Buffer.cursor_undo(mut b: Buffer) {
+    if b.cursor_undo.is_empty() { return }
+    let cur = vcursor_encode(b)
+    b.cursor_redo.push(cur)
+    let prev = b.cursor_undo.pop() ?? []
+    b.cursor_apply_state(prev)
+}
+
+/// CursorRedo: id `cursorRedo`, no default shortcut.
+pub fn Buffer.cursor_redo(mut b: Buffer) {
+    if b.cursor_redo.is_empty() { return }
+    let cur = vcursor_encode(b)
+    b.cursor_undo.push(cur)
+    let next = b.cursor_redo.pop() ?? []
+    b.cursor_apply_state(next)
+}

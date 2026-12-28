@@ -1,0 +1,674 @@
+/// Pure, headless port of VS Code 1.151.0 `src/vs/editor/contrib/tokenization`:
+///   - `browser/tokenization.ts`: `ForceRetokenizeAction` (`editor.action.forceRetokenize`,
+///     "Developer: Force Retokenize", resets tokenization then force-tokenizes the whole model)
+/// plus the headless controller surface that action drives in the editor model:
+///   - `TokenizationController`: owns per-line tokenization state for a document, background
+///     tokenization, viewport / visible-range prioritization, theme-change retokenization,
+///     explicit `reset_tokenization` and `force_tokenization(lineCount)`.
+///   - large-line and large-file tokenization caps/fallback (`maxTokenizationLineLength` and
+///     `largeFileOptimizations` semantics: capped lines keep no token runs and never block the
+///     background queue).
+///
+/// Every type is plain owned data (`std.Storable`). No windows, clipboard, timers, filesystem or
+/// globals are used. Offsets are UTF-8 byte offsets. The small tokenizer below is a deterministic
+/// headless stand-in for a grammar-backed `TokenizationSupport`: it produces theme-coloured token
+/// runs so retokenization after a theme change is observable.
+namespace aorta.store
+
+// ---------------------------------------------------------------------------
+// Constants (editor options defaults / action metadata)
+// ---------------------------------------------------------------------------
+
+/// Upstream `EditorOptions.maxTokenizationLineLength` default (20,000).
+pub const TOK_MAX_TOKENIZATION_LINE_LENGTH: u64 = 20_000
+/// Upstream `TextModel.LARGE_FILE_SIZE_THRESHOLD` (20 * 1024 * 1024 bytes).
+pub const TOK_LARGE_FILE_THRESHOLD_BYTES: u64 = 20_971_520
+/// Upstream `TextModel.LARGE_FILE_LINE_COUNT_THRESHOLD` (300 * 1000 lines).
+pub const TOK_LARGE_FILE_LINE_COUNT_THRESHOLD: u64 = 300_000
+/// Default number of lines the background tokenizer may process per step.
+pub const TOK_DEFAULT_BACKGROUND_BUDGET: u64 = 16
+/// Number of token kinds in a `TokTheme` palette.
+pub const TOK_KIND_COUNT: u64 = 8
+
+pub const TOK_FORCE_RETOKENIZE_ID: str = "editor.action.forceRetokenize"
+pub const TOK_FORCE_RETOKENIZE_LABEL: str = "Developer: Force Retokenize"
+
+// ---------------------------------------------------------------------------
+// Token / theme data
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum TokKind {
+    Plain,
+    Whitespace,
+    Word,
+    Keyword,
+    Number,
+    String,
+    Comment,
+    Punctuation,
+}
+
+pub fn TokKind.index(k: TokKind) -> u64 {
+    match k {
+        .Plain => 0u64,
+        .Whitespace => 1u64,
+        .Word => 2u64,
+        .Keyword => 3u64,
+        .Number => 4u64,
+        .String => 5u64,
+        .Comment => 6u64,
+        .Punctuation => 7u64,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TokToken {
+    pub start: u64,
+    pub end: u64,
+    pub kind: TokKind,
+    pub metadata: u64,
+}
+
+/// A theme is just its id/name and the colour metadata assigned to each `TokKind` slot.
+pub struct TokTheme {
+    pub id: u64
+    pub name: str
+    pub colors: Vec<u64>
+}
+
+pub fn TokTheme.default_dark() -> TokTheme {
+    TokTheme {
+        id: 1u64,
+        name: "Dark+".clone(),
+        colors: [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64],
+    }
+}
+
+pub fn TokTheme.default_light() -> TokTheme {
+    TokTheme {
+        id: 2u64,
+        name: "Light+".clone(),
+        colors: [11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64, 18u64],
+    }
+}
+
+pub fn TokTheme.color_for(t: TokTheme, k: TokKind) -> u64 {
+    let i = TokKind.index(k)
+    if i < t.colors.len() { t.colors[i] } else { 0u64 }
+}
+
+pub fn TokTheme.same_as(t: TokTheme, other: TokTheme) -> bool {
+    t.id == other.id && t.colors == other.colors
+}
+
+// ---------------------------------------------------------------------------
+// Configuration, viewport and ranges
+// ---------------------------------------------------------------------------
+
+pub struct TokConfig {
+    pub max_tokenization_line_length: u64 = TOK_MAX_TOKENIZATION_LINE_LENGTH
+    pub large_file_optimizations: bool = true
+    pub large_file_threshold_bytes: u64 = TOK_LARGE_FILE_THRESHOLD_BYTES
+}
+
+pub fn TokConfig.default() -> TokConfig {
+    TokConfig {
+        max_tokenization_line_length: TOK_MAX_TOKENIZATION_LINE_LENGTH,
+        large_file_optimizations: true,
+        large_file_threshold_bytes: TOK_LARGE_FILE_THRESHOLD_BYTES,
+    }
+}
+
+/// Half-open line range `[start_line, end_line)`, matching upstream `Range`/visible ranges.
+@derive(Copy, Eq)
+pub struct TokRange {
+    pub start_line: u64
+    pub end_line: u64
+}
+
+pub fn TokRange.new(start_line: u64, end_line: u64) -> TokRange {
+    TokRange { start_line, end_line }
+}
+
+pub fn TokRange.is_empty(r: TokRange) -> bool { r.end_line <= r.start_line }
+
+pub fn TokRange.contains_line(r: TokRange, line: u64) -> bool {
+    line >= r.start_line && line < r.end_line
+}
+
+// ---------------------------------------------------------------------------
+// Per-line tokenization state
+// ---------------------------------------------------------------------------
+
+pub struct TokLineState {
+    /// True once the tokenizer has attempted the line (including capped/fallback lines).
+    pub attempted: bool = false
+    /// True when `tokens` holds the line's tokenization.
+    pub valid: bool = false
+    /// True when the line exceeded the cap and tokenization was skipped.
+    pub capped: bool = false
+    /// True when the whole document is in large-file fallback.
+    pub fallback: bool = false
+    /// Incremented whenever this line is (re)tokenized.
+    pub version: u64 = 0
+    pub tokens: Vec<TokToken> = []
+}
+
+pub fn TokLineState.is_pending(s: TokLineState) -> bool { !s.attempted }
+
+pub fn TokLineState.is_tokenized(s: TokLineState) -> bool { s.valid }
+
+// ---------------------------------------------------------------------------
+// Background priority scheduling
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum TokPriority {
+    Visible,
+    Viewport,
+    Background,
+}
+
+@derive(Copy, Eq)
+pub struct TokScheduledLine {
+    pub line: u64
+    pub priority: TokPriority,
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer (headless TokenizationSupport stand-in)
+// ---------------------------------------------------------------------------
+
+priv fn tok_is_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 13u8 }
+
+priv fn tok_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn tok_is_word_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+priv fn tok_is_word_part(b: u8) -> bool { tok_is_word_start(b) || tok_is_digit(b) }
+
+priv fn tok_is_keyword(word: str) -> bool {
+    let keywords: Vec<str> = [
+        "fn".clone(), "let".clone(), "mut".clone(), "pub".clone(), "if".clone(),
+        "else".clone(), "while".clone(), "for".clone(), "return".clone(), "match".clone(),
+        "struct".clone(), "enum".clone(), "true".clone(), "false".clone(), "const".clone(),
+    ]
+    let i = 0u64
+    while i < keywords.len() {
+        if keywords[i] == word { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tok_push(mut tokens: Vec<TokToken>, start: u64, end: u64, kind: TokKind, theme: TokTheme) {
+    if end <= start { return }
+    tokens.push(TokToken {
+        start: start,
+        end: end,
+        kind: kind,
+        metadata: TokTheme.color_for(theme, kind),
+    })
+}
+
+/// Deterministic single-line tokenization. Handles `//` and `/* ... */` comments, quoted strings
+/// with backslash escapes, numbers, identifiers/keywords and punctuation.
+pub fn tok_tokenize_line(text: str, theme: TokTheme) -> Vec<TokToken> {
+    let out: Vec<TokToken> = []
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if tok_is_space(b) {
+            let start = i
+            while i < n && tok_is_space(text.byte(i)) { i += 1u64 }
+            tok_push(mut out, start, i, .Whitespace, theme)
+        } else if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            tok_push(mut out, i, n, .Comment, theme)
+            i = n
+        } else if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 42u8 {
+            let start = i
+            i += 2u64
+            let closed = false
+            while i < n {
+                if text.byte(i) == 42u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed { i = n }
+            tok_push(mut out, start, i, .Comment, theme)
+        } else if b == 34u8 || b == 39u8 {
+            let quote = b
+            let start = i
+            i += 1u64
+            let done = false
+            while i < n {
+                let c = text.byte(i)
+                if c == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                } else if c == quote {
+                    i += 1u64
+                    done = true
+                    break
+                } else {
+                    i += 1u64
+                }
+            }
+            if !done { i = n }
+            tok_push(mut out, start, i, .String, theme)
+        } else if tok_is_digit(b) {
+            let start = i
+            while i < n && tok_is_digit(text.byte(i)) { i += 1u64 }
+            if i + 1u64 < n && text.byte(i) == 46u8 && tok_is_digit(text.byte(i + 1u64)) {
+                i += 1u64
+                while i < n && tok_is_digit(text.byte(i)) { i += 1u64 }
+            }
+            tok_push(mut out, start, i, .Number, theme)
+        } else if tok_is_word_start(b) {
+            let start = i
+            while i < n && tok_is_word_part(text.byte(i)) { i += 1u64 }
+            let word = text[start..i].clone()
+            if tok_is_keyword(word) {
+                tok_push(mut out, start, i, .Keyword, theme)
+            } else {
+                tok_push(mut out, start, i, .Word, theme)
+            }
+        } else {
+            let start = i
+            i += 1u64
+            tok_push(mut out, start, i, .Punctuation, theme)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// TokenizationController
+// ---------------------------------------------------------------------------
+
+pub struct TokenizationController {
+    pub lines: Vec<str>
+    pub line_states: Vec<TokLineState>
+    pub config: TokConfig
+    pub theme: TokTheme
+    pub viewport_start: u64 = 0
+    pub viewport_end: u64 = 0
+    pub visible_ranges: Vec<TokRange> = []
+    /// Bookkeeping for tests/telemetry.
+    pub reset_count: u64 = 0
+    pub theme_change_count: u64 = 0
+    pub tokenized_lines_total: u64 = 0
+    pub work_units: u64 = 0
+    pub large_file_fallback: bool = false
+    pub total_bytes: u64 = 0
+}
+
+pub fn TokenizationController.new(lines: Vec<str>, config: TokConfig, theme: TokTheme) -> TokenizationController {
+    let states: Vec<TokLineState> = []
+    let total: u64 = 0
+    let i = 0u64
+    while i < lines.len() {
+        states.push(TokLineState {})
+        total += lines[i].len()
+        i += 1u64
+    }
+    let fallback = config.large_file_optimizations && (total >= config.large_file_threshold_bytes || lines.len() > TOK_LARGE_FILE_LINE_COUNT_THRESHOLD)
+    let c = TokenizationController {
+        lines: lines.clone(),
+        line_states: states,
+        config: config.clone(),
+        theme: theme.clone(),
+        viewport_start: 0u64,
+        viewport_end: 0u64,
+        visible_ranges: [],
+        reset_count: 0u64,
+        theme_change_count: 0u64,
+        tokenized_lines_total: 0u64,
+        work_units: 0u64,
+        large_file_fallback: fallback,
+        total_bytes: total,
+    }
+    c
+}
+
+pub fn TokenizationController.line_count(c: TokenizationController) -> u64 { c.lines.len() }
+
+pub fn TokenizationController.line_count_clamped(c: TokenizationController, end: u64) -> u64 {
+    if end > c.lines.len() { c.lines.len() } else { end }
+}
+
+/// Upstream `resetTokenization`: forget every line's tokens (they become pending again).
+pub fn TokenizationController.reset_tokenization(mut c: TokenizationController) {
+    let i = 0u64
+    while i < c.line_states.len() {
+        c.line_states[i].attempted = false
+        c.line_states[i].valid = false
+        c.line_states[i].capped = false
+        c.line_states[i].fallback = false
+        c.line_states[i].tokens = []
+        i += 1u64
+    }
+    c.reset_count += 1u64
+}
+
+/// A line is capped when large-file fallback is active or its byte length exceeds the option.
+pub fn TokenizationController.line_is_capped(c: TokenizationController, line: u64) -> bool {
+    if line >= c.lines.len() { return true }
+    if c.large_file_fallback { return true }
+    c.lines[line].len() > c.config.max_tokenization_line_length
+}
+
+pub fn TokenizationController.pending_count(c: TokenizationController) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < c.line_states.len() {
+        if c.line_states[i].is_pending() { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+pub fn TokenizationController.fallback_count(c: TokenizationController) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < c.line_states.len() {
+        if c.line_states[i].capped || c.line_states[i].fallback { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+pub fn TokenizationController.is_line_tokenized(c: TokenizationController, line: u64) -> bool {
+    if line >= c.line_states.len() { return false }
+    c.line_states[line].valid
+}
+
+pub fn TokenizationController.line_tokens(c: TokenizationController, line: u64) -> Vec<TokToken> {
+    if line >= c.line_states.len() { return [] }
+    c.line_states[line].tokens.clone()
+}
+
+pub fn TokenizationController.all_lines_settled(c: TokenizationController) -> bool {
+    c.pending_count() == 0u64
+}
+
+/// Tokenizes one line if it is pending. Returns true when the line was attempted now.
+pub fn TokenizationController.tokenize_line_at(mut c: TokenizationController, line: u64, force: bool) -> bool {
+    if line >= c.line_states.len() { return false }
+    if !force && !c.line_states[line].is_pending() { return false }
+    c.work_units += 1u64
+    c.tokenized_lines_total += 1u64
+    let overlength = c.lines[line].len() > c.config.max_tokenization_line_length
+    if c.large_file_fallback || overlength {
+        c.line_states[line].attempted = true
+        c.line_states[line].valid = false
+        c.line_states[line].capped = overlength
+        c.line_states[line].fallback = c.large_file_fallback
+        c.line_states[line].tokens = []
+        c.line_states[line].version += 1u64
+        c.work_units += c.lines[line].len() / 64u64
+        return true
+    }
+    let tokens = tok_tokenize_line(c.lines[line].clone(), c.theme.clone())
+    c.work_units += tokens.len()
+    c.line_states[line].attempted = true
+    c.line_states[line].valid = true
+    c.line_states[line].capped = false
+    c.line_states[line].fallback = false
+    c.line_states[line].tokens = tokens
+    c.line_states[line].version += 1u64
+    true
+}
+
+/// Upstream `forceTokenization(lineNumber)` tokenizes the first `up_to_line_count` lines
+/// immediately, regardless of the background budget and without skipping capped lines.
+pub fn TokenizationController.force_tokenization(mut c: TokenizationController, up_to_line_count: u64) -> u64 {
+    let end = TokenizationController.line_count_clamped(c.clone(), up_to_line_count)
+    let before = c.work_units
+    let done = 0u64
+    let i = 0u64
+    while i < end {
+        if !c.line_states[i].valid || !c.line_states[i].attempted {
+            if TokenizationController.tokenize_line_at(mut c, i, true) { done += 1u64 }
+        }
+        i += 1u64
+    }
+    let _ = before
+    done
+}
+
+pub fn TokenizationController.set_viewport(mut c: TokenizationController, start_line: u64, end_line: u64) {
+    let n = c.lines.len()
+    let s = if start_line > n { n } else { start_line }
+    let e = if end_line > n { n } else { end_line }
+    c.viewport_start = s
+    c.viewport_end = if e < s { s } else { e }
+}
+
+pub fn TokenizationController.set_visible_ranges(mut c: TokenizationController, ranges: Vec<TokRange>) {
+    let n = c.lines.len()
+    let clipped: Vec<TokRange> = []
+    let i = 0u64
+    while i < ranges.len() {
+        let r = ranges[i]
+        let s = if r.start_line > n { n } else { r.start_line }
+        let e = if r.end_line > n { n } else { r.end_line }
+        if e > s { clipped.push(TokRange { start_line: s, end_line: e }) }
+        i += 1u64
+    }
+    // Insertion sort by start line for deterministic ordering across callers.
+    let a = 1u64
+    while a < clipped.len() {
+        let key = clipped[a]
+        let j = a
+        while j > 0u64 && (clipped[j - 1u64].start_line > key.start_line
+            || (clipped[j - 1u64].start_line == key.start_line && clipped[j - 1u64].end_line > key.end_line)) {
+            clipped[j] = clipped[j - 1u64]
+            j -= 1u64
+        }
+        clipped[j] = key
+        a += 1u64
+    }
+    c.visible_ranges = clipped
+}
+
+/// Every line in priority order: visible ranges, then viewport, then the rest of the document.
+/// Each line appears once, at its highest priority tier.
+pub fn TokenizationController.priority_order(c: TokenizationController) -> Vec<TokScheduledLine> {
+    let n = c.lines.len()
+    let out: Vec<TokScheduledLine> = []
+    if n == 0u64 { return out }
+    let seen: Vec<bool> = []
+    let k = 0u64
+    while k < n {
+        seen.push(false)
+        k += 1u64
+    }
+    let r = 0u64
+    while r < c.visible_ranges.len() {
+        let range = c.visible_ranges[r]
+        let line = range.start_line
+        while line < range.end_line && line < n {
+            if !seen[line] {
+                seen[line] = true
+                out.push(TokScheduledLine { line: line, priority: .Visible })
+            }
+            line += 1u64
+        }
+        r += 1u64
+    }
+    let vline = c.viewport_start
+    while vline < c.viewport_end && vline < n {
+        if !seen[vline] {
+            seen[vline] = true
+            out.push(TokScheduledLine { line: vline, priority: .Viewport })
+        }
+        vline += 1u64
+    }
+    let rest = 0u64
+    while rest < n {
+        if !seen[rest] {
+            seen[rest] = true
+            out.push(TokScheduledLine { line: rest, priority: .Background })
+        }
+        rest += 1u64
+    }
+    out
+}
+
+pub fn TokenizationController.pending_order(c: TokenizationController) -> Vec<TokScheduledLine> {
+    let ordered = TokenizationController.priority_order(c.clone())
+    let out: Vec<TokScheduledLine> = []
+    let i = 0u64
+    while i < ordered.len() {
+        let item = ordered[i]
+        if c.line_states[item.line].is_pending() { out.push(item) }
+        i += 1u64
+    }
+    out
+}
+
+/// Tokenizes pending lines in visible + viewport tiers only. Returns lines attempted.
+pub fn TokenizationController.tokenize_visible_and_viewport(mut c: TokenizationController) -> u64 {
+    let ordered = TokenizationController.priority_order(c.clone())
+    let done = 0u64
+    let i = 0u64
+    while i < ordered.len() {
+        let item = ordered[i]
+        let immediate = match item.priority {
+            .Visible => true,
+            .Viewport => true,
+            .Background => false,
+        }
+        if immediate && c.line_states[item.line].is_pending() {
+            if TokenizationController.tokenize_line_at(mut c, item.line, false) { done += 1u64 }
+        }
+        i += 1u64
+    }
+    done
+}
+
+/// One background tokenization slice: process up to `budget` pending lines in priority order.
+pub fn TokenizationController.background_tokenize(mut c: TokenizationController, budget: u64) -> u64 {
+    if budget == 0u64 { return 0u64 }
+    let pending = TokenizationController.pending_order(c.clone())
+    let done = 0u64
+    let i = 0u64
+    while i < pending.len() && done < budget {
+        if TokenizationController.tokenize_line_at(mut c, pending[i].line, false) { done += 1u64 }
+        i += 1u64
+    }
+    done
+}
+
+/// Runs background slices until every line is settled or `max_rounds` slices have run.
+pub fn TokenizationController.background_tokenize_all(mut c: TokenizationController, budget: u64, max_rounds: u64) -> u64 {
+    let done = 0u64
+    let rounds = 0u64
+    while rounds < max_rounds && c.pending_count() > 0u64 {
+        let slice = TokenizationController.background_tokenize(mut c, budget)
+        if slice == 0u64 { return done }
+        done += slice
+        rounds += 1u64
+    }
+    done
+}
+
+/// Theme change: a new theme with different id or palette resets tokenization and immediately
+/// retokenizes the visible ranges and viewport; the rest stays queued for background work.
+pub fn TokenizationController.set_theme(mut c: TokenizationController, next: TokTheme) -> bool {
+    if TokTheme.same_as(c.theme.clone(), next.clone()) { return false }
+    c.theme = next.clone()
+    c.theme_change_count += 1u64
+    TokenizationController.reset_tokenization(mut c)
+    let _ = TokenizationController.tokenize_visible_and_viewport(mut c)
+    true
+}
+
+/// Replaces the document's text (e.g. after an edit) and resets all tokenization.
+pub fn TokenizationController.replace_lines(mut c: TokenizationController, lines: Vec<str>) {
+    let states: Vec<TokLineState> = []
+    let total = 0u64
+    let i = 0u64
+    while i < lines.len() {
+        states.push(TokLineState {})
+        total += lines[i].len()
+        i += 1u64
+    }
+    c.lines = lines.clone()
+    c.line_states = states
+    c.total_bytes = total
+    c.large_file_fallback = c.config.large_file_optimizations && (total >= c.config.large_file_threshold_bytes || c.lines.len() > TOK_LARGE_FILE_LINE_COUNT_THRESHOLD)
+    let n = c.lines.len()
+    if c.viewport_start > n { c.viewport_start = n }
+    if c.viewport_end > n { c.viewport_end = n }
+    if c.viewport_end < c.viewport_start { c.viewport_end = c.viewport_start }
+    TokenizationController.set_visible_ranges(mut c, c.visible_ranges.clone())
+    c.reset_count += 1u64
+}
+
+// ---------------------------------------------------------------------------
+// ForceRetokenizeAction (browser/tokenization.ts)
+// ---------------------------------------------------------------------------
+
+pub struct TokForceResult {
+    pub ran: bool = false
+    pub tokenized_lines: u64 = 0
+    pub elapsed_units: u64 = 0
+    pub message: str = ""
+}
+
+pub struct ForceRetokenizeAction {
+    pub id: str = TOK_FORCE_RETOKENIZE_ID
+    pub label: str = TOK_FORCE_RETOKENIZE_LABEL
+}
+
+pub fn ForceRetokenizeAction.new() -> ForceRetokenizeAction {
+    ForceRetokenizeAction {
+        id: TOK_FORCE_RETOKENIZE_ID.clone(),
+        label: TOK_FORCE_RETOKENIZE_LABEL.clone(),
+    }
+}
+
+pub fn ForceRetokenizeAction.action_id(a: ForceRetokenizeAction) -> str { a.id.clone() }
+
+pub fn ForceRetokenizeAction.action_label(a: ForceRetokenizeAction) -> str { a.label.clone() }
+
+/// Runs the action against an editor that has no model: it returns without doing anything.
+pub fn ForceRetokenizeAction.run_without_model(_a: ForceRetokenizeAction) -> TokForceResult {
+    TokForceResult { ran: false, tokenized_lines: 0u64, elapsed_units: 0u64, message: "" }
+}
+
+/// Runs upstream `ForceRetokenizeAction.run`: reset tokenization, force-tokenize the whole model
+/// (`model.getLineCount()`), and report the deterministic work elapsed as the log message.
+pub fn ForceRetokenizeAction.run_on(a: ForceRetokenizeAction, mut c: TokenizationController) -> TokForceResult {
+    let _ = a
+    TokenizationController.reset_tokenization(mut c)
+    let before = c.work_units
+    let count = TokenizationController.force_tokenization(mut c, TokenizationController.line_count(c.clone()))
+    let elapsed = c.work_units - before
+    let msg = "tokenization took ${elapsed}"
+    TokForceResult {
+        ran: true,
+        tokenized_lines: count,
+        elapsed_units: elapsed,
+        message: msg,
+    }
+}
+
+/// `run(accessor, editor)`: `None` models the `!editor.hasModel()` early return.
+pub fn ForceRetokenizeAction.run(a: ForceRetokenizeAction, controller: Option<TokenizationController>) -> TokForceResult {
+    match controller {
+        .None => ForceRetokenizeAction.run_without_model(a),
+        .Some(c) => {
+            let owned = c.clone()
+            ForceRetokenizeAction.run_on(a, mut owned)
+        }
+    }
+}

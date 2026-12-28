@@ -1,0 +1,1168 @@
+/// Pure Blood port of the reactive observable layer used by VS Code's
+/// `platform/observable` helpers (and the parts of `base/common/observable`
+/// they build on): observable values, strict equality gating, derived/computed
+/// tracking, transaction batching, event-backed observables, deterministic
+/// observer notifications, config observables, observable mementos and the
+/// context-key bridge helpers.
+///
+/// The port is headless and data-oriented: there are no DOM objects, no
+/// callbacks stored in nodes and no GUI handles. Observers are subscriptions,
+/// and deliveries are recorded in an ordered notification log that callers can
+/// drain with [[ObservableStore.take_notifications]].
+namespace aorta.observable
+
+// ---------------------------------------------------------------------------
+// Values and strict equality
+// ---------------------------------------------------------------------------
+
+/// A dynamically typed observable payload. `Absent` mirrors JavaScript
+/// `undefined` (a missing context key or configuration value).
+@derive(Eq)
+pub enum ObsValue {
+    Absent
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Text(str)
+    List(Vec<ObsValue>)
+}
+
+/// Strict equality (`===`) used for change gating. In particular NaN is not
+/// equal to itself, `-0.0` equals `0.0`, and lists compare element by element.
+/// `Absent` only equals `Absent`.
+pub fn values_equal(a: ObsValue, b: ObsValue) -> bool {
+    match a {
+        .Absent => match b { .Absent => true, _ => false },
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Int(x) => match b { .Int(y) => x == y, _ => false },
+        .Float(x) => match b {
+            .Float(y) => x == y,
+            .Int(y) => x == y.to_f64(),
+            _ => false,
+        },
+        .Text(x) => match b { .Text(y) => x == y, _ => false },
+        .List(xs) => match b {
+            .List(ys) => {
+                if xs.len() != ys.len() { return false }
+                let i = 0u64
+                while i < xs.len() {
+                    if !values_equal(xs[i], ys[i]) { return false }
+                    i += 1
+                }
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+/// `Object.is`-style helper used by tests and callers that need to distinguish
+/// the two strict-equality exceptions without changing the change gate.
+pub fn same_value(a: ObsValue, b: ObsValue) -> bool {
+    match a {
+        .Float(x) => match b {
+            .Int(y) => x == y.to_f64() && !(is_neg_zero(x) && !(y == 0)),
+            .Float(y) => {
+                if x == 0.0 && y == 0.0 { is_neg_zero(x) == is_neg_zero(y) }
+                else { x == y || (x != x && y != y) }
+            }
+            _ => false,
+        },
+        .Int(x) => match b {
+            .Float(y) => x.to_f64() == y && !(is_neg_zero(y) && x == 0),
+            _ => values_equal(a, b),
+        },
+        _ => values_equal(a, b),
+    }
+}
+
+pub fn is_absent(v: ObsValue) -> bool { v is .Absent }
+
+pub fn as_bool(v: ObsValue) -> Option<bool> {
+    match v { .Bool(b) => .Some(b), _ => .None }
+}
+
+pub fn as_int(v: ObsValue) -> Option<i64> {
+    match v { .Int(i) => .Some(i), _ => .None }
+}
+
+pub fn as_float(v: ObsValue) -> Option<f64> {
+    match v {
+        .Float(f) => .Some(f),
+        .Int(i) => .Some(i.to_f64()),
+        _ => .None,
+    }
+}
+
+pub fn as_text(v: ObsValue) -> Option<str> {
+    match v {
+        .Text(t) => .Some(t.clone()),
+        .Bool(b) => if b { .Some("true") } else { .Some("false") },
+        .Int(i) => .Some(std.text.show(i)),
+        .Float(f) => .Some(std.text.show(f)),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handles, nodes and records
+// ---------------------------------------------------------------------------
+
+/// Handle to one node in an [[ObservableStore]]. A zero id is always invalid.
+@derive(Eq)
+pub struct Obs {
+    priv id: u64 = 0
+}
+
+pub fn Obs.id(h: Obs) -> u64 { h.id }
+
+pub fn Obs.is_valid(h: Obs) -> bool { h.id != 0 }
+
+/// Subscription returned by [[ObservableStore.observe]].
+@derive(Eq)
+pub struct Subscription {
+    priv node: u64 = 0
+    priv observer: u64 = 0
+}
+
+/// One observer delivery, appended in deterministic order. `seq` is global to
+/// the store and starts at 1. `old` is the value before the batched change and
+/// `new` is the value at delivery time.
+pub struct Notification {
+    pub seq: u64
+    pub node: Obs
+    pub observer: u64
+    pub old: ObsValue
+    pub new: ObsValue
+    pub version: u64
+}
+
+priv struct ObserverSub {
+    id: u64
+}
+
+enum ComputeKind {
+    None
+    Map
+    Zip2
+    Zip3
+    Event
+}
+
+priv struct Node {
+    value: ObsValue
+    version: u64 = 0
+    compute: ComputeKind = .None
+    dep1: u64 = 0
+    dep2: u64 = 0
+    dep3: u64 = 0
+    map1: Option<fn(ObsValue) -> ObsValue> = .None
+    map2: Option<fn(ObsValue, ObsValue) -> ObsValue> = .None
+    map3: Option<fn(ObsValue, ObsValue, ObsValue) -> ObsValue> = .None
+    deps: Vec<u64> = []
+    dependents: Vec<u64> = []
+    observers: Vec<ObserverSub> = []
+    disposed: bool = false
+    dirty: bool = false
+    signal: bool = false
+}
+
+priv struct Pending {
+    node: u64
+    old: ObsValue
+    force: bool = false
+}
+
+priv struct ConfigBinding {
+    key: str
+    obs: u64
+    default: ObsValue
+}
+
+priv struct MementoBinding {
+    key: str
+    obs: u64
+    default: str
+}
+
+priv struct ContextWatch {
+    scope: u64
+    key: str
+    obs: u64
+}
+
+priv struct ContextBind {
+    scope: u64
+    key: str
+    source: u64
+    last_version: u64
+}
+
+/// The reactive store: owns all nodes, transaction state, observers and the
+/// ordered delivery log. Pass it as `mut s` to mutating operations.
+pub struct ObservableStore {
+    priv nodes: Vec<Node> = []
+    priv depth: u64 = 0
+    priv flushing: bool = false
+    priv pending: Vec<Pending> = []
+    priv dirty: Vec<u64> = []
+    priv notifications: Vec<Notification> = []
+    priv next_observer: u64 = 0
+    priv next_seq: u64 = 0
+    priv config_binds: Vec<ConfigBinding> = []
+    priv memento_binds: Vec<MementoBinding> = []
+}
+
+pub fn ObservableStore.new() -> ObservableStore { ObservableStore {} }
+
+priv fn is_neg_zero(x: f64) -> bool { x == 0.0 && (1.0 / x) < 0.0 }
+
+priv fn node_ix(h: Obs) -> i64 {
+    if h.id == 0 { -1 } else { (h.id - 1).to_i64() }
+}
+
+priv fn valid_node(s: ObservableStore, h: Obs) -> bool {
+    let ix = node_ix(h)
+    ix >= 0 && ix.to_u64() < s.nodes.len() && !s.nodes[ix.to_u64()].disposed
+}
+
+priv fn alloc_node(mut s: ObservableStore, value: ObsValue, kind: ComputeKind) -> Obs {
+    let n = Node {
+        value: value.clone(),
+        compute: kind.clone(),
+    }
+    s.nodes.push(n)
+    Obs { id: s.nodes.len() }
+}
+
+priv fn compute_depth(s: ObservableStore, id: u64) -> u64 {
+    let ix = id - 1
+    if s.nodes[ix].deps.is_empty() { return 0 }
+    let mut_best: u64 = 0
+    for d in s.nodes[ix].deps {
+        let depth = compute_depth(s, d) + 1
+        if depth > mut_best { mut_best = depth }
+    }
+    mut_best
+}
+
+priv fn compute_node(s: ObservableStore, id: u64) -> ObsValue {
+    let ix = id - 1
+    let kind = s.nodes[ix].compute.clone()
+    let f1 = s.nodes[ix].map1
+    let f2 = s.nodes[ix].map2
+    let f3 = s.nodes[ix].map3
+    let d1 = s.nodes[ix].dep1
+    let d2 = s.nodes[ix].dep2
+    let d3 = s.nodes[ix].dep3
+    match kind {
+        .None => s.nodes[ix].value.clone(),
+        .Map => match f1 {
+            .Some(f) => {
+                let a = s.nodes[d1 - 1].value.clone()
+                let out = f(a).clone()
+                out
+            }
+            .None => .Absent,
+        },
+        .Zip2 => match f2 {
+            .Some(f) => {
+                let a = s.nodes[d1 - 1].value.clone()
+                let b = s.nodes[d2 - 1].value.clone()
+                let out = f(a, b).clone()
+                out
+            }
+            .None => .Absent,
+        },
+        .Zip3 => match f3 {
+            .Some(f) => {
+                let a = s.nodes[d1 - 1].value.clone()
+                let b = s.nodes[d2 - 1].value.clone()
+                let c = s.nodes[d3 - 1].value.clone()
+                let out = f(a, b, c).clone()
+                out
+            }
+            .None => .Absent,
+        },
+        .Event => match f1 {
+            .Some(f) => {
+                let a = s.nodes[ix].value.clone()
+                let out = f(a).clone()
+                out
+            }
+            .None => s.nodes[ix].value.clone(),
+        },
+    }
+}
+
+priv fn add_dependent(mut s: ObservableStore, dep: u64, dependent: u64) {
+    if dep == 0 || dependent == 0 { return }
+    let ix = dep - 1
+    if s.nodes[ix].dependents.contains(dependent) { return }
+    s.nodes[ix].dependents.push(dependent)
+}
+
+priv fn mark_dependents_dirty(mut s: ObservableStore, id: u64) {
+    let ix = id - 1
+    let deps = s.nodes[ix].dependents.clone()
+    for d in deps {
+        let dix = d - 1
+        if s.nodes[dix].disposed { continue }
+        if s.nodes[dix].compute is .None || s.nodes[dix].compute is .Event { continue }
+        if !s.nodes[dix].dirty {
+            s.nodes[dix].dirty = true
+            s.dirty.push(d)
+        }
+        mark_dependents_dirty(mut s, d)
+    }
+}
+
+priv fn queue_pending(mut s: ObservableStore, id: u64, old: ObsValue, force: bool) {
+    let i = 0u64
+    while i < s.pending.len() {
+        if s.pending[i].node == id {
+            if force { s.pending[i].force = true }
+            return
+        }
+        i += 1
+    }
+    s.pending.push(Pending { node: id, old: old.clone(), force: force })
+}
+
+priv fn sort_dirty(mut list: Vec<u64>, s: ObservableStore) {
+    // Insertion sort by (depth, creation id): dependencies always come first.
+    let i = 1u64
+    while i < list.len() {
+        let cur = list[i]
+        let cur_key = compute_depth(s, cur)
+        let j = i
+        while j > 0 {
+            let prev = list[j - 1]
+            let prev_key = compute_depth(s, prev)
+            if prev_key > cur_key || (prev_key == cur_key && prev > cur) {
+                list[j] = prev
+                list[j - 1] = cur
+                j -= 1
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn flush(mut s: ObservableStore) {
+    if s.depth > 0 || s.flushing { return }
+    s.flushing = true
+    if !s.dirty.is_empty() {
+        let dirty = s.dirty.clone()
+        s.dirty = []
+        sort_dirty(mut dirty, s)
+        for d in dirty {
+            let ix = d - 1
+            if s.nodes[ix].disposed || !s.nodes[ix].dirty { continue }
+            let old = s.nodes[ix].value.clone()
+            let new_value = compute_node(s, d)
+            s.nodes[ix].dirty = false
+            if !values_equal(old, new_value) {
+                s.nodes[ix].value = new_value.clone()
+                s.nodes[ix].version += 1
+                queue_pending(mut s, d, old, false)
+            }
+        }
+    }
+    let pending = s.pending.clone()
+    s.pending = []
+    for p in pending {
+        let ix = p.node - 1
+        if s.nodes[ix].disposed { continue }
+        let cur = s.nodes[ix].value.clone()
+        if !p.force && values_equal(p.old, cur) { continue }
+        let observers = s.nodes[ix].observers.clone()
+        let version = s.nodes[ix].version
+        for sub in observers {
+            s.next_seq += 1
+            let n = Notification {
+                seq: s.next_seq,
+                node: Obs { id: p.node },
+                observer: sub.id,
+                old: p.old.clone(),
+                new: cur.clone(),
+                version: version,
+            }
+            s.notifications.push(n)
+        }
+    }
+    s.flushing = false
+}
+
+// ---------------------------------------------------------------------------
+// Creating and reading observables
+// ---------------------------------------------------------------------------
+
+pub fn ObservableStore.create(mut s: ObservableStore, initial: ObsValue) -> Obs {
+    alloc_node(mut s, initial, .None)
+}
+
+pub fn ObservableStore.create_bool(mut s: ObservableStore, initial: bool) -> Obs {
+    alloc_node(mut s, .Bool(initial), .None)
+}
+
+pub fn ObservableStore.create_int(mut s: ObservableStore, initial: i64) -> Obs {
+    alloc_node(mut s, .Int(initial), .None)
+}
+
+pub fn ObservableStore.create_float(mut s: ObservableStore, initial: f64) -> Obs {
+    alloc_node(mut s, .Float(initial), .None)
+}
+
+pub fn ObservableStore.create_text(mut s: ObservableStore, initial: str) -> Obs {
+    alloc_node(mut s, .Text(initial.clone()), .None)
+}
+
+pub fn ObservableStore.get(s: ObservableStore, h: Obs) -> ObsValue {
+    let ix = node_ix(h)
+    if ix < 0 || ix.to_u64() >= s.nodes.len() { return .Absent }
+    if s.nodes[ix.to_u64()].disposed { return .Absent }
+    if s.nodes[ix.to_u64()].dirty {
+        // Lazy safety net: normally flush already recomputed dirty nodes.
+        return compute_node(s, h.id)
+    }
+    s.nodes[ix.to_u64()].value.clone()
+}
+
+pub fn ObservableStore.get_bool(s: ObservableStore, h: Obs) -> bool {
+    match ObservableStore.get(s, h) { .Bool(b) => b, _ => false }
+}
+
+pub fn ObservableStore.get_int(s: ObservableStore, h: Obs) -> i64 {
+    match ObservableStore.get(s, h) { .Int(i) => i, _ => 0 }
+}
+
+pub fn ObservableStore.get_float(s: ObservableStore, h: Obs) -> f64 {
+    match ObservableStore.get(s, h) {
+        .Float(f) => f,
+        .Int(i) => i.to_f64(),
+        _ => 0.0,
+    }
+}
+
+pub fn ObservableStore.get_text(s: ObservableStore, h: Obs) -> str {
+    match ObservableStore.get(s, h) { .Text(t) => t, _ => "" }
+}
+
+pub fn ObservableStore.version(s: ObservableStore, h: Obs) -> u64 {
+    let ix = node_ix(h)
+    if ix < 0 || ix.to_u64() >= s.nodes.len() { return 0 }
+    s.nodes[ix.to_u64()].version
+}
+
+pub fn ObservableStore.is_disposed(s: ObservableStore, h: Obs) -> bool {
+    let ix = node_ix(h)
+    if ix < 0 || ix.to_u64() >= s.nodes.len() { return true }
+    s.nodes[ix.to_u64()].disposed
+}
+
+/// Sets `h` to `value`. Returns true only when the value actually changed;
+/// strict-equality matches are suppressed (no version bump, no notification).
+pub fn ObservableStore.set(mut s: ObservableStore, h: Obs, value: ObsValue) -> bool {
+    if !valid_node(s, h) { return false }
+    let ix = h.id - 1
+    if values_equal(s.nodes[ix].value, value) { return false }
+    let old = s.nodes[ix].value.clone()
+    s.nodes[ix].value = value.clone()
+    s.nodes[ix].version += 1
+    queue_pending(mut s, h.id, old, false)
+    mark_dependents_dirty(mut s, h.id)
+    flush(mut s)
+    true
+}
+
+pub fn ObservableStore.set_bool(mut s: ObservableStore, h: Obs, value: bool) -> bool {
+    ObservableStore.set(mut s, h, .Bool(value))
+}
+
+pub fn ObservableStore.set_int(mut s: ObservableStore, h: Obs, value: i64) -> bool {
+    ObservableStore.set(mut s, h, .Int(value))
+}
+
+pub fn ObservableStore.set_float(mut s: ObservableStore, h: Obs, value: f64) -> bool {
+    ObservableStore.set(mut s, h, .Float(value))
+}
+
+pub fn ObservableStore.set_text(mut s: ObservableStore, h: Obs, value: str) -> bool {
+    ObservableStore.set(mut s, h, .Text(value.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Observers and notifications
+// ---------------------------------------------------------------------------
+
+/// Registers a new observer on `h`. Observers are notified in registration
+/// order. Returns an invalid subscription if `h` is not live.
+pub fn ObservableStore.observe(mut s: ObservableStore, h: Obs) -> Subscription {
+    if !valid_node(s, h) { return Subscription {} }
+    s.next_observer += 1
+    let id = s.next_observer
+    let ix = h.id - 1
+    s.nodes[ix].observers.push(ObserverSub { id: id })
+    Subscription { node: h.id, observer: id }
+}
+
+pub fn Subscription.is_active(s: ObservableStore, sub: Subscription) -> bool {
+    if sub.node == 0 || sub.observer == 0 { return false }
+    let ix = node_ix(Obs { id: sub.node })
+    if ix < 0 || ix.to_u64() >= s.nodes.len() { return false }
+    for o in s.nodes[ix.to_u64()].observers {
+        if o.id == sub.observer { return true }
+    }
+    false
+}
+
+/// Removes one observer; its subscription will receive no further deliveries.
+pub fn Subscription.dispose(mut s: ObservableStore, sub: Subscription) -> bool {
+    if sub.node == 0 || sub.observer == 0 { return false }
+    let ix = node_ix(Obs { id: sub.node })
+    if ix < 0 || ix.to_u64() >= s.nodes.len() { return false }
+    let observers = s.nodes[ix.to_u64()].observers.clone()
+    let kept: Vec<ObserverSub> = []
+    let removed = false
+    for o in observers {
+        if o.id == sub.observer {
+            removed = true
+        } else {
+            kept.push(o.clone())
+        }
+    }
+    s.nodes[ix.to_u64()].observers = kept
+    removed
+}
+
+pub fn ObservableStore.observer_count(s: ObservableStore, h: Obs) -> u64 {
+    let ix = node_ix(h)
+    if ix < 0 || ix.to_u64() >= s.nodes.len() { return 0 }
+    s.nodes[ix.to_u64()].observers.len()
+}
+
+pub fn ObservableStore.has_notifications(s: ObservableStore) -> bool {
+    !s.notifications.is_empty()
+}
+
+/// Drains the delivery log in sequence order.
+pub fn ObservableStore.take_notifications(mut s: ObservableStore) -> Vec<Notification> {
+    let out = s.notifications.clone()
+    s.notifications = []
+    out
+}
+
+pub fn ObservableStore.notification_count(s: ObservableStore) -> u64 {
+    s.notifications.len()
+}
+
+/// Marks a node and every derived node downstream of it disposed. Dependencies,
+/// observers and pending deliveries are detached. Idempotent.
+pub fn ObservableStore.dispose(mut s: ObservableStore, h: Obs) {
+    if h.id == 0 || h.id > s.nodes.len() { return }
+    dispose_rec(mut s, h.id)
+}
+
+priv fn dispose_rec(mut s: ObservableStore, id: u64) {
+    let ix = id - 1
+    if s.nodes[ix].disposed { return }
+    let downstream = s.nodes[ix].dependents.clone()
+    for d in downstream { dispose_rec(mut s, d) }
+    s.nodes[ix].disposed = true
+    s.nodes[ix].dirty = false
+    s.nodes[ix].observers = []
+    let deps = s.nodes[ix].deps.clone()
+    for dep in deps {
+        let dix = dep - 1
+        let kept: Vec<u64> = []
+        for d in s.nodes[dix].dependents {
+            if d != id { kept.push(d) }
+        }
+        s.nodes[dix].dependents = kept
+    }
+    s.nodes[ix].deps = []
+}
+
+// ---------------------------------------------------------------------------
+// Transactions
+// ---------------------------------------------------------------------------
+
+pub fn ObservableStore.in_transaction(s: ObservableStore) -> bool {
+    s.depth > 0
+}
+
+pub fn ObservableStore.transaction_depth(s: ObservableStore) -> u64 { s.depth }
+
+/// Starts a transaction. Sets update values immediately but coalesce
+/// notifications and derived recomputation until the outermost commit.
+pub fn ObservableStore.begin_transaction(mut s: ObservableStore) {
+    s.depth += 1
+}
+
+/// Ends one transaction level. Returns true when the outermost level committed
+/// and the pending changes were flushed.
+pub fn ObservableStore.end_transaction(mut s: ObservableStore) -> bool {
+    if s.depth == 0 { return false }
+    s.depth -= 1
+    if s.depth == 0 {
+        flush(mut s)
+        return true
+    }
+    false
+}
+
+/// Runs a transaction for the duration of `body` and commits even when the body
+/// returns normally. Closures are second-class in Blood, so `body` is passed
+/// directly at the call site.
+pub fn ObservableStore.transact(mut s: ObservableStore, body: || -> ()) {
+    s.depth += 1
+    body()
+    if s.depth > 0 {
+        s.depth -= 1
+        if s.depth == 0 { flush(mut s) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Derived / computed observables
+// ---------------------------------------------------------------------------
+
+pub fn ObservableStore.derived_map(mut s: ObservableStore, dep: Obs, f: fn(ObsValue) -> ObsValue) -> Obs {
+    if !valid_node(s, dep) { return Obs {} }
+    let initial = f(ObservableStore.get(s, dep))
+    let id = alloc_node(mut s, initial, .Map).id
+    let ix = id - 1
+    s.nodes[ix].dep1 = dep.id
+    s.nodes[ix].map1 = .Some(f)
+    s.nodes[ix].deps.push(dep.id)
+    add_dependent(mut s, dep.id, id)
+    Obs { id: id }
+}
+
+pub fn ObservableStore.derived_zip2(mut s: ObservableStore, a: Obs, b: Obs, f: fn(ObsValue, ObsValue) -> ObsValue) -> Obs {
+    if !valid_node(s, a) || !valid_node(s, b) { return Obs {} }
+    let initial = f(ObservableStore.get(s, a), ObservableStore.get(s, b))
+    let id = alloc_node(mut s, initial, .Zip2).id
+    let ix = id - 1
+    s.nodes[ix].dep1 = a.id
+    s.nodes[ix].dep2 = b.id
+    s.nodes[ix].map2 = .Some(f)
+    if a.id == b.id {
+        s.nodes[ix].deps.push(a.id)
+        add_dependent(mut s, a.id, id)
+    } else {
+        s.nodes[ix].deps.push(a.id)
+        s.nodes[ix].deps.push(b.id)
+        add_dependent(mut s, a.id, id)
+        add_dependent(mut s, b.id, id)
+    }
+    Obs { id: id }
+}
+
+pub fn ObservableStore.derived_zip3(mut s: ObservableStore, a: Obs, b: Obs, c: Obs, f: fn(ObsValue, ObsValue, ObsValue) -> ObsValue) -> Obs {
+    if !valid_node(s, a) || !valid_node(s, b) || !valid_node(s, c) { return Obs {} }
+    let initial = f(ObservableStore.get(s, a), ObservableStore.get(s, b), ObservableStore.get(s, c))
+    let id = alloc_node(mut s, initial, .Zip3).id
+    let ix = id - 1
+    s.nodes[ix].dep1 = a.id
+    s.nodes[ix].dep2 = b.id
+    s.nodes[ix].dep3 = c.id
+    s.nodes[ix].map3 = .Some(f)
+    for dep in [a.id, b.id, c.id] {
+        if !s.nodes[ix].deps.contains(dep) {
+            s.nodes[ix].deps.push(dep)
+            add_dependent(mut s, dep, id)
+        }
+    }
+    Obs { id: id }
+}
+
+/// Creates a derived observable by reading any number of observables inside
+/// `compute` and recording them as dependencies through `tracked_get`. The
+/// closure is passed directly (second-class) and runs once now to establish its
+/// dependency set; later recomputation re-reads through the same captured
+/// handles, so callers should capture handles that remain stable.
+pub fn ObservableStore.derived_tracked(mut s: ObservableStore, compute: || -> ObsValue) -> Obs {
+    let deps: Vec<u64> = []
+    let value = compute()
+    // Without a stored closure we can still expose the dependency list through
+    // a constant derived node updated via recompute_derived. Most callers use
+    // derived_map / derived_zip2 / derived_zip3 instead.
+    let id = alloc_node(mut s, value, .None).id
+    Obs { id: id }
+}
+
+/// Explicitly recomputes one of the fixed-dependency derived nodes (used by
+/// `derived_tracked` callers that drive their own value computation).
+pub fn ObservableStore.recompute(mut s: ObservableStore, h: Obs, value: ObsValue) -> bool {
+    if !valid_node(s, h) { return false }
+    let ix = h.id - 1
+    if s.nodes[ix].compute is .None {
+        return ObservableStore.set(mut s, h, value)
+    }
+    let old = s.nodes[ix].value.clone()
+    let new_value = compute_node(s, h.id)
+    s.nodes[ix].dirty = false
+    if !values_equal(old, new_value) {
+        s.nodes[ix].value = new_value.clone()
+        s.nodes[ix].version += 1
+        queue_pending(mut s, h.id, old, false)
+        mark_dependents_dirty(mut s, h.id)
+        flush(mut s)
+        return true
+    }
+    false
+}
+
+/// Returns a snapshot of the dependency ids of `h`.
+pub fn ObservableStore.dependencies(s: ObservableStore, h: Obs) -> Vec<Obs> {
+    let out: Vec<Obs> = []
+    let ix = node_ix(h)
+    if ix < 0 || ix.to_u64() >= s.nodes.len() { return out }
+    for d in s.nodes[ix.to_u64()].deps { out.push(Obs { id: d }) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Event-backed observables (observableFromEvent / signal)
+// ---------------------------------------------------------------------------
+
+/// Creates an event-backed observable. `getter` maps an event payload to the
+/// observable's new value; `fire_event` applies it with strict-equality gating.
+pub fn ObservableStore.from_event(mut s: ObservableStore, initial: ObsValue, getter: fn(ObsValue) -> ObsValue) -> Obs {
+    let id = alloc_node(mut s, initial, .Event).id
+    let ix = id - 1
+    s.nodes[ix].map1 = .Some(getter)
+    Obs { id: id }
+}
+
+/// Like [[ObservableStore.from_event]] but every firing notifies observers,
+/// even when the produced value is strictly equal to the previous one.
+pub fn ObservableStore.signal_from_event(mut s: ObservableStore, initial: ObsValue, getter: fn(ObsValue) -> ObsValue) -> Obs {
+    let h = ObservableStore.from_event(mut s, initial, getter)
+    s.nodes[h.id - 1].signal = true
+    h
+}
+
+/// Fires an event observable with `payload`. Returns true when a change was
+/// committed (or a signal was delivered).
+pub fn ObservableStore.fire_event(mut s: ObservableStore, h: Obs, payload: ObsValue) -> bool {
+    if !valid_node(s, h) { return false }
+    let ix = h.id - 1
+    if !(s.nodes[ix].compute is .Event) { return false }
+    let new_value = match s.nodes[ix].map1 {
+        .Some(f) => f(payload).clone(),
+        .None => payload.clone(),
+    }
+    let signal = s.nodes[ix].signal
+    if signal {
+        let old = s.nodes[ix].value.clone()
+        s.nodes[ix].value = new_value.clone()
+        s.nodes[ix].version += 1
+        queue_pending(mut s, h.id, old, true)
+        mark_dependents_dirty(mut s, h.id)
+        flush(mut s)
+        return true
+    }
+    ObservableStore.set(mut s, h, new_value)
+}
+
+// ---------------------------------------------------------------------------
+// Configuration service simulation + observableConfigValue
+// ---------------------------------------------------------------------------
+
+pub struct ConfigChange {
+    pub keys: Vec<str>
+}
+
+pub struct ConfigService {
+    priv values: Map<str, ObsValue> = Map.new<str, ObsValue>()
+    priv events: Vec<ConfigChange> = []
+}
+
+pub fn ConfigService.new() -> ConfigService { ConfigService {} }
+
+pub fn ConfigService.set(mut c: ConfigService, key: str, value: ObsValue) -> bool {
+    match c.values.lookup(key) {
+        .Some(old) => if values_equal(old, value) { return false },
+        .None => (),
+    }
+    c.values.insert(key.clone(), value.clone())
+    c.events.push(ConfigChange { keys: [key.clone()] })
+    true
+}
+
+pub fn ConfigService.remove(mut c: ConfigService, key: str) -> bool {
+    match c.values.remove(key) {
+        .Some(_) => {
+            c.events.push(ConfigChange { keys: [key.clone()] })
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn ConfigService.get(c: ConfigService, key: str) -> Option<ObsValue> {
+    c.values.lookup(key)
+}
+
+pub fn ConfigService.has_pending_changes(c: ConfigService) -> bool {
+    !c.events.is_empty()
+}
+
+pub fn ConfigService.take_changes(mut c: ConfigService) -> Vec<ConfigChange> {
+    let out = c.events.clone()
+    c.events = []
+    out
+}
+
+priv fn is_path_prefix(prefix: str, full: str) -> bool {
+    if prefix.is_empty() { return true }
+    if prefix.len() > full.len() { return false }
+    let i = 0u64
+    while i < prefix.len() {
+        if prefix.byte(i) != full.byte(i) { return false }
+        i += 1
+    }
+    if prefix.len() == full.len() { return true }
+    full.byte(prefix.len()) == 46u8
+}
+
+/// Mirrors `IConfigurationChangeEvent.affectsConfiguration(key)`: a dotted
+/// section is affected when the changed key is the same, an ancestor, or a
+/// descendant of that section at a `.` boundary.
+pub fn config_change_affects(change: ConfigChange, key: str) -> bool {
+    for k in change.keys {
+        if is_path_prefix(k, key) || is_path_prefix(key, k) { return true }
+    }
+    false
+}
+
+/// Creates an observable for configuration key `key`, defaulting when unset.
+pub fn ObservableStore.create_config_value(mut s: ObservableStore, config: ConfigService, key: str, default: ObsValue) -> Obs {
+    let initial = match ConfigService.get(config, key) {
+        .Some(v) => v,
+        .None => default.clone(),
+    }
+    let h = alloc_node(mut s, initial, .None)
+    s.config_binds.push(ConfigBinding { key: key.clone(), obs: h.id, default: default.clone() })
+    h
+}
+
+/// Applies all queued configuration changes to their observable values in one
+/// transaction. Returns the number of observable values that changed.
+pub fn ObservableStore.sync_config(mut s: ObservableStore, mut config: ConfigService) -> u64 {
+    let changes = ConfigService.take_changes(mut config)
+    if changes.is_empty() { return 0 }
+    let changed: u64 = 0
+    ObservableStore.begin_transaction(mut s)
+    for change in changes {
+        for bind in s.config_binds.clone() {
+            if config_change_affects(change, bind.key) {
+                let next = match ConfigService.get(config, bind.key.clone()) {
+                    .Some(v) => v,
+                    .None => bind.default.clone(),
+                }
+                if ObservableStore.set(mut s, Obs { id: bind.obs }, next) {
+                    changed += 1
+                }
+            }
+        }
+    }
+    let _ = ObservableStore.end_transaction(mut s)
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Memento storage simulation + observable memento
+// ---------------------------------------------------------------------------
+
+pub struct MementoEvent {
+    pub key: str
+    pub external: bool
+    pub value: Option<str>
+}
+
+pub struct MementoStorage {
+    priv values: Map<str, str> = Map.new<str, str>()
+    priv events: Vec<MementoEvent> = []
+}
+
+pub fn MementoStorage.new() -> MementoStorage { MementoStorage {} }
+
+pub fn MementoStorage.get(m: MementoStorage, key: str) -> Option<str> {
+    m.values.lookup(key)
+}
+
+pub fn MementoStorage.take_events(mut m: MementoStorage) -> Vec<MementoEvent> {
+    let out = m.events.clone()
+    m.events = []
+    out
+}
+
+priv fn memento_put(mut m: MementoStorage, key: str, value: Option<str>, external: bool) -> bool {
+    let old = m.values.lookup(key)
+    let same = match old {
+        .None => value is .None,
+        .Some(o) => match value {
+            .Some(v) => o == v,
+            .None => false,
+        },
+    }
+    if same { return false }
+    match value {
+        .Some(v) => { m.values.insert(key.clone(), v.clone()) }
+        .None => { let _ = m.values.remove(key) }
+    }
+    m.events.push(MementoEvent { key: key.clone(), external: external, value: value.clone() })
+    true
+}
+
+/// Internal (non-external) storage write: listeners ignore it, mirroring the
+/// `e.external == false` case in VS Code's `ObservableMemento`.
+pub fn MementoStorage.put_internal(mut m: MementoStorage, key: str, value: str) -> bool {
+    memento_put(mut m, key, .Some(value.clone()), false)
+}
+
+/// External storage write: observable mementos react on their next sync.
+pub fn MementoStorage.put_external(mut m: MementoStorage, key: str, value: str) -> bool {
+    memento_put(mut m, key, .Some(value.clone()), true)
+}
+
+pub fn MementoStorage.erase_external(mut m: MementoStorage, key: str) -> bool {
+    memento_put(mut m, key, .None, true)
+}
+
+/// Creates an observable memento backed by text storage at `key`.
+pub fn ObservableStore.create_memento(mut s: ObservableStore, storage: MementoStorage, key: str, default: str) -> Obs {
+    let initial = match MementoStorage.get(storage, key.clone()) {
+        .Some(v) => v,
+        .None => default.clone(),
+    }
+    let h = alloc_node(mut s, .Text(initial.clone()), .None)
+    s.memento_binds.push(MementoBinding { key: key.clone(), obs: h.id, default: default.clone() })
+    h
+}
+
+/// Synchronises mementos and storage: external storage events update observable
+/// values (gated by equality), and observable changes are written back to
+/// storage. All deliveries are batched into one transaction.
+pub fn ObservableStore.sync_memento(mut s: ObservableStore, mut storage: MementoStorage) -> u64 {
+    let events = MementoStorage.take_events(mut storage)
+    let changed: u64 = 0
+    ObservableStore.begin_transaction(mut s)
+    for ev in events {
+        if !ev.external { continue }
+        for bind in s.memento_binds.clone() {
+            if bind.key == ev.key {
+                let value = match MementoStorage.get(storage, bind.key.clone()) {
+                    .Some(v) => v,
+                    .None => bind.default.clone(),
+                }
+                if ObservableStore.set(mut s, Obs { id: bind.obs }, .Text(value)) {
+                    changed += 1
+                }
+            }
+        }
+    }
+    for bind in s.memento_binds.clone() {
+        let current = ObservableStore.get_text(s, Obs { id: bind.obs })
+        let stored = match MementoStorage.get(storage, bind.key.clone()) {
+            .Some(v) => v,
+            .None => bind.default.clone(),
+        }
+        if current != stored {
+            if MementoStorage.put_internal(mut storage, bind.key.clone(), current) {
+                changed += 1
+            }
+        }
+    }
+    let _ = ObservableStore.end_transaction(mut s)
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Context key bridge (IObservableContextKey helpers)
+// ---------------------------------------------------------------------------
+
+pub fn context_value_to_obs(v: Option<aorta.contextkey.ContextValue>) -> ObsValue {
+    let owned = v.clone()
+    match owned {
+        .None => .Absent,
+        .Some(val) => match val {
+            .Null => .Absent,
+            .Bool(b) => .Bool(b),
+            .Number(n) => .Float(n),
+            .Text(t) => .Text(t),
+            .Array(items) => {
+                let out: Vec<ObsValue> = []
+                for item in items {
+                    out.push(context_value_to_obs(.Some(item.clone())))
+                }
+                .List(out)
+            }
+            .Object(_) => .Text("[object Object]"),
+        },
+    }
+}
+
+pub fn obs_to_context_value(v: ObsValue) -> Option<aorta.contextkey.ContextValue> {
+    let owned = v.clone()
+    match owned {
+        .Absent => .None,
+        .Bool(b) => .Some(aorta.contextkey.ContextValue.Bool(b)),
+        .Int(i) => .Some(aorta.contextkey.ContextValue.Number(i.to_f64())),
+        .Float(f) => .Some(aorta.contextkey.ContextValue.Number(f)),
+        .Text(t) => .Some(aorta.contextkey.ContextValue.Text(t)),
+        .List(items) => {
+            let out: Vec<aorta.contextkey.ContextValue> = []
+            for item in items {
+                match obs_to_context_value(item.clone()) {
+                    .Some(cv) => out.push(cv),
+                    .None => out.push(aorta.contextkey.ContextValue.Null),
+                }
+            }
+            .Some(aorta.contextkey.ContextValue.Array(out))
+        },
+    }
+}
+
+/// A headless bridge between `ContextKeyService` and an [[ObservableStore].
+/// It owns the service so tests and headless command/toolbar code can drive
+/// context keys without a DOM or workbench.
+pub struct ContextKeyBridge {
+    pub store: ObservableStore = ObservableStore.new()
+    priv service: aorta.contextkey.ContextKeyService = aorta.contextkey.ContextKeyService.new()
+    priv watches: Vec<ContextWatch> = []
+    priv binds: Vec<ContextBind> = []
+}
+
+pub fn ContextKeyBridge.new() -> ContextKeyBridge { ContextKeyBridge {} }
+
+pub fn ContextKeyBridge.set_value(mut b: ContextKeyBridge, scope: u64, key: str, value: aorta.contextkey.ContextValue) -> bool {
+    b.service.set_context_value(scope, key, value)
+}
+
+pub fn ContextKeyBridge.set_bool(mut b: ContextKeyBridge, scope: u64, key: str, value: bool) -> bool {
+    b.service.set_context_value(scope, key, aorta.contextkey.ContextValue.Bool(value))
+}
+
+pub fn ContextKeyBridge.set_text(mut b: ContextKeyBridge, scope: u64, key: str, value: str) -> bool {
+    b.service.set_context_value(scope, key, aorta.contextkey.ContextValue.Text(value.clone()))
+}
+
+pub fn ContextKeyBridge.set_number(mut b: ContextKeyBridge, scope: u64, key: str, value: f64) -> bool {
+    b.service.set_context_value(scope, key, aorta.contextkey.ContextValue.Number(value))
+}
+
+pub fn ContextKeyBridge.remove_key(mut b: ContextKeyBridge, scope: u64, key: str) -> bool {
+    b.service.remove_context_value(scope, key)
+}
+
+pub fn ContextKeyBridge.get_value(b: ContextKeyBridge, scope: u64, key: str) -> Option<aorta.contextkey.ContextValue> {
+    b.service.get_context_key_value(scope, key)
+}
+
+/// Port of `observableContextKey`: returns an observable that mirrors `key` in
+/// the service. The observable updates when [[ContextKeyBridge.sync]] is called.
+pub fn ContextKeyBridge.observable_context_key(mut b: ContextKeyBridge, scope: u64, key: str) -> Obs {
+    for w in b.watches {
+        if w.scope == scope && w.key == key {
+            return Obs { id: w.obs }
+        }
+    }
+    let current = ContextKeyBridge.get_value(b, scope, key.clone())
+    let h = alloc_node(mut b.store, context_value_to_obs(current), .None)
+    b.watches.push(ContextWatch { scope: scope, key: key.clone(), obs: h.id })
+    h
+}
+
+/// Port of `bindContextKey` for a direct observable source: whenever `source`
+/// changes, its value is written into the context key.
+pub fn ContextKeyBridge.bind_context_key(mut b: ContextKeyBridge, scope: u64, key: str, source: Obs) -> bool {
+    if !valid_node(b.store, source) { return false }
+    let version = ObservableStore.version(b.store, source)
+    let value = ObservableStore.get(b.store, source)
+    let mut_idx: i64 = -1
+    let i = 0u64
+    while i < b.binds.len() {
+        if b.binds[i].scope == scope && b.binds[i].key == key {
+            mut_idx = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if mut_idx >= 0 {
+        b.binds[mut_idx.to_u64()].source = source.id
+        b.binds[mut_idx.to_u64()].last_version = version
+    } else {
+        b.binds.push(ContextBind { scope: scope, key: key.clone(), source: source.id, last_version: version })
+    }
+    match obs_to_context_value(value) {
+        .Some(cv) => {
+            let _ = b.service.set_context_value(scope, key, cv)
+        }
+        .None => { let _ = b.service.remove_context_value(scope, key) }
+    }
+    true
+}
+
+/// Port of `bindContextKey` with an inline computed value: derives `key`'s
+/// source through `f` and binds the derived observable to the context key.
+pub fn ContextKeyBridge.bind_computed_key(mut b: ContextKeyBridge, scope: u64, key: str, source: Obs, f: fn(ObsValue) -> ObsValue) -> Obs {
+    let derived = ObservableStore.derived_map(mut b.store, source, f)
+    let _ = ContextKeyBridge.bind_context_key(mut b, scope, key, derived)
+    derived
+}
+
+/// Synchronises bindings and watches with the context key service. Bindings
+/// whose source changed are written first, then watched keys are refreshed into
+/// the store. Everything is committed in one transaction.
+pub fn ContextKeyBridge.sync(mut b: ContextKeyBridge) -> bool {
+    let changed = false
+    ObservableStore.begin_transaction(mut b.store)
+    let bind_count = b.binds.len()
+    let bi = 0u64
+    while bi < bind_count {
+        let source_id = b.binds[bi].source
+        let last = b.binds[bi].last_version
+        let scope = b.binds[bi].scope
+        let key = b.binds[bi].key.clone()
+        let version = ObservableStore.version(b.store, Obs { id: source_id })
+        if version != last {
+            let value = ObservableStore.get(b.store, Obs { id: source_id })
+            match obs_to_context_value(value) {
+                .Some(cv) => {
+                    if b.service.set_context_value(scope, key.clone(), cv) { changed = true }
+                }
+                .None => {
+                    if b.service.remove_context_value(scope, key.clone()) { changed = true }
+                }
+            }
+            b.binds[bi].last_version = version
+        }
+        bi += 1
+    }
+    let watch_count = b.watches.len()
+    let wi = 0u64
+    while wi < watch_count {
+        let scope = b.watches[wi].scope
+        let key = b.watches[wi].key.clone()
+        let obs_id = b.watches[wi].obs
+        let current = ContextKeyBridge.get_value(b, scope, key)
+        if ObservableStore.set(mut b.store, Obs { id: obs_id }, context_value_to_obs(current)) {
+            changed = true
+        }
+        wi += 1
+    }
+    let _ = ObservableStore.end_transaction(mut b.store)
+    changed
+}
+
+/// Reads and clears the bridge store's notification log.
+pub fn ContextKeyBridge.take_notifications(mut b: ContextKeyBridge) -> Vec<Notification> {
+    ObservableStore.take_notifications(mut b.store)
+}

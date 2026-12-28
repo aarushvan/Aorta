@@ -1,0 +1,802 @@
+/// TODO/FIXME comment indexing and navigation for Blood source text.
+///
+/// `scan(file, text)` finds the first `TODO` or `FIXME` tag in every `//` or `///` comment.
+/// Text inside string and character literals is skipped, including ordinary escapes, multiline
+/// and block strings, raw strings, and `${...}` interpolation holes with nested literals;
+/// `$$` is a literal dollar, so `$${` does not open a hole.
+/// `Index` stores the findings of many files, replaces one file at a time and navigates with
+/// wrap-around, either from the active selection or from a caret position.
+namespace aorta.todos
+
+/// The two comment tags this index recognizes. Matching is exact uppercase ASCII on a word
+/// boundary, so `todo`, `TODOs` and `myTODO` are not tags.
+@derive(Copy, Eq, Show)
+pub enum Tag {
+    Todo
+    Fixme
+}
+
+/// Display label for a tag ("TODO" or "FIXME").
+pub fn Tag.label(tag: Tag) -> str {
+    match tag {
+        .Todo => "TODO"
+        .Fixme => "FIXME"
+    }
+}
+
+priv fn tag_len(tag: Tag) -> u64 {
+    match tag {
+        .Todo => 4u64
+        .Fixme => 5u64
+    }
+}
+
+/// One indexed comment tag. `line` is the zero-based line; `col`, `comment_col` and `end_col`
+/// are zero-based byte columns on that line: the tag start, the first `/` of the comment, and
+/// the exclusive end of the comment text before its line break. `message` is the comment text
+/// after the tag, with surrounding blanks and one optional `:` removed. `id` is 0 for `scan`
+/// results and a fresh index id for entries stored by `Index`.
+@derive(Eq)
+pub struct Todo {
+    pub id: u64 = 0
+    pub file: str = ""
+    pub tag: Tag = .Todo
+    pub line: u64 = 0
+    pub col: u64 = 0
+    pub comment_col: u64 = 0
+    pub end_col: u64 = 0
+    pub message: str = ""
+}
+
+/// Which tags and text terms the list and navigation should include. `todo` and `fixme` toggle
+/// the tags; `query` is split on spaces and every non-empty term must occur case-insensitively
+/// in the tag label, file path or message. Blank query matches every enabled entry.
+pub struct Filter {
+    pub todo: bool = true
+    pub fixme: bool = true
+    pub query: str = ""
+}
+
+/// Both tags enabled, no text query.
+pub fn Filter.all() -> Filter {
+    Filter {}
+}
+
+/// Only the given tag enabled, no text query.
+pub fn Filter.only(tag: Tag) -> Filter {
+    match tag {
+        .Todo => Filter { todo: true, fixme: false, query: "" }
+        .Fixme => Filter { todo: false, fixme: true, query: "" }
+    }
+}
+
+pub fn Filter.enable(f: Filter, tag: Tag) -> Filter {
+    let todo = f.todo
+    let fixme = f.fixme
+    match tag {
+        .Todo => { todo = true }
+        .Fixme => { fixme = true }
+    }
+    Filter { todo, fixme, query: f.query.clone() }
+}
+
+pub fn Filter.disable(f: Filter, tag: Tag) -> Filter {
+    let todo = f.todo
+    let fixme = f.fixme
+    match tag {
+        .Todo => { todo = false }
+        .Fixme => { fixme = false }
+    }
+    Filter { todo, fixme, query: f.query.clone() }
+}
+
+pub fn Filter.tag_on(f: Filter, tag: Tag) -> bool {
+    match tag {
+        .Todo => f.todo
+        .Fixme => f.fixme
+    }
+}
+
+/// Filtered totals by tag, for a panel header or status line.
+@derive(Copy, Eq)
+pub struct Counts {
+    pub todo: u64
+    pub fixme: u64
+    pub total: u64
+}
+
+/// Multi-file TODO/FIXME index. Plain owned data (`Vec<str>`, `Vec<Todo>`, `Option<u64>`), so it
+/// fits in the `S` type of `ui.app.Runner.next` (`std.Storable`). Files stay in the order they
+/// were first given a non-empty scan; entries within a file are in source order. No handles,
+/// tasks, files, views or closures are held; nothing has to live outside `S`.
+pub struct Index {
+    priv order: Vec<str> = []
+    priv items: Vec<Todo> = []
+    priv active: Option<u64> = .None
+    priv next_id: u64 = 1
+}
+
+// =============================================================================================
+// Literal-aware comment scanner
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        || c == 95u8 || c >= 128u8
+}
+
+priv fn is_blank(c: u8) -> bool { c == 32u8 || c == 9u8 }
+
+/// Punctuation that commonly closes or decorates a tag right after it, such as the `)` in
+/// `(TODO)` or the `!` in `FIXME!`; it is not part of the message.
+priv fn is_tag_tail(c: u8) -> bool {
+    c == 41u8 || c == 93u8 || c == 125u8 || c == 33u8 || c == 45u8 || c == 44u8
+        || c == 46u8 || c == 59u8 || c == 63u8
+}
+
+priv fn is_break(c: u8) -> bool { c == 10u8 || c == 13u8 }
+
+priv fn token_start(text: str, at: u64) -> bool {
+    at == 0u64 || !is_word(text.byte(at - 1u64))
+}
+
+priv fn find_break(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && !is_break(text.byte(i)) { i += 1u64 }
+    i
+}
+
+priv fn skip_break(text: str, at: u64) -> u64 {
+    if at >= text.len() { return at }
+    if text.byte(at) == 13u8 && at + 1u64 < text.len() && text.byte(at + 1u64) == 10u8 {
+        at + 2u64
+    } else {
+        at + 1u64
+    }
+}
+
+/// Byte starts of every line. LF, CRLF and lone CR all start a new line.
+priv fn line_starts(text: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0u64]
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 {
+            starts.push(i + 1u64)
+        } else if b == 13u8 && !(i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8) {
+            starts.push(i + 1u64)
+        }
+        i += 1u64
+    }
+    starts
+}
+
+/// Zero-based line and byte start of the line containing `offset`.
+priv fn line_at(starts: Vec<u64>, offset: u64) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    (lo, starts[lo])
+}
+
+/// Index of the opening `"` of a raw string at `lo` (`r"`, `r#"`, `r##"`, ...), if any.
+priv fn raw_quote(text: str, lo: u64) -> Option<u64> {
+    if lo >= text.len() || text.byte(lo) != 114u8 { return .None }
+    let i = lo + 1u64
+    while i < text.len() && text.byte(i) == 35u8 { i += 1u64 }
+    if i < text.len() && text.byte(i) == 34u8 { .Some(i) } else { .None }
+}
+
+/// End of a raw string starting at `lo`: no escapes, no holes, closes on `"` plus the opener's
+/// number of `#` bytes.
+priv fn scan_raw(text: str, lo: u64) -> u64 {
+    let q = match raw_quote(text, lo) {
+        .Some(v) => v
+        .None => return lo
+    }
+    let hashes = q - lo - 1u64
+    let i = q + 1u64
+    while i < text.len() {
+        if text.byte(i) == 34u8 {
+            let k: u64 = 0
+            while k < hashes && i + 1u64 + k < text.len() && text.byte(i + 1u64 + k) == 35u8 {
+                k += 1u64
+            }
+            if k == hashes { return i + 1u64 + hashes }
+        }
+        i += 1u64
+    }
+    text.len()
+}
+
+/// First byte after one backslash escape at `at`.
+priv fn skip_escape(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if at + 1u64 >= n { return n }
+    let b = text.byte(at + 1u64)
+    if b == 120u8 {
+        let end = at + 4u64
+        if end > n { n } else { end }
+    } else if b == 117u8 {
+        let j = at + 2u64
+        if j >= n || text.byte(j) != 123u8 { return j }
+        j += 1u64
+        while j < n && text.byte(j) != 125u8 && !is_break(text.byte(j)) { j += 1u64 }
+        if j < n && text.byte(j) == 125u8 { j + 1u64 } else { j }
+    } else {
+        at + 2u64
+    }
+}
+
+/// End of a character literal at `lo`; an unterminated one stops at the line break.
+priv fn scan_char(text: str, lo: u64) -> u64 {
+    let n = text.len()
+    let i = lo + 1u64
+    if i >= n { return n }
+    if text.byte(i) == 92u8 {
+        i = skip_escape(text, i)
+    } else if is_break(text.byte(i)) {
+        return i
+    } else {
+        i += 1u64
+    }
+    while i < n && text.byte(i) != 39u8 && !is_break(text.byte(i)) { i += 1u64 }
+    if i < n && text.byte(i) == 39u8 { i + 1u64 } else { i }
+}
+
+/// End of a plain quoted literal (byte and C strings): escapes only, no holes or block form.
+priv fn scan_plain_string(text: str, q: u64) -> u64 {
+    let n = text.len()
+    let i = q + 1u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 92u8 {
+            i = skip_escape(text, i)
+        } else if b == 34u8 {
+            return i + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+/// End of a `${...}` interpolation hole beginning at `dollar`; nested quoted literals and raw
+/// strings inside the hole are skipped so a `}` inside them does not close the hole.
+priv fn scan_hole(text: str, dollar: u64, depth: u32) -> u64 {
+    let n = text.len()
+    if depth > 32u32 { return n }
+    let i = dollar + 2u64
+    let braces: u64 = 1
+    while i < n {
+        let b = text.byte(i)
+        if b == 123u8 {
+            braces += 1u64
+            i += 1u64
+        } else if b == 125u8 {
+            braces -= 1u64
+            i += 1u64
+            if braces == 0u64 { return i }
+        } else if b == 34u8 {
+            i = scan_str_quoted(text, i, depth + 1u32)
+        } else if b == 39u8 {
+            i = scan_char(text, i)
+        } else if b == 114u8 && token_start(text, i) && raw_quote(text, i).is_some() {
+            i = scan_raw(text, i)
+        } else if (b == 98u8 || b == 99u8) && token_start(text, i) && i + 1u64 < n
+            && text.byte(i + 1u64) == 34u8 {
+            i = scan_plain_string(text, i + 1u64)
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+/// End of a Blood block string opened at `q` by `"""`. The closer is a `"""` at the first
+/// non-blank position of a later line; escapes and interpolation holes are skipped on each line.
+priv fn scan_block_string(text: str, q: u64, depth: u32) -> u64 {
+    let n = text.len()
+    let opener_end = find_break(text, q + 3u64)
+    if opener_end >= n { return n }
+    let line = skip_break(text, opener_end)
+    while line < n {
+        let s = line
+        while s < n && is_blank(text.byte(s)) { s += 1u64 }
+        if s + 2u64 < n && text.byte(s) == 34u8 && text.byte(s + 1u64) == 34u8
+            && text.byte(s + 2u64) == 34u8 {
+            return s + 3u64
+        }
+        let j = s
+        while j < n && !is_break(text.byte(j)) {
+            let b = text.byte(j)
+            if b == 92u8 {
+                j = skip_escape(text, j)
+            } else if b == 36u8 && j + 1u64 < n && text.byte(j + 1u64) == 36u8 {
+                // `$$` is a literal dollar; a `{` right after it is not a hole opener.
+                j += 2u64
+            } else if b == 36u8 && j + 1u64 < n && text.byte(j + 1u64) == 123u8 {
+                j = scan_hole(text, j, depth + 1u32)
+                if j >= n { return n }
+                if is_break(text.byte(j)) { break }
+            } else {
+                j += 1u64
+            }
+        }
+        if j >= n { return n }
+        line = skip_break(text, j)
+    }
+    n
+}
+
+/// End of an ordinary or block string whose opening `"` is at `q`. Escaped quotes do not close
+/// it; `${...}` holes are skipped as part of the literal.
+priv fn scan_str_quoted(text: str, q: u64, depth: u32) -> u64 {
+    let n = text.len()
+    if q + 2u64 < n && text.byte(q + 1u64) == 34u8 && text.byte(q + 2u64) == 34u8 {
+        return scan_block_string(text, q, depth)
+    }
+    let i = q + 1u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 92u8 {
+            i = skip_escape(text, i)
+        } else if b == 34u8 {
+            return i + 1u64
+        } else if b == 36u8 && i + 1u64 < n && text.byte(i + 1u64) == 36u8 {
+            // `$$` is a literal dollar; a `{` right after it is not a hole opener.
+            i += 2u64
+        } else if b == 36u8 && i + 1u64 < n && text.byte(i + 1u64) == 123u8 {
+            i = scan_hole(text, i, depth + 1u32)
+            if i > n { return n }
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+/// Recognize a TODO/FIXME tag at `at` that ends on a word boundary before `end`.
+priv fn tag_ending(text: str, at: u64, end: u64) -> Option<Tag> {
+    let rem = end - at
+    if rem >= 4u64 && text.byte(at) == 84u8 && text.byte(at + 1u64) == 79u8
+        && text.byte(at + 2u64) == 68u8 && text.byte(at + 3u64) == 79u8 {
+        if at + 4u64 == end || !is_word(text.byte(at + 4u64)) { return .Some(.Todo) }
+    }
+    if rem >= 5u64 && text.byte(at) == 70u8 && text.byte(at + 1u64) == 73u8
+        && text.byte(at + 2u64) == 88u8 && text.byte(at + 3u64) == 77u8
+        && text.byte(at + 4u64) == 69u8 {
+        if at + 5u64 == end || !is_word(text.byte(at + 5u64)) { return .Some(.Fixme) }
+    }
+    .None
+}
+
+/// Scan one file's Blood text for TODO/FIXME tags in `//` and `///` comments. Strings and
+/// character literals are skipped, so tags and `//` inside them are never indexed. At most the
+/// first tag of a comment is returned. Returned entries have `id: 0` and `file` set to `file`.
+pub fn scan(file: str, text: str) -> Vec<Todo> {
+    let out: Vec<Todo> = []
+    let n = text.len()
+    if n == 0u64 { return out }
+    let starts = line_starts(text)
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            let comment_start = i
+            let body = i + 2u64
+            let end = find_break(text, body)
+            let hit: u64 = end
+            let tag = Tag.Todo
+            let j = body
+            while j < end && hit == end {
+                if token_start(text, j) {
+                    let found = tag_ending(text, j, end)
+                    if found is .Some(t) {
+                        hit = j
+                        tag = t
+                    }
+                }
+                j += 1u64
+            }
+            if hit < end {
+                let msg_lo = hit + tag_len(tag)
+                while msg_lo < end && is_tag_tail(text.byte(msg_lo)) { msg_lo += 1u64 }
+                while msg_lo < end && is_blank(text.byte(msg_lo)) { msg_lo += 1u64 }
+                if msg_lo < end && text.byte(msg_lo) == 58u8 { msg_lo += 1u64 }
+                while msg_lo < end && is_blank(text.byte(msg_lo)) { msg_lo += 1u64 }
+                let msg_hi = end
+                while msg_hi > msg_lo && is_blank(text.byte(msg_hi - 1u64)) { msg_hi -= 1u64 }
+                let message: str = if msg_hi > msg_lo { text[msg_lo..msg_hi].clone() } else { "" }
+                let (line, line_start) = line_at(starts, comment_start)
+                out.push(Todo {
+                    id: 0
+                    file: file.clone()
+                    tag
+                    line
+                    col: hit - line_start
+                    comment_col: comment_start - line_start
+                    end_col: end - line_start
+                    message
+                })
+            }
+            i = end
+        } else if b == 34u8 {
+            i = scan_str_quoted(text, i, 0u32)
+        } else if b == 114u8 && token_start(text, i) && raw_quote(text, i).is_some() {
+            i = scan_raw(text, i)
+        } else if (b == 98u8 || b == 99u8) && token_start(text, i) && i + 1u64 < n
+            && text.byte(i + 1u64) == 34u8 {
+            i = scan_plain_string(text, i + 1u64)
+        } else if b == 39u8 {
+            i = scan_char(text, i)
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Scan text with an empty file name.
+pub fn scan_text(text: str) -> Vec<Todo> {
+    scan("", text)
+}
+
+// =============================================================================================
+// Index storage and queries
+
+priv fn file_pos(idx: Index, file: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < idx.order.len() {
+        if idx.order[i] == file { found = .Some(i) }
+        i += 1u64
+    }
+    found
+}
+
+/// Lowercased non-empty query terms, computed once per filter pass.
+priv fn query_terms(f: Filter) -> Vec<str> {
+    let out: Vec<str> = []
+    let q = f.query.trim()
+    if q.is_empty() { return out }
+    for term in std.text.lower(q).split(" ") {
+        if term.len() > 0u64 { out.push(term.clone()) }
+    }
+    out
+}
+
+/// True when a Todo passes the tag toggles and every prepared query term.
+priv fn matches_terms(t: Todo, f: Filter, terms: Vec<str>) -> bool {
+    if !f.tag_on(t.tag) { return false }
+    if terms.len() == 0u64 { return true }
+    let hay = std.text.lower("${Tag.label(t.tag)} ${t.file} ${t.message}")
+    let i: u64 = 0
+    while i < terms.len() {
+        if !hay.contains(terms[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Empty index.
+pub fn Index.new() -> Index {
+    Index {}
+}
+
+/// Number of indexed entries across all files, before filtering.
+pub fn Index.len(idx: Index) -> u64 { idx.items.len() }
+
+pub fn Index.is_empty(idx: Index) -> bool { idx.items.len() == 0u64 }
+
+/// Files with at least one indexed entry, in group order.
+pub fn Index.files(idx: Index) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in idx.order { out.push(f.clone()) }
+    out
+}
+
+/// Number of entries stored for one file, before filtering.
+pub fn Index.file_len(idx: Index, file: str) -> u64 {
+    let n: u64 = 0
+    for t in idx.items {
+        if t.file == file { n += 1u64 }
+    }
+    n
+}
+
+/// Scan `text` as `file` and replace that file's entries. Each new entry gets a fresh id and
+/// the `file` field is forced to `file`. An existing file keeps its place in group order even
+/// when the new scan is empty; a file with no hits is removed from the index. Other files and
+/// the active id are untouched (the active id may become stale if its file was replaced).
+/// Returns the number of entries stored for the file.
+pub fn Index.set_file(mut idx: Index, file: str, text: str) -> u64 {
+    let existed = file_pos(idx, file).is_some()
+    let fresh = scan(file, text)
+    let count = fresh.len()
+    for t in mut fresh {
+        t.id = idx.next_id
+        idx.next_id += 1u64
+    }
+    let old = idx.items.clone()
+    let merged: Vec<Todo> = []
+    let next_order: Vec<str> = []
+    if existed {
+        for name in idx.order {
+            if name == file {
+                if count > 0u64 {
+                    next_order.push(name.clone())
+                    for t in fresh { merged.push(t.clone()) }
+                }
+            } else {
+                next_order.push(name.clone())
+                for t in old {
+                    if t.file == name { merged.push(t.clone()) }
+                }
+            }
+        }
+        idx.order = move next_order
+    } else if count > 0u64 {
+        for t in old { merged.push(t.clone()) }
+        for t in fresh { merged.push(t.clone()) }
+        idx.order.push(file.clone())
+    } else {
+        for t in old { merged.push(t.clone()) }
+    }
+    idx.items = move merged
+    count
+}
+
+/// Remove one file's entries and its group position. Returns true when the file was indexed.
+/// The active id is left alone and may become stale.
+pub fn Index.remove_file(mut idx: Index, file: str) -> bool {
+    if file_pos(idx, file) is .None { return false }
+    let next_order: Vec<str> = []
+    for name in idx.order {
+        if name != file { next_order.push(name.clone()) }
+    }
+    let kept: Vec<Todo> = []
+    for t in idx.items {
+        if t.file != file { kept.push(t.clone()) }
+    }
+    idx.order = move next_order
+    idx.items = move kept
+    true
+}
+
+/// Forget every file, entry, the active id and the id counter.
+pub fn Index.clear(mut idx: Index) {
+    idx.order.clear()
+    idx.items.clear()
+    idx.active = .None
+    idx.next_id = 1u64
+}
+
+/// All entries in navigation order: group order, then source order within a file.
+pub fn Index.all(idx: Index) -> Vec<Todo> {
+    let out: Vec<Todo> = []
+    for t in idx.items { out.push(t.clone()) }
+    out
+}
+
+/// Entries of one file in source order.
+pub fn Index.for_file(idx: Index, file: str) -> Vec<Todo> {
+    let out: Vec<Todo> = []
+    for t in idx.items {
+        if t.file == file { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Entries passing `f`, in navigation order.
+pub fn Index.filtered(idx: Index, f: Filter) -> Vec<Todo> {
+    let out: Vec<Todo> = []
+    let terms = query_terms(f)
+    for t in idx.items {
+        if matches_terms(t, f, terms) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Number of entries passing `f`.
+pub fn Index.count(idx: Index, f: Filter) -> u64 {
+    let n: u64 = 0
+    let terms = query_terms(f)
+    for t in idx.items {
+        if matches_terms(t, f, terms) { n += 1u64 }
+    }
+    n
+}
+
+/// Filtered counts by tag.
+pub fn Index.counts(idx: Index, f: Filter) -> Counts {
+    let c = Counts { todo: 0, fixme: 0, total: 0 }
+    let terms = query_terms(f)
+    for t in idx.items {
+        if matches_terms(t, f, terms) {
+            match t.tag {
+                .Todo => { c.todo += 1u64 }
+                .Fixme => { c.fixme += 1u64 }
+            }
+            c.total += 1u64
+        }
+    }
+    c
+}
+
+/// Active entry id, possibly stale or hidden by the current filter.
+pub fn Index.active(idx: Index) -> Option<u64> { idx.active }
+
+/// Active entry when it is stored and passes `f`, otherwise `.None`.
+pub fn Index.current(idx: Index, f: Filter) -> Option<Todo> {
+    let id = match idx.active {
+        .Some(v) => v
+        .None => return .None
+    }
+    let terms = query_terms(f)
+    for t in idx.items {
+        if t.id == id {
+            if matches_terms(t, f, terms) { return .Some(t.clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Make a stored entry id active. Returns false when no such id exists.
+pub fn Index.focus(mut idx: Index, id: u64) -> bool {
+    for t in idx.items {
+        if t.id == id {
+            idx.active = .Some(id)
+            return true
+        }
+    }
+    false
+}
+
+/// Clear the active id.
+pub fn Index.blur(mut idx: Index) {
+    idx.active = .None
+}
+
+/// Select and return the next entry passing `f`, wrapping last to first. With no active entry,
+/// or a hidden or stale one, this selects the first passing entry. When nothing passes, clears
+/// the active id and returns `.None`.
+pub fn Index.next(mut idx: Index, f: Filter) -> Option<Todo> {
+    let list = idx.filtered(f)
+    if list.len() == 0u64 {
+        idx.active = .None
+        return .None
+    }
+    let at: u64 = 0
+    let found = false
+    if idx.active is .Some(id) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list[i].id == id {
+                at = i
+                found = true
+            }
+            i += 1u64
+        }
+    }
+    let pick = if found {
+        if at + 1u64 < list.len() { at + 1u64 } else { 0u64 }
+    } else {
+        0u64
+    }
+    let chosen = list[pick].clone()
+    idx.active = .Some(chosen.id)
+    .Some(chosen)
+}
+
+/// Select and return the previous entry passing `f`, wrapping first to last. With no active
+/// entry, or a hidden or stale one, this selects the last passing entry. When nothing passes,
+/// clears the active id and returns `.None`.
+pub fn Index.prev(mut idx: Index, f: Filter) -> Option<Todo> {
+    let list = idx.filtered(f)
+    if list.len() == 0u64 {
+        idx.active = .None
+        return .None
+    }
+    let at: u64 = 0
+    let found = false
+    if idx.active is .Some(id) {
+        let i: u64 = 0
+        while i < list.len() {
+            if list[i].id == id {
+                at = i
+                found = true
+            }
+            i += 1u64
+        }
+    }
+    let pick = if found {
+        if at > 0u64 { at - 1u64 } else { list.len() - 1u64 }
+    } else {
+        list.len() - 1u64
+    }
+    let chosen = list[pick].clone()
+    idx.active = .Some(chosen.id)
+    .Some(chosen)
+}
+
+/// Select and return the first entry passing `f` strictly after the source position
+/// `(file, line, col)` in navigation order, wrapping to the first passing entry. The file must
+/// be indexed; for an unknown file this picks the first passing entry. Updates and returns the
+/// active entry, or clears it and returns `.None` when nothing passes. If the caret is on a tag
+/// column, that tag is skipped and the following one is chosen.
+pub fn Index.next_from(mut idx: Index, f: Filter, file: str, line: u64, col: u64) -> Option<Todo> {
+    let list = idx.filtered(f)
+    if list.len() == 0u64 {
+        idx.active = .None
+        return .None
+    }
+    let anchor = match file_pos(idx, file) {
+        .Some(r) => r
+        .None => {
+            let chosen = list[0u64].clone()
+            idx.active = .Some(chosen.id)
+            return .Some(chosen)
+        }
+    }
+    let pick: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < list.len() {
+        let t = list[i]
+        let rank = file_pos(idx, t.file) ?? 0u64
+        let after = rank > anchor
+            || (rank == anchor && (t.line > line || (t.line == line && t.col > col)))
+        if after && !found {
+            pick = i
+            found = true
+        }
+        i += 1u64
+    }
+    let at = if found { pick } else { 0u64 }
+    let chosen = list[at].clone()
+    idx.active = .Some(chosen.id)
+    .Some(chosen)
+}
+
+/// Select and return the last entry passing `f` strictly before the source position
+/// `(file, line, col)` in navigation order, wrapping to the last passing entry. The file must
+/// be indexed; for an unknown file this picks the last passing entry. Updates and returns the
+/// active entry, or clears it and returns `.None` when nothing passes. If the caret is on a tag
+/// column, that tag is skipped and the preceding one is chosen.
+pub fn Index.prev_from(mut idx: Index, f: Filter, file: str, line: u64, col: u64) -> Option<Todo> {
+    let list = idx.filtered(f)
+    if list.len() == 0u64 {
+        idx.active = .None
+        return .None
+    }
+    let anchor = match file_pos(idx, file) {
+        .Some(r) => r
+        .None => {
+            let chosen = list[list.len() - 1u64].clone()
+            idx.active = .Some(chosen.id)
+            return .Some(chosen)
+        }
+    }
+    let pick: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < list.len() {
+        let t = list[i]
+        let rank = file_pos(idx, t.file) ?? 0u64
+        let before = rank < anchor
+            || (rank == anchor && (t.line < line || (t.line == line && t.col < col)))
+        if before {
+            pick = i
+            found = true
+        }
+        i += 1u64
+    }
+    let at = if found { pick } else { list.len() - 1u64 }
+    let chosen = list[at].clone()
+    idx.active = .Some(chosen.id)
+    .Some(chosen)
+}

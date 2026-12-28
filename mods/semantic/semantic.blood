@@ -1,0 +1,856 @@
+/// LSP semantic tokens: wire decoding, delta replies, document range validation and overlay on the
+/// Blood lexer.
+///
+/// The server speaks zero-based lines and columns counted in one negotiated encoding, with token
+/// lengths in those same units. Aorta speaks UTF-8 byte offsets. This module owns that
+/// translation and keeps the raw integer data a delta reply must be applied to.
+namespace aorta.semantic
+
+/// LSP `uinteger` upper bound.
+pub const MAX_UNIT: u64 = 2_147_483_647
+
+/// The unit a server counts columns and token lengths in.
+@derive(Copy, Eq, Show)
+pub enum Encoding { Utf8, Utf16, Utf32 }
+
+/// The server's semantic token legend from `semanticTokensProvider.legend`.
+@derive(Eq, Show)
+pub struct Legend {
+    pub types: Vec<str>
+    pub modifiers: Vec<str>
+}
+
+/// One decoded semantic token in protocol coordinates: zero-based `line`, `col` and `length` in
+/// the negotiated [[Encoding]], `kind` indexing [[Legend.types]], and `mods` a modifier bitset.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub line: u64
+    pub col: u64
+    pub length: u64
+    pub kind: u64
+    pub mods: u64
+}
+
+/// A protocol range in zero-based lines and columns (LSP `Range`), used to restrict semantic
+/// tokens for a document-range request or a viewport refresh.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub start_line: u64
+    pub start_col: u64
+    pub end_line: u64
+    pub end_col: u64
+}
+
+/// One validated token with its UTF-8 byte range in a document.
+@derive(Copy, Eq, Show)
+pub struct Placed {
+    pub token: Token
+    /// First byte of the token in the document.
+    pub start: u64
+    /// One past the last byte of the token in the document.
+    pub end: u64
+}
+
+/// A raw full response: `{ resultId?, data }`.
+@derive(Eq, Show)
+pub struct Full {
+    pub result_id: Option<str>
+    pub data: Vec<u64>
+}
+
+/// One splice into the previous raw data. `data` is empty when the JSON field was omitted.
+@derive(Eq, Show)
+pub struct Edit {
+    pub start: u64
+    pub delete_count: u64
+    pub data: Vec<u64>
+}
+
+/// A raw delta response: `{ resultId?, edits }`.
+@derive(Eq, Show)
+pub struct Delta {
+    pub result_id: Option<str>
+    pub edits: Vec<Edit>
+}
+
+/// A decoded semantic tokens reply, before it is applied to a [[State]].
+@derive(Eq, Show)
+pub enum Reply {
+    Full(Full)
+    Delta(Delta)
+}
+
+/// Why a reply or token stream was refused. Nothing is applied or merged on a fault.
+@derive(Eq, Show)
+pub enum Fault {
+    /// The JSON is not a semantic tokens reply, or a member has the wrong JSON type.
+    BadReply { why: str }
+    /// A raw data element is not an LSP `uinteger`, or is wider than [[MAX_UNIT]].
+    BadValue { at: u64 }
+    /// Raw token data length is not a multiple of five.
+    BadWidth { len: u64 }
+    /// A decoded token position is outside the LSP `uinteger` range or overflows it.
+    BadPosition { token: u64 }
+    /// A token has length zero.
+    EmptyToken { token: u64 }
+    /// The legend JSON is missing, malformed or not offered by the server.
+    BadLegend { why: str }
+    /// A token's type index is outside the legend.
+    UnknownType { token: u64, kind: u64 }
+    /// A token's modifier bitset sets a bit outside the legend.
+    UnknownModifiers { token: u64, mods: u64 }
+    /// A token's line does not exist in the document.
+    BadLine { token: u64, line: u64 }
+    /// A token's start or end is off its line, inside a character, or leaves the line.
+    BadRange { token: u64 }
+    /// A token starts before the previous token.
+    Unsorted { token: u64 }
+    /// A token overlaps the previous token (or repeats its start).
+    Overlap { first: u64, second: u64 }
+    /// A delta edit is out of bounds, unsorted or overlaps an earlier edit.
+    BadEdit { edit: u64 }
+    /// A delta reply arrived without a previous full result to edit.
+    NoBase
+}
+
+/// Raw data and decoded tokens from the last accepted reply, plus the identity a delta reply
+/// expects as its base. Plain owned data, so it fits `std.Storable` inside the app's `S` type.
+/// Keep one per open document and drop it when the document is closed.
+@derive(Eq, Show)
+pub struct State {
+    pub result_id: Option<str> = .None
+    pub data: Vec<u64> = []
+    pub tokens: Vec<Token> = []
+    /// Whether a full result has ever been accepted. Cleared only by [[State.new]].
+    pub has_base: bool = false
+}
+
+/// A run produced by overlaying semantic tokens on lexer spans. Gaps between runs are plain text.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    Lexer { tone: aorta.highlight.Tone }
+    Semantic { kind: u64, mods: u64 }
+}
+
+/// One ordered, half-open byte run. Semantic runs win over lexer runs they overlap.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    pub start: u64
+    pub end: u64
+    pub style: Style
+}
+
+/// Decorative fallback styling for a semantic token when the theme has no specific rule.
+/// Modifiers map to the conventional decorations (`deprecated` strikes through); themes can
+/// override these with their own per-type rules.
+@derive(Copy, Eq, Show)
+pub struct Decoration {
+    pub bold: bool
+    pub italic: bool
+    pub underline: bool
+    pub strikethrough: bool
+}
+
+// Legends
+
+/// Parse a legend object: `{ tokenTypes: [str], tokenModifiers: [str] }`.
+pub fn Legend.parse(v: std.json.Value) -> Result<Legend, Fault> {
+    if !v.is_object() {
+        return .Err(.BadLegend { why: "the semantic tokens legend is not an object" })
+    }
+    let .Some(tv) = v.get_view("tokenTypes") else {
+        return .Err(.BadLegend { why: "the legend has no tokenTypes array" })
+    }
+    let .Some(mv) = v.get_view("tokenModifiers") else {
+        return .Err(.BadLegend { why: "the legend has no tokenModifiers array" })
+    }
+    let types = names_of(tv, "tokenTypes")?
+    let modifiers = names_of(mv, "tokenModifiers")?
+    .Ok(Legend { types, modifiers })
+}
+
+/// Read the legend from server `initialize` capabilities: `semanticTokensProvider.legend`.
+pub fn Legend.from_capabilities(caps: std.json.Value) -> Result<Legend, Fault> {
+    if !caps.is_object() {
+        return .Err(.BadLegend { why: "the server capabilities are not an object" })
+    }
+    let .Some(provider) = caps.get_view("semanticTokensProvider") else {
+        return .Err(.BadLegend { why: "the server offers no semantic tokens" })
+    }
+    if !provider.is_object() {
+        return .Err(.BadLegend { why: "semanticTokensProvider is not an object" })
+    }
+    let .Some(legend) = provider.get_view("legend") else {
+        return .Err(.BadLegend { why: "semanticTokensProvider has no legend" })
+    }
+    Legend.parse(legend)
+}
+
+/// Whether server capabilities advertise delta support: `semanticTokensProvider.full` is an
+/// object with `delta: true`.
+pub fn supports_delta(caps: std.json.Value) -> bool {
+    if !caps.is_object() { return false }
+    let .Some(provider) = caps.get_view("semanticTokensProvider") else { return false }
+    let .Some(full) = provider.get_view("full") else { return false }
+    if full.is_bool() { return false }
+    let .Some(delta) = full.get_view("delta") else { return false }
+    delta.as_bool() ?? false
+}
+
+/// Whether server capabilities advertise range semantic tokens requests:
+/// `semanticTokensProvider.range` is `true`.
+pub fn supports_range(caps: std.json.Value) -> bool {
+    if !caps.is_object() { return false }
+    let .Some(provider) = caps.get_view("semanticTokensProvider") else { return false }
+    let .Some(range) = provider.get_view("range") else { return false }
+    range.as_bool() ?? false
+}
+
+/// Index of token type `name` in the legend, or `None` when the server does not define it.
+pub fn Legend.type_index(l: Legend, name: str) -> Option<u64> {
+    for i in 0..l.types.len() {
+        if l.types[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Index of token modifier `name` in the legend, or `None` when the server does not define it.
+pub fn Legend.modifier_index(l: Legend, name: str) -> Option<u64> {
+    for i in 0..l.modifiers.len() {
+        if l.modifiers[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Build the modifier bitset for the named modifiers the legend defines. Names outside the
+/// legend, and bits beyond 64, are ignored.
+pub fn Legend.modifier_mask(l: Legend, names: [str]) -> u64 {
+    let mask: u64 = 0
+    for n in names {
+        match l.modifier_index(n) {
+            .Some(i) => if i < 64u64 { mask |= 1u64 << i },
+            .None => {}
+        }
+    }
+    mask
+}
+
+/// Whether the modifier bitset sets the named modifier bit in the legend.
+pub fn Legend.has_modifier(l: Legend, mask: u64, name: str) -> bool {
+    match l.modifier_index(name) {
+        .Some(i) => if i < 64u64 { (mask & (1u64 << i)) != 0u64 } else { false },
+        .None => false,
+    }
+}
+
+priv fn names_of(v: std.json.Value, what: str) -> Result<Vec<str>, Fault> {
+    if !v.is_array() {
+        return .Err(.BadLegend { why: "$what is not an array" })
+    }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else {
+            return .Err(.BadLegend { why: "$what must contain only strings" })
+        }
+        let .Some(s) = x.as_str() else {
+            return .Err(.BadLegend { why: "$what must contain only strings" })
+        }
+        out.push(s)
+    }
+    .Ok(out)
+}
+
+/// The name of token type `kind`, or the empty string when `kind` is outside the legend.
+pub fn Legend.type_name(l: Legend, kind: u64) -> str {
+    if kind < l.types.len() { l.types[kind].clone() } else { "" }
+}
+
+/// Names of the modifier bits set in `mask`, in ascending bit order. Bits outside the legend are
+/// ignored here; [[validate]] refuses them before a token reaches the editor.
+pub fn Legend.modifier_names(l: Legend, mask: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = if l.modifiers.len() < 64u64 { l.modifiers.len() } else { 64u64 }
+    for i in 0..n {
+        if (mask & (1u64 << i)) != 0u64 { out.push(l.modifiers[i].clone()) }
+    }
+    out
+}
+
+/// Fallback decorations for a token with type `kind` and modifier bits `mods`. `deprecated`
+/// strikes through; themes that style types themselves can ignore or override this.
+pub fn decoration_of(l: Legend, kind: u64, mods: u64) -> Decoration {
+    if kind >= l.types.len() { return Decoration { bold: false, italic: false, underline: false, strikethrough: false } }
+    Decoration {
+        bold: l.has_modifier(mods, "declaration") && (l.types[kind] == "function" || l.types[kind] == "method")
+        italic: false
+        underline: l.has_modifier(mods, "defaultLibrary")
+        strikethrough: l.has_modifier(mods, "deprecated")
+    }
+}
+
+/// A fallback lexer tone for a semantic token type, for themes that color by broad category.
+pub fn tone_of(l: Legend, kind: u64) -> aorta.highlight.Tone {
+    if kind >= l.types.len() { return .Plain }
+    if l.types[kind] == "keyword" || l.types[kind] == "modifier" { return .Keyword }
+    if l.types[kind] == "type" || l.types[kind] == "class" || l.types[kind] == "enum"
+        || l.types[kind] == "interface" || l.types[kind] == "struct"
+        || l.types[kind] == "typeParameter" || l.types[kind] == "namespace" {
+        return .Type
+    }
+    if l.types[kind] == "number" { return .Number }
+    if l.types[kind] == "string" || l.types[kind] == "regexp" { return .StringLit }
+    if l.types[kind] == "comment" { return .Comment }
+    if l.types[kind] == "operator" { return .Operator }
+    .Plain
+}
+
+// JSON replies
+
+/// Parse a full reply object: `{ resultId?, data: [uinteger] }`.
+pub fn decode_full(v: std.json.Value) -> Result<Full, Fault> {
+    if !v.is_object() {
+        return .Err(.BadReply { why: "a semantic tokens result is not an object" })
+    }
+    if v.get_view("edits").is_some() {
+        return .Err(.BadReply { why: "a semantic tokens reply has both data and edits" })
+    }
+    let result_id = result_id_of(v)?
+    let .Some(raw) = v.get_view("data") else {
+        return .Err(.BadReply { why: "a full semantic tokens result has no data" })
+    }
+    let data = uint_array(raw, "data")?
+    .Ok(Full { result_id, data })
+}
+
+/// Parse a delta reply object: `{ resultId?, edits: [{ start, deleteCount, data? }] }`.
+pub fn decode_delta(v: std.json.Value) -> Result<Delta, Fault> {
+    if !v.is_object() {
+        return .Err(.BadReply { why: "a semantic tokens delta is not an object" })
+    }
+    if v.get_view("data").is_some() {
+        return .Err(.BadReply { why: "a semantic tokens reply has both data and edits" })
+    }
+    let result_id = result_id_of(v)?
+    let .Some(raw_edits) = v.get_view("edits") else {
+        return .Err(.BadReply { why: "a semantic tokens delta has no edits" })
+    }
+    if !raw_edits.is_array() {
+        return .Err(.BadReply { why: "semantic tokens edits is not an array" })
+    }
+    let edits: Vec<Edit> = []
+    for i in 0..raw_edits.len() {
+        let .Some(e) = raw_edits.at_view(i) else {
+            return .Err(.BadReply { why: "a semantic tokens edit is not an object" })
+        }
+        if !e.is_object() {
+            return .Err(.BadReply { why: "a semantic tokens edit is not an object" })
+        }
+        let .Some(start) = num_of(e, "start") else {
+            return .Err(.BadReply { why: "a semantic tokens edit has no start" })
+        }
+        let .Some(delete_count) = num_of(e, "deleteCount") else {
+            return .Err(.BadReply { why: "a semantic tokens edit has no deleteCount" })
+        }
+        if start > MAX_UNIT || delete_count > MAX_UNIT {
+            return .Err(.BadValue { at: i })
+        }
+        let data: Vec<u64> = []
+        if e.get_view("data") is .Some(raw) { data = uint_array(raw, "edit data")? }
+        edits.push(Edit { start, delete_count, data })
+    }
+    .Ok(Delta { result_id, edits })
+}
+
+/// Parse any semantic tokens result: an object with `data` is a full reply, one with `edits` is a
+/// delta reply, and one with both or neither is refused.
+pub fn decode_reply(v: std.json.Value) -> Result<Reply, Fault> {
+    if !v.is_object() {
+        return .Err(.BadReply { why: "a semantic tokens reply is not an object" })
+    }
+    let has_data = v.get_view("data").is_some()
+    let has_edits = v.get_view("edits").is_some()
+    if has_data && has_edits {
+        return .Err(.BadReply { why: "a semantic tokens reply has both data and edits" })
+    }
+    if has_edits { return .Ok(.Delta(decode_delta(v)?)) }
+    if has_data { return .Ok(.Full(decode_full(v)?)) }
+    .Err(.BadReply { why: "a semantic tokens reply has neither data nor edits" })
+}
+
+priv fn result_id_of(v: std.json.Value) -> Result<Option<str>, Fault> {
+    let .Some(x) = v.get_view("resultId") else { return .Ok(.None) }
+    if x.is_null() { return .Ok(.None) }
+    let .Some(s) = x.as_str() else {
+        return .Err(.BadReply { why: "resultId is not a string" })
+    }
+    .Ok(.Some(s))
+}
+
+priv fn num_of(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_u64()
+}
+
+priv fn uint_array(v: std.json.Value, what: str) -> Result<Vec<u64>, Fault> {
+    if !v.is_array() {
+        return .Err(.BadReply { why: "$what is not an array" })
+    }
+    let out: Vec<u64> = []
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { return .Err(.BadValue { at: i }) }
+        let .Some(n) = x.as_u64() else { return .Err(.BadValue { at: i }) }
+        if n > MAX_UNIT { return .Err(.BadValue { at: i }) }
+        out.push(n)
+    }
+    .Ok(out)
+}
+
+// Wire decoding and delta application
+
+/// Decode relative wire integers into tokens. The input length must be a multiple of five, every
+/// value an LSP `uinteger`, token lengths positive, and positions must stay within `uinteger`.
+pub fn decode_tokens(data: [u64]) -> Result<Vec<Token>, Fault> {
+    if data.len() % 5u64 != 0u64 { return .Err(.BadWidth { len: data.len() }) }
+    let out: Vec<Token> = []
+    let line: u64 = 0
+    let col: u64 = 0
+    let at: u64 = 0
+    let index: u64 = 0
+    while at < data.len() {
+        for k in 0..5u64 {
+            if data[at + k] > MAX_UNIT { return .Err(.BadValue { at: at + k }) }
+        }
+        let delta_line = data[at]
+        let delta_start = data[at + 1]
+        let length = data[at + 2]
+        let kind = data[at + 3]
+        let mods = data[at + 4]
+        if length == 0u64 { return .Err(.EmptyToken { token: index }) }
+        if line > MAX_UNIT - delta_line { return .Err(.BadPosition { token: index }) }
+        line += delta_line
+        if delta_line == 0u64 {
+            if col > MAX_UNIT - delta_start { return .Err(.BadPosition { token: index }) }
+            col += delta_start
+        } else {
+            col = delta_start
+        }
+        out.push(Token { line, col, length, kind, mods })
+        at += 5u64
+        index += 1u64
+    }
+    .Ok(out)
+}
+
+/// Apply delta splices to raw token data. Edits are in ascending, non-overlapping order and refer
+/// to positions in `previous`; an edit at `previous.len()` with no deletion appends. The result
+/// is raw data and may still be refused by [[decode_tokens]].
+pub fn apply_edits(previous: [u64], edits: [Edit]) -> Result<Vec<u64>, Fault> {
+    let n = previous.len()
+    let out: Vec<u64> = []
+    let cursor: u64 = 0
+    for i in 0..edits.len() {
+        let start = edits[i].start
+        let delete_count = edits[i].delete_count
+        if start < cursor || start > n || delete_count > n - start {
+            return .Err(.BadEdit { edit: i })
+        }
+        for k in cursor..start { out.push(previous[k]) }
+        for value in edits[i].data { out.push(value) }
+        cursor = start + delete_count
+    }
+    for k in cursor..n { out.push(previous[k]) }
+    .Ok(out)
+}
+
+priv struct Next {
+    result_id: Option<str>
+    data: Vec<u64>
+    tokens: Vec<Token>
+}
+
+priv fn advance(s: State, move reply: Reply) -> Result<Next, Fault> {
+    match move reply {
+        .Full(f) => {
+            let tokens = decode_tokens(f.data)?
+            .Ok(Next { result_id: f.result_id, data: f.data, tokens })
+        }
+        .Delta(d) => {
+            if !s.has_base { return .Err(.NoBase) }
+            let data = apply_edits(s.data, d.edits)?
+            let tokens = decode_tokens(data)?
+            .Ok(Next { result_id: d.result_id, data, tokens })
+        }
+    }
+}
+
+priv fn commit(mut s: State, move n: Next) {
+    s.result_id = n.result_id
+    s.data = n.data
+    s.tokens = n.tokens
+    s.has_base = true
+}
+
+pub fn State.new() -> State { State {} }
+
+/// The `previousResultId` to send when asking for the next result. It is the cached base id only
+/// when the server advertises delta support and a full base has been accepted; otherwise `None`
+/// asks for a full result. A fresh state, a provider change, or a rejected delta therefore asks
+/// for a full result instead of retrying an edit against a missing base.
+pub fn State.previous_result_id(s: State, can_delta: bool) -> Option<str> {
+    if can_delta && s.has_base { s.result_id.clone() } else { .None }
+}
+
+/// Apply a parsed full or delta reply to `s`. On a fault `s` is unchanged. A delta needs a
+/// previous full result in `s`; its result id becomes the new base identity.
+pub fn State.apply(mut s: State, move reply: Reply) -> Result<(), Fault> {
+    let next = advance(s, move reply)?
+    commit(mut s, move next)
+    .Ok(())
+}
+
+/// Apply a reply, decode its tokens, validate them against `text` and `legend`, and commit the
+/// new state. On any fault `s` is unchanged and no placed tokens are returned.
+pub fn State.receive(mut s: State, move reply: Reply, text: str, enc: Encoding, legend: Legend) -> Result<Vec<Placed>, Fault> {
+    let next = advance(s, move reply)?
+    let placed = validate(next.tokens, text, enc, legend)?
+    commit(mut s, move next)
+    .Ok(placed)
+}
+
+/// [[State.receive]] with the JSON reply object parsed first.
+pub fn State.receive_json(mut s: State, v: std.json.Value, text: str, enc: Encoding, legend: Legend) -> Result<Vec<Placed>, Fault> {
+    let reply = decode_reply(v)?
+    s.receive(move reply, text, enc, legend)
+}
+
+// Document ranges
+
+/// Byte offsets where protocol lines start. Lines end at LF, CRLF or a lone CR; empty text and
+/// text after a final newline have a last empty line.
+pub fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        i += 1
+        if c == 13u8 && i < n && text.byte(i) == 10u8 { i += 1 }
+        if c == 13u8 || c == 10u8 { out.push(i) }
+    }
+    out
+}
+
+priv fn line_end(text: str, starts: Vec<u64>, line: u64) -> u64 {
+    if line + 1 >= starts.len() { return text.len() }
+    let hi = starts[line + 1] - 1
+    if text.byte(hi) == 10u8 && hi > starts[line] && text.byte(hi - 1) == 13u8 { hi - 1 } else { hi }
+}
+
+/// Units a character starting at `at` contributes in `enc`.
+priv fn units_at(text: str, at: u64, enc: Encoding) -> u64 {
+    let b = text.byte(at)
+    match enc {
+        .Utf8 => 1u64
+        .Utf16 => if b >= 0xF0u8 { 2u64 } else if b >= 0xC0u8 || b < 0x80u8 { 1u64 } else { 0u64 }
+        .Utf32 => if b >= 0xC0u8 || b < 0x80u8 { 1u64 } else { 0u64 }
+    }
+}
+
+/// Strict protocol position to byte offset. Returns `.None` on a line past the document, a column
+/// past the line content, inside a multi-unit character, or on a line ending.
+pub fn position_to_byte(text: str, starts: Vec<u64>, line: u64, col: u64, enc: Encoding) -> Option<u64> {
+    if col > MAX_UNIT || line >= starts.len() { return .None }
+    let start = starts[line]
+    if start > text.len() || !text.is_char_boundary(start) { return .None }
+    if line + 1 < starts.len() && (starts[line + 1] <= start || starts[line + 1] > text.len()) {
+        return .None
+    }
+    let stop = line_end(text, starts, line)
+    if !text.is_char_boundary(stop) { return .None }
+    if enc is .Utf8 {
+        // UTF-8 columns are byte offsets; the position must still fall on a character boundary.
+        if col > stop - start { return .None }
+        let at = start + col
+        if !text.is_char_boundary(at) { return .None }
+        return .Some(at)
+    }
+    let i = start
+    let have: u64 = 0
+    while i < stop {
+        if have == col { return .Some(i) }
+        let step = units_at(text, i, enc)
+        if step == 0u64 {
+            // Defensive fallback for malformed UTF-8: never stall on a stray byte.
+            if col == have { return .Some(i) }
+            let next = i + 1u64
+            if col == have + 1u64 {
+                if next <= stop && text.is_char_boundary(next) { return .Some(next) }
+                return .None
+            }
+            have += 1u64
+            i = next
+            while i < stop && !text.is_char_boundary(i) { i += 1u64 }
+            continue
+        }
+        if col < have + step { return .None }
+        have += step
+        i += 1u64
+        while i < stop && !text.is_char_boundary(i) { i += 1u64 }
+    }
+    if have == col { .Some(stop) } else { .None }
+}
+
+priv fn advance_to_byte(text: str, start: u64, stop: u64, byte: u64, unit: u64, col: u64, enc: Encoding) -> Option<(u64, u64)> {
+    if enc is .Utf8 {
+        if col > stop - start { return .None }
+        let at = start + col
+        if !text.is_char_boundary(at) { return .None }
+        return .Some((at, col))
+    }
+    let i = byte
+    let have = unit
+    while i < stop {
+        if have == col { return .Some((i, have)) }
+        let step = units_at(text, i, enc)
+        if step == 0u64 {
+            // Defensive fallback for malformed UTF-8: never stall on a stray byte.
+            if col == have { return .Some((i, have)) }
+            let next = i + 1u64
+            if col == have + 1u64 {
+                if next <= stop && text.is_char_boundary(next) { return .Some((next, col)) }
+                return .None
+            }
+            have += 1u64
+            i = next
+            while i < stop && !text.is_char_boundary(i) { i += 1u64 }
+            continue
+        }
+        if col < have + step { return .None }
+        have += step
+        i += 1u64
+        while i < stop && !text.is_char_boundary(i) { i += 1u64 }
+    }
+    if have == col { .Some((stop, have)) } else { .None }
+}
+
+/// Validate decoded tokens against `legend` and `text`, returning their byte ranges. A token must
+/// have a legend type, only legend modifier bits, start at or after the previous token's end
+/// (sorted, non-overlapping), lie on an existing line, be non-empty, and start and end on
+/// character boundaries inside that line's content. Any fault refuses the whole list.
+pub fn validate(tokens: [Token], text: str, enc: Encoding, legend: Legend) -> Result<Vec<Placed>, Fault> {
+    if tokens.len() == 0 { return .Ok([]) }
+    let starts = line_starts(text)
+    let out: Vec<Placed> = Vec.with_capacity(tokens.len())
+    let prev_line: u64 = 0
+    let prev_col: u64 = 0
+    let prev_end: u64 = 0
+    let cur_valid = false
+    let cur_line: u64 = 0
+    let cur_start: u64 = 0
+    let cur_stop: u64 = 0
+    let cur_byte: u64 = 0
+    let cur_unit: u64 = 0
+    let mod_count = legend.modifiers.len()
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.line > MAX_UNIT || t.col > MAX_UNIT || t.length > MAX_UNIT
+            || t.kind > MAX_UNIT || t.mods > MAX_UNIT {
+            return .Err(.BadPosition { token: i })
+        }
+        if t.length == 0u64 { return .Err(.EmptyToken { token: i }) }
+        if t.kind >= legend.types.len() {
+            return .Err(.UnknownType { token: i, kind: t.kind })
+        }
+        if mod_count < 64u64 && (t.mods >> mod_count) != 0u64 {
+            return .Err(.UnknownModifiers { token: i, mods: t.mods })
+        }
+        if i > 0 {
+            if t.line < prev_line { return .Err(.Unsorted { token: i }) }
+            if t.line == prev_line {
+                if t.col < prev_col { return .Err(.Unsorted { token: i }) }
+                if t.col < prev_end { return .Err(.Overlap { first: i - 1u64, second: i }) }
+            }
+        }
+        if t.line >= starts.len() {
+            return .Err(.BadLine { token: i, line: t.line })
+        }
+        if t.length > MAX_UNIT - t.col {
+            return .Err(.BadRange { token: i })
+        }
+        if !cur_valid || t.line != cur_line {
+            cur_valid = true
+            cur_line = t.line
+            cur_start = starts[t.line]
+            cur_stop = line_end(text, starts, t.line)
+            cur_byte = cur_start
+            cur_unit = 0u64
+        }
+        let end_col = t.col + t.length
+        let .Some(lo_pair) = advance_to_byte(text, cur_start, cur_stop, cur_byte, cur_unit, t.col, enc) else {
+            return .Err(.BadRange { token: i })
+        }
+        let lo = lo_pair.0
+        let .Some(hi_pair) = advance_to_byte(text, cur_start, cur_stop, lo, lo_pair.1, end_col, enc) else {
+            return .Err(.BadRange { token: i })
+        }
+        let hi = hi_pair.0
+        if hi <= lo { return .Err(.BadRange { token: i }) }
+        cur_byte = hi
+        cur_unit = hi_pair.1
+        out.push(Placed { token: t, start: lo, end: hi })
+        prev_line = t.line
+        prev_col = t.col
+        prev_end = end_col
+    }
+    .Ok(out)
+}
+
+/// Whether protocol position `(line, col)` is before `(line2, col2)`.
+priv fn pos_before(line: u64, col: u64, line2: u64, col2: u64) -> bool {
+    line < line2 || (line == line2 && col < col2)
+}
+
+/// Whether the decoded token lies wholly inside `r` (end exclusive). A zero-width token at the
+/// range start is inside; reversed ranges contain nothing.
+pub fn token_in_range(t: Token, r: Range) -> bool {
+    if pos_before(r.end_line, r.end_col, r.start_line, r.start_col) { return false }
+    // Token start >= range start.
+    if pos_before(t.line, t.col, r.start_line, r.start_col) { return false }
+    // Token end <= range end.
+    let end_line = t.line
+    let end_col = t.col.saturating_add(t.length)
+    !pos_before(r.end_line, r.end_col, end_line, end_col)
+}
+
+/// Validate decoded tokens against `legend`, `text` and `enc`, and additionally require every
+/// token to lie wholly inside `r`. This is the document-range semantic tokens variant of
+/// [[validate]]; a token outside the requested range refuses the whole list with [[Fault.BadRange]].
+pub fn validate_range(tokens: [Token], text: str, enc: Encoding, legend: Legend, r: Range) -> Result<Vec<Placed>, Fault> {
+    let placed = validate(tokens, text, enc, legend)?
+    for i in 0..placed.len() {
+        if !token_in_range(placed[i].token, r) {
+            return .Err(.BadRange { token: i })
+        }
+    }
+    .Ok(placed)
+}
+
+/// Keep only placed tokens that intersect the protocol range `r` (a token touching the range end
+/// at its start is excluded; a token overlapping the range boundary is kept whole). Order is
+/// preserved and no allocation is made beyond the returned vector.
+pub fn filter_range(placed: [Placed], r: Range) -> Vec<Placed> {
+    if !pos_before(r.start_line, r.start_col, r.end_line, r.end_col) { return [] }
+    let out: Vec<Placed> = []
+    for p in placed {
+        let t = p.token
+        let t_end_line = t.line
+        let t_end_col = t.col.saturating_add(t.length)
+        // Keep when token end > range start and token start < range end.
+        let after_start = pos_before(r.start_line, r.start_col, t_end_line, t_end_col)
+        let before_end = pos_before(t.line, t.col, r.end_line, r.end_col)
+        if after_start && before_end { out.push(p) }
+    }
+    out
+}
+
+// Overlay on the lexer
+
+/// Merge all lexer spans of `h` with validated `placed` tokens into `out`. `out` is cleared first.
+/// Semantic tokens win over lexer spans they overlap; a lexer span split by a semantic token
+/// yields its uncovered pieces. Runs are ordered by byte offset and never overlap. Bytes not
+/// covered by any run stay the caller's default plain color.
+pub fn merge(h: aorta.highlight.Highlight, placed: [Placed], mut out: Vec<Run>) -> u64 {
+    let lex: Vec<aorta.highlight.Span> = []
+    let _ = h.viewport(0, h.rows(), mut lex)
+    overlay(lex, placed, 0, placed.len(), mut out)
+}
+
+/// Like [[merge]] for visible lexer rows `[first, last)` (clamped to the document), including only
+/// semantic tokens that intersect those rows. Use this in the frame draw path with one reusable
+/// `out` vector.
+pub fn merge_rows(h: aorta.highlight.Highlight, first: u64, last: u64, placed: [Placed], mut out: Vec<Run>) -> u64 {
+    out.clear()
+    let nr = h.rows()
+    let lo = if first > nr { nr } else { first }
+    let hi = if last > nr { nr } else { last }
+    if lo >= hi { return 0 }
+    let window_lo = h.row_span(lo).0
+    let window_hi = h.row_span(hi - 1u64).1
+    let a: u64 = 0
+    let b_hi: u64 = placed.len()
+    while a < b_hi {
+        let mid = a + (b_hi - a) / 2u64
+        if placed[mid].end <= window_lo { a = mid + 1u64 } else { b_hi = mid }
+    }
+    let b = a
+    while b < placed.len() && placed[b].start < window_hi { b += 1u64 }
+    let lex: Vec<aorta.highlight.Span> = []
+    let _ = h.viewport(lo, hi, mut lex)
+    overlay(lex, placed, a, b, mut out)
+}
+
+priv fn overlay(lex: [aorta.highlight.Span], placed: [Placed], first: u64, stop: u64, mut out: Vec<Run>) -> u64 {
+    out.clear()
+    let m = lex.len()
+    let li: u64 = 0
+    let si = first
+    let pos: u64 = if m > 0 { lex[0].start } else { 0 }
+    let count: u64 = 0
+    while li < m || si < stop {
+        if si >= stop {
+            let l = lex[li]
+            if pos < l.start { pos = l.start }
+            if pos < l.end {
+                out.push(Run { start: pos, end: l.end, style: .Lexer { tone: l.tone } })
+                count += 1
+            }
+            li += 1
+            if li < m { pos = lex[li].start }
+            continue
+        }
+        let p = placed[si]
+        if li >= m {
+            out.push(Run { start: p.start, end: p.end, style: .Semantic { kind: p.token.kind, mods: p.token.mods } })
+            count += 1
+            si += 1
+            continue
+        }
+        let l = lex[li]
+        if pos < l.start { pos = l.start }
+        if pos >= l.end {
+            li += 1
+            if li < m { pos = lex[li].start }
+            continue
+        }
+        if p.end <= pos {
+            out.push(Run { start: p.start, end: p.end, style: .Semantic { kind: p.token.kind, mods: p.token.mods } })
+            count += 1
+            si += 1
+            continue
+        }
+        if p.start >= l.end {
+            out.push(Run { start: pos, end: l.end, style: .Lexer { tone: l.tone } })
+            count += 1
+            li += 1
+            if li < m { pos = lex[li].start }
+            continue
+        }
+        if p.start > pos {
+            let cut = if p.start < l.end { p.start } else { l.end }
+            out.push(Run { start: pos, end: cut, style: .Lexer { tone: l.tone } })
+            count += 1
+            pos = cut
+            continue
+        }
+        // The semantic token starts at or before the remaining lexer piece and covers `pos`.
+        out.push(Run { start: p.start, end: p.end, style: .Semantic { kind: p.token.kind, mods: p.token.mods } })
+        count += 1
+        si += 1
+        while li < m && lex[li].end <= p.end { li += 1 }
+        if li < m {
+            let next_start = lex[li].start
+            pos = if p.end > next_start { p.end } else { next_start }
+        }
+    }
+    count
+}

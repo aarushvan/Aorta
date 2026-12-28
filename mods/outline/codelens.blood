@@ -1,0 +1,1396 @@
+/// VS Code `editor/contrib/codelens` ported to Blood as pure data and layout math.
+///
+/// Covers `codelens.ts` (`CodeLensItem`, `CodeLensModel`, `getCodeLensModel`), `codeLensCache.ts`
+/// (LRU cache with line-count invalidation and command-id stripping), `codelensWidget.ts`
+/// (`CodeLensHelper`, `CodeLensViewZone`, `CodeLensContentWidget`, `CodeLensWidget`) and the
+/// headless parts of `codelensController.ts` (line grouping, height/font layout, widget merging,
+/// command resolution and in-viewport computation).
+///
+/// Everything is synchronous: provider replies are supplied up front and command resolution takes
+/// the provider resolution replies aligned with the model lenses. No DOM, timers or threads.
+namespace aorta.outline
+
+// =============================================================================================
+// Commands, lenses and providers
+
+/// A `Command` attached to a code lens. `id` empty means a non-clickable label.
+@derive(Eq)
+pub struct CodeLensCommand {
+    pub id: str = ""
+    pub title: str = ""
+    pub tooltip: str = ""
+}
+
+pub fn CodeLensCommand.new(id: str, title: str, tooltip: str) -> CodeLensCommand {
+    CodeLensCommand { id: id.clone(), title: title.clone(), tooltip: tooltip.clone() }
+}
+
+/// A `CodeLens`: a range plus an optional resolved command.
+@derive(Eq)
+pub struct CodeLens {
+    pub range: Range = Range {}
+    pub command: Option<CodeLensCommand> = .None
+}
+
+pub fn CodeLens.new(range: Range) -> CodeLens {
+    CodeLens { range, command: .None }
+}
+
+pub fn CodeLens.with_command(lens: CodeLens, command: CodeLensCommand) -> CodeLens {
+    let out = lens.clone()
+    out.command = .Some(command.clone())
+    out
+}
+
+/// Outcome of asking one provider for lenses: returned a list, returned nothing (`null`/`undefined`)
+/// or threw. Only `.Ok` replies contribute lenses; failed and empty replies are skipped.
+@derive(Copy, Eq)
+pub enum CodeLensProviderStatus {
+    Ok
+    Null
+    Failed
+}
+
+/// One ordered code-lens provider and its (already awaited) reply.
+pub struct CodeLensProvider {
+    pub id: str = ""
+    pub status: CodeLensProviderStatus = CodeLensProviderStatus.Ok
+    pub can_resolve: bool = false
+    pub lenses: Vec<CodeLens> = []
+}
+
+pub fn CodeLensProvider.new(id: str, lenses: Vec<CodeLens>) -> CodeLensProvider {
+    CodeLensProvider { id: id.clone(), status: CodeLensProviderStatus.Ok, can_resolve: false, lenses: lenses.clone() }
+}
+
+pub fn CodeLensProvider.resolvable(p: CodeLensProvider) -> CodeLensProvider {
+    let out = p.clone()
+    out.can_resolve = true
+    out
+}
+
+pub fn CodeLensProvider.empty(id: str) -> CodeLensProvider {
+    CodeLensProvider.new(id, [])
+}
+
+pub fn CodeLensProvider.null_reply(id: str) -> CodeLensProvider {
+    let out = CodeLensProvider.new(id, [])
+    out.status = CodeLensProviderStatus.Null
+    out
+}
+
+pub fn CodeLensProvider.failed_reply(id: str) -> CodeLensProvider {
+    let out = CodeLensProvider.new(id, [])
+    out.status = CodeLensProviderStatus.Failed
+    out
+}
+
+/// One lens together with the provider that produced it. `provider_index` is the provider's rank
+/// in the ordered provider list (`providerRanks` in upstream).
+@derive(Eq)
+pub struct CodeLensItem {
+    pub symbol: CodeLens = CodeLens {}
+    pub provider_index: u64 = 0
+    pub provider_id: str = ""
+}
+
+// =============================================================================================
+// CodeLensModel
+
+/// The merged lenses of a document plus the ordered provider table used for ranks and resolution.
+pub struct CodeLensModel {
+    pub lenses: Vec<CodeLensItem> = []
+    pub providers: Vec<CodeLensProvider> = []
+    pub disposed: bool = false
+}
+
+pub fn CodeLensModel.new() -> CodeLensModel {
+    CodeLensModel { lenses: [], providers: [], disposed: false }
+}
+
+/// The empty singleton shape (`CodeLensModel.Empty`). Not disposed.
+pub fn CodeLensModel.empty() -> CodeLensModel {
+    CodeLensModel.new()
+}
+
+pub fn CodeLensModel.add(mut m: CodeLensModel, provider: CodeLensProvider, provider_index: u64) -> u64 {
+    if provider.status != CodeLensProviderStatus.Ok { return 0u64 }
+    let before = m.lenses.len()
+    let i: u64 = 0
+    while i < provider.lenses.len() {
+        m.lenses.push(CodeLensItem {
+            symbol: provider.lenses[i].clone(),
+            provider_index,
+            provider_id: provider.id.clone(),
+        })
+        i += 1
+    }
+    m.lenses.len() - before
+}
+
+pub fn CodeLensModel.dispose(mut m: CodeLensModel) {
+    m.disposed = true
+    m.lenses.clear()
+}
+
+pub fn CodeLensModel.is_disposed(m: CodeLensModel) -> bool {
+    m.disposed
+}
+
+pub fn CodeLensModel.len(m: CodeLensModel) -> u64 {
+    m.lenses.len()
+}
+
+pub fn CodeLensModel.is_empty(m: CodeLensModel) -> bool {
+    m.lenses.len() == 0u64
+}
+
+pub fn CodeLensModel.provider_count(m: CodeLensModel) -> u64 {
+    m.providers.len()
+}
+
+pub fn CodeLensModel.lenses_on_line(m: CodeLensModel, line: u64) -> Vec<CodeLensItem> {
+    let out: Vec<CodeLensItem> = []
+    let i: u64 = 0
+    while i < m.lenses.len() {
+        if m.lenses[i].symbol.range.start_line == line { out.push(m.lenses[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+fn cl_optional_command_eq(a: Option<CodeLensCommand>, b: Option<CodeLensCommand>) -> bool {
+    match a {
+        .None => match b { .None => true, .Some(_) => false }
+        .Some(x) => match b {
+            .None => false
+            .Some(y) => x.id == y.id && x.title == y.title && x.tooltip == y.tooltip
+        }
+    }
+}
+
+/// Two lenses from the same provider are duplicates when range and command are identical.
+fn cl_same_lens(a: CodeLensItem, b: CodeLensItem) -> bool {
+    a.provider_index == b.provider_index
+        && a.symbol.range == b.symbol.range
+        && cl_optional_command_eq(a.symbol.command, b.symbol.command)
+}
+
+/// Compare by start line, provider rank, start column - upstream's comparator. Returns true when
+/// `a` must sort after `b`.
+fn cl_item_after(a: CodeLensItem, b: CodeLensItem) -> bool {
+    if a.symbol.range.start_line != b.symbol.range.start_line {
+        return a.symbol.range.start_line > b.symbol.range.start_line
+    }
+    if a.provider_index != b.provider_index {
+        return a.provider_index > b.provider_index
+    }
+    a.symbol.range.start_col > b.symbol.range.start_col
+}
+
+/// Sort lenses by (start line, provider rank, start column), stable, then drop exact duplicates
+/// from the same provider. Distinct providers on the same line/column are all kept.
+pub fn sort_and_dedupe_code_lenses(items: Vec<CodeLensItem>) -> Vec<CodeLensItem> {
+    let sorted = items.clone()
+    // Insertion sort mirrors the stable JS Array.sort used upstream.
+    let a: u64 = 1
+    while a < sorted.len() {
+        let cur = sorted[a].clone()
+        let bb = a
+        while bb > 0u64 && cl_item_after(sorted[bb - 1u64], cur) {
+            sorted[bb] = sorted[bb - 1u64].clone()
+            bb -= 1u64
+        }
+        sorted[bb] = cur
+        a += 1
+    }
+    let out: Vec<CodeLensItem> = []
+    let i: u64 = 0
+    while i < sorted.len() {
+        let dup = false
+        let j: u64 = 0
+        while j < out.len() && !dup {
+            // Sorted order groups equal provider/line/column together; only compare near neighbours.
+            if cl_same_lens(out[j], sorted[i]) { dup = true }
+            j += 1
+        }
+        if !dup { out.push(sorted[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+/// Port of `getCodeLensModel`: ask every ordered provider, skip null/failed replies, merge their
+/// lenses with provider ranks, sort by range and provider rank, deduplicate identical replies, and
+/// return the empty model after disposing partial work when `cancelled` is true.
+pub fn get_code_lens_model(providers: Vec<CodeLensProvider>, cancelled: bool) -> CodeLensModel {
+    let result = CodeLensModel.new()
+    let i: u64 = 0
+    while i < providers.len() {
+        let p = providers[i].clone()
+        result.providers.push(p.clone())
+        let _ = result.add(p, i)
+        i += 1
+    }
+    if cancelled {
+        result.dispose()
+        return CodeLensModel.empty()
+    }
+    result.lenses = sort_and_dedupe_code_lenses(result.lenses.clone())
+    result
+}
+
+/// Re-sort an already built model's lenses (same comparator + dedupe).
+pub fn resort_code_lens_model(model: CodeLensModel) -> CodeLensModel {
+    let out = model.clone()
+    out.lenses = sort_and_dedupe_code_lenses(model.lenses.clone())
+    out
+}
+
+// =============================================================================================
+// Command resolution (`_executeCodeLensProvider` and `CodeLensWidget.updateCommands`)
+
+/// Outcome of resolving lenses. `results` holds the lenses returned to the caller in model order:
+/// items that already have a command, plus those requested from resolvable providers (using the
+/// supplied resolution reply, or the original lens when the reply was null). Other items are
+/// listed in `skipped_indices`.
+pub struct CodeLensResolution {
+    pub results: Vec<CodeLens> = []
+    pub resolved_indices: Vec<u64> = []
+    pub skipped_indices: Vec<u64> = []
+    pub remaining_resolve_count: Option<u64> = .None
+}
+
+/// `item_resolve_count` is `None` for "resolve/return everything" (undefined/null in upstream).
+/// `resolutions` is aligned with `model.lenses`; a `None` entry means the provider returned null.
+pub fn resolve_code_lenses(model: CodeLensModel, item_resolve_count: Option<u64>, resolutions: Vec<Option<CodeLens>>) -> CodeLensResolution {
+    let out = CodeLensResolution { results: [], resolved_indices: [], skipped_indices: [], remaining_resolve_count: .None }
+    let count = match item_resolve_count {
+        .Some(n) => n,
+        .None => 0u64
+    }
+    let all = item_resolve_count is .None
+    let i: u64 = 0
+    while i < model.lenses.len() {
+        let item = model.lenses[i]
+        if all {
+            out.results.push(item.symbol.clone())
+        } else if item.symbol.command is .Some(_) {
+            out.results.push(item.symbol.clone())
+        } else {
+            let can_resolve = if item.provider_index < model.providers.len() {
+                model.providers[item.provider_index].can_resolve
+            } else {
+                false
+            }
+            if count > 0u64 && can_resolve {
+                count -= 1u64
+                out.resolved_indices.push(i)
+                let resolved: CodeLens = if i < resolutions.len() {
+                    match resolutions[i] {
+                        .Some(r) => r.clone(),
+                        .None => item.symbol.clone()
+                    }
+                } else {
+                    item.symbol.clone()
+                }
+                out.results.push(resolved)
+            } else {
+                out.skipped_indices.push(i)
+            }
+        }
+        i += 1
+    }
+    out.remaining_resolve_count = if all { .None } else { .Some(count) }
+    out
+}
+
+/// `symbol.command = resolved.command || symbol.command` from `CodeLensWidget.updateCommands`.
+pub fn apply_resolved_command(symbol: CodeLens, resolved: Option<CodeLens>) -> CodeLens {
+    let out = symbol.clone()
+    match resolved {
+        .None => out
+        .Some(r) => match r.command {
+            .Some(_) => {
+                out.command = r.command.clone()
+                out
+            }
+            .None => out
+        }
+    }
+}
+
+// =============================================================================================
+// CodeLensCache (LRU, line-count invalidation, command stripping)
+
+pub struct CodeLensCacheEntry {
+    pub uri: str = ""
+    pub line_count: u64 = 0
+    pub data: CodeLensModel = CodeLensModel {}
+}
+
+/// Copy of a model where command ids (and tooltips) are stripped and only labels remain, matching
+/// `CodeLensCache.put`'s flicker-reducing copy.
+pub fn strip_commands_for_cache(model: CodeLensModel) -> CodeLensModel {
+    let copy = CodeLensModel.new()
+    copy.providers = model.providers.clone()
+    let i: u64 = 0
+    while i < model.lenses.len() {
+        let item = model.lenses[i].clone()
+        let stripped = CodeLens.new(item.symbol.range)
+        match item.symbol.command {
+            .Some(cmd) => {
+                stripped.command = .Some(CodeLensCommand.new("", cmd.title.clone(), ""))
+            }
+            .None => {}
+        }
+        copy.lenses.push(CodeLensItem {
+            symbol: stripped,
+            provider_index: item.provider_index,
+            provider_id: item.provider_id.clone(),
+        })
+        i += 1
+    }
+    copy
+}
+
+/// LRU cache keyed by URI. Entries are only returned while the model line count still matches, so
+/// an edited model never receives stale lens positions; `delete`/`clear` invalidate explicitly.
+pub struct CodeLensCache {
+    entries: Vec<CodeLensCacheEntry> = []
+    pub capacity: u64 = 20
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub stale: u64 = 0
+}
+
+pub fn CodeLensCache.new() -> CodeLensCache {
+    CodeLensCache { entries: [], capacity: 20u64, hits: 0u64, misses: 0u64, stale: 0u64 }
+}
+
+pub fn CodeLensCache.with_capacity(capacity: u64) -> CodeLensCache {
+    let out = CodeLensCache.new()
+    out.capacity = capacity
+    out
+}
+
+fn cl_cache_find(c: CodeLensCache, uri: str) -> i64 {
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].uri == uri { return i.to_i64() }
+        i += 1
+    }
+    -1i64
+}
+
+fn cl_cache_touch(mut c: CodeLensCache, idx: u64) {
+    let e = c.entries[idx].clone()
+    let kept: Vec<CodeLensCacheEntry> = []
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if i != idx { kept.push(c.entries[i].clone()) }
+        i += 1
+    }
+    kept.push(e)
+    c.entries = kept
+}
+
+pub fn CodeLensCache.put(mut c: CodeLensCache, uri: str, line_count: u64, model: CodeLensModel) {
+    let stripped = strip_commands_for_cache(model)
+    let idx = cl_cache_find(c.clone(), uri.clone())
+    if idx >= 0i64 {
+        let u = idx.to_u64()
+        let kept: Vec<CodeLensCacheEntry> = []
+        let i: u64 = 0
+        while i < c.entries.len() {
+            if i != u { kept.push(c.entries[i].clone()) }
+            i += 1
+        }
+        c.entries = kept
+    }
+    c.entries.push(CodeLensCacheEntry { uri: uri.clone(), line_count, data: stripped })
+    while c.capacity > 0u64 && c.entries.len() > c.capacity {
+        let kept: Vec<CodeLensCacheEntry> = []
+        let i: u64 = 1u64
+        while i < c.entries.len() {
+            kept.push(c.entries[i].clone())
+            i += 1
+        }
+        c.entries = kept
+    }
+}
+
+/// Cache lookup: returns the cached (command-id-stripped) model only when the line count matches.
+/// Touches LRU order even on a stale hit, mirroring `LRUCache.get`.
+pub fn CodeLensCache.get(mut c: CodeLensCache, uri: str, line_count: u64) -> Option<CodeLensModel> {
+    let idx = cl_cache_find(c.clone(), uri.clone())
+    if idx < 0i64 {
+        c.misses += 1u64
+        return .None
+    }
+    let u = idx.to_u64()
+    cl_cache_touch(mut c, u)
+    let e = c.entries[c.entries.len() - 1u64].clone()
+    if e.line_count != line_count {
+        c.stale += 1u64
+        return .None
+    }
+    c.hits += 1u64
+    .Some(e.data.clone())
+}
+
+pub fn CodeLensCache.delete(mut c: CodeLensCache, uri: str) -> bool {
+    let idx = cl_cache_find(c.clone(), uri.clone())
+    if idx < 0i64 { return false }
+    let u = idx.to_u64()
+    let kept: Vec<CodeLensCacheEntry> = []
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if i != u { kept.push(c.entries[i].clone()) }
+        i += 1
+    }
+    c.entries = kept
+    true
+}
+
+pub fn CodeLensCache.clear(mut c: CodeLensCache) {
+    c.entries = []
+}
+
+pub fn CodeLensCache.len(c: CodeLensCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn CodeLensCache.contains(c: CodeLensCache, uri: str) -> bool {
+    cl_cache_find(c, uri) >= 0i64
+}
+
+pub fn CodeLensCache.line_count_of(c: CodeLensCache, uri: str) -> Option<u64> {
+    let idx = cl_cache_find(c, uri)
+    if idx < 0i64 { return .None }
+    .Some(c.entries[idx.to_u64()].line_count)
+}
+
+pub fn CodeLensCache.uris(c: CodeLensCache) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < c.entries.len() {
+        out.push(c.entries[i].uri.clone())
+        i += 1
+    }
+    out
+}
+
+/// Model exposing persisted lens line numbers (sorted unique start lines) for an entry.
+pub fn CodeLensCache.persisted_lines(c: CodeLensCache, uri: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let idx = cl_cache_find(c, uri)
+    if idx < 0i64 { return out }
+    let e = c.entries[idx.to_u64()].clone()
+    let i: u64 = 0
+    while i < e.data.lenses.len() {
+        let line = e.data.lenses[i].symbol.range.start_line
+        if !out.contains(line) { out.push(line) }
+        i += 1
+    }
+    out
+}
+
+// =============================================================================================
+// CodeLensHelper + decoration store
+
+/// Decoration options used for every lens range (`collapseOnReplaceEdit`, description `codelens`).
+@derive(Eq)
+pub struct CodeLensDecoration {
+    pub range: Range = Range {}
+    pub collapse_on_replace_edit: bool = true
+    pub description: str = "codelens"
+}
+
+pub fn CodeLensDecoration.for_range(r: Range) -> CodeLensDecoration {
+    CodeLensDecoration { range: r, collapse_on_replace_edit: true, description: "codelens".clone() }
+}
+
+@derive(Eq)
+pub struct CodeLensDecorationEntry {
+    pub id: str = ""
+    pub decoration: CodeLensDecoration = CodeLensDecoration {}
+}
+
+/// Headless stand-in for the editor's decoration store (`deltaDecorations` + `getDecorationRange`).
+pub struct CodeLensDecorationStore {
+    pub entries: Vec<CodeLensDecorationEntry> = []
+    pub next_id: u64 = 1
+    pub delta_calls: u64 = 0
+    pub removed_total: u64 = 0
+    pub added_total: u64 = 0
+}
+
+pub fn CodeLensDecorationStore.new() -> CodeLensDecorationStore {
+    CodeLensDecorationStore { entries: [], next_id: 1u64, delta_calls: 0u64, removed_total: 0u64, added_total: 0u64 }
+}
+
+pub fn CodeLensDecorationStore.delta_decorations(mut s: CodeLensDecorationStore, removes: Vec<str>, adds: Vec<CodeLensDecoration>) -> Vec<str> {
+    s.delta_calls += 1u64
+    let kept: Vec<CodeLensDecorationEntry> = []
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if removes.contains(s.entries[i].id.clone()) {
+            s.removed_total += 1u64
+        } else {
+            kept.push(s.entries[i].clone())
+        }
+        i += 1
+    }
+    s.entries = kept
+    let ids: Vec<str> = []
+    let j: u64 = 0
+    while j < adds.len() {
+        let id = "lens:${s.next_id}"
+        s.next_id += 1u64
+        s.entries.push(CodeLensDecorationEntry { id: id.clone(), decoration: adds[j].clone() })
+        ids.push(id)
+        s.added_total += 1u64
+        j += 1
+    }
+    ids
+}
+
+pub fn CodeLensDecorationStore.range_of(s: CodeLensDecorationStore, id: str) -> Option<Range> {
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if s.entries[i].id == id { return .Some(s.entries[i].decoration.range) }
+        i += 1
+    }
+    .None
+}
+
+/// Simulate an edit moving a tracked decoration (ranges are usually adjusted by the editor).
+pub fn CodeLensDecorationStore.set_range(mut s: CodeLensDecorationStore, id: str, r: Range) -> bool {
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if s.entries[i].id == id {
+            s.entries[i].decoration.range = r
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn CodeLensDecorationStore.count(s: CodeLensDecorationStore) -> u64 {
+    s.entries.len()
+}
+
+pub fn CodeLensDecorationStore.ids(s: CodeLensDecorationStore) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.entries.len() {
+        out.push(s.entries[i].id.clone())
+        i += 1
+    }
+    out
+}
+
+/// Batches decoration removals and additions for one editor transaction. `add_slots` records the
+/// callback slot (widget item index) each added decoration belongs to; `commit` writes the
+/// resulting id into `assigned[slot]`, mirroring upstream's `IDecorationIdCallback`.
+pub struct CodeLensHelper {
+    pub remove_decorations: Vec<str> = []
+    pub add_decorations: Vec<CodeLensDecoration> = []
+    pub add_slots: Vec<u64> = []
+    pub assigned: Vec<Option<str>> = []
+}
+
+pub fn CodeLensHelper.new() -> CodeLensHelper {
+    CodeLensHelper { remove_decorations: [], add_decorations: [], add_slots: [], assigned: [] }
+}
+
+pub fn CodeLensHelper.add_decoration(mut h: CodeLensHelper, decoration: CodeLensDecoration, slot: u64) {
+    h.add_decorations.push(decoration.clone())
+    h.add_slots.push(slot)
+    while h.assigned.len() <= slot { h.assigned.push(.None) }
+}
+
+pub fn CodeLensHelper.remove_decoration(mut h: CodeLensHelper, decoration_id: str) {
+    h.remove_decorations.push(decoration_id.clone())
+}
+
+pub fn CodeLensHelper.commit(mut h: CodeLensHelper, mut store: CodeLensDecorationStore) -> Vec<str> {
+    let resulting = store.delta_decorations(h.remove_decorations.clone(), h.add_decorations.clone())
+    let i: u64 = 0
+    while i < resulting.len() && i < h.add_slots.len() {
+        let slot = h.add_slots[i]
+        while h.assigned.len() <= slot { h.assigned.push(.None) }
+        h.assigned[slot] = .Some(resulting[i].clone())
+        i += 1
+    }
+    resulting
+}
+
+pub fn CodeLensHelper.assigned_for(h: CodeLensHelper, slot: u64) -> Option<str> {
+    if slot >= h.assigned.len() { return .None }
+    match h.assigned[slot] {
+        .Some(id) => .Some(id.clone()),
+        .None => .None
+    }
+}
+
+pub fn CodeLensHelper.pending_removals(h: CodeLensHelper) -> u64 { h.remove_decorations.len() }
+pub fn CodeLensHelper.pending_additions(h: CodeLensHelper) -> u64 { h.add_decorations.len() }
+
+pub fn CodeLensHelper.is_empty(h: CodeLensHelper) -> bool {
+    h.remove_decorations.len() == 0u64 && h.add_decorations.len() == 0u64
+}
+
+pub fn CodeLensHelper.clear(mut h: CodeLensHelper) {
+    h.remove_decorations = []
+    h.add_decorations = []
+    h.add_slots = []
+    h.assigned = []
+}
+
+// =============================================================================================
+// View zones and content widgets
+
+/// `Constants.MAX_SAFE_SMALL_INTEGER`: anchors a lens zone as close as possible to the next line.
+pub const CODE_LENS_AFTER_COLUMN: u64 = 2147483647u64
+
+@derive(Eq)
+pub struct CodeLensViewZoneEntry {
+    pub id: str = ""
+    pub zone: CodeLensViewZone = CodeLensViewZone {}
+}
+
+/// `CodeLensViewZone` data: anchored after the previous line, height in pixels, computed-height
+/// change notifications and the visibility attribute toggled by the editor.
+@derive(Copy, Eq)
+pub struct CodeLensViewZone {
+    pub after_line_number: u64 = 0
+    pub after_column: u64 = CODE_LENS_AFTER_COLUMN
+    pub height_in_px: u64 = 0
+    pub last_height: Option<u64> = .None
+    pub visible_attribute: bool = false
+    pub height_notifications: u64 = 0
+    pub suppress_mouse_down: bool = true
+}
+
+pub fn CodeLensViewZone.new(after_line_number: u64, height_in_px: u64) -> CodeLensViewZone {
+    CodeLensViewZone {
+        after_line_number,
+        after_column: CODE_LENS_AFTER_COLUMN,
+        height_in_px,
+        last_height: .None,
+        visible_attribute: false,
+        height_notifications: 0u64,
+        suppress_mouse_down: true,
+    }
+}
+
+/// First computed height is stored silently; later changes notify the editor callback.
+pub fn CodeLensViewZone.on_computed_height(mut z: CodeLensViewZone, height: u64) -> bool {
+    match z.last_height {
+        .None => {
+            z.last_height = .Some(height)
+            false
+        }
+        .Some(prev) => {
+            if prev != height {
+                z.last_height = .Some(height)
+                z.height_notifications += 1u64
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// `isVisible`: `_lastHeight !== 0 && hasAttribute('monaco-visible-view-zone')`.
+pub fn CodeLensViewZone.is_visible(z: CodeLensViewZone) -> bool {
+    let not_zero = match z.last_height {
+        .Some(0u64) => false,
+        _ => true
+    }
+    not_zero && z.visible_attribute
+}
+
+pub fn CodeLensViewZone.set_visible(mut z: CodeLensViewZone, on: bool) {
+    z.visible_attribute = on
+}
+
+/// Headless `IViewZoneChangeAccessor`.
+pub struct CodeLensViewZoneAccessor {
+    pub entries: Vec<CodeLensViewZoneEntry> = []
+    pub next_id: u64 = 1
+    pub add_calls: u64 = 0
+    pub layout_calls: u64 = 0
+    pub remove_calls: u64 = 0
+}
+
+pub fn CodeLensViewZoneAccessor.new() -> CodeLensViewZoneAccessor {
+    CodeLensViewZoneAccessor { entries: [], next_id: 1u64, add_calls: 0u64, layout_calls: 0u64, remove_calls: 0u64 }
+}
+
+pub fn CodeLensViewZoneAccessor.add_zone(mut a: CodeLensViewZoneAccessor, zone: CodeLensViewZone) -> str {
+    let id = "zone:${a.next_id}"
+    a.next_id += 1u64
+    a.entries.push(CodeLensViewZoneEntry { id: id.clone(), zone })
+    a.add_calls += 1u64
+    id
+}
+
+fn cl_zone_index(a: CodeLensViewZoneAccessor, id: str) -> i64 {
+    let i: u64 = 0
+    while i < a.entries.len() {
+        if a.entries[i].id == id { return i.to_i64() }
+        i += 1
+    }
+    -1i64
+}
+
+pub fn CodeLensViewZoneAccessor.layout_zone(mut a: CodeLensViewZoneAccessor, id: str) -> bool {
+    let idx = cl_zone_index(a.clone(), id.clone())
+    if idx < 0i64 { return false }
+    a.layout_calls += 1u64
+    true
+}
+
+pub fn CodeLensViewZoneAccessor.remove_zone(mut a: CodeLensViewZoneAccessor, id: str) -> bool {
+    let idx = cl_zone_index(a.clone(), id.clone())
+    if idx < 0i64 { return false }
+    let u = idx.to_u64()
+    let kept: Vec<CodeLensViewZoneEntry> = []
+    let i: u64 = 0
+    while i < a.entries.len() {
+        if i != u { kept.push(a.entries[i].clone()) }
+        i += 1
+    }
+    a.entries = kept
+    a.remove_calls += 1u64
+    true
+}
+
+pub fn CodeLensViewZoneAccessor.zone(a: CodeLensViewZoneAccessor, id: str) -> Option<CodeLensViewZone> {
+    let idx = cl_zone_index(a, id.clone())
+    if idx < 0i64 { return .None }
+    .Some(a.entries[idx.to_u64()].zone)
+}
+
+pub fn CodeLensViewZoneAccessor.set_zone_height(mut a: CodeLensViewZoneAccessor, id: str, height: u64) -> bool {
+    let idx = cl_zone_index(a.clone(), id.clone())
+    if idx < 0i64 { return false }
+    a.entries[idx.to_u64()].zone.height_in_px = height
+    true
+}
+
+pub fn CodeLensViewZoneAccessor.set_zone_after_line(mut a: CodeLensViewZoneAccessor, id: str, line: u64) -> bool {
+    let idx = cl_zone_index(a.clone(), id.clone())
+    if idx < 0i64 { return false }
+    a.entries[idx.to_u64()].zone.after_line_number = line
+    true
+}
+
+/// `onComputedHeight` forwarded to the stored zone; returns true when the update callback fires.
+pub fn CodeLensViewZoneAccessor.computed_height(mut a: CodeLensViewZoneAccessor, id: str, height: u64) -> bool {
+    let idx = cl_zone_index(a.clone(), id.clone())
+    if idx < 0i64 { return false }
+    let z = a.entries[idx.to_u64()].zone.clone()
+    let changed = z.on_computed_height(height)
+    a.entries[idx.to_u64()].zone = z
+    changed
+}
+
+pub fn CodeLensViewZoneAccessor.set_visible(mut a: CodeLensViewZoneAccessor, id: str, on: bool) -> bool {
+    let idx = cl_zone_index(a.clone(), id.clone())
+    if idx < 0i64 { return false }
+    let z = a.entries[idx.to_u64()].zone.clone()
+    z.set_visible(on)
+    a.entries[idx.to_u64()].zone = z
+    true
+}
+
+pub fn CodeLensViewZoneAccessor.zone_count(a: CodeLensViewZoneAccessor) -> u64 { a.entries.len() }
+
+/// `withCommands` child: an anchor for clickable commands, a span for labels/separators/no-command
+/// text. `kind` is `"a"` or `"span"`.
+@derive(Eq)
+pub struct CodeLensContentChild {
+    pub kind: str = ""
+    pub id: str = ""
+    pub text: str = ""
+    pub tooltip: str = ""
+}
+
+@derive(Eq)
+pub struct CodeLensContentCommand {
+    pub link_id: str = ""
+    pub command: CodeLensCommand = CodeLensCommand {}
+}
+
+/// Headless `CodeLensContentWidget`: command links, render state and position.
+pub struct CodeLensContentWidget {
+    pub id: str = ""
+    pub line: u64 = 1
+    pub column: u64 = 1
+    pub position_line: u64 = 1
+    pub position_col: u64 = 1
+    pub children: Vec<CodeLensContentChild> = []
+    pub commands: Vec<CodeLensContentCommand> = []
+    pub is_empty: bool = true
+    pub fadein: bool = false
+    pub no_commands: bool = false
+    pub render_count: u64 = 0
+    pub layout_count: u64 = 0
+    pub removed: bool = false
+    pub allow_editor_overflow: bool = false
+    pub suppress_mouse_down: bool = true
+}
+
+/// Shared id generator for `codelens.widget-N` and link ids `cN`.
+@derive(Copy, Eq)
+pub struct CodeLensIdPool {
+    pub next: u64 = 0
+}
+
+pub fn CodeLensIdPool.new() -> CodeLensIdPool {
+    CodeLensIdPool { next: 0u64 }
+}
+
+pub fn CodeLensIdPool.next_widget_id(mut p: CodeLensIdPool) -> str {
+    let id = "codelens.widget-${p.next}"
+    p.next += 1u64
+    id
+}
+
+pub fn CodeLensIdPool.next_link_id(mut p: CodeLensIdPool) -> str {
+    let id = "c${p.next}"
+    p.next += 1u64
+    id
+}
+
+pub fn CodeLensContentWidget.new(id: str, line: u64, column: u64) -> CodeLensContentWidget {
+    CodeLensContentWidget {
+        id: id.clone(),
+        line,
+        column,
+        position_line: line,
+        position_col: column,
+        children: [],
+        commands: [],
+        is_empty: true,
+        fadein: false,
+        no_commands: false,
+        render_count: 0u64,
+        layout_count: 0u64,
+        removed: false,
+        allow_editor_overflow: false,
+        suppress_mouse_down: true,
+    }
+}
+
+pub fn CodeLensContentWidget.update_position(mut w: CodeLensContentWidget, line: u64, column: u64) {
+    w.line = line
+    w.column = column
+    w.position_line = line
+    w.position_col = column
+}
+
+/// Render `lenses` (None entries skipped). Non-null lenses make the widget non-empty; only lenses
+/// with commands produce children, separated by `" | "` when another lens slot follows. When no
+/// non-null lens exists the widget renders the single `"no commands"` span and keeps `is_empty`.
+pub fn CodeLensContentWidget.with_commands(mut w: CodeLensContentWidget, lenses: Vec<Option<CodeLens>>, animate: bool, mut pool: CodeLensIdPool) {
+    w.commands = []
+    let children: Vec<CodeLensContentChild> = []
+    let has_symbol = false
+    let i: u64 = 0
+    while i < lenses.len() {
+        let opt = lenses[i].clone()
+        if opt is .Some(lens) {
+            has_symbol = true
+            if lens.command is .Some(cmd) {
+                let title = cmd.title.trim().clone()
+                if !cmd.id.is_empty() {
+                    let link_id = pool.next_link_id()
+                    children.push(CodeLensContentChild { kind: "a", id: link_id.clone(), text: title.clone(), tooltip: cmd.tooltip.clone() })
+                    w.commands.push(CodeLensContentCommand { link_id: link_id.clone(), command: cmd.clone() })
+                } else {
+                    children.push(CodeLensContentChild { kind: "span", id: "", text: title.clone(), tooltip: cmd.tooltip.clone() })
+                }
+                if i + 1u64 < lenses.len() {
+                    children.push(CodeLensContentChild { kind: "span", id: "", text: " | ".clone(), tooltip: "" })
+                }
+            }
+        }
+        i += 1u64
+    }
+    w.render_count += 1u64
+    if !has_symbol {
+        w.no_commands = true
+        w.children = [CodeLensContentChild { kind: "span", id: "", text: "no commands".clone(), tooltip: "" }]
+    } else {
+        w.no_commands = false
+        w.children = children
+        if w.is_empty && animate { w.fadein = true }
+        w.is_empty = false
+    }
+}
+
+pub fn CodeLensContentWidget.command_for(w: CodeLensContentWidget, link_id: str) -> Option<CodeLensCommand> {
+    let i: u64 = 0
+    while i < w.commands.len() {
+        if w.commands[i].link_id == link_id { return .Some(w.commands[i].command.clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn CodeLensContentWidget.child_count(w: CodeLensContentWidget) -> u64 { w.children.len() }
+pub fn CodeLensContentWidget.command_count(w: CodeLensContentWidget) -> u64 { w.commands.len() }
+
+pub fn CodeLensContentWidget.texts(w: CodeLensContentWidget) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < w.children.len() {
+        out.push(w.children[i].text.clone())
+        i += 1
+    }
+    out
+}
+
+// =============================================================================================
+// CodeLensWidget
+
+/// A single line's lenses: their decorations, one view zone above/after the previous line and an
+/// optional content widget when at least one lens has a command.
+pub struct CodeLensWidget {
+    pub items: Vec<CodeLensItem> = []
+    pub decoration_ids: Vec<str> = []
+    pub view_zone_id: str = ""
+    pub content_widget: Option<CodeLensContentWidget> = .None
+    pub disposed: bool = false
+    pub line_text: str = ""
+    pub compute_calls: u64 = 0
+}
+
+fn cl_range_is_empty(r: Range) -> bool {
+    r.start_line == r.end_line && r.start_col == r.end_col
+}
+
+fn cl_union_range(a: Range, b: Range) -> Range {
+    let sl = if a.start_line < b.start_line { a.start_line } else { b.start_line }
+    let sc = if a.start_line < b.start_line {
+        a.start_col
+    } else if b.start_line < a.start_line {
+        b.start_col
+    } else if a.start_col < b.start_col { a.start_col } else { b.start_col }
+    let el = if a.end_line > b.end_line { a.end_line } else { b.end_line }
+    let ec = if a.end_line > b.end_line {
+        a.end_col
+    } else if b.end_line > a.end_line {
+        b.end_col
+    } else if a.end_col > b.end_col { a.end_col } else { b.end_col }
+    Range.new(sl, sc, el, ec)
+}
+
+/// Union range of a list of items (the range covered by one line's widget).
+pub fn code_lens_combined_range(items: Vec<CodeLensItem>) -> Range {
+    if items.len() == 0u64 { return Range {} }
+    let r = items[0u64].symbol.range
+    let i: u64 = 1u64
+    while i < items.len() {
+        r = cl_union_range(r, items[i].symbol.range)
+        i += 1u64
+    }
+    r
+}
+
+/// 1-based column of the first non-space/tab byte, or 1 when the line is blank.
+pub fn first_non_whitespace_column(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b != 32u8 && b != 9u8 { return i + 1u64 }
+        i += 1u64
+    }
+    1u64
+}
+
+pub fn CodeLensWidget.new(data: Vec<CodeLensItem>, height_in_px: u64, line_text: str, mut helper: CodeLensHelper, mut accessor: CodeLensViewZoneAccessor, mut store: CodeLensDecorationStore, mut pool: CodeLensIdPool) -> CodeLensWidget {
+    let ids: Vec<str> = []
+    let range: Option<Range> = .None
+    let lenses: Vec<CodeLens> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let item = data[i].clone()
+        if item.symbol.command is .Some(_) { lenses.push(item.symbol.clone()) }
+        helper.add_decoration(CodeLensDecoration.for_range(item.symbol.range), i)
+        range = match range {
+            .None => .Some(item.symbol.range)
+            .Some(r) => .Some(cl_union_range(r, item.symbol.range))
+        }
+        i += 1u64
+    }
+    let resulting = helper.commit(mut store)
+    let k: u64 = 0
+    while k < data.len() {
+        ids.push(match helper.assigned_for(k) {
+            .Some(id) => id.clone(),
+            .None => ""
+        })
+        k += 1u64
+    }
+    let start_line = match range {
+        .Some(r) => r.start_line,
+        .None => 1u64
+    }
+    let after = if start_line > 0u64 { start_line - 1u64 } else { 0u64 }
+    let zone = CodeLensViewZone.new(after, height_in_px)
+    let zone_id = accessor.add_zone(zone)
+    let w = CodeLensWidget {
+        items: data.clone(),
+        decoration_ids: ids,
+        view_zone_id: zone_id,
+        content_widget: .None,
+        disposed: false,
+        line_text: line_text.clone(),
+        compute_calls: 0u64,
+    }
+    if lenses.len() > 0u64 {
+        let opt_lenses: Vec<Option<CodeLens>> = []
+        let j: u64 = 0
+        while j < lenses.len() {
+            opt_lenses.push(.Some(lenses[j].clone()))
+            j += 1u64
+        }
+        w.create_content_widget_if_necessary(line_text.clone(), mut pool)
+        let cw = match w.content_widget {
+            .Some(c) => c.clone(),
+            .None => CodeLensContentWidget.new("", 1u64, 1u64)
+        }
+        cw.with_commands(opt_lenses, false, mut pool)
+        w.content_widget = .Some(cw)
+    }
+    w
+}
+
+fn cl_create_content_widget(w: CodeLensWidget, line_text: str, mut pool: CodeLensIdPool) -> CodeLensContentWidget {
+    let line = match cl_zone_after(w) { .Some(a) => a + 1u64, .None => 1u64 }
+    let col = first_non_whitespace_column(line_text)
+    let id = pool.next_widget_id()
+    CodeLensContentWidget.new(id, line, col)
+}
+
+fn cl_zone_after(w: CodeLensWidget) -> Option<u64> {
+    // The widget's content position is derived from the first item's start line; the zone is one
+    // line above it. Kept independent of the accessor so helpers stay pure.
+    if w.items.len() == 0u64 { return .None }
+    let line = w.items[0u64].symbol.range.start_line
+    .Some(if line > 0u64 { line - 1u64 } else { 0u64 })
+}
+
+pub fn CodeLensWidget.create_content_widget_if_necessary(mut w: CodeLensWidget, line_text: str, mut pool: CodeLensIdPool) {
+    match w.content_widget {
+        .None => {
+            let cw = cl_create_content_widget(w.clone(), line_text.clone(), mut pool)
+            w.content_widget = .Some(cw)
+        }
+        .Some(cw) => {
+            let c = cw.clone()
+            c.layout_count += 1u64
+            w.content_widget = .Some(c)
+        }
+    }
+}
+
+pub fn CodeLensWidget.is_disposed(w: CodeLensWidget) -> bool {
+    w.disposed
+}
+
+pub fn CodeLensWidget.get_items(w: CodeLensWidget) -> Vec<CodeLensItem> {
+    w.items.clone()
+}
+
+pub fn CodeLensWidget.item_count(w: CodeLensWidget) -> u64 {
+    w.items.len()
+}
+
+pub fn CodeLensWidget.get_line_number(w: CodeLensWidget, store: CodeLensDecorationStore) -> i64 {
+    if w.decoration_ids.len() == 0u64 { return -1i64 }
+    match store.range_of(w.decoration_ids[0].clone()) {
+        .Some(r) => r.start_line.to_i64(),
+        .None => -1i64
+    }
+}
+
+/// `isValid`: some decoration still exists and its emptiness agrees with the lens range. An edit
+/// that replaced a non-empty range with an empty one (or vice versa) collapses the widget.
+pub fn CodeLensWidget.is_valid(w: CodeLensWidget, store: CodeLensDecorationStore) -> bool {
+    let i: u64 = 0
+    while i < w.decoration_ids.len() {
+        let range = store.range_of(w.decoration_ids[i].clone())
+        if range is .Some(r) {
+            if i < w.items.len() {
+                let symbol = w.items[i].symbol
+                if cl_range_is_empty(symbol.range) == cl_range_is_empty(r) { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn CodeLensWidget.update_code_lens_symbols(mut w: CodeLensWidget, data: Vec<CodeLensItem>, mut helper: CodeLensHelper, mut store: CodeLensDecorationStore) {
+    let i: u64 = 0
+    while i < w.decoration_ids.len() {
+        helper.remove_decoration(w.decoration_ids[i].clone())
+        i += 1u64
+    }
+    w.decoration_ids = []
+    w.items = data.clone()
+    let j: u64 = 0
+    while j < data.len() {
+        helper.add_decoration(CodeLensDecoration.for_range(data[j].symbol.range), j)
+        j += 1u64
+    }
+    let _ = helper.commit(mut store)
+    let k: u64 = 0
+    while k < data.len() {
+        w.decoration_ids.push(match helper.assigned_for(k) {
+            .Some(id) => id.clone(),
+            .None => ""
+        })
+        k += 1u64
+    }
+}
+
+pub fn CodeLensWidget.update_height(mut w: CodeLensWidget, height: u64, mut accessor: CodeLensViewZoneAccessor) -> bool {
+    let ok = accessor.set_zone_height(w.view_zone_id.clone(), height)
+    let laid = accessor.layout_zone(w.view_zone_id.clone())
+    match w.content_widget {
+        .Some(cw) => {
+            let c = cw.clone()
+            c.layout_count += 1u64
+            w.content_widget = .Some(c)
+        }
+        .None => {}
+    }
+    ok && laid
+}
+
+/// Returns the widget's items only when its zone is visible; refreshes each item range from the
+/// current decoration range first (like `computeIfNecessary`).
+pub fn CodeLensWidget.compute_if_necessary(mut w: CodeLensWidget, accessor: CodeLensViewZoneAccessor, store: CodeLensDecorationStore) -> Option<Vec<CodeLensItem>> {
+    w.compute_calls += 1u64
+    let zone = accessor.zone(w.view_zone_id.clone())
+    let visible = match zone {
+        .Some(z) => CodeLensViewZone.is_visible(z),
+        .None => false
+    }
+    if !visible { return .None }
+    let i: u64 = 0
+    while i < w.decoration_ids.len() && i < w.items.len() {
+        let range = store.range_of(w.decoration_ids[i].clone())
+        if range is .Some(r) {
+            let item = w.items[i].clone()
+            item.symbol.range = r
+            w.items[i] = item
+        }
+        i += 1u64
+    }
+    .Some(w.items.clone())
+}
+
+/// Calls `withCommands(..., animate=true)` on the (lazily created) content widget, then writes
+/// resolved commands back into the item symbols (resolved command wins, otherwise the old one
+/// stays).
+pub fn CodeLensWidget.update_commands(mut w: CodeLensWidget, symbols: Vec<Option<CodeLens>>, mut pool: CodeLensIdPool) {
+    w.create_content_widget_if_necessary(w.line_text.clone(), mut pool)
+    let cw = match w.content_widget {
+        .Some(c) => c.clone(),
+        .None => CodeLensContentWidget.new("", 1u64, 1u64)
+    }
+    cw.with_commands(symbols.clone(), true, mut pool)
+    w.content_widget = .Some(cw)
+    let i: u64 = 0
+    while i < w.items.len() && i < symbols.len() {
+        let item = w.items[i].clone()
+        let resolved = symbols[i].clone()
+        let sym = apply_resolved_command(item.symbol.clone(), resolved)
+        item.symbol = sym
+        w.items[i] = item
+        i += 1u64
+    }
+}
+
+pub fn CodeLensWidget.get_command(w: CodeLensWidget, link_id: str) -> Option<CodeLensCommand> {
+    match w.content_widget {
+        .Some(cw) => cw.command_for(link_id.clone()),
+        .None => .None
+    }
+}
+
+/// `update`: when the widget is still valid, move its zone to `startLine - 1`, re-layout and move
+/// the content widget to the new line's first non-whitespace column.
+pub fn CodeLensWidget.update(mut w: CodeLensWidget, mut accessor: CodeLensViewZoneAccessor, store: CodeLensDecorationStore, line_text: str) -> bool {
+    if !w.is_valid(store.clone()) { return false }
+    if w.decoration_ids.len() == 0u64 { return false }
+    let range = store.range_of(w.decoration_ids[0].clone())
+    if range is .Some(r) {
+        let after = if r.start_line > 0u64 { r.start_line - 1u64 } else { 0u64 }
+        let _ = accessor.set_zone_after_line(w.view_zone_id.clone(), after)
+        let _ = accessor.layout_zone(w.view_zone_id.clone())
+        w.line_text = line_text.clone()
+        let col = first_non_whitespace_column(line_text)
+        match w.content_widget {
+            .Some(cw) => {
+                let c = cw.clone()
+                c.update_position(r.start_line, col)
+                c.layout_count += 1u64
+                w.content_widget = .Some(c)
+            }
+            .None => {}
+        }
+        return true
+    }
+    false
+}
+
+/// Dispose the widget: queue every decoration id for removal, remove the zone and drop the content
+/// widget. The caller commits the helper to the decoration store.
+pub fn CodeLensWidget.dispose(mut w: CodeLensWidget, mut helper: CodeLensHelper, mut accessor: CodeLensViewZoneAccessor, store: CodeLensDecorationStore) {
+    let i: u64 = 0
+    while i < w.decoration_ids.len() {
+        helper.remove_decoration(w.decoration_ids[i].clone())
+        i += 1u64
+    }
+    w.decoration_ids = []
+    let _ = accessor.remove_zone(w.view_zone_id.clone());
+    match w.content_widget {
+        .Some(cw) => {
+            let c = cw.clone()
+            c.removed = true
+            w.content_widget = .Some(c)
+        }
+        .None => {}
+    }
+    w.disposed = true
+    let _ = store;
+}
+
+// =============================================================================================
+// Line grouping and layout math (codelensController `_getLayoutInfo` / `_renderCodeLensSymbols`)
+
+@derive(Copy, Eq)
+pub struct CodeLensLayoutInfo {
+    pub font_size: u64 = 0
+    pub code_lens_height: u64 = 0
+}
+
+/// `_getLayoutInfo`: `lineHeightFactor = max(1.3, lineHeight / fontSize)`; a missing or `< 5`
+/// code-lens font size falls back to `(fontSize * .9) | 0`; height is
+/// `(codeLensFontSize * lineHeightFactor) | 0`. Integer math gives identical truncation.
+pub fn code_lens_layout_info(line_height: u64, editor_font_size: u64, code_lens_font_size: u64) -> CodeLensLayoutInfo {
+    let font_size = if code_lens_font_size < 5u64 {
+        (editor_font_size * 9u64) / 10u64
+    } else {
+        code_lens_font_size
+    }
+    let from_ratio = if editor_font_size > 0u64 { (font_size * line_height) / editor_font_size } else { 0u64 }
+    let from_min_factor = (font_size * 13u64) / 10u64
+    let height = if from_ratio > from_min_factor { from_ratio } else { from_min_factor }
+    CodeLensLayoutInfo { font_size, code_lens_height: height }
+}
+
+/// One line's grouped lenses; `range` is the combined decoration range (all lenses on the line).
+pub struct CodeLensLineGroup {
+    pub line: u64 = 0
+    pub items: Vec<CodeLensItem> = []
+    pub range: Range = Range {}
+}
+
+/// Group model lenses into consecutive lines, skipping invalid lines outside `[1, max_line_number]`.
+/// Mirrors `_renderCodeLensSymbols`'s grouping loop: consecutive lenses with the same start line
+/// share a group; a lens on a new line starts the next group.
+pub fn group_code_lenses_by_line(lenses: Vec<CodeLensItem>, max_line_number: u64) -> Vec<CodeLensLineGroup> {
+    let groups: Vec<CodeLensLineGroup> = []
+    let i: u64 = 0
+    while i < lenses.len() {
+        let item = lenses[i].clone()
+        let line = item.symbol.range.start_line
+        if line >= 1u64 && line <= max_line_number {
+            let last = groups.len()
+            if last > 0u64 && groups[last - 1u64].line == line {
+                groups[last - 1u64].items.push(item.clone())
+                groups[last - 1u64].range = cl_union_range(groups[last - 1u64].range, item.symbol.range)
+            } else {
+                groups.push(CodeLensLineGroup { line, items: [item.clone()], range: item.symbol.range })
+            }
+        }
+        i += 1u64
+    }
+    groups
+}
+
+pub fn group_code_lens_model(model: CodeLensModel, max_line_number: u64) -> Vec<CodeLensLineGroup> {
+    group_code_lenses_by_line(model.lenses.clone(), max_line_number)
+}
+
+pub fn code_lens_total_height(groups: Vec<CodeLensLineGroup>, code_lens_height: u64) -> u64 {
+    groups.len() * code_lens_height
+}
+
+/// Complete headless layout for one line's widget: the zone anchors after `startLine - 1` with the
+/// max-safe after column, the content widget sits on `startLine` at the first non-whitespace
+/// column, every decoration covers its lens range, and each lens is offset vertically by the
+/// widget's fixed code-lens height only through the single reserved zone.
+@derive(Copy, Eq)
+pub struct CodeLensWidgetLayout {
+    pub start_line: u64 = 0
+    pub after_line_number: u64 = 0
+    pub after_column: u64 = CODE_LENS_AFTER_COLUMN
+    pub height_in_px: u64 = 0
+    pub content_line: u64 = 0
+    pub position_line: u64 = 0
+    pub position_col: u64 = 0
+    pub combined_range: Range = Range {}
+}
+
+pub fn code_lens_widget_layout(items: Vec<CodeLensItem>, height_in_px: u64, line_text: str) -> CodeLensWidgetLayout {
+    let combined = code_lens_combined_range(items.clone())
+    let start = if items.len() == 0u64 { 1u64 } else { combined.start_line }
+    let after = if start > 0u64 { start - 1u64 } else { 0u64 }
+    CodeLensWidgetLayout {
+        start_line: start,
+        after_line_number: after,
+        after_column: CODE_LENS_AFTER_COLUMN,
+        height_in_px,
+        content_line: after + 1u64,
+        position_line: after + 1u64,
+        position_col: first_non_whitespace_column(line_text),
+        combined_range: combined,
+    }
+}
+
+/// Total zones/pixels reserved for a set of grouped lines.
+@derive(Eq)
+pub struct CodeLensLayoutSummary {
+    pub widget_count: u64 = 0
+    pub total_height: u64 = 0
+    pub first_line: u64 = 0
+    pub last_line: u64 = 0
+    pub after_line_numbers: Vec<u64> = []
+}
+
+pub fn summarize_code_lens_layout(groups: Vec<CodeLensLineGroup>, code_lens_height: u64) -> CodeLensLayoutSummary {
+    let summary = CodeLensLayoutSummary { widget_count: groups.len(), total_height: groups.len() * code_lens_height, first_line: 0u64, last_line: 0u64, after_line_numbers: [] }
+    let i: u64 = 0
+    while i < groups.len() {
+        let line = groups[i].line
+        if i == 0u64 { summary.first_line = line }
+        summary.last_line = line
+        summary.after_line_numbers.push(if line > 0u64 { line - 1u64 } else { 0u64 })
+        i += 1u64
+    }
+    summary
+}

@@ -1,0 +1,555 @@
+/// Bounded line-oriented regular-expression find, capture groups and replacement preview.
+///
+/// One call to [[Finder.next]] (or [[Finder.previous]]) examines at most one bounded line
+/// (`Query.long_line`) with the regex engine and stops between lines once `Query.window` bytes
+/// of work have been spent, returning `.More` so the caller can cancel or yield instead of
+/// blocking. Text is matched one line at a time without its CR/LF terminator, so `^` and `$`
+/// mean line start and line end and every match has a bounded length. Lines longer than
+/// `Query.long_line` are skipped and counted.
+///
+/// This module never reads or writes files and starts no processes.
+namespace aorta.regexfind
+
+/// Default bytes of match-free work between `.More` answers.
+pub const DEFAULT_WINDOW: u64 = 65_536
+/// Default largest line length (in bytes, excluding CR/LF) searched as one step.
+pub const DEFAULT_LONG_LINE: u64 = 262_144
+/// Default replacement-preview match cap (`0` in a Query disables the cap).
+pub const DEFAULT_MAX_HITS: u64 = 10_000
+/// Default replacement-preview output byte cap (`0` in a Query disables the cap).
+pub const DEFAULT_MAX_BYTES: u64 = 2_097_152
+
+/// What to find and how to replace it. Fields may be set with struct-update syntax.
+pub struct Query {
+    pub term: str = ""
+    /// False starts with case folding on (`(?i)`); true leaves the pattern's own case flags.
+    pub match_case: bool = false
+    /// Wrap the pattern in whole-word boundaries.
+    pub word: bool = false
+    /// True reads `term` as a regex; false escapes every regex metacharacter in `term`.
+    pub regex: bool = true
+    /// `.Some(template)` fills `Hit.with` and enables [[Finder.replace_all]]. With `regex`, the
+    /// template supports `$0`, `$1`, `$name`, `${...}` and `$$`; with a literal query it is used
+    /// verbatim. A bad template is refused by [[Finder.new]], not guessed at match time.
+    pub replace: Option<str> = .None
+    /// Bytes of no-match work one scan call may spend before `.More`; `0` behaves as `1`.
+    pub window: u64 = DEFAULT_WINDOW
+    /// Longest line content (without CR/LF) searched in one step. Longer lines are skipped and
+    /// counted in `Scan.long_lines` / `Prev.long_lines`; `0` skips every non-empty line.
+    pub long_line: u64 = DEFAULT_LONG_LINE
+    /// Replacement preview cap on replacements; `0` means no cap beyond the `limit` argument.
+    pub max_hits: u64 = DEFAULT_MAX_HITS
+    /// Replacement preview cap on produced text bytes; `0` means no cap.
+    pub max_bytes: u64 = DEFAULT_MAX_BYTES
+}
+
+/// One capture group in a [[Hit]], as absolute UTF-8 byte offsets into the searched text.
+/// Unmatched optional groups have `matched == false` and `lo == hi == 0`.
+@derive(Copy, Eq, Show)
+pub struct Group {
+    pub lo: u64
+    pub hi: u64
+    pub matched: bool
+}
+
+/// One match. `lo..hi` is the whole match (also `groups[0]` when matched); `groups[1..]` are
+/// explicit capture groups in open-paren order. `with` is the expanded replacement when the
+/// query had `replace = .Some(...)`, otherwise `""`.
+@derive(Eq, Show)
+pub struct Hit {
+    pub lo: u64
+    pub hi: u64
+    pub groups: Vec<Group>
+    pub with: str
+}
+
+/// Result of one bounded scan step.
+pub enum Step {
+    Found(Hit)
+    /// The call spent its work budget; call again with the same scan state.
+    More
+    End
+}
+
+/// Result of a scan step that only needs the whole-match byte span.
+pub enum SpanStep {
+    Found(regex.Span)
+    More
+    End
+}
+
+/// Where a forward scan of one text has got to. Plain owned data, so it may live inside the
+/// app's `S` state (`std.Storable`), next to a Finder; no external handle is needed.
+pub struct Scan {
+    priv next_line: u64 = 0
+    priv lo: u64 = 0
+    priv hi: u64 = 0
+    priv at: u64 = 0
+    priv active: bool = false
+    priv ended: bool = false
+    /// End of the previous match in the current line, for empty-match suppression.
+    priv last: Option<u64> = .None
+    /// Lines skipped because their content exceeded `Query.long_line`.
+    pub long_lines: u64 = 0
+    /// Matches returned so far by this scan.
+    pub hits: u64 = 0
+    priv scratch: regex.Scratch = regex.Scratch.new()
+}
+
+/// Where a backward scan of one text has got to. Plain owned data (`std.Storable`), like Scan.
+pub struct Prev {
+    /// Upper bound for match ends in the current pass.
+    priv bound: u64 = 0
+    /// Only matches starting strictly before this offset (after one hit was returned).
+    priv cut: Option<u64> = .None
+    priv load_pos: u64 = 0
+    priv line_lo: u64 = 0
+    priv line_hi: u64 = 0
+    priv loaded: bool = false
+    priv wrap: bool = false
+    priv wrapped: bool = false
+    priv started: bool = false
+    /// Lines skipped because their content exceeded `Query.long_line`.
+    pub long_lines: u64 = 0
+    /// Matches returned so far by this scan.
+    pub hits: u64 = 0
+    priv scratch: regex.Scratch = regex.Scratch.new()
+}
+
+/// Bounded replacement preview.
+@derive(Eq, Show)
+pub struct Preview {
+    /// Resulting text. Complete when `complete` is true. When `limited` is true (hit cap), the
+    /// first `count` matches are replaced and the rest of the text is unchanged. When `full` is
+    /// true (output byte cap), this is the accumulated prefix up to the first replacement or
+    /// suffix that exceeded the cap; do not apply it.
+    pub text: str
+    /// Replacements applied.
+    pub count: u64
+    /// The `limit` argument or `Query.max_hits` stopped with another match present.
+    pub limited: bool
+    /// `Query.max_bytes` stopped before a replacement could be appended.
+    pub full: bool
+    /// Lines skipped for exceeding `Query.long_line`; matches there were not previewed.
+    pub long_lines: u64
+    /// True only when the whole text was scanned and every match was replaced.
+    pub complete: bool
+}
+
+/// A compiled query. It holds the matcher and template but no cursor and no external handle;
+/// it is plain owned data and can live in `S` too. Reuse it across scans of the same query.
+pub struct Finder {
+    priv m: regex.Matcher
+    priv template: Option<str>
+    priv expand: bool
+    priv replacement_groups: bool
+    priv window: u64
+    priv long_line: u64
+    priv max_hits: u64
+    priv max_bytes: u64
+    priv groups_count: u64
+}
+
+/// Compile `q`. Refuses an invalid regex and, for a regex query with `replace`, a template with
+/// an unclosed `${`, an empty or out-of-range group reference, or an unknown group name.
+pub fn Finder.new(q: Query) -> Finder fails { regex.Refused } {
+    let p = if q.match_case { "" } else { "(?i)" }
+    if q.regex { p.push(q.term) } else { p.push(quoted(q.term)) }
+    let m = regex.Matcher.compile(p, regex.CompileOptions { word: q.word, budget: .Runtime })?
+    let names: [str] = m.capture_names()
+    let expand = false
+    let replacement_groups = false
+    if q.regex && q.replace is .Some(t) {
+        regex.validate_template(t, names, names.len)?
+        expand = t.contains("$")
+        replacement_groups = expand && regex.template_needs_captures(t)
+    }
+    Finder {
+        m: move m
+        template: q.replace.clone()
+        expand: expand
+        replacement_groups: replacement_groups
+        window: if q.window == 0 { 1 } else { q.window }
+        long_line: q.long_line
+        max_hits: q.max_hits
+        max_bytes: q.max_bytes
+        groups_count: names.len + 1
+    }
+}
+
+/// Name of every explicit capture group in open-paren order (`""` for an unnamed group).
+/// Slot `i` corresponds to group `i + 1` and `Hit.groups[i + 1]`.
+pub fn Finder.group_names(f: Finder) -> [str] {
+    f.m.capture_names()
+}
+
+/// 1-based group index for `name`, or `None` if the pattern has no such named group.
+pub fn Finder.group_index(f: Finder, name: str) -> Option<u64> {
+    f.m.capture_index(name)
+}
+
+/// `term` with every regex metacharacter escaped.
+priv fn quoted(term: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..term.len() {
+        let c = term.byte(i)
+        if c < 128u8 && "\\.^$|?*+()[]{}".contains(term[i..i + 1]) {
+            out.push(term[from..i])
+            out.push("\\")
+            from = i
+        }
+    }
+    out.push(term[from..term.len()])
+    out
+}
+
+/// Capture patterns use the capture engine's match priority even for span-only scans.
+@inline
+priv fn find_in(
+    f: Finder, mut scratch: regex.Scratch, hay: str, at: u64, groups: bool, mut caps: Option<regex.Captures>,
+) -> Option<regex.Span> {
+    if f.groups_count == 1 { return f.m.find_bytes_at_scratch(hay, at, mut scratch) }
+    if !groups { return f.m.capture_span_at_scratch(hay, at, mut scratch) }
+    let .Some(found) = f.m.captures_at_scratch(hay, at, mut scratch) else { return .None }
+    let span = found.get(0)
+    caps = .Some(move found)
+    span
+}
+
+/// Byte offset after the scalar beginning at `at`, bounded by `limit` (at least `at + 1` when
+/// `at < limit`, or `at + 1` at the end so a scan past the line sees `at > hi`).
+priv fn after_char(text: str, at: u64, limit: u64) -> u64 {
+    let i = at + 1
+    while i < limit && !text.is_char_boundary(i) { i += 1 }
+    i
+}
+
+priv fn expand(tpl: str, hay: str, caps: regex.Captures, raw_lo: u64, raw_hi: u64) -> str {
+    try { regex.expand_template(tpl, hay, caps).to_str()? } catch { std.Malformed { .. } => hay[raw_lo..raw_hi].clone() }
+}
+
+priv fn replacement(f: Finder, hay: str, lo: u64, hi: u64, caps: Option<regex.Captures>) -> str {
+    let .Some(t) = f.template else { return "" }
+    if !f.expand { return t.clone() }
+    if caps is .Some(c) { return expand(t, hay, c, lo, hi) }
+    expand(t, hay, regex.Captures.span(lo, hi), lo, hi)
+}
+
+/// Collect absolute capture offsets and an optional replacement for a match.
+priv fn make_hit(f: Finder, text: str, line_lo: u64, line_hi: u64, sp: regex.Span, caps: Option<regex.Captures>) -> Hit {
+    let groups: Vec<Group> = Vec.with_capacity(f.groups_count)
+    if caps is .Some(c) {
+        for i in 0..c.len() {
+            match c.get(i) {
+                .Some(g) => groups.push(Group { lo: line_lo + g.lo, hi: line_lo + g.hi, matched: true }),
+                .None => groups.push(Group { lo: 0, hi: 0, matched: false }),
+            }
+        }
+    } else {
+        groups.push(Group { lo: sp.lo, hi: sp.hi, matched: true })
+    }
+    Hit { lo: sp.lo, hi: sp.hi, groups, with: replacement(f, text[line_lo..line_hi], sp.lo - line_lo, sp.hi - line_lo, caps) }
+}
+
+/// Load the next line content `[lo, hi]` (LF/CRLF stripped) into `s`. A final newline leaves a
+/// trailing empty line, just as an empty text has one empty line.
+priv fn start_line(mut s: Scan, text: str) -> bool {
+    if s.ended { return false }
+    let lo = s.next_line
+    let n = text.len()
+    let nl = std.bytes.find_byte(text, lo, n, 10u8)
+    let hi = nl
+    if hi > lo && text.byte(hi - 1) == 13u8 { hi -= 1 }
+    s.lo = lo
+    s.hi = hi
+    s.at = lo
+    s.last = .None
+    s.active = true
+    if nl < n {
+        s.next_line = nl + 1
+    } else {
+        s.next_line = n
+        s.ended = true
+    }
+    true
+}
+
+/// A fresh scan that starts at byte offset `from` in `text` (clamped to the text and advanced to
+/// the next UTF-8 scalar boundary). Matches entirely before `from` are not returned; a line
+/// anchor still applies to the loaded line's slice as a whole, so `^` does not match in the
+/// middle of a line. Use `Scan {}` to start at byte 0.
+pub fn Scan.from(text: str, from: u64) -> Scan {
+    let n = text.len()
+    let at = if from > n { n } else { from }
+    let lo = text.floor_char_boundary(at)
+    let start = if lo < at { after_char(text, lo, n) } else { at }
+    let (line_lo, line_hi) = bounds_at(text, start)
+    let nl = std.bytes.find_byte(text, line_lo, n, 10u8)
+    let next_line = if nl < n { nl + 1 } else { n }
+    Scan {
+        next_line: next_line,
+        lo: line_lo,
+        hi: line_hi,
+        at: if start <= line_hi { start } else { line_hi + 1 },
+        active: true,
+        ended: nl == n,
+        last: .None,
+    }
+}
+
+/// The next match at or after the scan cursor, or `.More` after a bounded amount of work, or
+/// `.End` after the last line. Matches are line-local, left to right, non-overlapping, with an
+/// empty match immediately after a previous non-empty match suppressed and empty matches
+/// advancing one UTF-8 scalar.
+pub fn Finder.next(f: Finder, mut s: Scan, text: str) -> Step {
+    let caps: Option<regex.Captures> = .None
+    match scan_next(f, mut s, text, true, mut caps) {
+        .Found(sp) => .Found(make_hit(f, text, s.lo, s.hi, sp, caps)),
+        .More => .More,
+        .End => .End,
+    }
+}
+
+/// Like [[Finder.next]], returning only the span and skipping capture and replacement output.
+pub fn Finder.next_span(f: Finder, mut s: Scan, text: str) -> SpanStep {
+    let caps: Option<regex.Captures> = .None
+    scan_next(f, mut s, text, false, mut caps)
+}
+
+@inline
+priv fn scan_next(f: Finder, mut s: Scan, text: str, groups: bool, mut caps: Option<regex.Captures>) -> SpanStep {
+    let work: u64 = 0
+    loop {
+        if !s.active && !start_line(mut s, text) { return .End }
+        if s.hi - s.lo > f.long_line {
+            s.long_lines += 1
+            s.active = false
+            if s.hi - s.lo >= f.window - work { return .More }
+            work += s.hi - s.lo
+            continue
+        }
+        if s.at > s.hi {
+            s.active = false
+            continue
+        }
+        let hay: view str = text[s.lo..s.hi]
+        let at = s.at - s.lo
+        let start_abs = s.at
+        match find_in(f, mut s.scratch, hay, at, groups, mut caps) {
+            .Some(sp) => {
+                let lo = s.lo + sp.lo
+                let hi = s.lo + sp.hi
+                let stale = lo == hi && s.last is .Some(l) && l == lo
+                s.last = .Some(hi)
+                s.at = if hi > lo { hi } else { after_char(text, hi, text.len()) }
+                work += if hi > start_abs { hi - start_abs } else { 1 }
+                if !stale {
+                    s.hits += 1
+                    return .Found(regex.Span { lo, hi })
+                }
+                if work >= f.window { return .More }
+            },
+            .None => {
+                work += (s.hi - s.at) + 1
+                s.active = false
+                if work >= f.window { return .More }
+            },
+        }
+    }
+}
+
+/// Line content bounds `[lo, hi]` around boundary `pos` (clamped to the text). A position at
+/// the first byte of a line selects that line; a trailing newline has a trailing empty line.
+priv fn bounds_at(text: str, pos: u64) -> (u64, u64) {
+    let n = text.len()
+    let at = if pos > n { n } else { pos }
+    let bytes: [u8] = text
+    let lo = if at == 0 { 0 } else {
+        match std.bytes.rfind_byte(bytes[0..at], 10u8) {
+            .Some(i) => i + 1,
+            .None => 0,
+        }
+    }
+    let nl = std.bytes.find_byte(text, lo, n, 10u8)
+    let hi = nl
+    if hi > lo && text.byte(hi - 1) == 13u8 { hi -= 1 }
+    (lo, hi)
+}
+
+/// Scan the matches of one line and keep the last one satisfying `hi <= limit` and
+/// `lo < cut` (when a cut is set). Bounded by one line no longer than `Query.long_line`.
+priv fn line_last(f: Finder, mut scratch: regex.Scratch, text: str, line_lo: u64, line_hi: u64, limit: u64, cut: Option<u64>) -> Option<Hit> {
+    let hay: view str = text[line_lo..line_hi]
+    let at: u64 = 0
+    let last: Option<u64> = .None
+    let best: Option<regex.Span> = .None
+    let best_at: u64 = 0
+    let caps: Option<regex.Captures> = .None
+    while at <= hay.len {
+        let from = at
+        let .Some(sp) = find_in(f, mut scratch, hay, at, false, mut caps) else { break }
+        let lo = line_lo + sp.lo
+        let hi = line_lo + sp.hi
+        if hi > limit || (cut is .Some(c) && lo >= c) { break }
+        let stale = lo == hi && last is .Some(l) && l == lo
+        last = .Some(hi)
+        at = if hi > lo { sp.hi } else { after_char(text, hi, text.len()) - line_lo }
+        if !stale {
+            best_at = from
+            best = .Some(regex.Span { lo, hi })
+        }
+    }
+    let .Some(sp) = best else { return .None }
+    if f.groups_count > 1 {
+        let .Some(_) = find_in(f, mut scratch, hay, best_at, true, mut caps) else { return .None }
+    }
+    .Some(make_hit(f, text, line_lo, line_hi, sp, caps))
+}
+
+/// Start a backward scan that returns the rightmost match with `hi <= from`, then earlier
+/// matches in reverse order. `wrap` restarts once from the end of the text when nothing earlier
+/// remains. After a search cursor is fresh each frame, keep the returned Prev in app state.
+pub fn Prev.new(from: u64, wrap: bool) -> Prev {
+    Prev { bound: from, load_pos: from, wrap, wrapped: false, started: false }
+}
+
+/// The previous match before the cursor. `.Found` returns the rightmost match whose end is at
+/// most the starting `from`; later calls return earlier matches (by match start), moving backward
+/// line by line. `.More` between lines after the work budget, and `.End` when finished.
+pub fn Finder.previous(f: Finder, mut p: Prev, text: str) -> Step {
+    let n = text.len()
+    if !p.started {
+        p.started = true
+        if p.bound > n { p.bound = n }
+        p.load_pos = p.bound
+    }
+    let work: u64 = 0
+    loop {
+        if !p.loaded {
+            let (lo, hi) = bounds_at(text, p.load_pos)
+            p.line_lo = lo
+            p.line_hi = hi
+            p.loaded = true
+            if hi - lo > f.long_line {
+                p.long_lines += 1
+                p.loaded = false
+                if lo == 0 {
+                    if p.wrap && !p.wrapped {
+                        p.wrapped = true
+                        p.cut = .None
+                        p.bound = n
+                        p.load_pos = n
+                    } else {
+                        return .End
+                    }
+                } else {
+                    p.load_pos = lo - 1
+                }
+                work += if hi > lo { hi - lo } else { 1 }
+                if work >= f.window { return .More }
+                continue
+            }
+        }
+        let limit = if p.bound < p.line_hi { p.bound } else { p.line_hi }
+        let found = line_last(f, mut p.scratch, text, p.line_lo, p.line_hi, limit, p.cut)
+        if found is .Some(h) {
+            p.cut = .Some(h.lo)
+            p.hits += 1
+            return .Found(h)
+        }
+        let line_lo = p.line_lo
+        let line_len = p.line_hi - line_lo
+        p.loaded = false
+        if line_lo == 0 {
+            if p.wrap && !p.wrapped {
+                p.wrapped = true
+                p.cut = .None
+                p.bound = n
+                p.load_pos = n
+            } else {
+                return .End
+            }
+        } else {
+            p.load_pos = line_lo - 1
+        }
+        work += if line_len > 0 { line_len } else { 1 }
+        if work >= f.window { return .More }
+    }
+}
+
+/// `text` with each hit replaced by `hit.with`. `.None` when spans overlap, are reversed, out
+/// of range or not on UTF-8 scalar boundaries. Hits are copied in order; the input is unchanged.
+pub fn splice(text: str, hits: [Hit]) -> Option<str> {
+    let out = std.text.Builder.with_capacity(text.len())
+    let at: u64 = 0
+    for h in hits {
+        if h.lo < at || h.hi < h.lo || h.hi > text.len() { return .None }
+        if !text.is_char_boundary(h.lo) || !text.is_char_boundary(h.hi) { return .None }
+        out.push_str_range(text, at, h.lo - at)
+        out.push_str(h.with)
+        at = h.hi
+    }
+    out.push_str_range(text, at, text.len() - at)
+    .Some(out.finish())
+}
+
+/// Replace every match in `text` using the query's template. `limit > 0` caps replacements just
+/// as `Query.max_hits` does; `Query.max_bytes` caps produced text bytes. Stops at the first cap
+/// and reports it in [[Preview]] instead of running without bound. With no template this is a
+/// no-op preview of the unchanged text.
+pub fn Finder.replace_all(f: Finder, text: str, limit: u64) -> Preview {
+    if f.template is .None {
+        return Preview { text: text.clone(), count: 0, limited: false, full: false, long_lines: 0, complete: true }
+    }
+    let cap: u64 = if limit > 0 && f.max_hits > 0 {
+        if limit < f.max_hits { limit } else { f.max_hits }
+    } else if limit > 0 { limit } else { f.max_hits }
+    let initial = if f.max_bytes > 0 && text.len > f.max_bytes { f.max_bytes } else { text.len() }
+    let out = std.text.Builder.with_capacity(initial)
+    let s = Scan {}
+    let copied: u64 = 0
+    let count: u64 = 0
+    let limited = false
+    let full = false
+    loop {
+        let caps: Option<regex.Captures> = .None
+        match scan_next(f, mut s, text, f.replacement_groups, mut caps) {
+            .Found(sp) => {
+                if cap > 0 && count >= cap {
+                    limited = true
+                    break
+                }
+                let lo = sp.lo
+                let hi = sp.hi
+                let with = replacement(f, text[s.lo..s.hi], lo - s.lo, hi - s.lo, caps)
+                let add = (lo - copied) + with.len
+                if f.max_bytes > 0 {
+                    let room = if out.len() < f.max_bytes { f.max_bytes - out.len() } else { 0 }
+                    if add > room {
+                        full = true
+                        break
+                    }
+                }
+                out.push_str_range(text, copied, lo - copied)
+                out.push_str(with)
+                copied = hi
+                count += 1
+            },
+            .More => (),
+            .End => break,
+        }
+    }
+    if !full {
+        let tail = text.len() - copied
+        if f.max_bytes > 0 && tail > f.max_bytes - out.len() {
+            let end = text.floor_char_boundary(copied + (f.max_bytes - out.len()))
+            out.push_str_range(text, copied, end - copied)
+            full = true
+        } else {
+            out.push_str_range(text, copied, tail)
+        }
+    }
+    let complete = !limited && !full && s.long_lines == 0
+    Preview { text: out.finish(), count, limited, full, long_lines: s.long_lines, complete }
+}

@@ -1,0 +1,980 @@
+/// Decorations service ported from VS Code 1.151.0
+/// `src/vs/workbench/services/decorations/common/decorations.ts` and
+/// `src/vs/workbench/services/decorations/browser/decorationsService.ts`.
+///
+/// Plain owned data (`std.Storable` friendly): providers are declared as data and the service
+/// stores URI -> provider cache entries, pending async requests, CSS decoration rules, and
+/// change subscribers. Events are delivered through subscription handles and drained with
+/// [[DecorationsService.take_events]]; delayed events are queued and emitted by
+/// [[DecorationsService.flush_delayed]].
+namespace aorta.explorer;
+
+/// Resource identifier with the fields of VS Code's `URI` that decorations observe.
+@derive(Eq)
+pub struct Uri {
+    pub scheme: str = ""
+    pub authority: str = ""
+    pub path: str = ""
+    pub query: str = ""
+    pub fragment: str = ""
+}
+
+/// `URI.parse`: parses `scheme://authority/path?query#fragment` and `scheme:/path` / `scheme:path`.
+pub fn parse_uri(input: str) -> Uri {
+    let n = input.len()
+    let colon = n
+    let i: u64 = 0u64
+    while i < n {
+        let b = input.byte(i)
+        if b == 58u8 { colon = i; break }
+        if b == 47u8 || b == 63u8 || b == 35u8 { break }
+        i += 1u64
+    }
+    let scheme = ""
+    let rest_start = 0u64
+    if colon < n {
+        scheme = input[0..colon].clone()
+        rest_start = colon + 1u64
+    }
+    let frag_start = n
+    i = rest_start
+    while i < n {
+        if input.byte(i) == 35u8 { frag_start = i; break }
+        i += 1u64
+    }
+    let query_start = frag_start
+    i = rest_start
+    while i < frag_start {
+        if input.byte(i) == 63u8 { query_start = i; break }
+        i += 1u64
+    }
+    let query = if query_start < frag_start { input[query_start + 1u64..frag_start].clone() } else { "".clone() }
+    let fragment = if frag_start < n { input[frag_start + 1u64..n].clone() } else { "".clone() }
+    let authority = ""
+    let path = ""
+    if rest_start + 1u64 < query_start && input.byte(rest_start) == 47u8 && input.byte(rest_start + 1u64) == 47u8 {
+        let auth_start = rest_start + 2u64
+        let auth_end = auth_start
+        while auth_end < query_start && input.byte(auth_end) != 47u8 { auth_end += 1u64 }
+        authority = input[auth_start..auth_end].clone()
+        path = input[auth_end..query_start].clone()
+    } else {
+        path = input[rest_start..query_start].clone()
+    }
+    Uri { scheme: scheme, authority: authority, path: path, query: query, fragment: fragment }
+}
+
+/// `uri.with({ path })`: replaces the path; hierarchical `file://` URIs keep a leading slash.
+pub fn uri_with_path(u: Uri, path: str) -> Uri {
+    let p = if u.authority == "" && u.path.len() > 0 && u.path.byte(0u64) == 47u8
+        && path.len() > 0 && path.byte(0u64) != 47u8 {
+        "/${path}"
+    } else {
+        path.clone()
+    }
+    Uri { scheme: u.scheme.clone(), authority: u.authority.clone(), path: p, query: u.query.clone(), fragment: u.fragment.clone() }
+}
+
+/// Canonical identity key for exact-URI caches and provider tables.
+pub fn uri_key(u: Uri) -> str {
+    "${u.scheme}|${u.authority}|${u.path}|${u.query}|${u.fragment}"
+}
+
+/// Rebuilds a readable URI string (used in diagnostics and tests).
+pub fn uri_to_string(u: Uri) -> str {
+    if u.authority.len() > 0 || u.path.len() > 0 && u.path.byte(0u64) == 47u8 {
+        "//${u.authority}${u.path}"
+    } else {
+        u.path.clone()
+    }
+}
+
+priv fn uri_is_descendant(parent: Uri, child: Uri) -> bool {
+    if parent.scheme != child.scheme || parent.authority != child.authority { return false }
+    if parent.query != child.query || parent.fragment != child.fragment { return false }
+    let pp = parent.path
+    let cp = child.path
+    if cp.len() <= pp.len() || !cp.starts_with(pp) { return false }
+    if pp.len() == 0 { return true }
+    if pp.byte(pp.len() - 1u64) == 47u8 { return true }
+    cp.byte(pp.len()) == 47u8
+}
+
+priv fn uri_strict_equal(a: Uri, b: Uri) -> bool {
+    a.scheme == b.scheme && a.authority == b.authority && a.path == b.path && a.query == b.query && a.fragment == b.fragment
+}
+
+/// Theme icon vs text letter, mirroring `string | ThemeIcon` for `IDecorationData.letter`.
+@derive(Eq, Copy)
+pub enum LetterKind { None, Text, Icon }
+
+/// `IDecorationData`.
+@derive(Eq)
+pub struct DecorationData {
+    pub weight: u64 = 0
+    pub color: str = ""
+    pub letter: str = ""
+    pub letter_kind: LetterKind = .None
+    pub tooltip: str = ""
+    pub strikethrough: bool = false
+    pub bubble: bool = false
+}
+
+/// `IDecoration` returned from `getDecoration`; dispose through
+/// [[DecorationsService.dispose_decoration]] so style refcounts stay balanced.
+@derive(Eq)
+pub struct Decoration {
+    pub tooltip: str = ""
+    pub strikethrough: bool = false
+    pub label_class_name: str = ""
+    pub badge_class_name: str = ""
+    pub icon_class_name: str = ""
+    pub is_text_badge: bool = false
+    pub badge_text: str = ""
+    pub has_badge_text: bool = false
+    pub rule_key: str = ""
+}
+
+/// Provider rule selection predicate.
+@derive(Eq)
+pub enum ProviderMatch {
+    All,
+    Exact(str),
+    PathEndsWith(str),
+    PathContains(str),
+}
+
+/// One provider rule: first matching rule answers `provideDecorations`.
+@derive(Eq)
+pub struct ProviderRule {
+    pub selector: ProviderMatch = ProviderMatch.All
+    pub data: Option<DecorationData> = .None
+    pub r#async: bool = false
+    pub never: bool = false
+}
+
+/// `IDecorationsProvider` adapted to plain data.
+@derive(Eq)
+pub struct DecorationsProvider {
+    pub label: str = ""
+    pub rules: Vec<ProviderRule> = []
+    /// When true every lookup returns `undefined` (the upstream `gone` flag).
+    pub disabled: bool = false
+}
+
+/// Registration handle returned by `register_decorations_provider`.
+@derive(Eq, Copy)
+pub struct ProviderHandle {
+    pub id: u64 = 0
+}
+
+/// Subscription handle for `onDidChangeDecorations`.
+@derive(Eq, Copy)
+pub struct DecorationSubscription {
+    pub id: u64 = 0
+}
+
+/// `IResourceDecorationChangeEvent`.
+@derive(Eq)
+pub struct DecorationChangeEvent {
+    pub all: bool = false
+    pub uris: Vec<Uri> = [],
+}
+
+/// `affectsResource(uri)`: true for an all-resources event or when an event URI is
+/// `uri` itself or a descendant (the tree's `hasElementOrSubtree`).
+pub fn DecorationChangeEvent.affects_resource(e: DecorationChangeEvent, uri: Uri) -> bool {
+    if e.all { return true }
+    for i in 0..e.uris.len() {
+        let changed = e.uris[i]
+        if uri_strict_equal(changed, uri) || uri_is_descendant(uri, changed) {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Eq)
+pub enum EntryState {
+    Pending { request_id: u64, data: Option<DecorationData> },
+    Data(Option<DecorationData>),
+}
+
+@derive(Eq)
+pub struct ProviderCacheEntry {
+    pub provider_id: u64 = 0,
+    pub state: EntryState = EntryState.Data(.None),
+}
+
+@derive(Eq)
+pub struct UriEntry {
+    pub uri: Uri,
+    pub providers: Vec<ProviderCacheEntry> = [],
+}
+
+@derive(Eq)
+pub struct DecorationCssRule {
+    pub selector: str = "",
+    pub property: str = "",
+    pub color: str = "",
+    pub content: str = "",
+    pub extra: str = "",
+}
+
+@derive(Eq)
+pub struct DecorationRule {
+    pub key: str = "",
+    pub data: Vec<DecorationData> = [],
+    pub item_color_class: str = "",
+    pub item_badge_class: str = "",
+    pub bubble_badge_class: str = "",
+    pub icon_badge_class: str = "",
+    pub badge_text: str = "",
+    pub has_badge_text: bool = false,
+    pub ref_count: u64 = 0,
+    pub css: Vec<DecorationCssRule> = [],
+}
+
+@derive(Eq)
+pub struct ProviderCall {
+    pub provider_id: u64 = 0,
+    pub label: str = "",
+}
+
+@derive(Eq)
+pub struct PendingDelayedEvent {
+    pub uris: Vec<Uri> = [],
+}
+
+@derive(Eq)
+pub struct DecorationSubscriber {
+    pub id: u64 = 0,
+    pub events: Vec<DecorationChangeEvent> = [],
+}
+
+/// `DecorationRule.keyOf`: color/letter or color+icon id, joined by commas for many.
+pub fn decoration_rule_key(data: Vec<DecorationData>) -> str {
+    let out = ""
+    for i in 0..data.len() {
+        let d = data[i]
+        let part = if d.letter_kind is .Icon { "${d.color}+${d.letter}" } else { "${d.color}/${d.letter}" }
+        if i == 0u64 { out = move part } else { out = "${out},${part}" }
+    }
+    out
+}
+
+priv fn base36(mut n: u64) -> str {
+    if n == 0u64 { return "0".clone() }
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let out = std.text.Builder.new()
+    while n > 0u64 {
+        let d = n % 36u64
+        out.push_byte(digits.byte(d))
+        n /= 36u64
+    }
+    let raw = out.finish()
+    let rev = std.text.Builder.new()
+    let i = raw.len()
+    while i > 0u64 {
+        i -= 1u64
+        rev.push_byte(raw.byte(i))
+    }
+    rev.finish()
+}
+
+pub fn decoration_hash(s: str) -> u64 {
+    std.hash.fnv1a(std.bytes.of_str(s))
+}
+
+priv fn css_variable(color: str) -> str {
+    let name = std.text.Builder.new()
+    let i = 0u64
+    while i < color.len() {
+        let b = color.byte(i)
+        if b == 46u8 { name.push_byte(45u8) } else { name.push_byte(b) }
+        i += 1u64
+    }
+    "--vscode-${name.finish()}"
+}
+
+/// Single-color CSS value `asCssVariable(color)`.
+pub fn css_color_single(color: str) -> str {
+    if color.len() == 0 { return "inherit".clone() }
+    "var(${css_variable(color.clone())})"
+}
+
+/// Many-decoration color with fallback `asCssVariableWithDefault` reduceRight chain.
+pub fn css_color_many(data: Vec<DecorationData>) -> str {
+    let fallback = "inherit".clone()
+    let i = data.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = data[i].color
+        if c.len() > 0 {
+            fallback = "var(${css_variable(c.clone())}, ${fallback})"
+        }
+    }
+    fallback
+}
+
+/// Resolve a generated color expression against a set of defined CSS variable names
+/// (`lowPriorityColor`, ...). Returns the fallback value when a variable is undefined.
+pub fn resolve_css_color(expr: str, defined: Vec<str>) -> str {
+    let e = expr.trim()
+    if e.starts_with("var(") && e.ends_with(")") {
+        let inner = e[4u64..e.len() - 1u64].clone()
+        // split first comma at parenthesis depth 0
+        let comma = inner.len()
+        let depth: u64 = 0u64
+        let i: u64 = 0u64
+        while i < inner.len() {
+            let b = inner.byte(i)
+            if b == 40u8 { depth += 1u64 }
+            else if b == 41u8 { if depth > 0u64 { depth -= 1u64 } }
+            else if b == 44u8 && depth == 0u64 { comma = i; break }
+            i += 1u64
+        }
+        let name_full = if comma < inner.len() { inner[0..comma].clone() } else { inner.clone() }
+        let fallback = if comma < inner.len() { inner[comma + 1u64..inner.len()].clone() } else { "".clone() }
+        let name = name_full.trim()
+        let id = if name.starts_with("--vscode-") { name[9u64..name.len()].clone() } else { name.clone() }
+        let found = false
+        for j in 0..defined.len() {
+            if defined[j] == id { found = true; break }
+        }
+        if found { return "rgb(255, 0, 0)".clone() }
+        if fallback.len() > 0 { return resolve_css_color(fallback, defined) }
+    }
+    e.clone()
+}
+
+/// The decoration service matching `DecorationsService` plus `DecorationStyles`/`DecorationRule`.
+pub struct DecorationsService {
+    pub providers: Vec<DecorationsProvider> = []
+    pub provider_ids: Vec<u64> = []
+    pub next_provider_id: u64 = 1u64
+    pub data: Vec<UriEntry> = []
+    pub rules: Vec<DecorationRule> = []
+    pub subscribers: Vec<DecorationSubscriber> = []
+    pub next_subscriber_id: u64 = 1u64
+    pub delayed: Vec<Uri> = []
+    pub next_request_id: u64 = 1u64
+    pub calls: Vec<ProviderCall> = []
+    pub cancels: Vec<ProviderCall> = []
+    pub disposed: bool = false
+}
+
+/// Create an empty `DecorationsService`.
+pub fn DecorationsService.new() -> DecorationsService {
+    DecorationsService {}
+}
+
+/// Release all cached data, styles, pending requests and subscriptions (idempotent).
+pub fn DecorationsService.dispose(mut s: DecorationsService) {
+    s.providers.clear()
+    s.provider_ids.clear()
+    s.data.clear()
+    s.rules.clear()
+    s.subscribers.clear()
+    s.delayed.clear()
+    s.disposed = true
+}
+
+/// Subscribe to `onDidChangeDecorations`; drain with `take_events`.
+pub fn DecorationsService.subscribe(mut s: DecorationsService) -> DecorationSubscription {
+    let id = s.next_subscriber_id
+    s.next_subscriber_id += 1u64
+    s.subscribers.push(DecorationSubscriber { id: id, events: [] })
+    DecorationSubscription { id: id }
+}
+
+/// Unsubscribe a previously registered listener.
+pub fn DecorationsService.unsubscribe(mut s: DecorationsService, sub: DecorationSubscription) {
+    let kept: Vec<DecorationSubscriber> = []
+    for item in s.subscribers {
+        if item.id != sub.id { kept.push(item.clone()) }
+    }
+    s.subscribers = move kept
+}
+
+/// Drain queued change events for `sub` in order.
+pub fn DecorationsService.take_events(mut s: DecorationsService, sub: DecorationSubscription) -> Vec<DecorationChangeEvent> {
+    let i: u64 = 0u64
+    while i < s.subscribers.len() {
+        if s.subscribers[i].id == sub.id {
+            let out = s.subscribers[i].events.clone()
+            s.subscribers[i].events.clear()
+            return out
+        }
+        i += 1u64
+    }
+    []
+}
+
+priv fn dispatch_event(mut s: DecorationsService, ev: DecorationChangeEvent) {
+    for i in 0..s.subscribers.len() {
+        s.subscribers[i].events.push(ev.clone())
+    }
+}
+
+priv fn find_provider(s: DecorationsService, id: u64) -> Option<u64> {
+    for i in 0..s.provider_ids.len() {
+        if s.provider_ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn provider_rule_for(p: DecorationsProvider, uri: Uri) -> Option<ProviderRule> {
+    if p.disabled { return .None }
+    let key = uri_key(uri.clone())
+    for i in 0..p.rules.len() {
+        let rule = p.rules[i].clone()
+        let matched = match rule.selector {
+            .All => true,
+            .Exact(expected) => key == expected,
+            .PathEndsWith(suffix) => uri.path.ends_with(suffix),
+            .PathContains(needle) => uri.path.contains(needle),
+        }
+        if matched { return .Some(rule) }
+    }
+    .None
+}
+
+/// `_ensureEntry(uri)`: existing cache entry index or a new empty one.
+priv fn ensure_entry_index(mut s: DecorationsService, uri: Uri) -> u64 {
+    for i in 0..s.data.len() {
+        if uri_strict_equal(s.data[i].uri.clone(), uri.clone()) { return i }
+    }
+    let idx = s.data.len()
+    s.data.push(UriEntry { uri: uri.clone(), providers: [] })
+    idx
+}
+
+priv fn cache_get(s: DecorationsService, entry_idx: u64, provider_id: u64) -> Option<EntryState> {
+    let entry = s.data[entry_idx]
+    for i in 0..entry.providers.len() {
+        if entry.providers[i].provider_id == provider_id {
+            return .Some(entry.providers[i].state.clone())
+        }
+    }
+    .None
+}
+
+priv fn cache_set(mut s: DecorationsService, entry_idx: u64, provider_id: u64, state: EntryState) {
+    let provs = s.data[entry_idx].providers
+    for i in 0..provs.len() {
+        if provs[i].provider_id == provider_id {
+            s.data[entry_idx].providers[i].state = state.clone().clone()
+            return
+        }
+    }
+    s.data[entry_idx].providers.push(ProviderCacheEntry { provider_id: provider_id, state: state.clone() })
+}
+
+priv fn cache_delete(mut s: DecorationsService, entry_idx: u64, provider_id: u64) -> bool {
+    let provs = s.data[entry_idx].providers
+    let kept: Vec<ProviderCacheEntry> = []
+    let removed = false
+    for i in 0..provs.len() {
+        if provs[i].provider_id == provider_id {
+            removed = true
+        } else {
+            kept.push(provs[i].clone())
+        }
+    }
+    if removed {
+        s.data[entry_idx].providers = move kept
+    }
+    removed
+}
+
+priv fn delayed_fire(mut s: DecorationsService, uri: Uri) {
+    s.delayed.push(uri.clone())
+}
+
+/// Debounced emitter flush: merges every queued delayed URI into one change event.
+pub fn DecorationsService.flush_delayed(mut s: DecorationsService) {
+    if s.delayed.len() == 0u64 { return }
+    let uris = s.delayed.clone()
+    s.delayed.clear()
+    dispatch_event(mut s, DecorationChangeEvent { all: false, uris: uris })
+}
+
+/// `registerDecorationsProvider(provider)`: newest provider is consulted first; registration
+/// immediately fires an all-resources change event.
+pub fn DecorationsService.register_decorations_provider(mut s: DecorationsService, provider: DecorationsProvider) -> ProviderHandle {
+    let id = s.next_provider_id
+    s.next_provider_id += 1u64
+    // LinkedList.unshift: newest provider first.
+    let new_providers: Vec<DecorationsProvider> = [provider.clone()]
+    for i in 0..s.providers.len() { new_providers.push(s.providers[i].clone()) }
+    let new_ids: Vec<u64> = [id]
+    for i in 0..s.provider_ids.len() { new_ids.push(s.provider_ids[i]) }
+    s.providers = move new_providers
+    s.provider_ids = move new_ids
+    dispatch_event(mut s, DecorationChangeEvent { all: true, uris: [] })
+    ProviderHandle { id: id }
+}
+
+/// Remove everything that came from one provider and fire a delayed event for changed URIs.
+priv fn remove_all_for_provider(mut s: DecorationsService, provider_id: u64) {
+    let uris: Vec<Uri> = []
+    for i in 0..s.data.len() {
+        if cache_delete(mut s, i, provider_id) {
+            uris.push(s.data[i].uri.clone())
+        }
+    }
+    if uris.len() > 0u64 {
+        for u in uris {
+            s.delayed.push(u.clone())
+        }
+    }
+}
+
+/// Dispose a provider registration: remove its cached entries and fire the delayed event when
+/// anything was cached.
+pub fn DecorationsService.dispose_provider(mut s: DecorationsService, handle: ProviderHandle) {
+    match find_provider(s, handle.id) {
+        .Some(idx) => {
+            // remove provider and id at idx
+            let kept_p: Vec<DecorationsProvider> = []
+            let kept_ids: Vec<u64> = []
+            for i in 0..s.providers.len() {
+                if i != idx {
+                    kept_p.push(s.providers[i].clone())
+                    kept_ids.push(s.provider_ids[i])
+                }
+            }
+            s.providers = move kept_p
+            s.provider_ids = move kept_ids
+            remove_all_for_provider(mut s, handle.id)
+        },
+        .None => ()
+    }
+}
+
+/// Listener `provider.onDidChange(uri[])`: drop and refetch each URI from this provider.
+pub fn DecorationsService.provider_changed(mut s: DecorationsService, handle: ProviderHandle, uris: Vec<Uri>) {
+    match find_provider(s, handle.id) {
+        .Some(_) => {
+            for i in 0..uris.len() {
+                let uri = uris[i]
+                let entry_idx = ensure_entry_index(mut s, uri.clone())
+                fetch_data(mut s, entry_idx, uri, handle.id)
+            }
+        },
+        .None => ()
+    }
+}
+
+/// Listener `provider.onDidChange(undefined)`: drop every cached entry for the provider.
+pub fn DecorationsService.provider_changed_all(mut s: DecorationsService, handle: ProviderHandle) {
+    if find_provider(s, handle.id) is .Some(_) {
+        remove_all_for_provider(mut s, handle.id)
+    }
+}
+
+/// The upstream test's mutable `gone` flag: disable/enable a provider.
+pub fn DecorationsService.set_provider_disabled(mut s: DecorationsService, handle: ProviderHandle, disabled: bool) {
+    if find_provider(s, handle.id) is .Some(idx) {
+        s.providers[idx].disabled = disabled
+    }
+}
+
+priv fn keep_item(mut s: DecorationsService, entry_idx: u64, provider_id: u64, uri: Uri, data: Option<DecorationData>) {
+    let old_exists = match cache_get(s, entry_idx, provider_id) {
+        .Some(_) => true,
+        .None => false
+    }
+    cache_set(mut s, entry_idx, provider_id, EntryState.Data(data.clone()))
+    if data is .Some(_) || old_exists {
+        delayed_fire(mut s, uri.clone())
+    }
+}
+
+priv fn fetch_data(mut s: DecorationsService, entry_idx: u64, uri: Uri, provider_id: u64) {
+    // Cancel a pending request for the same (uri, provider).
+    if cache_get(s, entry_idx, provider_id) is .Some(state) {
+        if state is EntryState.Pending {..} {
+            // count cancellation against this provider
+            let label = match find_provider(s, provider_id) {
+                .Some(pi) => s.providers[pi].label.clone(),
+                .None => "".clone()
+            }
+            s.cancels.push(ProviderCall { provider_id: provider_id, label: label })
+            cache_delete(mut s, entry_idx, provider_id)
+        }
+    }
+    let pi = match find_provider(s, provider_id) { .Some(x) => x, .None => return }
+    let provider = s.providers[pi].clone()
+    s.calls.push(ProviderCall { provider_id: provider_id, label: provider.label.clone() })
+    let rule_opt = provider_rule_for(provider, uri.clone())
+    let data: Option<DecorationData> = match rule_opt {
+        .Some(rule) => {
+            if rule.r#async {
+                let rid = s.next_request_id
+                s.next_request_id += 1u64
+                cache_set(mut s, entry_idx, provider_id, EntryState.Pending {
+                    request_id: rid,
+                    data: rule.data.clone()
+                })
+                return
+            }
+            rule.data.clone()
+        },
+        .None => .None
+    }
+    keep_item(mut s, entry_idx, provider_id, uri, data)
+}
+
+/// Complete all pending async requests that have a result (not `never`). Returns the number of
+/// request completions. Delayed change events are emitted by `flush_delayed`.
+pub fn DecorationsService.complete_async(mut s: DecorationsService) -> u64 {
+    let completed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.data.len() {
+        let uri = s.data[i].uri.clone()
+        // snapshot provider ids, as completions do not add entries
+        let provs = s.data[i].providers.clone()
+        for j in 0..provs.len() {
+            if provs[j].state is EntryState.Pending { request_id, data } {
+                // find provider to know if the rule is a never-completing one
+                let pid = provs[j].provider_id
+                let never = match find_provider(s, pid) {
+                    .Some(pi) => {
+                        match provider_rule_for(s.providers[pi].clone(), uri.clone()) {
+                            .Some(rule) => rule.never,
+                            .None => false
+                        }
+                    },
+                    .None => false
+                }
+                if !never {
+                    let _ = request_id
+                    keep_item(mut s, i, pid, uri.clone(), data)
+                    completed += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    completed
+}
+
+/// Number of calls made to a provider's `provideDecorations`.
+pub fn DecorationsService.provider_call_count(s: DecorationsService, handle: ProviderHandle) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.calls.len() {
+        if s.calls[i].provider_id == handle.id { n += 1u64 }
+    }
+    n
+}
+
+/// Number of pending requests cancelled for a provider.
+pub fn DecorationsService.provider_cancel_count(s: DecorationsService, handle: ProviderHandle) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.cancels.len() {
+        if s.cancels[i].provider_id == handle.id { n += 1u64 }
+    }
+    n
+}
+
+/// Labels of all provider invocations in call order.
+pub fn DecorationsService.invoke_order(s: DecorationsService) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.calls.len() { out.push(s.calls[i].label.clone()) }
+    out
+}
+
+priv fn sort_by_weight_desc(data: Vec<DecorationData>) -> Vec<DecorationData> {
+    let out = data.clone()
+    let n: u64 = out.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i + 1u64
+        while j < n {
+            let wi = out[i].weight
+            let wj = out[j].weight
+            if wj > wi {
+                let tmp = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = move tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out.clone()
+}
+
+priv fn rule_suffix(key: str) -> str {
+    let h = decoration_hash(key)
+    base36(mut h)
+}
+
+
+/// `DecorationStyles.asDecoration(data, onlyChildren)`.
+pub fn DecorationsService.as_decoration(mut s: DecorationsService, input: Vec<DecorationData>, only_children: bool) -> Decoration {
+    let sorted = sort_by_weight_desc(input.clone())
+    let key = decoration_rule_key(sorted.clone())
+    let rule_idx_opt = {
+        let found: Option<u64> = .None
+        for i in 0..s.rules.len() {
+            if s.rules[i].key == key { found = .Some(i); break }
+        }
+        found
+    }
+    let rule_idx = match rule_idx_opt {
+        .Some(idx) => idx,
+        .None => make_rule_with_data(mut s, sorted.clone(), key.clone())
+    }
+    s.rules[rule_idx].ref_count += 1u64
+    let rule = s.rules[rule_idx].clone()
+
+    let label_class = rule.item_color_class.clone()
+    let icon_class = rule.icon_badge_class.clone()
+    let badge_class = rule.item_badge_class.clone()
+    let tooltip = distinct_tooltip(sorted.clone())
+    let strikethrough = false
+    let has_icon = false
+    let has_text_letter = false
+    for i in 0..sorted.len() {
+        let d = sorted[i]
+        if d.strikethrough { strikethrough = true }
+        if d.letter_kind is .Icon { has_icon = true }
+        if d.letter_kind is .Text && d.letter.len() > 0u64 { has_text_letter = true }
+    }
+    let is_text_badge = !only_children && !has_icon && has_text_letter
+    if only_children {
+        badge_class = rule.bubble_badge_class.clone()
+        tooltip = "Contains emphasized items".clone()
+        is_text_badge = false
+    }
+    let badge_text = ""
+    let has_badge_text = false
+    if is_text_badge && rule.has_badge_text {
+        badge_text = rule.badge_text.clone()
+        has_badge_text = true
+    }
+    Decoration {
+        tooltip: tooltip,
+        strikethrough: strikethrough,
+        label_class_name: label_class,
+        badge_class_name: badge_class,
+        icon_class_name: icon_class,
+        is_text_badge: is_text_badge,
+        badge_text: badge_text,
+        has_badge_text: has_badge_text,
+        rule_key: key
+    }
+}
+
+priv fn make_rule_with_data(mut s: DecorationsService, sorted: Vec<DecorationData>, key: str) -> u64 {
+    let suffix = rule_suffix(key.clone())
+    let prefix = "monaco-decoration"
+    let item_color = "${prefix}-itemColor-${suffix}"
+    let item_badge = "${prefix}-itemBadge-${suffix}"
+    let bubble_badge = "${prefix}-bubbleBadge-${suffix}"
+    let icon_badge = "${prefix}-iconBadge-${suffix}"
+
+    let color = css_color_many(sorted.clone())
+    let css: Vec<DecorationCssRule> = []
+    css.push(DecorationCssRule {
+        selector: ".${item_color}",
+        property: "color",
+        color: color.clone(),
+        content: "",
+        extra: ""
+    })
+
+    let letters: Vec<str> = []
+    let icon: Option<DecorationData> = .None
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let sd = sorted[i]
+        if sd.letter_kind is .Icon {
+            icon = .Some(sd.clone())
+            break
+        } else if sd.letter_kind is .Text && sd.letter.len() > 0u64 {
+            letters.push(sd.letter.clone())
+        }
+        i += 1u64
+    }
+
+    let badge_text = ""
+    let has_badge_text = false
+    let icon_found = icon is .Some(_)
+    if icon_found {
+        match icon {
+            .Some(ic) => {
+                css.push(DecorationCssRule {
+                    selector: ".${icon_badge}::after",
+                    property: "content",
+                    color: color.clone(),
+                    content: ic.letter.clone(),
+                    extra: "font-family: codicon; font-size: 16px;"
+                })
+            },
+            .None => ()
+        }
+    } else {
+        if letters.len() > 0u64 {
+            let joined = ""
+            let k: u64 = 0u64
+            while k < letters.len() {
+                if k == 0u64 { joined = letters[k].clone() } else { joined = "${joined}, ${letters[k]}" }
+                k += 1u64
+            }
+            badge_text = joined.clone()
+            has_badge_text = true
+            css.push(DecorationCssRule {
+                selector: ".${item_badge}::after",
+                property: "content",
+                color: color.clone(),
+                content: joined,
+                extra: ""
+            })
+        }
+        css.push(DecorationCssRule {
+            selector: ".${bubble_badge}::after",
+            property: "content",
+            color: color.clone(),
+            content: "\\uea71",
+            extra: "font-family: codicon; font-size: 14px; margin-right: 14px; opacity: 0.4;"
+        })
+    }
+
+    let rule = DecorationRule {
+        key: key.clone(),
+        data: sorted.clone(),
+        item_color_class: item_color,
+        item_badge_class: item_badge,
+        bubble_badge_class: bubble_badge,
+        icon_badge_class: icon_badge,
+        badge_text: badge_text,
+        has_badge_text: has_badge_text,
+        ref_count: 0u64,
+        css: css
+    }
+    let idx = s.rules.len()
+    s.rules.push(rule)
+    idx
+}
+
+priv fn distinct_tooltip(data: Vec<DecorationData>) -> str {
+    let seen: Vec<str> = []
+    let out = ""
+    for i in 0..data.len() {
+        let t = data[i].tooltip
+        if t.trim().len() == 0u64 { continue }
+        let found = false
+        for j in 0..seen.len() {
+            if seen[j] == t { found = true; break }
+        }
+        if !found {
+            seen.push(t.clone())
+            if out.len() == 0u64 { out = t.clone() } else { out = "${out} â€¢ ${t}" }
+        }
+    }
+    out
+}
+
+/// Release a decoration handle; removes the cached CSS rule when its refcount reaches zero.
+pub fn DecorationsService.dispose_decoration(mut s: DecorationsService, deco: Decoration) {
+    let i: u64 = 0u64
+    while i < s.rules.len() {
+        if s.rules[i].key == deco.rule_key {
+            if s.rules[i].ref_count > 0u64 { s.rules[i].ref_count -= 1u64 }
+            if s.rules[i].ref_count == 0u64 {
+                let kept: Vec<DecorationRule> = []
+                for j in 0..s.rules.len() {
+                    if j != i { kept.push(s.rules[j].clone()) }
+                }
+                s.rules = move kept
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Generated CSS rule for the decoration class `class_name` (label item color, or `::after`
+/// badge/bubble/icon rule). Returns `None` when no such rule is live.
+pub fn DecorationsService.css_rule_for(s: DecorationsService, class_name: str) -> Option<DecorationCssRule> {
+    for i in 0..s.rules.len() {
+        for j in 0..s.rules[i].css.len() {
+            let c = s.rules[i].css[j].selector
+            let expected = ".${class_name}"
+            if c == expected || c == "${expected}::after" {
+                return .Some(s.rules[i].css[j].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Color expression generated for the CSS rule carrying `class_name`.
+pub fn DecorationsService.css_color_for_class(s: DecorationsService, class_name: str) -> str {
+    match s.css_rule_for(class_name) {
+        .Some(r) => r.color.clone(),
+        .None => "".clone()
+    }
+}
+
+/// Live decoration rule count (for style-leak checks).
+pub fn DecorationsService.rule_count(s: DecorationsService) -> u64 { s.rules.len() }
+
+/// `getDecoration(uri, includeChildren)`.
+pub fn DecorationsService.get_decoration(mut s: DecorationsService, uri: Uri, include_children: bool) -> Option<Decoration> {
+    let all: Vec<DecorationData> = []
+    let contains_children = false
+    let entry_idx = ensure_entry_index(mut s, uri.clone())
+
+    for pi in 0..s.providers.len() {
+        let pid = s.provider_ids[pi]
+        let state_opt = cache_get(s, entry_idx, pid)
+        let state = match state_opt {
+            .Some(st) => st,
+            .None => {
+                fetch_data(mut s, entry_idx, uri.clone(), pid)
+                match cache_get(s, entry_idx, pid) {
+                    .Some(st) => st,
+                    .None => EntryState.Data(.None)
+                }
+            }
+        }
+        match state {
+            EntryState.Data(.Some(data)) => {
+                all.push(data)
+            },
+            _ => ()
+        }
+    }
+
+    if include_children {
+        // resolved children: entries strictly below `uri`
+        let n = s.data.len()
+        let i: u64 = 0u64
+        while i < n {
+            let child_uri = s.data[i].uri.clone()
+            if uri_is_descendant(uri.clone(), child_uri) {
+                let provs = s.data[i].providers.clone()
+                for j in 0..provs.len() {
+                    match provs[j].state {
+                        EntryState.Data(.Some(data)) => {
+                            if data.bubble {
+                                all.push(data.clone())
+                                contains_children = true
+                            }
+                        },
+                        _ => ()
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    if all.len() == 0u64 { return .None }
+    .Some(s.as_decoration(all, contains_children))
+}

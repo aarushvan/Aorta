@@ -1,0 +1,1109 @@
+/// Ported from VS Code 1.151.0:
+/// - src/vs/editor/contrib/gpu/browser/gpuActions.ts
+/// - src/vs/editor/browser/gpu/viewGpuContext.ts
+/// - src/vs/editor/browser/gpu/raster/raster.ts and glyphRasterizer.ts
+/// - src/vs/editor/browser/gpu/bufferDirtyTracker.ts and objectCollectionBuffer.ts
+/// - src/vs/editor/browser/gpu/renderStrategy/fullFileRenderStrategy.ts
+/// - src/vs/editor/common/config/editorOptions.ts (EditorExperimentalGpuAcceleration)
+/// - src/vs/editor/browser/view.ts and viewParts/editorViewGpu/editorViewGpu.ts
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// This is a headless, pure-data port: there is no WebGPU device, canvas, DOM or observable.
+/// It keeps the mode resolution and availability fallback, the per-line GPU capability checks
+/// and fallback reasons, the glyph rasterizer's metadata/work-buffer rules and the dirty range
+/// rules used by the rectangle renderer and the full-file line cache.
+namespace aorta.editorcore
+
+/// Hard cap for line columns rendered by the GPU renderer
+/// (`ViewGpuContext.maxGpuCols`, `ViewportRenderStrategy.maxSupportedColumns`).
+pub const MAX_GPU_COLS: u64 = 2000
+
+/// Texture atlas hard page cap (`TextureAtlas.maximumPageCount`).
+pub const MAX_ATLAS_PAGES: u64 = 16
+
+/// `EditorOption.experimentalGpuAcceleration` setting values.
+@derive(Copy, Eq, Show)
+pub enum GpuAccelerationMode {
+    Off,
+    On,
+    EditorView,
+}
+
+pub fn GpuAccelerationMode.as_str(mode: GpuAccelerationMode) -> str {
+    match mode {
+        .Off => "off",
+        .On => "on",
+        .EditorView => "editorView",
+    }
+}
+
+/// `EditorStringEnumOption.validate`: values outside the enum fall back to the default `off`.
+pub fn parse_gpu_acceleration(raw: str) -> GpuAccelerationMode {
+    if raw == "on" { return .On }
+    if raw == "editorView" { return .EditorView }
+    .Off
+}
+
+/// `EditorExperimentalGpuAcceleration.validate`: `on` renders with `editorView` too, and
+/// `editorView` validates to `off` once the renderer has failed in this window.
+pub fn resolve_gpu_acceleration(raw: str, editor_view_disabled: bool) -> GpuAccelerationMode {
+    let value = parse_gpu_acceleration(raw)
+    let renderer = if value is .On { GpuAccelerationMode.EditorView } else { value }
+    if renderer is .EditorView && editor_view_disabled { return .Off }
+    renderer
+}
+
+/// The `editorViewDisabled` flag owned by `EditorExperimentalGpuAcceleration`.
+/// `disable` is idempotent; a new value represents a reload, which tries the renderer again.
+@derive(Copy, Eq, Show)
+pub struct GpuAccelerationAvailability {
+    pub editor_view_disabled: bool = false
+}
+
+pub fn GpuAccelerationAvailability.disable(mut s: GpuAccelerationAvailability) -> bool {
+    if s.editor_view_disabled { return false }
+    s.editor_view_disabled = true
+    true
+}
+
+pub fn GpuAccelerationAvailability.validate(s: GpuAccelerationAvailability, raw: str) -> GpuAccelerationMode {
+    resolve_gpu_acceleration(raw, s.editor_view_disabled)
+}
+
+/// Which renderer parts `View._createRenderer` constructs for a resolved mode.
+@derive(Copy, Eq, Show)
+pub struct GpuRendererParts {
+    pub view_gpu_context: bool,
+    pub view_lines_gpu: bool,
+    pub editor_view_gpu: bool,
+}
+
+pub fn gpu_renderer_parts(mode: GpuAccelerationMode) -> GpuRendererParts {
+    match mode {
+        .On => GpuRendererParts { view_gpu_context: true, view_lines_gpu: true, editor_view_gpu: false },
+        .EditorView => GpuRendererParts { view_gpu_context: false, view_lines_gpu: false, editor_view_gpu: true },
+        .Off => GpuRendererParts { view_gpu_context: false, view_lines_gpu: false, editor_view_gpu: false },
+    }
+}
+
+/// `EDITOR_VIEW_GPU_CAPABILITIES`: the surfaces the `@vscode/editor-view` renderer owns today.
+@derive(Copy, Eq, Show)
+pub struct EditorViewGpuCapabilities {
+    pub text: bool,
+    pub selection: bool,
+    pub current_line: bool,
+    pub cursor: bool,
+    pub whitespace: bool,
+    pub guides: bool,
+    pub line_numbers: bool,
+    pub folding_controls: bool,
+    pub supported_content_decorations: bool,
+    pub decorations: bool,
+    pub rulers: bool,
+    pub minimap: bool,
+    pub overview_ruler: bool,
+    pub scroll_decoration: bool,
+    pub block_decorations: bool,
+}
+
+pub fn editor_view_gpu_capabilities() -> EditorViewGpuCapabilities {
+    EditorViewGpuCapabilities {
+        text: true,
+        selection: true,
+        current_line: true,
+        cursor: false,
+        whitespace: true,
+        guides: true,
+        line_numbers: true,
+        folding_controls: true,
+        supported_content_decorations: true,
+        decorations: false,
+        rulers: false,
+        minimap: false,
+        overview_ruler: false,
+        scroll_decoration: false,
+        block_decorations: false,
+    }
+}
+
+/// True for the mode whose canvas owns the surfaces in `EDITOR_VIEW_GPU_CAPABILITIES`.
+pub fn uses_editor_view_capabilities(mode: GpuAccelerationMode) -> bool {
+    mode is .EditorView
+}
+
+// ---------------------------------------------------------------------------
+// Glyph rasterizer metadata and token metadata
+// ---------------------------------------------------------------------------
+
+/// Values copied from upstream's `MetadataConsts`.
+pub const TOKEN_LANGUAGE_ID_MASK: u64 = 0xFF
+pub const TOKEN_TYPE_MASK: u64 = 0x300
+pub const TOKEN_BALANCED_BRACKETS_MASK: u64 = 0x400
+pub const TOKEN_FONT_STYLE_MASK: u64 = 0x7800
+pub const TOKEN_FOREGROUND_MASK: u64 = 0xFF8000
+pub const TOKEN_BACKGROUND_MASK: u64 = 0xFF000000
+pub const TOKEN_FONT_STYLE_OFFSET: u64 = 11
+pub const TOKEN_FOREGROUND_OFFSET: u64 = 15
+pub const TOKEN_BACKGROUND_OFFSET: u64 = 24
+
+pub const FONT_STYLE_ITALIC: u64 = 1
+pub const FONT_STYLE_BOLD: u64 = 2
+pub const FONT_STYLE_UNDERLINE: u64 = 4
+pub const FONT_STYLE_STRIKETHROUGH: u64 = 8
+
+pub const COLOR_ID_NONE: u64 = 0
+pub const COLOR_ID_DEFAULT_FOREGROUND: u64 = 1
+pub const COLOR_ID_DEFAULT_BACKGROUND: u64 = 2
+
+pub fn token_font_style(metadata: u64) -> u64 {
+    (metadata & TOKEN_FONT_STYLE_MASK) >> TOKEN_FONT_STYLE_OFFSET
+}
+
+pub fn token_foreground(metadata: u64) -> u64 {
+    (metadata & TOKEN_FOREGROUND_MASK) >> TOKEN_FOREGROUND_OFFSET
+}
+
+pub fn token_background(metadata: u64) -> u64 {
+    (metadata & TOKEN_BACKGROUND_MASK) >> TOKEN_BACKGROUND_OFFSET
+}
+
+pub fn token_language_id(metadata: u64) -> u64 { metadata & TOKEN_LANGUAGE_ID_MASK }
+
+pub fn token_is_italic(metadata: u64) -> bool { (token_font_style(metadata) & FONT_STYLE_ITALIC) != 0 }
+pub fn token_is_bold(metadata: u64) -> bool { (token_font_style(metadata) & FONT_STYLE_BOLD) != 0 }
+
+/// `GlyphRasterizer`'s anti-aliasing: greyscale on macOS, subpixel elsewhere.
+@derive(Copy, Eq, Show)
+pub enum GpuAntiAliasing {
+    Subpixel,
+    Greyscale,
+}
+
+pub fn gpu_anti_aliasing_for_platform(is_macintosh: bool) -> GpuAntiAliasing {
+    if is_macintosh { .Greyscale } else { .Subpixel }
+}
+
+/// Metadata inherent to a glyph rasterizer. Upstream keeps these as fields on `GlyphRasterizer`.
+@derive(Eq, Show)
+pub struct GlyphRasterizerMetadata {
+    pub id: u64,
+    pub font_size: f64,
+    pub font_family: str,
+    pub device_pixel_ratio: f64,
+    pub anti_aliasing: GpuAntiAliasing,
+}
+
+pub fn GlyphRasterizerMetadata.new(
+    id: u64,
+    font_size: f64,
+    font_family: str,
+    device_pixel_ratio: f64,
+    anti_aliasing: GpuAntiAliasing,
+) -> GlyphRasterizerMetadata {
+    GlyphRasterizerMetadata {
+        id,
+        font_size,
+        font_family: font_family.clone(),
+        device_pixel_ratio,
+        anti_aliasing,
+    }
+}
+
+/// `${fontFamily}_${fontSize}px`. It deliberately leaves out the DPR: a DPR change clears the atlas.
+pub fn GlyphRasterizerMetadata.cache_key(s: GlyphRasterizerMetadata) -> str {
+    "${s.font_family}_${format_js_number(s.font_size)}px"
+}
+
+/// `Math.ceil(fontSize * devicePixelRatio)`.
+pub fn GlyphRasterizerMetadata.device_pixel_font_size(s: GlyphRasterizerMetadata) -> u64 {
+    ceil_positive(s.font_size * s.device_pixel_ratio)
+}
+
+/// OffscreenCanvas side: `devicePixelFontSize * 3`.
+pub fn GlyphRasterizerMetadata.canvas_dimension(s: GlyphRasterizerMetadata) -> u64 {
+    s.device_pixel_font_size() * 3
+}
+
+/// The CSS font used to rasterize a glyph: optional italic, optional decoration override for
+/// bold, then `${devicePixelFontSize}px ${fontFamily}`.
+pub fn GlyphRasterizerMetadata.font_string(s: GlyphRasterizerMetadata, token_metadata: u64, decoration_bold: Option<bool>) -> str {
+    let out = ""
+    if token_is_italic(token_metadata) { out = "${out}italic " }
+    let bold = match decoration_bold {
+        .Some(value) => value,
+        .None => token_is_bold(token_metadata),
+    }
+    if bold { out = "${out}bold " }
+    "${out}${std.text.show(s.device_pixel_font_size())}px ${s.font_family}"
+}
+
+/// `_workGlyphConfig`: the last glyph request, reused synchronously when all three fields match.
+@derive(Eq, Show)
+pub struct GlyphWorkConfig {
+    pub chars: str,
+    pub token_metadata: u64,
+    pub decoration_style_set_id: u64,
+}
+
+pub fn GlyphWorkConfig.new(chars: str, token_metadata: u64, decoration_style_set_id: u64) -> GlyphWorkConfig {
+    GlyphWorkConfig { chars: chars.clone(), token_metadata, decoration_style_set_id }
+}
+
+pub fn GlyphWorkConfig.matches(s: GlyphWorkConfig, chars: str, token_metadata: u64, decoration_style_set_id: u64) -> bool {
+    s.chars == chars && s.token_metadata == token_metadata && s.decoration_style_set_id == decoration_style_set_id
+}
+
+/// The sub-pixel x offset packed into the low 4 bits of token metadata: n / 10 CSS px.
+pub fn glyph_subpixel_x_offset(token_metadata: u64) -> f64 {
+    (token_metadata & 15u64).to_f64() / 10.0
+}
+
+/// A glyph rasterizer can be shared across glyph caches only when its cache key matches.
+pub fn glyph_rasterizers_compatible(a: GlyphRasterizerMetadata, b: GlyphRasterizerMetadata) -> bool {
+    a.cache_key() == b.cache_key()
+}
+
+/// Texture-atlas key normalization: strip fields that do not affect the glyph, then pack the
+/// fractional x offset into 0..9 (the low 4 bits are unused by the remaining metadata).
+pub fn atlas_token_key(token_metadata: u64, x: f64) -> u64 {
+    let stripped = token_metadata & 0xFFFFF800u64
+    stripped | ((x % 1.0) * 10.0).to_u64()
+}
+
+/// Inclusive bounding box of a rasterized glyph.
+@derive(Copy, Eq, Show)
+pub struct GlyphBoundingBox {
+    pub left: i64,
+    pub top: i64,
+    pub right: i64,
+    pub bottom: i64,
+}
+
+pub fn glyph_bounding_box(left: i64, top: i64, right: i64, bottom: i64) -> GlyphBoundingBox {
+    GlyphBoundingBox { left, top, right, bottom }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GlyphOriginOffset {
+    pub x: i64,
+    pub y: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RasterizedGlyphMetrics {
+    pub bounding_box: GlyphBoundingBox,
+    pub origin_offset: GlyphOriginOffset,
+    pub font_bounding_box_ascent: f64,
+    pub font_bounding_box_descent: f64,
+}
+
+/// Empty string returns the sentinel glyph without touching the work glyph
+/// (`{ top: 0, left: 0, bottom: -1, right: -1 }`).
+pub fn empty_rasterized_glyph() -> RasterizedGlyphMetrics {
+    RasterizedGlyphMetrics {
+        bounding_box: GlyphBoundingBox { left: 0, top: 0, right: -1, bottom: -1 },
+        origin_offset: GlyphOriginOffset { x: 0, y: 0 },
+        font_bounding_box_ascent: 0.0,
+        font_bounding_box_descent: 0.0,
+    }
+}
+
+/// Bounding box scan over an RGBA image: the first/last non-zero alpha pixel on each edge.
+/// `pixels` holds `width * height * 4` bytes.
+pub fn find_glyph_bounding_box(width: u64, height: u64, pixels: Vec<u8>) -> GlyphBoundingBox {
+    let top: i64 = 0
+    let found = false
+    let y: u64 = 0
+    while y < height && !found {
+        let x: u64 = 0
+        while x < width {
+            let at = (y * width + x) * 4 + 3
+            if at < pixels.len() && pixels[at] != 0u8 {
+                top = y.to_i64()
+                found = true
+                break
+            }
+            x += 1
+        }
+        y += 1
+    }
+    let left: i64 = 0
+    found = false
+    let x: u64 = 0
+    while x < width && !found {
+        let y2: u64 = 0
+        while y2 < height {
+            let at = (y2 * width + x) * 4 + 3
+            if at < pixels.len() && pixels[at] != 0u8 {
+                left = x.to_i64()
+                found = true
+                break
+            }
+            y2 += 1
+        }
+        x += 1
+    }
+    let right: i64 = width.to_i64()
+    found = false
+    if width > 0 {
+        let x3: i64 = width.to_i64() - 1
+        while x3 >= left && !found {
+            let y3: u64 = 0
+            while y3 < height {
+                let at = (y3 * width + x3.to_u64()) * 4 + 3
+                if at < pixels.len() && pixels[at] != 0u8 {
+                    right = x3
+                    found = true
+                    break
+                }
+                y3 += 1
+            }
+            x3 -= 1
+        }
+    }
+    let bottom: i64 = top
+    found = false
+    if height > 0 {
+        let y4: i64 = height.to_i64() - 1
+        while y4 >= 0 && !found {
+            let x4: u64 = 0
+            while x4 < width {
+                let at = (y4.to_u64() * width + x4) * 4 + 3
+                if at < pixels.len() && pixels[at] != 0u8 {
+                    bottom = y4
+                    found = true
+                    break
+                }
+                x4 += 1
+            }
+            y4 -= 1
+        }
+    }
+    GlyphBoundingBox { left, top, right, bottom }
+}
+
+/// Origin offset is `boundingBox.{left,top} - origin` where origin is the device-pixel font size.
+pub fn glyph_origin_offset(box: GlyphBoundingBox, origin_x: i64, origin_y: i64) -> GlyphOriginOffset {
+    GlyphOriginOffset { x: box.left - origin_x, y: box.top - origin_y }
+}
+
+/// Strikethrough vertical position: `round(originY - alphabeticBaseline * 0.65)`.
+pub fn strikethrough_y(origin_y: f64, alphabetic_baseline: f64) -> i64 {
+    round_half_away(origin_y - alphabetic_baseline * 0.65)
+}
+
+/// Default strikethrough thickness: `max(1, floor(devicePixelFontSize / 10))`.
+pub fn strikethrough_thickness(device_pixel_font_size: u64) -> i64 {
+    let value = device_pixel_font_size / 10
+    if value < 1 { 1 } else { value.to_i64() }
+}
+
+// ---------------------------------------------------------------------------
+// GpuEditor metadata
+// ---------------------------------------------------------------------------
+
+/// The GPU-renderer configuration derived from an editor view. `View._createRenderer` consults
+/// only the resolved mode; the rasterizer metadata is the `GpuEditor` glyph metadata.
+pub struct GpuEditor {
+    pub requested: str,
+    pub resolved: GpuAccelerationMode,
+    pub rasterizer: GlyphRasterizerMetadata,
+}
+
+pub fn GpuEditor.new(
+    raw_setting: str,
+    editor_view_disabled: bool,
+    rasterizer: GlyphRasterizerMetadata,
+) -> GpuEditor {
+    GpuEditor {
+        requested: raw_setting.clone(),
+        resolved: resolve_gpu_acceleration(raw_setting, editor_view_disabled),
+        rasterizer: rasterizer.clone(),
+    }
+}
+
+pub fn GpuEditor.mode(s: GpuEditor) -> GpuAccelerationMode { s.resolved }
+pub fn GpuEditor.uses_gpu(s: GpuEditor) -> bool { s.resolved != .Off }
+pub fn GpuEditor.parts(s: GpuEditor) -> GpuRendererParts { gpu_renderer_parts(s.resolved) }
+
+/// The debug action requires no context key (upstream precondition is `ContextKeyExpr.true()`).
+pub fn gpu_debug_action_precondition() -> bool { true }
+
+// ---------------------------------------------------------------------------
+// ViewGpuContext.canRender / canRenderDetailed
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum InlineDecorationType {
+    Regular,
+    Before,
+    After,
+    RegularAffectingLetterSpacing,
+    WidthOnly,
+}
+
+pub fn InlineDecorationType.as_str(t: InlineDecorationType) -> str {
+    match t {
+        .Regular => "0",
+        .Before => "1",
+        .After => "2",
+        .RegularAffectingLetterSpacing => "3",
+        .WidthOnly => "4",
+    }
+}
+
+/// A CSS declaration on a decoration's class rule.
+@derive(Eq, Show)
+pub struct GpuCssDeclaration {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct GpuStyleRule {
+    /// Selector text; a selector containing `:` is unsupported (pseudo classes).
+    pub selector: str,
+    pub declarations: Vec<GpuCssDeclaration>,
+}
+
+pub fn gpu_style_rule(selector: str, declarations: Vec<GpuCssDeclaration>) -> GpuStyleRule {
+    GpuStyleRule { selector: selector.clone(), declarations: declarations.clone() }
+}
+
+pub fn gpu_css(name: str, value: str) -> GpuCssDeclaration {
+    GpuCssDeclaration { name: name.clone(), value: value.clone() }
+}
+
+pub struct InlineDecorationSpec {
+    pub kind: InlineDecorationType,
+    pub inline_class_name: str,
+    /// Rules extracted for `inline_class_name`. A real DOM extractor would resolve stylesheet
+    /// rules; tests and headless callers supply them directly.
+    pub rules: Vec<GpuStyleRule>,
+}
+
+pub fn inline_decoration(kind: InlineDecorationType, class_name: str, rules: Vec<GpuStyleRule>) -> InlineDecorationSpec {
+    InlineDecorationSpec { kind, inline_class_name: class_name.clone(), rules: rules.clone() }
+}
+
+/// Inputs to the line capability check. Upstream reads these from `ViewLineOptions` and
+/// `ViewLineRenderingData`.
+pub struct GpuLineRenderData {
+    pub content: str,
+    pub contains_rtl: bool,
+    pub max_column: u64,
+    pub inline_decorations: Vec<InlineDecorationSpec>,
+    pub use_two_cell_fullwidth_characters: bool,
+    pub stop_rendering_line_after: i64,
+}
+
+pub fn gpu_line_render_data(content: str) -> GpuLineRenderData {
+    GpuLineRenderData {
+        content: content.clone(),
+        contains_rtl: false,
+        max_column: 1,
+        inline_decorations: [],
+        use_two_cell_fullwidth_characters: false,
+        stop_rendering_line_after: -1,
+    }
+}
+
+/// `gpuSupportedDecorationCssRules`.
+pub fn gpu_supported_decoration_css_rules() -> Vec<str> {
+    ["color", "font-weight", "opacity", "text-decoration", "text-decoration-color",
+     "text-decoration-line", "text-decoration-style", "text-decoration-thickness"]
+}
+
+pub fn is_gpu_supported_decoration_css_rule_name(name: str) -> bool {
+    let rules = gpu_supported_decoration_css_rules()
+    for i in 0..rules.len() {
+        if rules[i] == name { return true }
+    }
+    false
+}
+
+/// `supportsCssRule(rule, style)` reduced to the declaration's string value.
+pub fn supports_gpu_css_rule(name: str, value: str) -> bool {
+    if !is_gpu_supported_decoration_css_rule_name(name) { return false }
+    if name == "text-decoration" || name == "text-decoration-line" {
+        return value == "line-through"
+    }
+    if name == "text-decoration-color" {
+        return is_var_initial_or_inherit(value) || is_css_color_value(value)
+    }
+    if name == "text-decoration-style" { return value == "initial" }
+    if name == "text-decoration-thickness" {
+        return value == "initial" || gpu_is_px_length(value)
+    }
+    true
+}
+
+/// `requiresDomFullwidthCharacterRendering`. `stop_after` is bytes here (upstream counts
+/// UTF-16 units); -1 means the whole content.
+pub fn requires_dom_fullwidth_character_rendering(use_two_cell: bool, stop_after: i64, content: str) -> bool {
+    if !use_two_cell { return false }
+    let limit: u64 = if stop_after == -1 { content.len() } else {
+        let s = stop_after.to_u64()
+        if s < content.len() { s } else { content.len() }
+    }
+    let i: u64 = 0
+    while i < limit && i < content.len() {
+        let (cp, next) = utf8_at(content, i)
+        if is_full_width_character(cp) { return true }
+        if next <= i { break }
+        i = next
+    }
+    false
+}
+
+/// `strings.isFullWidthCharacter`.
+pub fn is_full_width_character(code_point: u32) -> bool {
+    (code_point >= 0x2E80 && code_point <= 0xD7AF)
+        || (code_point >= 0xF900 && code_point <= 0xFAFF)
+        || (code_point >= 0xFF01 && code_point <= 0xFF5E)
+        || (code_point >= 0xFFE0 && code_point <= 0xFFE6)
+}
+
+/// `ViewGpuContext.canRender` (boolean form).
+pub fn can_render_gpu_line(data: GpuLineRenderData) -> bool {
+    can_render_gpu_line_detailed(data).len() == 0
+}
+
+/// `ViewGpuContext.canRenderDetailed`: returns every reason the line must fall back to DOM,
+/// in upstream order and with upstream's reason strings.
+pub fn can_render_gpu_line_detailed(data: GpuLineRenderData) -> Vec<str> {
+    let reasons: Vec<str> = []
+    if data.contains_rtl { reasons.push("containsRTL") }
+    if data.max_column > MAX_GPU_COLS { reasons.push("maxColumn > maxGpuCols") }
+    if requires_dom_fullwidth_character_rendering(
+        data.use_two_cell_fullwidth_characters,
+        data.stop_rendering_line_after,
+        data.content,
+    ) {
+        reasons.push("useTwoCellFullwidthCharacters")
+    }
+    if data.inline_decorations.len() > 0 {
+        let problem_types: Vec<str> = []
+        let problem_selectors: Vec<str> = []
+        let problem_rules: Vec<str> = []
+        for i in 0..data.inline_decorations.len() {
+            let dec = data.inline_decorations[i]
+            if dec.kind != .Regular {
+                problem_types.push(InlineDecorationType.as_str(dec.kind))
+                continue
+            }
+            for r in 0..dec.rules.len() {
+                let rule = dec.rules[r]
+                if rule.selector.contains(":") {
+                    problem_selectors.push(rule.selector.clone())
+                    continue
+                }
+                for d in 0..rule.declarations.len() {
+                    let decl = rule.declarations[d]
+                    if !supports_gpu_css_rule(decl.name, decl.value) {
+                        problem_rules.push("${decl.name}: ${decl.value}")
+                    }
+                }
+            }
+        }
+        if problem_types.len() > 0 {
+            reasons.push("inlineDecorations with unsupported types (${backtick_join(problem_types)})")
+        }
+        if problem_rules.len() > 0 {
+            reasons.push("inlineDecorations with unsupported CSS rules (${backtick_join(problem_rules)})")
+        }
+        if problem_selectors.len() > 0 {
+            reasons.push("inlineDecorations with unsupported CSS selectors (${backtick_join(problem_selectors)})")
+        }
+    }
+    reasons
+}
+
+priv fn backtick_join(items: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for i in 0..items.len() { quoted.push("`${items[i]}`") }
+    std.text.join(quoted, ", ")
+}
+
+// ---------------------------------------------------------------------------
+// Rectangle cache invalidation: BufferDirtyTracker + ObjectCollectionBuffer shape rules
+// ---------------------------------------------------------------------------
+
+/// `BufferDirtyTracker`: inclusive dirty span over an index range.
+@derive(Copy, Eq, Show)
+pub struct BufferDirtyTracker {
+    pub start_index: Option<u64> = .None,
+    pub end_index: Option<u64> = .None,
+}
+
+pub fn BufferDirtyTracker.new() -> BufferDirtyTracker {
+    BufferDirtyTracker { start_index: .None, end_index: .None }
+}
+
+pub fn BufferDirtyTracker.data_offset(s: BufferDirtyTracker) -> Option<u64> { s.start_index }
+
+pub fn BufferDirtyTracker.dirty_size(s: BufferDirtyTracker) -> Option<u64> {
+    match (s.start_index, s.end_index) {
+        (.Some(start), .Some(end)) => .Some(end - start + 1),
+        _ => .None,
+    }
+}
+
+pub fn BufferDirtyTracker.is_dirty(s: BufferDirtyTracker) -> bool {
+    match s.start_index {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// `flag(index, length = 1)`: length > 1 also marks the last index; returns `index`.
+pub fn BufferDirtyTracker.flag(mut s: BufferDirtyTracker, index: u64, length: u64) -> u64 {
+    s.flag_one(index)
+    if length > 1 { s.flag_one(index + length - 1) }
+    index
+}
+
+priv fn BufferDirtyTracker.flag_one(mut s: BufferDirtyTracker, index: u64) {
+    match s.start_index {
+        .Some(start) => { if index < start { s.start_index = .Some(index) } }
+        .None => { s.start_index = .Some(index) }
+    }
+    match s.end_index {
+        .Some(end) => { if index > end { s.end_index = .Some(index) } }
+        .None => { s.end_index = .Some(index) }
+    }
+}
+
+pub fn BufferDirtyTracker.clear(mut s: BufferDirtyTracker) {
+    s.start_index = .None
+    s.end_index = .None
+}
+
+pub const RECTANGLE_FLOATS_PER_ENTRY: u64 = 8
+pub const RECTANGLE_INITIAL_CAPACITY: u64 = 32
+pub const RECTANGLE_INITIAL_X: f64 = 0.0
+
+/// One shape in `RectangleRenderer`'s `ObjectCollectionBuffer`.
+@derive(Copy, Eq, Show)
+pub struct RectangleShape {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub red: f64 = 0.0,
+    pub green: f64 = 0.0,
+    pub blue: f64 = 0.0,
+    pub alpha: f64 = 0.0,
+}
+
+/// Headless `ObjectCollectionBuffer` for rectangles: stable entry order with left-shift on
+/// dispose, doubling capacity and an inclusive float-index dirty tracker. `buffer_recreated`
+/// corresponds to `onDidChangeBuffer`, which makes the renderer recreate its shape bind buffer.
+pub struct RectangleCache {
+    pub shapes: Vec<RectangleShape>,
+    pub capacity: u64,
+    pub dirty: BufferDirtyTracker,
+    pub buffer_recreated: bool,
+    pub dirty_notifications: u64,
+}
+
+pub fn RectangleCache.new() -> RectangleCache {
+    RectangleCache {
+        shapes: [],
+        capacity: RECTANGLE_INITIAL_CAPACITY,
+        dirty: BufferDirtyTracker.new(),
+        buffer_recreated: false,
+        dirty_notifications: 0,
+    }
+}
+
+pub fn RectangleCache.register(mut s: RectangleCache, shape: RectangleShape) -> u64 {
+    if s.shapes.len() == s.capacity {
+        s.capacity *= 2
+        s.buffer_recreated = true
+    }
+    let index = s.shapes.len()
+    s.shapes.push(shape)
+    let _ = s.dirty.flag(index * RECTANGLE_FLOATS_PER_ENTRY, RECTANGLE_FLOATS_PER_ENTRY)
+    index
+}
+
+pub fn RectangleCache.set(mut s: RectangleCache, index: u64, shape: RectangleShape) -> bool {
+    if index >= s.shapes.len() { return false }
+    s.shapes[index] = shape
+    let _ = s.dirty.flag(index * RECTANGLE_FLOATS_PER_ENTRY, RECTANGLE_FLOATS_PER_ENTRY)
+    s.dirty_notifications += 1
+    true
+}
+
+/// Disposing an entry shifts later entries left and flags the shifted tail. Like upstream,
+/// entries after the removed one keep their payload but their indices change.
+pub fn RectangleCache.remove(mut s: RectangleCache, index: u64) -> bool {
+    if index >= s.shapes.len() { return false }
+    let i = index
+    while i + 1 < s.shapes.len() {
+        s.shapes[i] = s.shapes[i + 1]
+        i += 1
+    }
+    try { let _ = s.shapes.pop()? } catch { NotFound { .. } => {} }
+    let remaining = s.shapes.len()
+    if remaining > index {
+        let _ = s.dirty.flag(index * RECTANGLE_FLOATS_PER_ENTRY, (remaining - index) * RECTANGLE_FLOATS_PER_ENTRY)
+    }
+    true
+}
+
+/// `_update`: upload and clear the dirty span, consuming a pending buffer recreation.
+pub fn RectangleCache.consume_upload_span(mut s: RectangleCache) -> Option<(u64, u64)> {
+    if !s.dirty.is_dirty() { return .None }
+    let offset = s.dirty.data_offset()
+    let size = s.dirty.dirty_size()
+    s.dirty.clear()
+    s.buffer_recreated = false
+    match (offset, size) {
+        (.Some(o), .Some(s)) => .Some((o, s)),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full-file line cache invalidation rules
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct GpuLineRange {
+    pub from_line_number: u64,
+    pub to_line_number: u64,
+}
+
+@derive(Eq, Show)
+pub enum GpuViewEvent {
+    ConfigurationChanged,
+    DecorationsChanged,
+    TokensChanged { ranges: Vec<GpuLineRange> },
+    LinesDeleted { from_line_number: u64 },
+    LinesInserted { from_line_number: u64 },
+    LinesChanged { from_line_number: u64, count: u64 },
+    ScrollChanged,
+    ThemeChanged,
+    LineMappingChanged,
+    ZonesChanged,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineCacheInvalidation {
+    None,
+    All,
+    From { from: u64 },
+    Range { from: u64, to: u64 },
+}
+
+/// What an event does to the full-file render strategy: invalidate the up-to-date line cache
+/// and optionally queue a buffer update (configuration, deleted, mapping, zones).
+@derive(Eq, Show)
+pub struct LineEventEffect {
+    pub invalidation: LineCacheInvalidation,
+    pub multiple_ranges: Vec<GpuLineRange>,
+    pub queue_buffer_update: bool,
+}
+
+/// Pure event-to-invalidation rules from `FullFileRenderStrategy`'s handlers.
+pub fn line_event_effect(event: GpuViewEvent) -> LineEventEffect {
+    match event {
+        .ConfigurationChanged => LineEventEffect {
+            invalidation: .All, multiple_ranges: [], queue_buffer_update: true,
+        },
+        .DecorationsChanged => LineEventEffect {
+            invalidation: .All, multiple_ranges: [], queue_buffer_update: false,
+        },
+        .TokensChanged { ranges } => LineEventEffect {
+            invalidation: .None, multiple_ranges: ranges.clone(), queue_buffer_update: false,
+        },
+        .LinesDeleted { from_line_number } => LineEventEffect {
+            invalidation: .From { from: from_line_number }, multiple_ranges: [], queue_buffer_update: true,
+        },
+        .LinesInserted { from_line_number } => LineEventEffect {
+            invalidation: .From { from: from_line_number }, multiple_ranges: [], queue_buffer_update: false,
+        },
+        .LinesChanged { from_line_number, count } => LineEventEffect {
+            invalidation: .Range { from: from_line_number, to: from_line_number + count },
+            multiple_ranges: [],
+            queue_buffer_update: false,
+        },
+        .ScrollChanged => LineEventEffect {
+            invalidation: .None, multiple_ranges: [], queue_buffer_update: false,
+        },
+        .ThemeChanged => LineEventEffect {
+            invalidation: .All, multiple_ranges: [], queue_buffer_update: false,
+        },
+        .LineMappingChanged => LineEventEffect {
+            invalidation: .All, multiple_ranges: [], queue_buffer_update: true,
+        },
+        .ZonesChanged => LineEventEffect {
+            invalidation: .All, multiple_ranges: [], queue_buffer_update: true,
+        },
+    }
+}
+
+/// `_upToDateLines[0..2]`: two independent sets, one per double-buffer cell value buffer.
+/// Lines are 1-based; a line is up to date only when marked in both buffers.
+pub struct GpuLineCache {
+    pub up_to_date: [Vec<bool>; 2],
+    pub final_rendered_line: u64,
+}
+
+pub fn GpuLineCache.new() -> GpuLineCache {
+    GpuLineCache { up_to_date: [[], []], final_rendered_line: 0 }
+}
+
+pub fn GpuLineCache.mark(mut s: GpuLineCache, line_number: u64) {
+    if line_number == 0 { return }
+    let index = line_number - 1
+    for b in 0..2u64 {
+        while s.up_to_date[b].len() <= index { s.up_to_date[b].push(false) }
+        s.up_to_date[b][index] = true
+    }
+}
+
+pub fn GpuLineCache.is_up_to_date(s: GpuLineCache, line_number: u64) -> bool {
+    if line_number == 0 { return false }
+    let index = line_number - 1
+    if index >= s.up_to_date[0].len() || index >= s.up_to_date[1].len() {
+        return false
+    }
+    s.up_to_date[0][index] && s.up_to_date[1][index]
+}
+
+pub fn GpuLineCache.is_up_to_date_in_buffer(s: GpuLineCache, line_number: u64, buffer_index: u64) -> bool {
+    if line_number == 0 || buffer_index > 1 { return false }
+    let index = line_number - 1
+    if index >= s.up_to_date[buffer_index].len() { return false }
+    s.up_to_date[buffer_index][index]
+}
+
+pub fn GpuLineCache.invalidate_all(mut s: GpuLineCache) {
+    for b in 0..2u64 {
+        for i in 0..s.up_to_date[b].len() { s.up_to_date[b][i] = false }
+    }
+}
+
+pub fn GpuLineCache.invalidate_from(mut s: GpuLineCache, line_number: u64) {
+    if line_number == 0 { return s.invalidate_all() }
+    let from = line_number - 1
+    for b in 0..2u64 {
+        let len = s.up_to_date[b].len()
+        if from < len {
+            let i = from
+            while i < len {
+                s.up_to_date[b][i] = false
+                i += 1
+            }
+        }
+    }
+}
+
+/// Inclusive `[from, to]`; upstream deletes both endpoints.
+pub fn GpuLineCache.invalidate_range(mut s: GpuLineCache, from_line_number: u64, to_line_number: u64) {
+    if to_line_number < from_line_number { return }
+    let start = if from_line_number == 0 { 0 } else { from_line_number - 1 }
+    for b in 0..2u64 {
+        let len = s.up_to_date[b].len()
+        if start < len {
+            let last = if to_line_number == 0 { 0 } else { to_line_number - 1 }
+            let i = start
+            while i <= last && i < len {
+                s.up_to_date[b][i] = false
+                i += 1
+            }
+        }
+    }
+}
+
+pub fn GpuLineCache.apply_event(mut s: GpuLineCache, event: GpuViewEvent) -> LineEventEffect {
+    let effect = line_event_effect(event)
+    match effect.invalidation {
+        .None => {}
+        .All => s.invalidate_all(),
+        .From { from } => s.invalidate_from(from),
+        .Range { from, to } => s.invalidate_range(from, to),
+    }
+    for i in 0..effect.multiple_ranges.len() {
+        let range = effect.multiple_ranges[i]
+        s.invalidate_range(range.from_line_number, range.to_line_number)
+    }
+    effect
+}
+
+/// `FullFileRenderStrategy.reset`: invalidate everything and clear the final rendered line.
+pub fn GpuLineCache.reset(mut s: GpuLineCache) {
+    s.invalidate_all()
+    s.final_rendered_line = 0
+}
+
+// ---------------------------------------------------------------------------
+// Headerless helpers
+// ---------------------------------------------------------------------------
+
+/// JS template-string number formatting: integer-valued doubles omit the trailing `.0`.
+priv fn format_js_number(value: f64) -> str {
+    let shown = std.text.show(value)
+    if shown.ends_with(".0") { return shown[0..shown.len() - 2].clone() }
+    shown
+}
+
+
+priv fn ceil_positive(value: f64) -> u64 {
+    if value <= 0.0 { return 0 }
+    let truncated = value.to_u64()
+    if truncated.to_f64() < value { truncated + 1 } else { truncated }
+}
+
+priv fn round_half_away(value: f64) -> i64 {
+    if value >= 0.0 { (value + 0.5).to_i64() } else { (value - 0.5).to_i64() }
+}
+
+/// Decode one UTF-8 scalar at byte offset `at`; invalid bytes advance by one.
+priv fn utf8_at(text: str, at: u64) -> (u32, u64) {
+    let b0 = text.byte(at).to_u32()
+    let n = text.len()
+    if b0 < 0x80 { return (b0, at + 1) }
+    if (b0 & 0xE0) == 0xC0 && at + 1 < n {
+        let b1 = text.byte(at + 1).to_u32()
+        if (b1 & 0xC0) == 0x80 { return (((b0 & 0x1F) << 6) | (b1 & 0x3F), at + 2) }
+    } else if (b0 & 0xF0) == 0xE0 && at + 2 < n {
+        let b1 = text.byte(at + 1).to_u32()
+        let b2 = text.byte(at + 2).to_u32()
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+            return (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), at + 3)
+        }
+    } else if (b0 & 0xF8) == 0xF0 && at + 3 < n {
+        let b1 = text.byte(at + 1).to_u32()
+        let b2 = text.byte(at + 2).to_u32()
+        let b3 = text.byte(at + 3).to_u32()
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+            return (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), at + 4)
+        }
+    }
+    (b0, at + 1)
+}
+
+priv fn is_css_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+/// `/^var\(--[^,]+,\s*(?:initial|inherit)\)$/` without a regex engine.
+priv fn is_var_initial_or_inherit(value: str) -> bool {
+    if !value.starts_with("var(--") { return false }
+    if !value.ends_with(")") { return false }
+    let comma: u64 = 0
+    let found = false
+    for i in 0..value.len() {
+        if value.byte(i) == 44u8 {
+            comma = i
+            found = true
+            break
+        }
+    }
+    if !found { return false }
+    // `--` plus at least one non-comma character before the comma.
+    if comma <= 6 { return false }
+    let at = comma + 1
+    while at < value.len() && is_css_space(value.byte(at)) { at += 1 }
+    let tail = value[at..]
+    tail == "initial)" || tail == "inherit)"
+}
+
+priv fn gpu_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn gpu_is_hex_digit(b: u8) -> bool { gpu_is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8) }
+priv fn gpu_is_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+/// `^\d+(\.\d+)?px$`.
+priv fn gpu_is_px_length(value: str) -> bool {
+    let n = value.len()
+    if n < 3 || !value.ends_with("px") { return false }
+    let end = n - 2
+    let i: u64 = 0
+    let int_digits: u64 = 0
+    while i < end && gpu_is_digit(value.byte(i)) { i += 1; int_digits += 1 }
+    if int_digits == 0 { return false }
+    if i == end { return true }
+    if value.byte(i) != 46u8 { return false }
+    i += 1
+    let frac_digits: u64 = 0
+    while i < end && gpu_is_digit(value.byte(i)) { i += 1; frac_digits += 1 }
+    frac_digits > 0 && i == end
+}
+
+priv fn gpu_parse_hex_nibble(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_u32() }
+    (b - 87u8).to_u32()
+}
+
+/// Hex (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`), rgb()/rgba(), and CSS named colors.
+/// This is the pure subset of `Color.Format.CSS.parse` relevant to decoration rules.
+pub fn is_css_color_value(value: str) -> bool {
+    let n = value.len()
+    if n == 0 { return false }
+    if value.byte(0) == 35u8 {
+        if !(n == 4 || n == 5 || n == 7 || n == 9) { return false }
+        for i in 1..n { if !gpu_is_hex_digit(value.byte(i)) { return false } }
+        return true
+    }
+    if value.starts_with("rgb(") || value.starts_with("rgba(") {
+        if !value.ends_with(")") { return false }
+        let open = if value.starts_with("rgba(") { 5 } else { 4 }
+        let body = value[open..n - 1]
+        let parts: Vec<str> = []
+        let start: u64 = 0
+        for i in 0..body.len() {
+            if body.byte(i) == 44u8 {
+                parts.push(body[start..i].trim().clone())
+                start = i + 1
+            }
+        }
+        parts.push(body[start..body.len()].trim().clone())
+        if parts.len() < 3 || parts.len() > 4 { return false }
+        for i in 0..parts.len() {
+            let p = parts[i]
+            if p.len() == 0 || !p.ends_with("%") && !gpu_all_digits(p) && !gpu_all_decimal(p) { return false }
+        }
+        return true
+    }
+    let lower = std.text.ascii_lower_str(value)
+    if lower == "currentcolor" || lower == "transparent" { return true }
+    css_named_color(lower)
+}
+
+priv fn gpu_all_digits(text: str) -> bool {
+    if text.len() == 0 { return false }
+    for i in 0..text.len() { if !gpu_is_digit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn gpu_all_decimal(text: str) -> bool {
+    let dot = false
+    let digits: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 46u8 {
+            if dot { return false }
+            dot = true
+        } else if gpu_is_digit(b) {
+            digits += 1
+        } else { return false }
+    }
+    digits > 0
+}
+
+priv fn css_named_color(name: str) -> bool {
+    // CSS Color 4 named colors plus the system-ish names browsers accept.
+    let names = "aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen"
+    let start: u64 = 0
+    for i in 0..names.len() {
+        if names.byte(i) == 32u8 {
+            let word = names[start..i]
+            if word == name { return true }
+            start = i + 1
+        }
+    }
+    names[start..names.len()] == name
+}

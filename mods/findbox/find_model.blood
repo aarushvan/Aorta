@@ -1,0 +1,1351 @@
+/// Ported from VS Code 1.151.0 src/vs/editor/contrib/find/browser/findModel.ts,
+/// findDecorations.ts and replaceAllCommand.ts. Copyright (c) Microsoft Corporation. MIT License.
+///
+/// `FindModelBoundToEditorModel` for a native editor: the model keeps the mirrored editor
+/// selection, the decorations and the prompt-research rules, and emits `Effect` values for the
+/// app to apply (reveal/select a match, replace text, select all matches).
+///
+/// Matching uses `aorta.regexfind`. Files up to `SYNC_SCAN_BYTES` are searched in one call,
+/// like upstream's synchronous path; larger files are searched by `advance` in bounded slices
+/// (at most `TICK_WINDOWS` regexfind windows and `TICK_FOUNDS` matches per call) so typing in a
+/// 10 MB file never waits for the whole file. As upstream, a search is limited to
+/// `MATCHES_LIMIT` stored matches; Replace All and Select All Matches search past that limit.
+namespace aorta.findbox
+
+/// Upstream `MATCHES_LIMIT`: counting stops at this many stored matches and the widget shows
+/// `N+`; Replace All / Select All Matches still act on the whole text.
+pub const MATCHES_LIMIT: u64 = 19999
+/// Upstream `RESEARCH_DELAY` (ms) for large models; the app may debounce `advance` by this.
+pub const RESEARCH_DELAY: u64 = 240
+/// Bytes per `regexfind` window (its `.More` step) and largest searched line.
+pub const SCAN_WINDOW: u64 = 32_768
+pub const SCAN_LONG_LINE: u64 = 262_144
+/// Bounded work per `advance` call: `.More` windows, found matches, and a time slice (ns).
+/// The time slice stops a slice after the first step that crosses it, so one call scans at
+/// most `TICK_NS` worth of work plus one regexfind step whatever the match density.
+pub const TICK_WINDOWS: u64 = 8
+pub const TICK_FOUNDS: u64 = 512
+pub const TICK_NS: u64 = 3_000_000
+/// Texts up to this many bytes are searched synchronously inside `research` (upstream's
+/// non-large model path).
+pub const SYNC_SCAN_BYTES: u64 = 262_144
+
+/// One text edit: replace `lo..hi` with `text`.
+@derive(Eq, Show)
+pub struct Edit {
+    pub lo: u64 = 0
+    pub hi: u64 = 0
+    pub text: str = ""
+}
+
+/// What the app must do after a find action. `Replace` is emitted before the `Reveal` of the
+/// next match, so applying effects in order gives the same selection as upstream.
+pub enum Effect {
+    /// Select `span` and reveal it (editor.setSelection + revealRangeInCenterIfOutsideViewport).
+    Reveal(Span)
+    /// Apply `edits` as one undo step. The model has already re-searched the resulting text, so
+    /// pass the edited text to the next `advance` call.
+    Replace { edits: Vec<Edit>, count: u64 }
+    /// Replace All on a large text: the whole resulting text (already built in bounded slices),
+    /// the replacements made, and one undo step for the app (Buffer.become_text).
+    ReplaceText { text: str, count: u64 }
+    /// Alt+Enter: make these the editor selections, first one primary.
+    SelectAll(Vec<Span>)
+}
+
+/// Argument of `research`: keep the scopes stored in the decorations, take them from the state,
+/// clear them, or set explicit ranges.
+pub enum ScopeInput {
+    Keep
+    FromState
+    Clear
+    Set(Vec<Span>)
+}
+
+/// Bounded search job over one text.
+priv struct ScanJob {
+    finder: Option<aorta.regexfind.Finder> = .None
+    scan: aorta.regexfind.Scan = aorta.regexfind.Scan.from("", 0)
+    scopes: Vec<Span> = []
+    scope_index: u64 = 0
+    /// Scopes stored in decorations when the job finishes (`.None` = whole document).
+    decor_scopes: Option<Vec<Span>> = .None
+    matches: Vec<Span> = []
+    done: bool = false
+    error: str = ""
+    long_lines: u64 = 0
+    windows: u64 = 0
+    /// Multi-line query (`query_multiline`): scan with `ml_step` instead of regexfind.
+    ml: bool = false
+    ml_state: MlState = MlState {}
+    ml_matcher: Option<regex.Matcher> = .None
+    /// Whole-word filtering uses `aorta.search.word_is_whole_match` with `editor.wordSeparators`.
+    whole_word: bool = false
+    word_cfg: aorta.search.WordConfig = aorta.search.WordConfig {}
+}
+
+/// `FindModelBoundToEditorModel` state. Everything is plain owned data (`std.Storable`).
+pub struct FindModel {
+    pub decorations: FindDecorations = FindDecorations.new()
+    /// Mirrored editor selection (`anchor <= head`), kept in step by the app.
+    pub selection: Span = Span {}
+    /// Mirrored editor cursor position (the moving end of the selection).
+    pub position: u64 = 0
+    pub cursor_move_on_type: bool = true
+    pub effects: Vec<Effect> = []
+    /// Last search compile refusal (e.g. invalid regex); no matches are produced then.
+    pub error: str = ""
+    pub scanning: bool = false
+    /// Windows (`.More` slices) consumed by the current or last search, for progress/tests.
+    pub windows: u64 = 0
+    /// True while a large-text Replace All or Select All Matches job is running in slices.
+    pub replacing: bool = false
+    priv rjob: Option<AllJob> = .None
+    priv job: Option<ScanJob> = .None
+    priv pending_move_cursor: bool = false
+    /// For tests and diagnostics: number of completed researches.
+    pub researches: u64 = 0
+}
+
+pub fn FindModel.new() -> FindModel { FindModel {} }
+
+fn vec_one(sp: Span) -> Vec<Span> {
+    let v: Vec<Span> = Vec.with_capacity(1)
+    v.push(sp)
+    v
+}
+
+pub fn FindModel.is_scanning(m: FindModel) -> bool { m.scanning }
+pub fn FindModel.is_replacing(m: FindModel) -> bool { m.replacing }
+
+/// Drain the queued effects.
+pub fn FindModel.take_effects(mut m: FindModel) -> Vec<Effect> {
+    std.mem.replace(mut m.effects, [])
+}
+
+/// Mirror an editor selection change (user click, typing, undo, ...). As upstream
+/// `onDidChangeCursorPosition`, an explicit cursor move updates the decorations start position
+/// (and clears the highlighted match).
+pub fn FindModel.set_selection(mut m: FindModel, sel: Span, pos: u64, explicit: bool) {
+    m.selection = sel
+    m.position = pos
+    if explicit {
+        m.decorations.set_start_position(Span { lo: pos, hi: pos })
+    }
+}
+
+/// Collapse helper: a selection represents a cursor at its head; `set_selection` callers that
+/// only have a span use the end as the cursor (forward selection, like `editor.setSelection`).
+pub fn FindModel.set_selection_forward(mut m: FindModel, sel: Span, explicit: bool) {
+    m.set_selection(sel, sel.hi, explicit)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scope and text helpers
+
+/// Upstream research() scope expansion: a scope spanning several lines grows to whole lines;
+/// a scope whose end sits at column 1 of a later line stops at the end of the previous line.
+/// A single-line scope is kept as given.
+pub fn resolve_scope(text: str, sp: Span) -> Span {
+    let n = text.len()
+    let lo = if sp.lo > n { n } else { sp.lo }
+    let hi = if sp.hi > n { n } else if sp.hi < lo { lo } else { sp.hi }
+    if hi <= lo { return Span { lo, hi } }
+    // Multi-line when there is a newline inside [lo, hi).
+    let nl = std.bytes.find_byte(text, lo, hi, 10u8)
+    if nl >= hi { return Span { lo, hi } }
+    // Start of the first line.
+    let start = match std.bytes.rfind_byte(text[0..lo], 10u8) {
+        .Some(i) => i + 1
+        .None => 0
+    }
+    // End line: if hi sits at column 1 (after a LF) use the previous line.
+    let end_pos = hi
+    if text.byte(hi - 1) == 10u8 { end_pos = hi - 1 }
+    // End of line content containing end_pos (byte before CR/LF, or text end).
+    let line_start = match std.bytes.rfind_byte(text[0..end_pos], 10u8) {
+        .Some(i) => i + 1
+        .None => 0
+    }
+    let line_hi = std.bytes.find_byte(text, line_start, n, 10u8)
+    if line_hi > line_start && text.byte(line_hi - 1) == 13u8 { line_hi -= 1 }
+    Span { lo: start, hi: line_hi }
+}
+
+/// Resolve a scope list (upstream maps every find scope through the same expansion).
+pub fn resolve_scopes(text: str, scopes: Vec<Span>) -> Vec<Span> {
+    let out: Vec<Span> = Vec.with_capacity(scopes.len())
+    for s in scopes { out.push(resolve_scope(text, s)) }
+    out
+}
+
+/// `Range.containsRange`.
+pub fn scope_contains(scope: Span, sp: Span) -> bool {
+    sp.lo >= scope.lo && sp.hi <= scope.hi
+}
+
+/// True when `sp` is inside any scope (or there are no scopes).
+pub fn in_any_scope(scopes: Option<Vec<Span>>, sp: Span) -> bool {
+    let .Some(list) = scopes else { return true }
+    for s in list { if scope_contains(s, sp) { return true } }
+    false
+}
+
+/// Upstream `_getSearchRange`: the first find scope or the whole document.
+fn search_bounds(text: str, scopes: Option<Vec<Span>>) -> (u64, u64) {
+    if scopes is .Some(list) {
+        if !list.is_empty() {
+            let s = list[0]
+            let n = text.len()
+            let lo = if s.lo > n { n } else { s.lo }
+            let hi = if s.hi > n { n } else if s.hi < lo { lo } else { s.hi }
+            return (lo, hi)
+        }
+    }
+    (0, text.len())
+}
+
+fn is_line_stops(st: FindReplaceState) -> bool {
+    st.is_regex() && (st.search_string().contains("^") || st.search_string().contains("$"))
+}
+
+/// Byte offset of the end of the content of the line containing `at` (before CR/LF).
+fn line_content_end(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let p = if at > n { n } else { at }
+    if p > 0 && p < n && text.byte(p) == 10u8 && text.byte(p - 1) == 13u8 { return p - 1 }
+    std.bytes.find_byte2(text, p, n, 13u8, 10u8)
+}
+
+/// Upstream `_nextSearchPosition`: one position after `after`, or the start of the next line
+/// (wrapping to offset 0) at a line end or when a regex uses `^`/`$`.
+pub fn next_search_position(st: FindReplaceState, text: str, after: u64) -> u64 {
+    let n = text.len()
+    let p = if after > n { n } else { after }
+    let at_line_end = p == n || text.byte(p) == 13u8 || text.byte(p) == 10u8
+    if is_line_stops(st) || at_line_end {
+        let end = line_content_end(text, p)
+        if end == n { return 0 }
+        ml_line_end(text, end, n)
+    } else {
+        // Advance one UTF-8 scalar.
+        let q = p + 1
+        while q < n && !text.is_char_boundary(q) { q += 1 }
+        q
+    }
+}
+
+/// Upstream `_prevSearchPosition`.
+pub fn prev_search_position(st: FindReplaceState, text: str, before: u64) -> u64 {
+    let n = text.len()
+    let p = if before > n { n } else { before }
+    if p == 0 { return n }
+    let before_p = text.byte(p - 1)
+    let at_line_start = before_p == 10u8 || (before_p == 13u8 && (p == n || text.byte(p) != 10u8))
+    if is_line_stops(st) || at_line_start {
+        let start = if at_line_start { p } else { ml_line_start(text, p) }
+        if start == 0 { return n }
+        let e = start - 1
+        if e > 0 && text.byte(e) == 10u8 && text.byte(e - 1) == 13u8 { return e - 1 }
+        return e
+    }
+    let q = p - 1
+    while q > 0 && !text.is_char_boundary(q) { q -= 1 }
+    q
+}
+
+/// Apply sorted, non-overlapping edits (original offsets) to `text`.
+pub fn apply_edits(text: str, edits: [Edit]) -> str {
+    let out = ""
+    let at: u64 = 0
+    for e in edits {
+        if e.lo < at || e.hi < e.lo || e.hi > text.len() { continue }
+        if !text.is_char_boundary(e.lo) || !text.is_char_boundary(e.hi) { continue }
+        out.push(text[at..e.lo])
+        out.push(e.text)
+        at = e.hi
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// Shift a position through sorted edits (an edit starting exactly at `pos` does not move it).
+pub fn map_offset(pos: u64, edits: [Edit]) -> u64 {
+    let p = pos
+    for e in edits {
+        if e.hi <= pos {
+            let old = e.hi - e.lo
+            let new_len = e.text.len()
+            p = (p + new_len) - old
+        }
+    }
+    p
+}
+
+fn map_span(sp: Span, edits: [Edit]) -> Span {
+    Span { lo: map_offset(sp.lo, edits), hi: map_offset(sp.hi, edits) }
+}
+
+/// Remap stored decoration scopes through edits (VS Code tracked decorations follow edits).
+fn remap_decor_scopes(mut m: FindModel, edits: [Edit]) {
+    match m.decorations.find_scopes() {
+        .Some(list) => {
+            let next: Vec<Span> = Vec.with_capacity(list.len())
+            for s in list { next.push(map_span(s, edits)) }
+            m.decorations.set_scopes(.Some(next))
+        }
+        .None => ()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search job
+
+fn word_config(st: FindReplaceState) -> aorta.search.WordConfig {
+    aorta.search.WordConfig {
+        separators: st.word_separators()
+        match_case: st.match_case()
+        allow_empty: true
+    }
+}
+
+fn is_valid_whole_word(text: str, lo: u64, hi: u64, whole_word: bool, word_cfg: aorta.search.WordConfig) -> bool {
+    !whole_word || aorta.search.word_is_whole_match(text, lo, hi, word_cfg)
+}
+
+fn make_query(st: FindReplaceState) -> aorta.regexfind.Query {
+    aorta.regexfind.Query {
+        term: st.search_string().clone()
+        match_case: st.match_case()
+        // Whole-word boundaries are checked against configurable `word_separators` via
+        // `aorta.search.word_is_whole_match` rather than hardcoded regex `\b`.
+        word: false
+        regex: st.is_regex()
+        replace: .None
+        window: SCAN_WINDOW
+        long_line: SCAN_LONG_LINE
+    }
+}
+
+fn start_job(st: FindReplaceState, text: str, move scopes_in: Vec<Span>, move decor_scopes: Option<Vec<Span>>, scoped: bool) -> ScanJob {
+    let j = ScanJob { scopes: scopes_in, decor_scopes, scope_index: 0, whole_word: st.whole_word(), word_cfg: word_config(st) }
+    if st.search_string().is_empty() {
+        j.done = true
+        return j
+    }
+    if query_multiline(st.search_string(), st.is_regex()) {
+        match (try compile_ml(st.search_string(), st.match_case(), false, st.is_regex())) {
+            .Ok(m) => { j.ml = true; j.ml_matcher = .Some(move m) }
+            .Err(bad) => {
+                j.error = bad.why.clone()
+                j.done = true
+                return j
+            }
+        }
+    } else {
+        match (try aorta.regexfind.Finder.new(make_query(st))) {
+            .Ok(f) => { j.finder = .Some(move f) }
+            .Err(bad) => {
+                j.error = bad.why.clone()
+                j.done = true
+                return j
+            }
+        }
+    }
+    let _ = scoped
+    if j.scopes.is_empty() { j.done = true; return j }
+    let first = j.scopes[0]
+    if j.ml { j.ml_state = ml_start(first.lo, first.hi) } else { j.scan = aorta.regexfind.Scan.from(text, first.lo) }
+    j
+}
+
+/// Advance `j` by at most `max_windows` `.More` yields and `max_founds` found matches. Returns
+/// true when the job has finished (all scopes searched or `MATCHES_LIMIT` reached).
+fn job_advance(mut j: ScanJob, text: str, max_windows: u64, max_founds: u64, started_ns: u64, budget_ns: u64) -> bool {
+    if j.done { return true }
+    let win_cap = if max_windows == 0 { 1 } else { max_windows }
+    let found_cap = if max_founds == 0 { 1 } else { max_founds }
+    let win: u64 = 0
+    let got: u64 = 0
+    loop {
+        if j.done { return true }
+        if budget_ns > 0 && std.perf.now_ns() - started_ns >= budget_ns { return false }
+        let sc = j.scopes[j.scope_index]
+        if j.ml {
+            let mov = std.mem.replace(mut j.ml_matcher, .None)
+            let .Some(m) = mov else { j.done = true; return true }
+            let step = ml_step_with_groups(mut j.ml_state, text, m, false)
+            j.ml_matcher = .Some(m)
+            match move step {
+                .Found(fm) => {
+                    let lo = fm.span.lo
+                    let hi = fm.span.hi
+                    if lo > sc.hi || hi > sc.hi || hi < lo {
+                        if !job_next_scope(mut j, text) { return true }
+                        continue
+                    }
+                    if !is_valid_whole_word(text, lo, hi, j.whole_word, j.word_cfg) { continue }
+                    j.matches.push(Span { lo, hi })
+                    got += 1
+                    if j.matches.len() >= MATCHES_LIMIT { j.done = true; return true }
+                    if got >= found_cap { return false }
+                }
+                .More => {
+                    j.windows += 1
+                    win += 1
+                    if win >= win_cap { return false }
+                }
+                .End => {
+                    if !job_next_scope(mut j, text) { return true }
+                }
+            }
+            continue
+        }
+        let mov = std.mem.replace(mut j.finder, .None)
+        let step = match mov {
+            .Some(f) => {
+                let s = f.next_span(mut j.scan, text)
+                j.finder = .Some(f)
+                s
+            }
+            .None => { j.done = true; return true }
+        }
+        match move step {
+            .Found(h) => {
+                let lo = h.lo
+                let hi = h.hi
+                if lo > sc.hi || hi > sc.hi || hi < lo {
+                    // Past this scope: move to the next one.
+                    if !job_next_scope(mut j, text) { return true }
+                    continue
+                }
+                if !is_valid_whole_word(text, lo, hi, j.whole_word, j.word_cfg) { continue }
+                j.matches.push(Span { lo, hi })
+                got += 1
+                if j.matches.len() >= MATCHES_LIMIT { j.done = true; return true }
+                if got >= found_cap { return false }
+            }
+            .More => {
+                j.windows += 1
+                win += 1
+                if win >= win_cap { return false }
+            }
+            .End => {
+                if !job_next_scope(mut j, text) { return true }
+            }
+        }
+    }
+}
+
+/// Move to the next scope; false when there is none (job marked done).
+fn job_next_scope(mut j: ScanJob, text: str) -> bool {
+    j.scope_index += 1
+    if j.scope_index >= j.scopes.len() {
+        j.done = true
+        return false
+    }
+    let sc = j.scopes[j.scope_index]
+    if j.ml { j.ml_state = ml_start(sc.lo, sc.hi) } else { j.scan = aorta.regexfind.Scan.from(text, sc.lo) }
+    true
+}
+
+
+
+// ---------------------------------------------------------------------------------------------
+// Model: research
+
+/// Start (or restart) the search described by `st`, exactly like upstream `research()`:
+/// scopes are taken from `scope_in`, expanded to whole lines when multi-line, and either
+/// searched synchronously (text up to `SYNC_SCAN_BYTES`) or left for `advance`.
+pub fn research(mut m: FindModel, mut st: FindReplaceState, text: str, move_cursor: bool, move scope_in: ScopeInput, sels: Span, pos: u64) {
+    m.selection = sels
+    m.position = pos
+    let raw: Option<Vec<Span>> = match scope_in {
+        .Keep => m.decorations.find_scopes()
+        .FromState => st.search_scope.clone()
+        .Clear => .None
+        .Set(v) => .Some(v)
+    }
+    let resolved: Option<Vec<Span>> = match raw {
+        .Some(v) => {
+            if v.is_empty() { .None } else { .Some(resolve_scopes(text, v)) }
+        }
+        .None => .None
+    }
+    let scopes_vec = match resolved {
+        .Some(v) => v.clone()
+        .None => vec_one(Span { lo: 0, hi: text.len() })
+    }
+    let scoped = resolved is .Some(_)
+    let decor: Option<Vec<Span>> = resolved.clone()
+    m.error = ""
+    m.windows = 0
+    m.pending_move_cursor = move_cursor
+    m.job = .Some(start_job(st, text, move scopes_vec, move decor, scoped))
+    m.scanning = true
+    if m.job is .Some(j) {
+        if j.error != "" { m.error = j.error.clone() }
+    }
+    if text.len() <= SYNC_SCAN_BYTES {
+        // Finish synchronously, like upstream's non-large model.
+        let mov = std.mem.replace(mut m.job, .None)
+        if mov is .Some(j0) {
+            let j = j0
+            while !job_advance(mut j, text, 1_000_000_000, 1_000_000_000, 0, 0) { }
+            m.job = .Some(move j)
+        }
+        let _ = finish_if_done(mut m, mut st, text)
+    } else if m.job is .Some(jd) {
+        if jd.done {
+            let _ = finish_if_done(mut m, mut st, text)
+        }
+    }
+}
+
+/// If the job is finished, apply it to the decorations and state (upstream `research` tail).
+pub fn finish_if_done(mut m: FindModel, mut st: FindReplaceState, text: str) -> bool {
+    let done = match m.job {
+        .Some(j) => j.done
+        .None => true
+    }
+    if !done { return false }
+    let mov = std.mem.replace(mut m.job, .None)
+    let .Some(j) = mov else {
+        m.scanning = false
+        return true
+    }
+    let matches = j.matches
+    let decor_scopes = j.decor_scopes
+    m.decorations.set(matches, decor_scopes)
+    // Upstream: currentMatchesPosition = decorations.getCurrentMatchesPosition(editorSelection)
+    let editor_selection = m.selection
+    let current = m.decorations.get_current_matches_position(editor_selection)
+    if current == 0 && m.decorations.count() > 0 {
+        // First match whose start is >= the selection start; position is one-based (= index).
+        let n = m.decorations.count()
+        let idx = n
+        for i in 0..n {
+            if compare_starts(m.decorations.matches[i], editor_selection) >= 0 { idx = i; break }
+        }
+        if idx > 0 { current = idx }
+    }
+    let _ = change_match_info(mut st, current, m.decorations.count(), .None)
+    m.scanning = false
+    m.researches += 1
+    let moving = m.pending_move_cursor
+    m.pending_move_cursor = false
+    if moving && m.cursor_move_on_type {
+        let start = m.decorations.start_position()
+        move_to_next_match(mut m, mut st, text, start.hi)
+    }
+    let _ = text
+    true
+}
+
+/// One bounded slice of an asynchronous search. Returns true while a search is still running.
+/// The app calls this from its frame loop / a short timer while `is_scanning` is true.
+pub fn advance(mut m: FindModel, mut st: FindReplaceState, text: str) -> bool {
+    if !m.scanning { return false }
+    if m.replacing {
+        let rmov = std.mem.replace(mut m.rjob, .None)
+        let .Some(rj) = rmov else { m.replacing = false; m.scanning = false; return false }
+        let rt0 = std.perf.now_ns()
+        let rdone = alljob_advance(mut rj, text, TICK_WINDOWS, rt0, TICK_NS)
+        m.windows = rj.windows
+        m.rjob = .Some(move rj)
+        if !rdone { return true }
+        finish_all_job(mut m, mut st, text)
+        return m.scanning
+    }
+    let mov = std.mem.replace(mut m.job, .None)
+    let .Some(j) = mov else {
+        m.scanning = false
+        return false
+    }
+    let t0 = std.perf.now_ns()
+    let still = job_advance(mut j, text, TICK_WINDOWS, TICK_FOUNDS, t0, TICK_NS)
+    m.windows = j.windows
+    let done = j.done
+    if j.error != "" { m.error = j.error.clone() }
+    if !done {
+        m.job = .Some(move j)
+        return true
+    }
+    m.job = .Some(move j)
+    finish_if_done(mut m, mut st, text);
+    m.scanning
+}
+
+/// Upstream `_onStateChanged`: research when the query, replace reveal, options or scope change.
+pub fn on_state_change(mut m: FindModel, mut st: FindReplaceState, text: str, e: StateEvent) {
+    if e.search_string || e.is_replace_revealed || e.is_regex || e.whole_word || e.match_case || e.search_scope || e.word_separators {
+        let scope_in = if e.search_scope { ScopeInput.FromState } else { ScopeInput.Keep }
+        let cur_sel = m.selection
+        let cur_pos = m.position
+        research(mut m, mut st, text, e.move_cursor, move scope_in, cur_sel, cur_pos)
+    }
+}
+
+/// Upstream `setCurrentFindMatch(match)`: highlight the match, select it and reveal it.
+pub fn set_current_find_match(mut m: FindModel, mut st: FindReplaceState, match_span: Span) {
+    let pos = m.decorations.set_current_find_match(.Some(match_span))
+    let _ = change_match_info(mut st, pos, m.decorations.count(), .Some(match_span))
+    m.selection = match_span
+    m.position = match_span.hi
+    m.effects.push(.Reveal(match_span))
+}
+
+/// Upstream `_cannotFind` helper for the capped-match search paths.
+fn cannot_find(m: FindModel, st: FindReplaceState) -> bool {
+    if st.matches_count > 0 { return false }
+    m.decorations.count() == 0
+}
+
+/// Upstream `_moveToNextMatch(after)`.
+pub fn move_to_next_match(mut m: FindModel, mut st: FindReplaceState, text: str, after: u64) {
+    if !can_navigate_forward(st) {
+        // we are beyond the last matched find result: refocus the last item, as upstream
+        if m.decorations.match_before_position(after) is .Some(r) {
+            set_current_find_match(mut m, mut st, r)
+        }
+        return
+    }
+    if m.decorations.count() < MATCHES_LIMIT {
+        if m.decorations.match_after_position(after) is .Some(first) {
+            let next: Option<Span> = .Some(first)
+            if first.empty() && first.lo == after {
+                let a2 = next_search_position(st, text, after)
+                next = m.decorations.match_after_position(a2)
+            }
+            if next is .Some(r) {
+                set_current_find_match(mut m, mut st, r)
+            }
+        }
+        return
+    }
+    // At least MATCHES_LIMIT matches: upstream searches on past the stored decorations.
+    if cannot_find(m, st) { return }
+    if get_next_match(st, text, .None, after, false, true, false) is .Some(found) {
+        set_current_find_match(mut m, mut st, found.span)
+    }
+}
+
+/// Public Find Next: from the end of the current selection (upstream `moveToNextMatch`).
+pub fn move_to_next(mut m: FindModel, mut st: FindReplaceState, text: str) {
+    let after = m.selection.hi
+    move_to_next_match(mut m, mut st, text, after)
+}
+
+/// Upstream `_moveToPrevMatch(before)`.
+pub fn move_to_prev_match(mut m: FindModel, mut st: FindReplaceState, text: str, before_in: u64, recursed: bool) {
+    if !can_navigate_back(st) {
+        if m.decorations.match_after_position(before_in) is .Some(r) {
+            set_current_find_match(mut m, mut st, r)
+        }
+        return
+    }
+    if m.decorations.count() < MATCHES_LIMIT {
+        if m.decorations.match_before_position(before_in) is .Some(first) {
+            let prev: Option<Span> = .Some(first)
+            if first.empty() && first.lo == before_in {
+                let b2 = prev_search_position(st, text, before_in)
+                prev = m.decorations.match_before_position(b2)
+            }
+            if prev is .Some(r) {
+                set_current_find_match(mut m, mut st, r)
+            }
+        }
+        return
+    }
+    if cannot_find(m, st) { return }
+    let scope_opt = m.decorations.find_scopes()
+    let (lb, hb) = search_bounds(text, scope_opt)
+    let before = before_in
+    if hb < before { before = hb }
+    if before < lb { before = hb }
+    let .Some(f) = compile_for(st) else { return }
+    let ww = st.whole_word()
+    let wc = word_config(st)
+    let found = find_previous(f, text, before, true, ww, wc)
+    if found is .Some(sp) && sp.empty() && sp.lo == before {
+        let b2 = prev_search_position(st, text, before)
+        found = find_previous(f, text, b2, true, ww, wc)
+    }
+    let .Some(sp) = found else { return }
+    if !recursed && !in_any_scope(scope_opt, sp) {
+        move_to_prev_match(mut m, mut st, text, sp.lo, true)
+        return
+    }
+    set_current_find_match(mut m, mut st, sp)
+}
+
+/// Public Find Previous: from the start of the current selection.
+pub fn move_to_prev(mut m: FindModel, mut st: FindReplaceState, text: str) {
+    let before = m.selection.lo
+    move_to_prev_match(mut m, mut st, text, before, false)
+}
+
+/// Upstream `moveToMatch(index)` (0-based index into the stored decorations).
+pub fn move_to_match(mut m: FindModel, mut st: FindReplaceState, index: u64) {
+    if m.decorations.get_decoration_range_at(index) is .Some(r) {
+        set_current_find_match(mut m, mut st, r)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search helpers for replacements, Select All Matches and the capped navigation paths
+
+/// A match with its capture group spans (group 0 = whole match) when requested. An unmatched
+/// optional group is stored as `Span { lo: u64.MAX, hi: u64.MAX }` so it expands to "".
+priv struct FoundMatch {
+    span: Span
+    groups: Vec<Span> = []
+    has_groups: bool = false
+}
+
+fn compile_for(st: FindReplaceState) -> Option<aorta.regexfind.Finder> {
+    if st.search_string().is_empty() { return .None }
+    if query_multiline(st.search_string(), st.is_regex()) { return .None }
+    match (try aorta.regexfind.Finder.new(make_query(st))) {
+        .Ok(f) => .Some(move f)
+        .Err(_) => .None
+    }
+}
+
+fn compile_ml_for(st: FindReplaceState) -> Option<regex.Matcher> {
+    if st.search_string().is_empty() { return .None }
+    match (try compile_ml(st.search_string(), st.match_case(), false, st.is_regex())) {
+        .Ok(m) => .Some(move m)
+        .Err(_) => .None
+    }
+}
+
+fn found_from_hit(text: str, move h: aorta.regexfind.Hit, want_groups: bool) -> FoundMatch {
+    let _ = text
+    let fm = FoundMatch { span: Span { lo: h.lo, hi: h.hi } }
+    if want_groups {
+        fm.has_groups = true
+        fm.groups = Vec.with_capacity(h.groups.len())
+        for g in h.groups {
+            if g.matched {
+                fm.groups.push(Span { lo: g.lo, hi: g.hi })
+            } else {
+                fm.groups.push(Span { lo: std.u64.MAX, hi: std.u64.MAX })
+            }
+        }
+    }
+    fm
+}
+
+/// One forward regexfind step loop that returns the first match starting at/after `from`
+/// within `scope` (unbounded/wrapping handled by callers).
+fn scan_next(f: aorta.regexfind.Finder, text: str, from: u64, scope: Option<Span>, whole_word: bool, word_cfg: aorta.search.WordConfig) -> Option<aorta.regexfind.Hit> {
+    let s = aorta.regexfind.Scan.from(text, from)
+    let guard: u64 = 0
+    loop {
+        guard += 1
+        if guard > 4_000_000 { return .None }
+        match f.next(mut s, text) {
+            .Found(h) => {
+                if scope is .Some(sc) {
+                    if h.lo > sc.hi || h.hi > sc.hi { return .None }
+                }
+                if !is_valid_whole_word(text, h.lo, h.hi, whole_word, word_cfg) { continue }
+                return .Some(move h)
+            }
+            .More => ()
+            .End => return .None
+        }
+    }
+}
+
+/// First match at/after `from` inside `scope`, wrapping once to the scope/document start.
+fn find_next_in(f: aorta.regexfind.Finder, text: str, from: u64, scope: Option<Span>, want_groups: bool, whole_word: bool, word_cfg: aorta.search.WordConfig) -> Option<FoundMatch> {
+    let (lb, hb): (u64, u64) = match scope {
+        .Some(sc) => (sc.lo, sc.hi)
+        .None => (0u64, text.len())
+    }
+    let a = from
+    if hb < a { a = lb }
+    if a < lb { a = lb }
+    if scan_next(f, text, a, scope, whole_word, word_cfg) is .Some(h) {
+        return .Some(found_from_hit(text, move h, want_groups))
+    }
+    // Wrap to the start of the scope once.
+    if lb < a {
+        if scan_next(f, text, lb, scope, whole_word, word_cfg) is .Some(h) {
+            return .Some(found_from_hit(text, move h, want_groups))
+        }
+    }
+    .None
+}
+
+/// Last match ending at or before `from`, wrapping once to the end of the text.
+fn find_previous(f: aorta.regexfind.Finder, text: str, from: u64, wrap: bool, whole_word: bool, word_cfg: aorta.search.WordConfig) -> Option<Span> {
+    let p = aorta.regexfind.Prev.new(from, wrap)
+    loop {
+        match f.previous(mut p, text) {
+            .Found(h) => {
+                if !is_valid_whole_word(text, h.lo, h.hi, whole_word, word_cfg) { continue }
+                return .Some(Span { lo: h.lo, hi: h.hi })
+            }
+            .More => ()
+            .End => return .None
+        }
+    }
+}
+
+/// Upstream `_getNextMatch(after, captureMatches, forceMove, isRecursed)`. `scope` is the first
+/// find scope or `.None` for the whole document.
+fn get_next_match(st: FindReplaceState, text: str, scope: Option<Span>, after_in: u64, capture: bool, force_move: bool, recursed: bool) -> Option<FoundMatch> {
+    let ww = st.whole_word()
+    let wc = word_config(st)
+    if query_multiline(st.search_string(), st.is_regex()) {
+        let .Some(m) = compile_ml_for(st) else { return .None }
+        let (mlb, mhb): (u64, u64) = match scope {
+            .Some(sc) => (sc.lo, sc.hi)
+            .None => (0u64, text.len()),
+        }
+        let mafter = after_in
+        if mhb < mafter { mafter = mlb }
+        if mafter < mlb { mafter = mlb }
+        let mnext = ml_find_next_word(m, text, mafter, mlb, mhb, true, force_move, capture, ww, wc)
+        let .Some(mm) = mnext else { return .None }
+        let mfm = FoundMatch { span: mm.span, groups: mm.groups, has_groups: capture }
+        if !recursed {
+            let mscopes: Option<Vec<Span>> = match scope {
+                .Some(sc) => .Some(vec_one(sc))
+                .None => .None
+            }
+            if !in_any_scope(mscopes, mfm.span) {
+                return get_next_match(st, text, scope, mfm.span.hi, capture, force_move, true)
+            }
+        }
+        return .Some(mfm)
+    }
+    let .Some(f) = compile_for(st) else { return .None }
+    let (lb, hb): (u64, u64) = match scope {
+        .Some(sc) => (sc.lo, sc.hi)
+        .None => (0u64, text.len()),
+    }
+    let after = after_in
+    if hb < after { after = lb }
+    if after < lb { after = lb }
+    let next = find_next_in(f, text, after, scope, capture, ww, wc)
+    if force_move && next is .Some(nm) && nm.span.empty() && nm.span.lo == after {
+        let a2 = next_search_position(st, text, after)
+        next = find_next_in(f, text, a2, scope, capture, ww, wc)
+    }
+    let .Some(fm) = next else { return .None }
+    if !recursed {
+        let scopes_opt: Option<Vec<Span>> = match scope {
+            .Some(sc) => .Some(vec_one(sc))
+            .None => .None
+        }
+        if !in_any_scope(scopes_opt, fm.span) {
+            return get_next_match(st, text, scope, fm.span.hi, capture, force_move, true)
+        }
+    }
+    .Some(fm)
+}
+
+/// `_getNextMatch` using the decorations' first find scope (or whole document).
+fn get_next_match_decor(m: FindModel, st: FindReplaceState, text: str, after: u64, capture: bool, force_move: bool, recursed: bool) -> Option<FoundMatch> {
+    let first: Option<Span> = match m.decorations.find_scopes() {
+        .Some(list) => if !list.is_empty() { .Some(list[0]) } else { .None }
+        .None => .None
+    }
+    get_next_match(st, text, first, after, capture, force_move, recursed)
+}
+
+/// Search all matches of `st` in `scopes` (expanded) with no MATCHES_LIMIT cap. Used by
+/// Replace All and Select All Matches, like upstream `_findMatches(..., MAX_SAFE_INTEGER)`.
+fn find_all_matches(st: FindReplaceState, text: str, scopes: Option<Vec<Span>>, capture: bool) -> Vec<FoundMatch> {
+    let out: Vec<FoundMatch> = []
+    if st.search_string().is_empty() { return out }
+    let ww = st.whole_word()
+    let wc = word_config(st)
+    if query_multiline(st.search_string(), st.is_regex()) {
+        let .Some(m) = compile_ml_for(st) else { return out }
+        let mlfull = Span { lo: 0, hi: text.len() }
+        let mlranges: Vec<Span> = match scopes {
+            .Some(v) => if v.is_empty() { vec_one(mlfull) } else { v }
+            .None => vec_one(mlfull)
+        }
+        for sc in mlranges {
+            for mm in ml_find_all(m, text, sc.lo, sc.hi, capture) {
+                if !is_valid_whole_word(text, mm.span.lo, mm.span.hi, ww, wc) { continue }
+                if capture {
+                    out.push(FoundMatch { span: mm.span, groups: mm.groups.clone(), has_groups: true })
+                } else {
+                    out.push(FoundMatch { span: mm.span, groups: [], has_groups: false })
+                }
+            }
+        }
+        return out
+    }
+    let .Some(f) = compile_for(st) else { return out }
+    let full = Span { lo: 0, hi: text.len() }
+    let ranges: Vec<Span> = match scopes {
+        .Some(v) => if v.is_empty() { vec_one(full) } else { v }
+        .None => vec_one(full)
+    }
+    for sc in ranges {
+        let s = aorta.regexfind.Scan.from(text, sc.lo)
+        loop {
+            match f.next(mut s, text) {
+                .Found(h) => {
+                    if h.lo > sc.hi || h.hi > sc.hi { break }
+                    if !is_valid_whole_word(text, h.lo, h.hi, ww, wc) { continue }
+                    out.push(found_from_hit(text, move h, capture))
+                }
+                .More => ()
+                .End => break
+            }
+        }
+    }
+    out
+}
+
+fn matches_array(text: str, fm: FoundMatch) -> Option<Vec<str>> {
+    if !fm.has_groups { return .None }
+    let out: Vec<str> = Vec.with_capacity(fm.groups.len())
+    for g in fm.groups {
+        if g.lo == std.u64.MAX {
+            out.push("")
+        } else if g.hi >= g.lo && g.hi <= text.len() {
+            out.push(text[g.lo..g.hi].clone())
+        } else {
+            out.push("")
+        }
+    }
+    .Some(out)
+}
+
+fn replace_pattern_for(st: FindReplaceState) -> ReplacePattern {
+    if st.is_regex() {
+        parse_replace_string(st.replace_string())
+    } else {
+        ReplacePattern.from_static_value(st.replace_string())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replace, Replace All, Select All Matches
+
+/// Upstream `replace()`: if the selection sits on a match, replace it and research(true) on
+/// the new text; otherwise select the next match at/after the selection start. Returns the
+/// queue; the app drains `take_effects()` and applies any `.Replace` edit to the buffer.
+pub fn replace(mut m: FindModel, mut st: FindReplaceState, text: str) {
+    if m.decorations.count() == 0 || st.matches_count == 0 { return }
+    let rp = replace_pattern_for(st)
+    let selection = m.selection
+    let want_caps = has_replacement_patterns(rp) || st.preserve_case()
+    let next = get_next_match_decor(m, st, text, selection.lo, want_caps, false, false)
+    let .Some(nm) = next else { return }
+    if span_eq(selection, nm.span) {
+        let caps = matches_array(text, nm)
+        let replace_string = build_replace_string(rp, caps, st.preserve_case())
+        let edits: Vec<Edit> = [Edit { lo: selection.lo, hi: selection.hi, text: replace_string.clone() }]
+        let anchor = selection.lo + replace_string.len()
+        // VS Code ReplaceCommand: text replaced; model's own content-change handler is ignored.
+        let new_text = apply_edits(text, edits)
+        remap_decor_scopes(mut m, edits)
+        m.effects.push(.Replace { edits, count: 1 })
+        // decorations.setStartPosition(new Position(selection.startLine, startCol + replaceString.length))
+        m.decorations.set_start_position(Span { lo: anchor, hi: anchor })
+        let collapsed = Span { lo: anchor, hi: anchor }
+        // ReplaceCommand leaves the caret collapsed after the inserted text; research(true)
+        // may then select the next match.
+        m.effects.push(.Reveal(collapsed))
+        m.selection = collapsed
+        m.position = anchor
+        research(mut m, mut st, new_text, true, .Keep, collapsed, anchor)
+    } else {
+        // selection does not sit on a match: move to the next match
+        m.decorations.set_start_position(Span { lo: m.position, hi: m.position })
+        set_current_find_match(mut m, mut st, nm.span)
+    }
+}
+
+/// Upstream `replaceAll()`: replace every match (all scopes; no MATCHES_LIMIT cap) in one
+/// plan, then research(false) on the new text. Edits are sorted and touching edits merged like
+/// `ReplaceAllCommand`. Returns `.None` when there is nothing to replace.
+pub fn replace_all(mut m: FindModel, mut st: FindReplaceState, text: str) {
+    if m.decorations.count() == 0 || st.matches_count == 0 { return }
+    let find_scopes = m.decorations.find_scopes()
+    let single_or_none = match find_scopes { .None => true, .Some(v) => v.len() <= 1 }
+    if text.len() > SYNC_SCAN_BYTES && single_or_none {
+        // Large text: build the replacement in bounded slices (no window freeze, even with
+        // far more than MATCHES_LIMIT matches). Results arrive through advance()/tick().
+        let _ = start_all_job(mut m, mut st, text, 0u8)
+        return
+    }
+    let rp = replace_pattern_for(st)
+    let want_caps = has_replacement_patterns(rp) || st.preserve_case()
+    let all = find_all_matches(st, text, find_scopes, want_caps)
+    if all.is_empty() { return }
+    let sel_before = m.selection
+    let count: u64 = all.len()
+    let edits: Vec<Edit> = Vec.with_capacity(all.len())
+    for fm in all {
+        let caps = matches_array(text, fm)
+        let rs = build_replace_string(rp, caps, st.preserve_case())
+        edits.push(Edit { lo: fm.span.lo, hi: fm.span.hi, text: rs })
+    }
+    // Sort ascending by start and merge touching operations (ReplaceAllCommand).
+    sort_edits(mut edits)
+    let merged = merge_edits(edits)
+    let new_sel = map_span(sel_before, merged)
+    let new_text = apply_edits(text, merged)
+    remap_decor_scopes(mut m, merged)
+    m.effects.push(.Replace { edits: merged.clone(), count })
+    // ReplaceAllCommand tracks the selection through the edits; report it to the app.
+    m.effects.push(.Reveal(new_sel))
+    m.selection = new_sel
+    m.position = new_sel.hi
+    research(mut m, mut st, new_text, false, .Keep, new_sel, new_sel.hi)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Whole-text Replace All / Select All Matches job (bounded slices for large texts)
+
+/// `AllJob.mode`: build the replaced text, or collect the match spans for Select All Matches.
+priv struct AllJob {
+    mode: u8 = 0u8
+    finder: Option<aorta.regexfind.Finder> = .None
+    scan: aorta.regexfind.Scan = aorta.regexfind.Scan.from("", 0)
+    ml: bool = false
+    ml_state: MlState = MlState {}
+    ml_matcher: Option<regex.Matcher> = .None
+    scopes: Vec<Span> = []
+    scope_index: u64 = 0
+    started: bool = false
+    done: bool = false
+    error: str = ""
+    windows: u64 = 0
+    rp: ReplacePattern = ReplacePattern {}
+    preserve: bool = false
+    want_caps: bool = false
+    out: str = ""
+    copied: u64 = 0
+    count: u64 = 0
+    sel_lo_orig: u64 = 0
+    sel_hi_orig: u64 = 0
+    sel_lo: u64 = 0
+    sel_hi: u64 = 0
+    scope_delta: i64 = 0
+    spans: Vec<Span> = []
+    whole_word: bool = false
+    word_cfg: aorta.search.WordConfig = aorta.search.WordConfig {}
+}
+
+priv enum AllStep { Found(FoundMatch), More, End }
+
+fn shift_u64(base: u64, delta: i64) -> u64 {
+    if delta >= 0 { base + delta.to_u64() } else {
+        let d = (0i64 - delta).to_u64()
+        if base > d { base - d } else { 0 }
+    }
+}
+
+fn alljob_step(mut j: AllJob, text: str) -> AllStep {
+    if j.done { return .End }
+    loop {
+        if j.scope_index >= j.scopes.len() { j.done = true; return .End }
+        let sc = j.scopes[j.scope_index]
+        if !j.started {
+            if j.ml {
+                let mov = std.mem.replace(mut j.ml_matcher, .None)
+                let .Some(m) = mov else { j.done = true; return .End }
+                j.ml_matcher = .Some(m)
+                j.ml_state = ml_start(sc.lo, sc.hi)
+            } else {
+                j.scan = aorta.regexfind.Scan.from(text, sc.lo)
+            }
+            j.started = true
+        }
+        if j.ml {
+            let mov = std.mem.replace(mut j.ml_matcher, .None)
+            let .Some(m) = mov else { j.done = true; return .End }
+            let step = ml_step_with_groups(mut j.ml_state, text, m, j.mode == 0u8 && j.want_caps)
+            j.ml_matcher = .Some(m)
+            match move step {
+                .Found(mm) => {
+                    if mm.span.lo > sc.hi || mm.span.hi > sc.hi || mm.span.hi < mm.span.lo {
+                        j.started = false
+                        j.scope_index += 1
+                        continue
+                    }
+                    if !is_valid_whole_word(text, mm.span.lo, mm.span.hi, j.whole_word, j.word_cfg) { continue }
+                    let fm = FoundMatch { span: mm.span, groups: mm.groups, has_groups: j.mode == 0u8 && j.want_caps }
+                    return .Found(fm)
+                }
+                .More => { j.windows += 1; return .More }
+                .End => { j.started = false; j.scope_index += 1; continue }
+            }
+        }
+        let mov = std.mem.replace(mut j.finder, .None)
+        let .Some(f) = mov else { j.done = true; return .End }
+        let step = f.next(mut j.scan, text)
+        j.finder = .Some(f)
+        match move step {
+            .Found(h) => {
+                if h.lo > sc.hi || h.hi > sc.hi || h.hi < h.lo {
+                    j.started = false
+                    j.scope_index += 1
+                    continue
+                }
+                if !is_valid_whole_word(text, h.lo, h.hi, j.whole_word, j.word_cfg) { continue }
+                let fm = found_from_hit(text, move h, j.mode == 0u8 && j.want_caps)
+                return .Found(fm)
+            }
+            .More => { j.windows += 1; return .More }
+            .End => { j.started = false; j.scope_index += 1; continue }
+        }
+    }
+}
+
+fn alljob_advance(mut j: AllJob, text: str, max_windows: u64, started_ns: u64, budget_ns: u64) -> bool {
+    if j.done { return true }
+    let win_cap = if max_windows == 0 { 1 } else { max_windows }
+    let win: u64 = 0
+    loop {
+        if j.done { return true }
+        if budget_ns > 0 && std.perf.now_ns() - started_ns >= budget_ns { return false }
+        let step = alljob_step(mut j, text)
+        match move step {
+            .End => { j.done = true; return true }
+            .More => {
+                win += 1
+                if win >= win_cap { return false }
+            }
+            .Found(fm) => {
+                if j.mode == 1u8 {
+                    j.spans.push(fm.span)
+                    continue
+                }
+                let lo = fm.span.lo
+                let hi = fm.span.hi
+                if lo < j.copied { continue }
+                let caps = matches_array(text, fm)
+                let rs = build_replace_string(j.rp, caps, j.preserve)
+                let rlen = rs.len()
+                j.out.push(text[j.copied..lo])
+                j.out.push(rs)
+                let delta = rlen.to_i64() - (hi - lo).to_i64()
+                if hi <= j.sel_lo_orig { j.sel_lo = shift_u64(j.sel_lo, delta) }
+                if hi <= j.sel_hi_orig { j.sel_hi = shift_u64(j.sel_hi, delta) }
+                j.scope_delta += delta
+                j.copied = hi
+                j.count += 1
+            }
+        }
+    }
+}
+
+fn start_all_job(mut m: FindModel, mut st: FindReplaceState, text: str, mode: u8) -> bool {
+    m.error = ""
+    if st.search_string().is_empty() { return false }
+    let full = Span { lo: 0, hi: text.len() }
+    let ranges: Vec<Span> = match m.decorations.find_scopes() {
+        .Some(v) => if v.is_empty() { vec_one(full) } else { v }
+        .None => vec_one(full)
+    }
+    let j = AllJob { mode, scopes: ranges, sel_lo_orig: m.selection.lo, sel_hi_orig: m.selection.hi, sel_lo: m.selection.lo, sel_hi: m.selection.hi, whole_word: st.whole_word(), word_cfg: word_config(st) }
+    if mode == 0u8 {
+        j.rp = replace_pattern_for(st)
+        j.preserve = st.preserve_case()
+        j.want_caps = has_replacement_patterns(j.rp) || j.preserve
+    }
+    if query_multiline(st.search_string(), st.is_regex()) {
+        match (try compile_ml(st.search_string(), st.match_case(), false, st.is_regex())) {
+            .Ok(matcher) => { j.ml = true; j.ml_matcher = .Some(matcher) }
+            .Err(bad) => { m.error = bad.why.clone(); return false }
+        }
+    } else {
+        match (try aorta.regexfind.Finder.new(make_query(st))) {
+            .Ok(f) => { j.finder = .Some(move f) }
+            .Err(bad) => { m.error = bad.why.clone(); return false }
+        }
+    }
+    m.rjob = .Some(move j)
+    m.replacing = true
+    m.scanning = true
+    true
+}
+
+fn finish_all_job(mut m: FindModel, mut st: FindReplaceState, text: str) {
+    let mov = std.mem.replace(mut m.rjob, .None)
+    let .Some(j) = mov else { m.replacing = false; return }
+    m.replacing = false
+    m.scanning = false
+    if j.error != "" { m.error = j.error.clone() }
+    if j.mode == 1u8 {
+        if j.spans.is_empty() { return }
+        let sels = std.mem.replace(mut j.spans, [])
+        let editor_sel = m.selection
+        let primary: u64 = 0
+        let has_primary = false
+        for i in 0..sels.len() {
+            if span_eq(sels[i], editor_sel) { primary = i; has_primary = true; break }
+        }
+        if has_primary && primary > 0 {
+            let reordered: Vec<Span> = Vec.with_capacity(sels.len())
+            reordered.push(editor_sel)
+            for i in 0..sels.len() {
+                if i != primary { reordered.push(sels[i]) }
+            }
+            m.effects.push(.SelectAll(reordered))
+        } else {
+            m.effects.push(.SelectAll(sels))
+        }
+        return
+    }
+    if j.count == 0 { return }
+    let out_text = std.mem.replace(mut j.out, "")
+    let count = j.count
+    if j.copied <= text.len() { out_text.push(text[j.copied..text.len()]) }
+    let delta_total = j.scope_delta
+    match m.decorations.find_scopes() {
+        .Some(list) => {
+            if list.len() == 1 {
+                let next_scopes: Vec<Span> = Vec.with_capacity(1)
+                let sc = list[0]
+                next_scopes.push(Span { lo: sc.lo, hi: shift_u64(sc.hi, delta_total) })
+                m.decorations.set_scopes(.Some(next_scopes))
+            }
+        }
+        .None => ()
+    }
+    let new_sel = Span { lo: j.sel_lo, hi: j.sel_hi }
+    m.effects.push(.ReplaceText { text: out_text.clone(), count })
+    m.effects.push(.Reveal(new_sel))
+    m.selection = new_sel
+    m.position = new_sel.hi
+    research(mut m, mut st, out_text, false, .Keep, new_sel, new_sel.hi)
+}
+
+fn sort_edits(mut edits: Vec<Edit>) {
+    // Insertion sort: edit lists are small in practice and this keeps the code simple.
+    let n = edits.len()
+    for i in 1..n {
+        let cur = Edit { lo: edits[i].lo, hi: edits[i].hi, text: edits[i].text.clone() }
+        let j = i
+        while j > 0 && edits[j - 1].lo > cur.lo {
+            edits[j] = Edit { lo: edits[j - 1].lo, hi: edits[j - 1].hi, text: edits[j - 1].text.clone() }
+            j -= 1
+        }
+        edits[j] = cur
+    }
+}
+
+fn merge_edits(edits: Vec<Edit>) -> Vec<Edit> {
+    let out: Vec<Edit> = []
+    if edits.is_empty() { return out }
+    let cur = Edit { lo: edits[0].lo, hi: edits[0].hi, text: edits[0].text.clone() }
+    for i in 1..edits.len() {
+        let e = edits[i]
+        if cur.hi == e.lo {
+            cur.hi = e.hi
+            cur.text.push(e.text.clone())
+        } else {
+            out.push(Edit { lo: cur.lo, hi: cur.hi, text: cur.text.clone() })
+            cur = Edit { lo: e.lo, hi: e.hi, text: e.text.clone() }
+        }
+    }
+    out.push(cur)
+    out
+}
+
+/// Upstream `selectAllMatches()`: every match in every scope (no MATCHES_LIMIT cap), keeping
+/// the current editor selection first (primary) when it equals one of them.
+pub fn select_all_matches(mut m: FindModel, mut st: FindReplaceState, text: str) {
+    if m.decorations.count() == 0 || st.matches_count == 0 { return }
+    if text.len() > SYNC_SCAN_BYTES {
+        // Large text: collect the spans in bounded slices; Effect.SelectAll arrives via tick().
+        let _ = start_all_job(mut m, mut st, text, 1u8)
+        return
+    }
+    let find_scopes = m.decorations.find_scopes()
+    let all = find_all_matches(st, text, find_scopes, false)
+    if all.is_empty() { return }
+    let sels: Vec<Span> = Vec.with_capacity(all.len())
+    for fm in all { sels.push(fm.span) }
+    let editor_sel = m.selection
+    let primary: u64 = 0
+    let has_primary = false
+    for i in 0..sels.len() {
+        if span_eq(sels[i], editor_sel) { primary = i; has_primary = true; break }
+    }
+    if has_primary && primary > 0 {
+        let reordered: Vec<Span> = Vec.with_capacity(sels.len())
+        reordered.push(editor_sel)
+        for i in 0..sels.len() {
+            if i != primary { reordered.push(sels[i]) }
+        }
+        m.effects.push(.SelectAll(reordered))
+    } else {
+        m.effects.push(.SelectAll(sels))
+    }
+}
+
+/// Upstream content-change hook: remember the cursor as start position and re-research
+/// without moving the cursor. `flush` resets the decorations first (model.setValue()).
+pub fn content_changed(mut m: FindModel, mut st: FindReplaceState, text: str, sel: Span, pos: u64, flush: bool) {
+    if flush { m.decorations.reset() }
+    m.decorations.set_start_position(Span { lo: pos, hi: pos })
+    m.selection = sel
+    m.position = pos
+    research(mut m, mut st, text, false, .Keep, sel, pos)
+}
+
+/// Upstream cursor-position hook for explicit moves, undo and redo: only updates the
+/// decorations start position (which clears the highlighted match).
+pub fn cursor_moved(mut m: FindModel, sel: Span, pos: u64, explicit: bool) {
+    m.selection = sel
+    m.position = pos
+    if explicit {
+        m.decorations.set_start_position(Span { lo: pos, hi: pos })
+    }
+}
+
+/// Find-match search helper exposed for tests: all matches of `term` in `text` under the given
+/// options and scopes (whole-document when scopes is `.None`), capped at MATCHES_LIMIT.
+pub fn search_spans(term: str, text: str, is_regex: bool, match_case: bool, whole_word: bool, scopes: Option<Vec<Span>>, cap: u64) -> Vec<Span> {
+    search_spans_with_separators(term, text, is_regex, match_case, whole_word, aorta.search.DEFAULT_WORD_SEPARATORS, scopes, cap)
+}
+
+/// Like [[search_spans]], using an explicit `editor.wordSeparators` string for Whole Word matching.
+pub fn search_spans_with_separators(term: str, text: str, is_regex: bool, match_case: bool, whole_word: bool, word_separators: str, scopes: Option<Vec<Span>>, cap: u64) -> Vec<Span> {
+    let q = aorta.regexfind.Query { term: term.clone(), match_case, word: false, regex: is_regex, replace: .None, window: SCAN_WINDOW, long_line: SCAN_LONG_LINE }
+    let wc = aorta.search.WordConfig { separators: word_separators.clone(), match_case, allow_empty: true }
+    let out: Vec<Span> = []
+    if term.is_empty() { return out }
+    match (try aorta.regexfind.Finder.new(q)) {
+        .Ok(f) => {
+            let raw: Option<Vec<Span>> = scopes
+            let resolved: Vec<Span> = match raw {
+                .Some(v) => resolve_scopes(text, v)
+                .None => [Span { lo: 0, hi: text.len() }]
+            }
+            for sc in resolved {
+                let s = aorta.regexfind.Scan.from(text, sc.lo)
+                loop {
+                    match f.next(mut s, text) {
+                        .Found(h) => {
+                            if h.lo > sc.hi || h.hi > sc.hi { break }
+                            if !is_valid_whole_word(text, h.lo, h.hi, whole_word, wc) { continue }
+                            out.push(Span { lo: h.lo, hi: h.hi })
+                            if cap > 0 && out.len() >= cap { return out }
+                        }
+                        .More => ()
+                        .End => break
+                    }
+                }
+            }
+        }
+        .Err(_) => ()
+    }
+    out
+}

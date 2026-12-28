@@ -1,0 +1,568 @@
+/// The words of one open text, kept up to date from its edits, for word based suggestions.
+/// What counts as a word follows VS Code 1.151.0 (`textualSuggest` in
+/// src/vs/editor/common/services/editorWebWorker.ts with the default word definition of
+/// core/wordHelper.ts): runs of characters that are not separators or white space, numbers with a
+/// fraction kept whole, and nothing that reads as a number. MIT License, Copyright (c) Microsoft.
+///
+/// An edit only marks rows (`splice`); `pump` and `pump_for` read marked rows later, a bounded
+/// amount of text or of time at a time.
+namespace aorta.editorcore
+
+/// Texts above this many bytes are not indexed (`TextModel._MODEL_SYNC_LIMIT`).
+pub const WORD_INDEX_MAX_TEXT: u64 = 52_428_800
+/// Lines above this many bytes offer no words: a row is read in one piece, and this keeps the
+/// longest one within a few milliseconds (VS Code stops tokenizing at the same length).
+pub const WORD_INDEX_MAX_LINE: u64 = 20_000
+/// Longer words are not offered.
+pub const WORD_INDEX_MAX_WORD: u64 = 256
+/// Distinct words kept per text.
+pub const WORD_INDEX_MAX_WORDS: u64 = 100_000
+
+priv const CHUNK_ROWS: u64 = 128
+priv const SMALL_INSERT: u64 = 32
+/// Bytes read between two looks at the clock.
+priv const CLOCK_EVERY: u64 = 512
+
+/// What one `pump` may still do.
+priv struct Meter {
+    spent: u64 = 0
+    budget: u64 = 0
+    /// `std.perf.now_ns()` to stop at; 0 for no time limit.
+    until: u64 = 0
+    look_at: u64 = CLOCK_EVERY
+    done: bool = false
+}
+
+priv fn Meter.add(mut m: Meter, bytes: u64) {
+    m.spent += bytes + 16
+    if m.spent >= m.budget { m.done = true; return }
+    if m.until > 0 && m.spent >= m.look_at {
+        m.look_at = m.spent + CLOCK_EVERY
+        if std.perf.now_ns() >= m.until { m.done = true }
+    }
+}
+
+/// One row's slice of its chunk's flat word-id ring: `[off, off + len)` in `ids`.
+@derive(Copy)
+priv struct WordLine {
+    off: u32 = 0
+    len: u32 = 0
+    dirty: bool = false
+}
+
+/// A run of rows: `gap` rows never read, or one entry per row in `lines`. All per-row word ids
+/// live once in `ids` (no `Vec<u32>` per row), which keeps a whole 300k-row index small.
+priv struct WordChunk {
+    gap: u64 = 0
+    lines: Vec<WordLine> = []
+    ids: Vec<u32> = []
+    dirty: u64 = 0
+}
+
+priv fn WordChunk.rows(c: WordChunk) -> u64 { c.gap + c.lines.len() }
+
+priv fn WordChunk.ids_of(c: WordChunk, k: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let line = c.lines[k]
+    let off = line.off.to_u64()
+    for j in 0..line.len.to_u64() { out.push(c.ids[off + j]) }
+    out
+}
+
+/// Append a row whose ids are the slice `ids`.
+priv fn WordChunk.add_line(mut c: WordChunk, ids: [u32], dirty: bool) {
+    let off: u64 = c.ids.len()
+    for j in 0..ids.len { c.ids.push(ids[j]) }
+    c.lines.push(WordLine { off: off.to_u32(), len: ids.len.to_u32(), dirty })
+}
+
+/// Insert an empty row at `k` (nothing to add to `ids` yet).
+priv fn WordChunk.insert_blank(mut c: WordChunk, k: u64, dirty: bool) {
+    let off: u64 = if k == 0u64 {
+        0u64
+    } else {
+        let prev = c.lines[k - 1u64]
+        (prev.off.to_u64() + prev.len.to_u64())
+    }
+    try {
+        c.lines.insert(k, WordLine { off: off.to_u32(), len: 0u32, dirty })?;
+    } catch { std.NotFound { .. } => () }
+}
+
+/// Remove row `k`, returning its ids and shifting the rows after it down in `ids`.
+priv fn WordChunk.take_line(mut c: WordChunk, k: u64) -> Vec<u32> {
+    let line = c.lines[k]
+    let off = line.off.to_u64()
+    let len = line.len.to_u64()
+    let out: Vec<u32> = []
+    for j in 0..len { out.push(c.ids[off + j]) }
+    if len > 0u64 {
+        let total: u64 = c.ids.len()
+        let tail: u64 = total - (off + len)
+        for j in 0..tail { c.ids[off + j] = c.ids[off + len + j] }
+        c.ids.truncate(total - len)
+        for j in k + 1u64..c.lines.len() {
+            c.lines[j].off = (c.lines[j].off.to_u64() - len).to_u32()
+        }
+    }
+    try { let _ = c.lines.remove(k)? } catch { std.NotFound { .. } => () }
+    out
+}
+
+/// Replace row `k`'s ids in place; when the count is unchanged no other row moves, and when it
+/// changes only this chunk's tail shifts.
+priv fn WordChunk.replace_line(mut c: WordChunk, k: u64, ids: [u32], dirty: bool) {
+    let line = c.lines[k]
+    let off = line.off.to_u64()
+    let old_len = line.len.to_u64()
+    let new_len = ids.len
+    if new_len == old_len {
+        for j in 0..new_len { c.ids[off + j] = ids[j] }
+        c.lines[k] = WordLine { off: line.off, len: line.len, dirty }
+        return
+    }
+    let tail: Vec<u32> = []
+    let old_end = off + old_len
+    for j in old_end..c.ids.len() { tail.push(c.ids[j]) }
+    c.ids.truncate(off)
+    for j in 0..new_len { c.ids.push(ids[j]) }
+    for j in 0..tail.len() { c.ids.push(tail[j]) }
+    let grow = new_len > old_len
+    let delta = if grow { new_len - old_len } else { old_len - new_len }
+    for j in k + 1u64..c.lines.len() {
+        let at = c.lines[j].off.to_u64()
+        c.lines[j].off = (if grow { at + delta } else { at - delta }).to_u32()
+    }
+    c.lines[k] = WordLine { off: off.to_u32(), len: new_len.to_u32(), dirty }
+}
+
+pub struct WordIndex {
+    priv chunks: Vec<WordChunk> = []
+    priv ids: Map<str, u32> = Map.new()
+    priv words: Vec<str> = []
+    priv counts: Vec<u32> = []
+    priv free: Vec<u32> = []
+    /// Words currently in the text.
+    pub distinct: u64 = 0
+    /// Changes when a word appears in or disappears from the text.
+    pub version: u64 = 1
+    /// Rows waiting to be read.
+    pub pending: u64 = 0
+    /// Rows of the text, read or not.
+    pub rows: u64 = 0
+}
+
+/// Bytes of the white space character at `at`, 0 when there is none (JavaScript's `\s`).
+priv fn space_len(s: str, at: u64) -> u64 {
+    let b = s.byte(at)
+    if b == 32u8 || b >= 9u8 && b <= 13u8 { return 1 }
+    if b < 194u8 { return 0 }
+    let n = s.len()
+    if b == 194u8 { return if at + 1 < n && s.byte(at + 1) == 160u8 { 2 } else { 0 } }
+    if at + 2 >= n { return 0 }
+    let c = s.byte(at + 1)
+    let d = s.byte(at + 2)
+    let wide = b == 225u8 && c == 154u8 && d == 128u8
+        || b == 226u8 && c == 128u8 && (d >= 128u8 && d <= 138u8 || d == 168u8 || d == 169u8 || d == 175u8)
+        || b == 226u8 && c == 129u8 && d == 159u8
+        || b == 227u8 && c == 128u8 && d == 128u8
+        || b == 239u8 && c == 187u8 && d == 191u8
+    if wide { 3 } else { 0 }
+}
+
+/// `USUAL_WORD_SEPARATORS` as ranges: this runs for every byte indexed.
+priv fn is_separator(b: u8) -> bool {
+    b >= 33u8 && b <= 47u8 || b >= 58u8 && b <= 64u8 || b >= 91u8 && b <= 94u8 || b == 96u8 || b >= 123u8 && b <= 126u8
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn is_ascii_word(b: u8) -> bool {
+    is_digit(b) || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 95u8
+}
+
+/// End of `-?\d*\.\d\w*` starting at `at`, or `at` when it does not match there.
+priv fn fraction_end(s: str, at: u64) -> u64 {
+    let n = s.len()
+    let i = at
+    if s.byte(i) == 45u8 { i += 1 }
+    while i < n && is_digit(s.byte(i)) { i += 1 }
+    if i + 1 >= n || s.byte(i) != 46u8 || !is_digit(s.byte(i + 1)) { return at }
+    i += 2
+    while i < n && is_ascii_word(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn digits_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+    i
+}
+
+/// Whether JavaScript's `Number(word)` is a number; VS Code never suggests those.
+priv fn reads_as_number(w: str) -> bool {
+    let n = w.len()
+    if n == 0 { return false }
+    if n > 2 && w.byte(0) == 48u8 {
+        let kind = w.byte(1) | 32u8
+        if kind == 120u8 || kind == 98u8 || kind == 111u8 {
+            for i in 2..n {
+                let c = w.byte(i)
+                let ok = if kind == 120u8 { is_digit(c) || (c | 32u8) >= 97u8 && (c | 32u8) <= 102u8 }
+                    else if kind == 98u8 { c == 48u8 || c == 49u8 }
+                    else { c >= 48u8 && c <= 55u8 }
+                if !ok { return false }
+            }
+            return true
+        }
+    }
+    let i: u64 = if w.byte(0) == 45u8 || w.byte(0) == 43u8 { 1 } else { 0 }
+    if w[i..n] == "Infinity" { return true }
+    let whole = digits_end(w, i)
+    let digits = whole - i
+    i = whole
+    if i < n && w.byte(i) == 46u8 {
+        let frac = digits_end(w, i + 1)
+        digits += frac - i - 1
+        i = frac
+    }
+    if digits == 0 { return false }
+    if i < n && (w.byte(i) | 32u8) == 101u8 {
+        let from: u64 = if i + 1 < n && (w.byte(i + 1) == 45u8 || w.byte(i + 1) == 43u8) { i + 2 } else { i + 1 }
+        let end = digits_end(w, from)
+        if end == from { return false }
+        i = end
+    }
+    i == n
+}
+
+@derive(Copy)
+priv struct WordStep {
+    start: u64 = 0
+    end: u64 = 0
+    next: u64 = 0
+    has: bool = false
+}
+
+/// The next step of a line scan starting at `at`: a word `[start, end)` when `has`, then `next`
+/// is where scanning resumes (whitespace or the separator itself).
+priv fn word_step(line: str, at: u64) -> WordStep {
+    let n = line.len()
+    let b = line.byte(at)
+    let start = at
+    let i = at
+    if b == 45u8 || b == 46u8 || is_digit(b) { i = fraction_end(line, i) }
+    if i == start {
+        while i < n {
+            let c = line.byte(i)
+            if space_len(line, i) > 0 || c < 128u8 && is_separator(c) { break }
+            i += 1
+            while i < n && !line.is_char_boundary(i) { i += 1 }
+        }
+    }
+    if i == start {
+        let space = space_len(line, i)
+        return WordStep { next: at + if space > 0 { space } else { 1 }, has: false }
+    }
+    WordStep { start, end: i, next: i, has: true }
+}
+
+/// The words of one line in order, repeats included.
+pub fn line_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let step = word_step(line, i)
+        i = step.next
+        if step.has && step.end - step.start <= WORD_INDEX_MAX_WORD {
+            let word: view str = line[step.start..step.end]
+            if !reads_as_number(word) { out.push(word.to_owned()) }
+        }
+    }
+    out
+}
+
+/// An index of a text with `rows` lines, none of them read yet.
+pub fn WordIndex.new(rows: u64) -> WordIndex {
+    let w = WordIndex {}
+    if rows > 0 { w.chunks.push(WordChunk { gap: rows }) }
+    w.pending = rows
+    w.rows = rows
+    w
+}
+
+/// Add one occurrence of `word` (borrowed from the line being read); only a newly seen word
+/// allocates its owned spelling.
+priv fn WordIndex.intern_view(mut w: WordIndex, word: view str) -> Option<u32> {
+    if w.ids.lookup_str(word) is .Some(id) {
+        w.counts[id.to_u64()] += 1u32
+        return .Some(id)
+    }
+    if w.distinct >= WORD_INDEX_MAX_WORDS { return .None }
+    let id: u32 = if w.free.is_empty() {
+        w.words.push(word.to_owned())
+        w.counts.push(1u32)
+        (w.words.len() - 1).to_u32()
+    } else {
+        let at = w.free[w.free.len() - 1]
+        w.free.truncate(w.free.len() - 1)
+        w.words[at.to_u64()] = word.to_owned()
+        w.counts[at.to_u64()] = 1u32
+        at
+    }
+    w.ids.insert_str_view(word, id)
+    w.distinct += 1
+    w.version += 1
+    .Some(id)
+}
+
+priv fn WordIndex.release(mut w: WordIndex, ids: Vec<u32>) {
+    for k in 0..ids.len() {
+        let id = ids[k]
+        w.counts[id.to_u64()] -= 1u32
+        if w.counts[id.to_u64()] == 0u32 {
+            let _ = w.ids.remove(w.words[id.to_u64()].clone())
+            w.words[id.to_u64()] = ""
+            w.free.push(id)
+            w.distinct -= 1
+            w.version += 1
+        }
+    }
+}
+
+/// The chunk holding `row` and the row's place in it; past the end, `(chunk count, 0)`.
+priv fn WordIndex.locate(w: WordIndex, row: u64) -> (u64, u64) {
+    let left = row
+    for i in 0..w.chunks.len() {
+        let n = w.chunks[i].rows()
+        if left < n { return (i, left) }
+        left -= n
+    }
+    (w.chunks.len(), 0)
+}
+
+priv fn WordIndex.put_chunk(mut w: WordIndex, at: u64, move c: WordChunk) {
+    if at >= w.chunks.len() { w.chunks.push(move c); return }
+    try { w.chunks.insert(at, move c)? } catch { std.NotFound { .. } => () }
+}
+
+priv fn WordIndex.drop_chunk(mut w: WordIndex, at: u64) {
+    try { let _ = w.chunks.remove(at)? } catch { std.NotFound { .. } => () }
+}
+
+/// Split chunk `i` so that a chunk starts `off` rows into it.
+priv fn WordIndex.split(mut w: WordIndex, i: u64, off: u64) {
+    if w.chunks[i].gap > 0 {
+        let rest = w.chunks[i].gap - off
+        w.chunks[i].gap = off
+        w.put_chunk(i + 1, WordChunk { gap: rest })
+        return
+    }
+    let tail = WordChunk {}
+    let split_at: u64 = if off < w.chunks[i].lines.len() {
+        w.chunks[i].lines[off].off.to_u64()
+    } else {
+        w.chunks[i].ids.len()
+    }
+    for j in split_at..w.chunks[i].ids.len() { tail.ids.push(w.chunks[i].ids[j]) }
+    for k in off..w.chunks[i].lines.len() {
+        let src = w.chunks[i].lines[k]
+        if src.dirty { tail.dirty += 1 }
+        tail.lines.push(WordLine { off: (src.off.to_u64() - split_at).to_u32(), len: src.len, dirty: src.dirty })
+    }
+    w.chunks[i].lines.truncate(off)
+    w.chunks[i].ids.truncate(split_at)
+    w.chunks[i].dirty -= tail.dirty
+    w.put_chunk(i + 1, move tail)
+}
+
+priv fn WordIndex.mark_row(mut w: WordIndex, row: u64) {
+    let (i, off) = w.locate(row)
+    if i >= w.chunks.len() || w.chunks[i].gap > 0 || w.chunks[i].lines[off].dirty { return }
+    w.chunks[i].lines[off].dirty = true
+    w.chunks[i].dirty += 1
+    w.pending += 1
+}
+
+priv fn WordIndex.remove_rows(mut w: WordIndex, row: u64, count: u64) {
+    let left = count
+    while left > 0 {
+        let (i, off) = w.locate(row)
+        if i >= w.chunks.len() { return }
+        let here = w.chunks[i].rows() - off
+        let take = if left < here { left } else { here }
+        if w.chunks[i].gap > 0 {
+            w.chunks[i].gap -= take
+            w.pending -= take
+        } else {
+            for _ in 0..take {
+                let was_dirty = w.chunks[i].lines[off].dirty
+                let old = w.chunks[i].take_line(off)
+                w.release(old)
+                if was_dirty {
+                    w.chunks[i].dirty -= 1
+                    w.pending -= 1
+                }
+            }
+        }
+        left -= take
+        if w.chunks[i].rows() == 0 { w.drop_chunk(i) }
+    }
+}
+
+priv fn WordIndex.insert_rows(mut w: WordIndex, row: u64, count: u64) {
+    let (i, off) = w.locate(row)
+    w.pending += count
+    // Typing adds a row at a time: keep those inside the chunk they land in.
+    if count <= SMALL_INSERT && i < w.chunks.len() && w.chunks[i].gap == 0 {
+        for k in 0..count { w.chunks[i].insert_blank(off + k, true) }
+        w.chunks[i].dirty += count
+        if w.chunks[i].lines.len() > CHUNK_ROWS * 2 { w.split(i, CHUNK_ROWS) }
+        return
+    }
+    if off > 0 { w.split(i, off) }
+    w.put_chunk(if off > 0 { i + 1 } else { i }, WordChunk { gap: count })
+}
+
+/// Rows `[first, first + old)` became rows `[first, first + new)`. Reads no text.
+pub fn WordIndex.splice(mut w: WordIndex, first: u64, old: u64, new: u64) {
+    let keep = if old < new { old } else { new }
+    w.rows = w.rows + new - old
+    for k in 0..keep { w.mark_row(first + k) }
+    if old > keep { w.remove_rows(first + keep, old - keep) }
+    if new > keep { w.insert_rows(first + keep, new - keep) }
+}
+
+/// The new ids of one row, written into `ids` (cleared first). Adding before the caller releases
+/// the old ids leaves `version` alone for unchanged words. Returns the line's byte size.
+priv fn WordIndex.read_row_into(mut w: WordIndex, rope: aorta.rope.Rope, row: u64,
+    mut reader: aorta.rope.LineReader, mut ids: Vec<u32>) -> u64 {
+    ids.clear()
+    let at = reader.row()
+    if at == std.u64.MAX || row < at || row - at > 16u64 {
+        if !reader.seek(rope, row) { return 0 }
+    } else {
+        for _ in 0..row - at {
+            if reader.next_line(rope, 0u64) is .None { return 0 }
+        }
+    }
+    let .Some(lt) = reader.next_line(rope, WORD_INDEX_MAX_LINE) else { return 0 }
+    let size = lt.len
+    if size == 0 || size > WORD_INDEX_MAX_LINE { return 0 }
+    let line = lt.text
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let step = word_step(line, i)
+        i = step.next
+        if step.has && step.end - step.start <= WORD_INDEX_MAX_WORD {
+            let word: view str = line[step.start..step.end]
+            if !reads_as_number(word) {
+                if w.intern_view(word) is .Some(id) { ids.push(id) }
+            }
+        }
+    }
+    size
+}
+
+/// Read waiting rows of `rope` until about `budget` bytes are done. Returns the rows still waiting.
+pub fn WordIndex.pump(mut w: WordIndex, rope: aorta.rope.Rope, budget: u64) -> u64 {
+    w.pump_until(rope, budget, 0)
+}
+
+/// Read waiting rows until `budget` bytes are done or `std.perf.now_ns()` reaches `until`
+/// (0: no time limit). At least one waiting row is read. Returns the rows still waiting.
+pub fn WordIndex.pump_until(mut w: WordIndex, rope: aorta.rope.Rope, budget: u64, until: u64) -> u64 {
+    let meter = Meter { budget, until, done: budget == 0 }
+    let row_ids: Vec<u32> = []
+    let reader = aorta.rope.LineReader.new()
+    let i: u64 = 0
+    let base: u64 = 0
+    while i < w.chunks.len() && !meter.done && w.pending > 0 {
+        if w.chunks[i].gap > 0 {
+            // Turn the front of a gap into read rows, joining a short chunk before it.
+            if i == 0 || w.chunks[i - 1].gap > 0 || w.chunks[i - 1].lines.len() >= CHUNK_ROWS {
+                w.put_chunk(i, WordChunk {})
+                i += 1
+            }
+            let to = i - 1
+            while w.chunks[i].gap > 0 && w.chunks[to].lines.len() < CHUNK_ROWS && !meter.done {
+                let size = w.read_row_into(rope, base, mut reader, mut row_ids)
+                w.chunks[to].add_line(row_ids.view_of(), false)
+                w.chunks[i].gap -= 1
+                w.pending -= 1
+                base += 1
+                meter.add(size)
+            }
+            if w.chunks[i].gap == 0 { w.drop_chunk(i) }
+            continue
+        }
+        let k: u64 = 0
+        while w.chunks[i].dirty > 0 && k < w.chunks[i].lines.len() && !meter.done {
+            if w.chunks[i].lines[k].dirty {
+                let old = w.chunks[i].ids_of(k)
+                let size = w.read_row_into(rope, base + k, mut reader, mut row_ids)
+                w.release(old)
+                w.chunks[i].replace_line(k, row_ids.view_of(), false)
+                w.chunks[i].dirty -= 1
+                w.pending -= 1
+                meter.add(size)
+            }
+            k += 1
+        }
+        base += w.chunks[i].lines.len()
+        i += 1
+    }
+    w.pending
+}
+
+/// Whether `word` starts with the already lowercased ASCII `low`, without copying either.
+priv fn starts_with_fold(word: str, low: str) -> bool {
+    if word.len() < low.len() { return false }
+    for i in 0..low.len() {
+        let b = word.byte(i)
+        let folded = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if folded != low.byte(i) { return false }
+    }
+    true
+}
+
+/// Add every word starting with `prefix` (any case) except `skip` to `out`, once each, until it
+/// holds `limit` of them.
+pub fn WordIndex.collect(w: WordIndex, prefix: str, skip: str, limit: u64, mut seen: Map<str, bool>, mut out: Vec<str>) {
+    let low = std.text.ascii_lower_str(prefix)
+    let prefix_len = low.len()
+    for i in 0..w.words.len() {
+        if out.len() >= limit { return }
+        if w.counts[i] == 0u32 || w.words[i] == skip { continue }
+        if prefix_len > 0 && !starts_with_fold(w.words[i], low) { continue }
+        if seen.contains_str(w.words[i]) { continue }
+        let key: view str = w.words[i]
+        seen.insert_str_view(key, true)
+        out.push(w.words[i].clone())
+    }
+}
+
+/// The word of `line` that touches byte `at`, empty when there is none.
+pub fn word_around(line: str, at: u64) -> str {
+    let n = line.len()
+    let pos = if at < n { line.floor_char_boundary(at) } else { n }
+    let lo = pos
+    let hi = pos
+    while lo > 0 {
+        let p = line.floor_char_boundary(lo - 1)
+        if ends_word(line, p) || pos - p > WORD_INDEX_MAX_WORD { break }
+        lo = p
+    }
+    while hi < n && hi - pos <= WORD_INDEX_MAX_WORD && !ends_word(line, hi) {
+        hi += 1
+        while hi < n && !line.is_char_boundary(hi) { hi += 1 }
+    }
+    line[lo..hi].clone()
+}
+
+priv fn ends_word(line: str, at: u64) -> bool {
+    let b = line.byte(at)
+    space_len(line, at) > 0 || b < 128u8 && is_separator(b)
+}

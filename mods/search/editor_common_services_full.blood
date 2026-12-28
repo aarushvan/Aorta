@@ -1,0 +1,1873 @@
+/// Headless port of VS Code 1.151.0 `src/vs/editor/common/services` helpers and their upstream
+/// tests: semantic token DTO encoding, the language feature registry ordering/scoring, pure
+/// model service creation/lookup/disposal with undo restoration and `_computeEdits`, the unicode
+/// text model highlighter, and the `files.eol` resource-properties rules.
+///
+/// Everything here is plain owned data (`std.Storable`): no GUI, clipboard, globals, FFI or handles.
+/// Names are prefixed where needed so they do not collide with the search module's existing types.
+namespace aorta.search
+
+// ===========================================================================
+// 1. semanticTokensDto.ts
+// ===========================================================================
+
+/// One delta entry of [[SemanticTokensDto]].
+@derive(Eq, Show)
+pub struct SemanticTokenDelta {
+    pub start: u64 = 0u64
+    pub delete_count: u64 = 0u64
+    pub data: Option<Vec<u32>> = .None
+}
+
+/// `ISemanticTokensDto`: full token array or a list of deltas.
+@derive(Eq, Show)
+pub enum SemanticTokensDto {
+    Full { id: u64, data: Vec<u32> }
+    Delta { id: u64, deltas: Vec<SemanticTokenDelta> }
+}
+
+priv fn st_push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 255u32).to_u8())
+    out.push(((value >> 8u32) & 255u32).to_u8())
+    out.push(((value >> 16u32) & 255u32).to_u8())
+    out.push(((value >> 24u32) & 255u32).to_u8())
+}
+
+priv fn st_read_u32_le(buff: [u8], at: u64) -> u32 {
+    let b0 = buff[at].to_u32()
+    let b1 = buff[at + 1u64].to_u32()
+    let b2 = buff[at + 2u64].to_u32()
+    let b3 = buff[at + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+/// `encodeSemanticTokensDto`: little-endian uint32 words in a byte buffer.
+/// Layout: id, type (1 full / 2 delta); full: length + words; delta: count then
+/// (start, deleteCount, length, words...).
+pub fn encode_semantic_tokens_dto(dto: SemanticTokensDto) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match dto {
+        .Full { id, data } => {
+            st_push_u32_le(mut out, id.to_u32())
+            st_push_u32_le(mut out, 1u32)
+            st_push_u32_le(mut out, data.len().to_u32())
+            for w in data { st_push_u32_le(mut out, w) }
+        }
+        .Delta { id, deltas } => {
+            st_push_u32_le(mut out, id.to_u32())
+            st_push_u32_le(mut out, 2u32)
+            st_push_u32_le(mut out, deltas.len().to_u32())
+            for d in deltas {
+                st_push_u32_le(mut out, d.start.to_u32())
+                st_push_u32_le(mut out, d.delete_count.to_u32())
+                match d.data {
+                    .Some(data) => {
+                        st_push_u32_le(mut out, data.len().to_u32())
+                        for w in data { st_push_u32_le(mut out, w) }
+                    }
+                    .None => st_push_u32_le(mut out, 0u32)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `decodeSemanticTokensDto`. The input may be a sub-slice at any byte alignment (bytes are
+/// read explicitly, so misaligned prefix/suffix behave like VS Code's aligned copy).
+pub fn decode_semantic_tokens_dto(buff: [u8]) -> SemanticTokensDto {
+    if buff.len() < 8u64 { return SemanticTokensDto.Full { id: 0u64, data: [] } }
+    let id = st_read_u32_le(buff, 0u64).to_u64()
+    let kind = st_read_u32_le(buff, 4u64)
+    let p = 8u64
+    if kind == 1u32 {
+        let length = st_read_u32_le(buff, p).to_u64()
+        p += 4u64
+        let data: Vec<u32> = []
+        let i: u64 = 0u64
+        while i < length {
+            data.push(st_read_u32_le(buff, p + i * 4u64))
+            i += 1u64
+        }
+        return SemanticTokensDto.Full { id, data }
+    }
+    let count = st_read_u32_le(buff, p).to_u64()
+    p += 4u64
+    let deltas: Vec<SemanticTokenDelta> = []
+    let d: u64 = 0u64
+    while d < count {
+        let start = st_read_u32_le(buff, p).to_u64()
+        let delete_count = st_read_u32_le(buff, p + 4u64).to_u64()
+        let length = st_read_u32_le(buff, p + 8u64).to_u64()
+        p += 12u64
+        let data: Option<Vec<u32>> = .None
+        if length > 0u64 {
+            let words: Vec<u32> = []
+            let i: u64 = 0u64
+            while i < length {
+                words.push(st_read_u32_le(buff, p + i * 4u64))
+                i += 1u64
+            }
+            p += length * 4u64
+            data = .Some(words)
+        }
+        deltas.push(SemanticTokenDelta { start, delete_count, data })
+        d += 1u64
+    }
+    SemanticTokensDto.Delta { id, deltas }
+}
+
+// ===========================================================================
+// 2. languageFeatureRegistry.ts / languageFeaturesService.ts
+// ===========================================================================
+
+/// `LanguageFilter` inside a [[FeatureSelector]].
+@derive(Eq, Show)
+pub struct FeatureFilter {
+    pub language: Option<str> = .None
+    pub scheme: Option<str> = .None
+    pub pattern: Option<str> = .None
+    pub exclusive: bool = false
+    pub is_builtin: bool = false
+}
+
+/// `LanguageSelector`: language string shorthand, filter, or composite.
+@derive(Eq, Show)
+pub enum FeatureSelector {
+    Language(str)
+    Filter(FeatureFilter)
+    Composite(Vec<FeatureSelector>)
+}
+
+pub fn feature_language_selector(language: str) -> FeatureSelector {
+    FeatureSelector.Language(language.clone())
+}
+
+pub fn feature_language_filter(language: str) -> FeatureSelector {
+    FeatureSelector.Filter(FeatureFilter { language: .Some(language.clone()), ..FeatureFilter.new() })
+}
+
+pub fn feature_language_pattern_filter(language: str, pattern: str) -> FeatureSelector {
+    FeatureSelector.Filter(FeatureFilter {
+        language: .Some(language.clone())
+        pattern: .Some(pattern.clone())
+        ..FeatureFilter.new()
+    })
+}
+
+pub fn FeatureFilter.new() -> FeatureFilter {
+    FeatureFilter { language: .None, scheme: .None, pattern: .None, exclusive: false, is_builtin: false }
+}
+
+/// The model candidate a feature provider is scored against (`MatchCandidate`).
+@derive(Eq, Show)
+pub struct FeatureCandidate {
+    pub uri_scheme: str = "file"
+    pub path: str = ""
+    pub language: str = "plaintext"
+    pub notebook_scheme: Option<str> = .None
+    pub notebook_type: Option<str> = .None
+    pub sync: bool = true
+}
+
+pub fn FeatureCandidate.new(language: str, path: str) -> FeatureCandidate {
+    FeatureCandidate { uri_scheme: "file".clone(), path: path.clone(), language: language.clone(), notebook_scheme: .None, notebook_type: .None, sync: true }
+}
+
+pub fn FeatureCandidate.with_scheme(c: FeatureCandidate, scheme: str) -> FeatureCandidate {
+    let out = c.clone()
+    out.uri_scheme = scheme.clone()
+    out
+}
+
+fn feature_glob_at(pat: str, pi: u64, txt: str, ti: u64) -> bool {
+    if pi >= pat.len() { return ti >= txt.len() }
+    let c = pat.byte(pi)
+    if c == 42u8 {
+        if pi + 1u64 < pat.len() && pat.byte(pi + 1u64) == 42u8 {
+            let k = ti
+            loop {
+                if feature_glob_at(pat, pi + 2u64, txt, k) { return true }
+                if k >= txt.len() { break }
+                k += 1u64
+            }
+            return false
+        }
+        let k = ti
+        loop {
+            if feature_glob_at(pat, pi + 1u64, txt, k) { return true }
+            if k >= txt.len() || txt.byte(k) == 47u8 { break }
+            k += 1u64
+        }
+        return false
+    }
+    if ti >= txt.len() { return false }
+    if c == 63u8 {
+        return txt.byte(ti) != 47u8 && feature_glob_at(pat, pi + 1u64, txt, ti + 1u64)
+    }
+    c == txt.byte(ti) && feature_glob_at(pat, pi + 1u64, txt, ti + 1u64)
+}
+
+/// `score` from languageSelector.ts: exact language/scheme/pattern gives 10, `*` gives 5.
+pub fn feature_selector_score(selector: FeatureSelector, c: FeatureCandidate) -> u64 {
+    match selector {
+        .Language(lang) => {
+            if lang == "*" { return 5u64 }
+            if lang == c.language { return 10u64 }
+            0u64
+        }
+        .Composite(items) => {
+            let best = 0u64
+            for item in items {
+                let s = feature_selector_score(item, c.clone())
+                if s == 10u64 { return 10u64 }
+                if s > best { best = s }
+            }
+            best
+        }
+        .Filter(f) => {
+            let ret = 0u64
+            if f.scheme is .Some(scheme) {
+                if scheme == c.uri_scheme {
+                    ret = 10u64
+                } else if scheme == "*" {
+                    ret = 5u64
+                } else {
+                    return 0u64
+                }
+            }
+            if f.language is .Some(lang) {
+                if lang == c.language {
+                    ret = 10u64
+                } else if lang == "*" {
+                    if ret < 5u64 { ret = 5u64 }
+                } else {
+                    return 0u64
+                }
+            }
+            if f.pattern is .Some(pattern) {
+                if pattern == c.path || feature_glob_at(pattern, 0u64, c.path, 0u64) {
+                    ret = 10u64
+                } else {
+                    return 0u64
+                }
+            }
+            ret
+        }
+    }
+}
+
+/// `isExclusive`: string never exclusive, composite only when every member is.
+pub fn feature_selector_is_exclusive(selector: FeatureSelector) -> bool {
+    match selector {
+        .Language(_) => false
+        .Filter(f) => f.exclusive
+        .Composite(items) => {
+            if items.is_empty() { return false }
+            for item in items {
+                if !feature_selector_is_exclusive(item) { return false }
+            }
+            true
+        }
+    }
+}
+
+/// `isBuiltinSelector`: composite is built-in when any member is.
+pub fn feature_selector_is_builtin(selector: FeatureSelector) -> bool {
+    match selector {
+        .Language(_) => false
+        .Filter(f) => f.is_builtin
+        .Composite(items) => {
+            for item in items {
+                if feature_selector_is_builtin(item) { return true }
+            }
+            false
+        }
+    }
+}
+
+fn feature_collect_languages(selector: FeatureSelector, mut out: Vec<str>) {
+    match selector {
+        .Language(lang) => {
+            if lang != "*" && !out.contains(lang) { out.push(lang.clone()) }
+        }
+        .Composite(items) => {
+            for item in items { feature_collect_languages(item, mut out) }
+        }
+        .Filter(f) => {
+            if f.language is .Some(lang) {
+                if lang != "*" && !out.contains(lang) { out.push(lang.clone()) }
+            }
+        }
+    }
+}
+
+/// One registered provider entry.
+@derive(Eq, Show)
+pub struct FeatureEntry {
+    pub selector: FeatureSelector
+    pub provider: str
+    pub score: u64 = 0u64
+    pub time: u64 = 0u64
+}
+
+/// `LanguageFeatureRegistry<T>` as plain data. `provider` is a stable provider id string.
+/// Registration returns a ticket for [[FeatureRegistry.remove]]; registration order is tracked
+/// by `time` so newer providers win ties within the same score and built-in class.
+pub struct FeatureRegistry {
+    priv clock: u64 = 0u64
+    priv next_ticket: u64 = 1u64
+    priv entries: Vec<FeatureEntry> = []
+    priv tickets: Vec<u64> = []
+    priv last_candidate: Option<FeatureCandidate> = .None
+    priv last_recursive: bool = false
+}
+
+pub fn FeatureRegistry.new() -> FeatureRegistry {
+    FeatureRegistry { clock: 0u64, next_ticket: 1u64, entries: [], tickets: [], last_candidate: .None, last_recursive: false }
+}
+
+pub fn FeatureRegistry.register(mut r: FeatureRegistry, selector: FeatureSelector, provider: str) -> u64 {
+    let ticket = r.next_ticket
+    r.next_ticket += 1u64
+    let time = r.clock
+    r.clock += 1u64
+    r.entries.push(FeatureEntry { selector: selector.clone(), provider: provider.clone(), score: 0u64, time })
+    r.tickets.push(ticket)
+    r.last_candidate = .None
+    ticket
+}
+
+pub fn FeatureRegistry.remove(mut r: FeatureRegistry, ticket: u64) -> bool {
+    let idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < r.tickets.len() {
+        if r.tickets[i] == ticket { idx = .Some(i); break }
+        i += 1u64
+    }
+    let .Some(at) = idx else { return false }
+    let _ = r.entries.remove(at) ?? return false
+    let _ = r.tickets.remove(at) ?? return false
+    r.last_candidate = .None
+    true
+}
+
+pub fn FeatureRegistry.len(r: FeatureRegistry) -> u64 { r.entries.len() }
+
+pub fn FeatureRegistry.all_no_model(r: FeatureRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in r.entries { out.push(e.provider.clone()) }
+    out
+}
+
+pub fn FeatureRegistry.registered_language_ids(r: FeatureRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in r.entries { feature_collect_languages(e.selector.clone(), mut out) }
+    out
+}
+
+fn feature_entry_before(a: FeatureEntry, b: FeatureEntry) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    let ab = feature_selector_is_builtin(a.selector.clone())
+    let bb = feature_selector_is_builtin(b.selector.clone())
+    if ab != bb { return !ab }
+    a.time > b.time
+}
+
+fn feature_rescore(mut r: FeatureRegistry, c: FeatureCandidate, recursive: bool) {
+    if r.last_candidate is .Some(prev) {
+        if prev == c && r.last_recursive == recursive { return }
+    }
+    r.last_candidate = .Some(c.clone())
+    r.last_recursive = recursive
+    let i: u64 = 0u64
+    while i < r.entries.len() {
+        let entry = r.entries[i].clone()
+        let s = feature_selector_score(entry.selector.clone(), c.clone())
+        if feature_selector_is_exclusive(entry.selector.clone()) && s > 0u64 {
+            if recursive {
+                s = 0u64
+            } else {
+                let j: u64 = 0u64
+                while j < r.entries.len() {
+                    let e = r.entries[j]
+                    r.entries[j] = FeatureEntry { selector: e.selector.clone(), provider: e.provider.clone(), score: 0u64, time: e.time }
+                    j += 1u64
+                }
+                r.entries[i] = FeatureEntry { selector: entry.selector.clone(), provider: entry.provider.clone(), score: 1000u64, time: entry.time }
+                break
+            }
+        }
+        r.entries[i] = FeatureEntry { selector: entry.selector.clone(), provider: entry.provider.clone(), score: s, time: entry.time }
+        i += 1u64
+    }
+    // Stable insertion sort: score descending, non-builtin before builtin, newest first.
+    // Keep `r.tickets` in lockstep with `r.entries` so `remove(ticket)` deletes the right entry.
+    let k: u64 = 1u64
+    while k < r.entries.len() {
+        let cur = r.entries[k].clone()
+        let cur_ticket = r.tickets[k]
+        let j = k
+        while j > 0u64 {
+            let prev = r.entries[j - 1u64].clone()
+            let prev_ticket = r.tickets[j - 1u64]
+            if feature_entry_before(cur.clone(), prev.clone()) {
+                r.entries[j] = prev
+                r.tickets[j] = prev_ticket
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        r.entries[j] = cur
+        r.tickets[j] = cur_ticket
+        k += 1u64
+    }
+}
+
+/// `ordered(model, recursive)` providers in registry order.
+pub fn FeatureRegistry.ordered(mut r: FeatureRegistry, c: FeatureCandidate, recursive: bool) -> Vec<str> {
+    feature_rescore(mut r, c, recursive)
+    let out: Vec<str> = []
+    for e in r.entries {
+        if e.score > 0u64 { out.push(e.provider.clone()) }
+    }
+    out
+}
+
+/// `all(model)` providers.
+pub fn FeatureRegistry.all(mut r: FeatureRegistry, c: FeatureCandidate) -> Vec<str> {
+    r.ordered(c, false)
+}
+
+/// `has(model)`.
+pub fn FeatureRegistry.has(mut r: FeatureRegistry, c: FeatureCandidate) -> bool {
+    r.all(c).len() > 0u64
+}
+
+/// `hasForResource(uri, languageId)` before a model exists: recursive scoring, no exclusive
+/// suppression, >0 means available.
+pub fn FeatureRegistry.has_for_resource(r: FeatureRegistry, c: FeatureCandidate) -> bool {
+    for e in r.entries {
+        if feature_selector_score(e.selector.clone(), c.clone()) > 0u64 { return true }
+    }
+    false
+}
+
+/// `orderedGroups(model)`: providers bucketed by equal score.
+pub fn FeatureRegistry.ordered_groups(mut r: FeatureRegistry, c: FeatureCandidate) -> Vec<Vec<str>> {
+    feature_rescore(mut r, c, false)
+    let groups: Vec<Vec<str>> = []
+    let scores: Vec<u64> = []
+    for e in r.entries {
+        if e.score == 0u64 { continue }
+        if !scores.is_empty() && scores[scores.len() - 1u64] == e.score {
+            let g = groups[groups.len() - 1u64]
+            let ng: Vec<str> = []
+            for p in g { ng.push(p.clone()) }
+            ng.push(e.provider.clone())
+            groups[groups.len() - 1u64] = ng
+        } else {
+            scores.push(e.score)
+            groups.push([e.provider.clone()])
+        }
+    }
+    groups
+}
+
+/// One named language-feature registry in [[LanguageFeaturesService]].
+pub struct NamedFeatureRegistry {
+    pub kind: str
+    pub registry: FeatureRegistry
+}
+
+/// `LanguageFeaturesService`: named feature registries (reference, rename, completion, hover,
+/// semantic tokens, ...), all sharing the registry scoring/ordering above. Pure data.
+pub struct LanguageFeaturesService {
+    priv registries: Vec<NamedFeatureRegistry> = []
+}
+
+pub fn LanguageFeaturesService.new() -> LanguageFeaturesService {
+    LanguageFeaturesService { registries: [] }
+}
+
+fn lfs_index(s: LanguageFeaturesService, kind: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.registries.len() {
+        if s.registries[i].kind == kind { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn LanguageFeaturesService.register(mut s: LanguageFeaturesService, kind: str, selector: FeatureSelector, provider: str) -> u64 {
+    let idx = match lfs_index(s, kind) {
+        .Some(i) => i
+        .None => {
+            s.registries.push(NamedFeatureRegistry { kind: kind.clone(), registry: FeatureRegistry.new() })
+            s.registries.len() - 1u64
+        }
+    }
+    let reg = s.registries[idx].registry.clone()
+    let ticket = reg.register(selector, provider)
+    s.registries[idx] = NamedFeatureRegistry { kind: kind.clone(), registry: reg }
+    ticket
+}
+
+pub fn LanguageFeaturesService.ordered(mut s: LanguageFeaturesService, kind: str, c: FeatureCandidate, recursive: bool) -> Vec<str> {
+    match lfs_index(s, kind) {
+        .None => []
+        .Some(i) => {
+            let reg = s.registries[i].registry.clone()
+            let out = reg.ordered(c.clone(), recursive)
+            s.registries[i] = NamedFeatureRegistry { kind: s.registries[i].kind.clone(), registry: reg }
+            out
+        }
+    }
+}
+
+pub fn LanguageFeaturesService.remove(mut s: LanguageFeaturesService, kind: str, ticket: u64) -> bool {
+    match lfs_index(s, kind) {
+        .None => false
+        .Some(i) => {
+            let reg = s.registries[i].registry.clone()
+            let removed = reg.remove(ticket)
+            s.registries[i] = NamedFeatureRegistry { kind: s.registries[i].kind.clone(), registry: reg }
+            removed
+        }
+    }
+}
+
+// ===========================================================================
+// 3. textResourceConfiguration.ts / TestTextResourcePropertiesService EOL rules
+// ===========================================================================
+
+/// Operating system for EOL defaults (`platform.isLinux || platform.isMacintosh` -> LF).
+@derive(Copy, Eq, Show)
+pub enum TrpOs {
+    Windows
+    Linux
+    Macintosh
+}
+
+/// `files.eol` setting value. `Auto` means use the platform default.
+@derive(Copy, Eq, Show)
+pub enum TrpEolSetting {
+    Auto
+    Lf
+    Crlf
+}
+
+/// Parse a `files.eol` value: `"\n"` LF, `"\r\n"` CRLF, anything else Auto.
+pub fn trp_parse_eol(value: str) -> TrpEolSetting {
+    if value == "\r\n" { return .Crlf }
+    if value == "\n" { return .Lf }
+    .Auto
+}
+
+/// `TestTextResourcePropertiesService.getEOL` raw-string branch: a configured string that is
+/// non-empty and not `"auto"` is returned verbatim (upstream accepts any other string).
+pub fn trp_eol_from_configured(value: Option<str>, os: TrpOs) -> str {
+    if value is .Some(v) {
+        if v.len() > 0u64 && v != "auto" { return v.clone() }
+    }
+    match os {
+        .Linux => "\n"
+        .Macintosh => "\n"
+        .Windows => "\r\n"
+    }
+}
+
+@derive(Eq, Show)
+pub struct TrpScopedEol {
+    pub key: str
+    pub setting: TrpEolSetting
+}
+
+/// Typed `ITextResourcePropertiesService` with `files.eol` language and resource overrides.
+/// Precedence mirrors VS Code configuration: language override, then resource override, then the
+/// global setting; `.Auto` uses the operating system default.
+pub struct TextResourcePropertiesService {
+    pub default_eol: TrpEolSetting = .Auto
+    pub os: TrpOs = .Windows
+    priv language_eol: Vec<TrpScopedEol> = []
+    priv resource_eol: Vec<TrpScopedEol> = []
+}
+
+pub fn TextResourcePropertiesService.new() -> TextResourcePropertiesService {
+    TextResourcePropertiesService { default_eol: .Auto, os: .Windows, language_eol: [], resource_eol: [] }
+}
+
+pub fn TextResourcePropertiesService.set_default_eol(mut s: TextResourcePropertiesService, setting: TrpEolSetting) {
+    s.default_eol = setting
+}
+
+pub fn TextResourcePropertiesService.set_language_eol(mut s: TextResourcePropertiesService, language: str, setting: TrpEolSetting) {
+    s.language_eol.push(TrpScopedEol { key: language.clone(), setting })
+}
+
+pub fn TextResourcePropertiesService.set_resource_eol(mut s: TextResourcePropertiesService, resource: str, setting: TrpEolSetting) {
+    s.resource_eol.push(TrpScopedEol { key: resource.clone(), setting })
+}
+
+fn trp_find_scoped(list: [TrpScopedEol], key: str) -> Option<TrpEolSetting> {
+    let found: Option<TrpEolSetting> = .None
+    for e in list {
+        if e.key == key { found = .Some(e.setting) }
+    }
+    found
+}
+
+/// Effective `files.eol` setting for `resource` and optional `language`.
+pub fn TextResourcePropertiesService.effective_setting(s: TextResourcePropertiesService, resource: Option<str>, language: Option<str>) -> TrpEolSetting {
+    if language is .Some(lang) {
+        if trp_find_scoped(s.language_eol, lang) is .Some(v) { return v }
+    }
+    if resource is .Some(uri) {
+        if trp_find_scoped(s.resource_eol, uri) is .Some(v) { return v }
+    }
+    s.default_eol
+}
+
+/// `getEOL(resource, language)`: configured LF/CRLF, otherwise platform default.
+pub fn TextResourcePropertiesService.get_eol(s: TextResourcePropertiesService, resource: Option<str>, language: Option<str>) -> str {
+    match s.effective_setting(resource, language) {
+        .Lf => "\n"
+        .Crlf => "\r\n"
+        .Auto => trp_eol_from_configured(.None, s.os)
+    }
+}
+
+// ===========================================================================
+// 4. modelService.ts (pure model creation/lookup/disposal + _computeEdits)
+// ===========================================================================
+
+/// `DefaultEndOfLine` values: LF = 1, CRLF = 2 (matching VS Code's enum).
+@derive(Copy, Eq, Show)
+pub enum DefaultEol {
+    Lf
+    Crlf
+}
+
+pub fn DefaultEol.enum_value(e: DefaultEol) -> u64 {
+    match e { .Lf => 1u64, .Crlf => 2u64 }
+}
+
+pub fn DefaultEol.text(e: DefaultEol) -> str {
+    match e { .Lf => "\n", .Crlf => "\r\n" }
+}
+
+/// `ITextModelCreationOptions` subset relevant to headless operation.
+@derive(Eq, Show)
+pub struct ModelCreationOptions {
+    pub tab_size: u64 = 4u64
+    pub indent_size: u64 = 4u64
+    pub insert_spaces: bool = false
+    pub detect_indentation: bool = true
+    pub default_eol: DefaultEol = .Lf
+    pub trim_auto_whitespace: bool = true
+    pub large_file_optimizations: bool = true
+}
+
+/// Single edit produced by [[model_compute_edits]] (`EditOperation.replaceMove`).
+@derive(Eq, Show)
+pub struct ModelEdit {
+    pub start_line: u64
+    pub start_col: u64
+    pub end_line: u64
+    pub end_col: u64
+    pub text: str
+    pub replace_move: bool = true
+}
+
+/// One undo entry held on a [[TextModel]].
+@derive(Eq, Show)
+pub struct ModelUndoEntry {
+    pub text: str
+    pub version_id: u64
+    pub alternative_version_id: u64
+}
+
+/// Headless `ITextModel`: content, language, resource, EOL options, version ids and undo stack.
+@derive(Eq, Show)
+pub struct TextModel {
+    pub uri: str
+    pub language: str
+    pub value: str
+    pub default_eol: DefaultEol
+    pub is_for_simple_widget: bool = false
+    pub version_id: u64 = 1u64
+    pub alternative_version_id: u64 = 1u64
+    priv options: ModelCreationOptions
+    priv undo: Vec<ModelUndoEntry> = []
+}
+
+pub fn TextModel.get_value(m: TextModel) -> str { m.value.clone() }
+pub fn TextModel.get_uri(m: TextModel) -> str { m.uri.clone() }
+pub fn TextModel.get_language_id(m: TextModel) -> str { m.language.clone() }
+pub fn TextModel.get_version_id(m: TextModel) -> u64 { m.version_id }
+pub fn TextModel.get_alternative_version_id(m: TextModel) -> u64 { m.alternative_version_id }
+pub fn TextModel.get_options(m: TextModel) -> ModelCreationOptions { m.options.clone() }
+pub fn TextModel.get_default_eol(m: TextModel) -> DefaultEol { m.default_eol }
+pub fn TextModel.can_undo(m: TextModel) -> bool { !m.undo.is_empty() }
+
+/// Byte offset of a 1-based line/column in `text` (columns count UTF-16 code units).
+pub fn model_offset_at(text: str, line: u64, col: u64) -> u64 {
+    let i: u64 = 0u64
+    let cur_line: u64 = 1u64
+    let n = text.len()
+    while cur_line < line && i < n {
+        if text.byte(i) == 10u8 { cur_line += 1u64 }
+        i += 1u64
+    }
+    let target = if col > 0u64 { col - 1u64 } else { 0u64 }
+    let c16: u64 = 0u64
+    while i < n && c16 < target {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { break }
+        let d = std.text.decode_char(text, i)
+        c16 += if d.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        i += d.len
+    }
+    i
+}
+
+/// Push an edit with explicit range and increment version ids.
+pub fn TextModel.push_edit_range(mut m: TextModel, start_line: u64, start_col: u64, end_line: u64, end_col: u64, text: str) {
+    let a = model_offset_at(m.value, start_line, start_col)
+    let b = model_offset_at(m.value, end_line, end_col)
+    m.undo.push(ModelUndoEntry { text: m.value.clone(), version_id: m.version_id, alternative_version_id: m.alternative_version_id })
+    let out = m.value[0..a].clone()
+    out.push(text)
+    if b < m.value.len() { out.push(m.value[b..m.value.len()].clone()) }
+    m.value = out
+    m.version_id += 1u64
+    m.alternative_version_id += 1u64
+}
+
+/// `pushEditOperations` for the single `replaceMove` shape produced by `_computeEdits`.
+pub fn TextModel.push_edit_operations(mut m: TextModel, edits: Vec<ModelEdit>) {
+    for e in edits {
+        m.push_edit_range(e.start_line, e.start_col, e.end_line, e.end_col, e.text.clone())
+    }
+}
+
+/// `setValue`: replace content and clear the undo stack.
+pub fn TextModel.set_value(mut m: TextModel, value: str) {
+    m.value = value.clone()
+    m.undo.clear()
+    m.version_id += 1u64
+    m.alternative_version_id += 1u64
+}
+
+/// `undo`: restore the previous text and alternative version id when an undo entry exists.
+pub fn TextModel.undo(mut m: TextModel) -> bool {
+    if m.undo.is_empty() { return false }
+    let at = m.undo.len() - 1u64
+    let entry = m.undo.remove(at) ?? return false
+    m.value = entry.text.clone()
+    m.version_id += 1u64
+    m.alternative_version_id = entry.alternative_version_id
+    true
+}
+
+/// Split text into lines on LF, stripping an optional CR before LF. Keeps a trailing empty line.
+pub fn model_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 {
+            let end = i
+            if end > start && text.byte(end - 1u64) == 13u8 { end -= 1u64 }
+            out.push(text[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let end = n
+    if end > start && text.byte(end - 1u64) == 13u8 { end -= 1u64 }
+    out.push(text[start..end].clone())
+    out
+}
+
+fn model_join_lines(lines: [str], eol: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if i > 0u64 { out.push(eol) }
+        out.push(lines[i])
+        i += 1u64
+    }
+    out
+}
+
+fn str_has_crlf(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if s.byte(i) == 13u8 && s.byte(i + 1u64) == 10u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// `ModelService._computeEdits(model, textBuffer)` returning one `replaceMove` edit or none.
+pub fn model_compute_edits(model_value: str, new_value: str, new_eol: str) -> Vec<ModelEdit> {
+    let old_lines = model_split_lines(model_value)
+    let new_lines = model_split_lines(new_value)
+    let old_count = old_lines.len()
+    let new_count = new_lines.len()
+    let min_count = if old_count < new_count { old_count } else { new_count }
+    let prefix: u64 = 0u64
+    while prefix < min_count && old_lines[prefix] == new_lines[prefix] { prefix += 1u64 }
+    if old_count == new_count && prefix == old_count { return [] }
+    let suffix: u64 = 0u64
+    let max_suffix = min_count - prefix
+    while suffix < max_suffix && old_lines[old_count - 1u64 - suffix] == new_lines[new_count - 1u64 - suffix] { suffix += 1u64 }
+
+    let start_line: u64 = 1u64
+    let start_col: u64 = 1u64
+    let end_line: u64 = old_count
+    let end_col: u64 = old_lines[old_count - 1u64].len() + 1u64
+    let new_start_line: u64 = 1u64
+    let new_start_col: u64 = 1u64
+    let new_end_line: u64 = new_count
+    let new_end_col: u64 = new_lines[new_count - 1u64].len() + 1u64
+
+    if suffix > 0u64 {
+        start_line = prefix + 1u64
+        start_col = 1u64
+        end_line = old_count - suffix + 1u64
+        end_col = 1u64
+        new_start_line = prefix + 1u64
+        new_start_col = 1u64
+        new_end_line = new_count - suffix + 1u64
+        new_end_col = 1u64
+    } else if prefix > 0u64 {
+        start_line = prefix
+        start_col = old_lines[prefix - 1u64].len() + 1u64
+        end_line = old_count
+        end_col = old_lines[old_count - 1u64].len() + 1u64
+        new_start_line = prefix
+        new_start_col = new_lines[prefix - 1u64].len() + 1u64
+        new_end_line = new_count
+        new_end_col = new_lines[new_count - 1u64].len() + 1u64
+    }
+    // `ValueInRange(..., TextDefined)` keeps the new buffer's own EOL sequence.
+    let actual_eol = if str_has_crlf(new_value.clone()) { "\r\n".clone() } else if new_value.len() > 0u64 { if new_value.contains("\n") { "\n".clone() } else { new_eol } } else { new_eol }
+    let joined = model_join_lines(new_lines, actual_eol)
+    let a = model_offset_at(joined, new_start_line, new_start_col)
+    let b = model_offset_at(joined, new_end_line, new_end_col)
+    let text = joined[a..b].clone()
+    [ModelEdit { start_line, start_col, end_line, end_col, text, replace_move: true }]
+}
+
+/// A disposed model's restoration info (`DisposedModelInfo`).
+@derive(Eq, Show)
+pub struct DisposedModelInfo {
+    pub uri: str
+    pub content: str
+    pub version_id: u64
+    pub alternative_version_id: u64
+    pub undo: Vec<ModelUndoEntry> = []
+}
+
+/// Resource-scoped EOL override root configured like `files.eol` per folder.
+@derive(Eq, Show)
+pub struct ModelEolOverride {
+    pub root: str
+    pub setting: TrpEolSetting
+}
+
+/// Headless `ModelService`: creates models with EOL options derived from `files.eol` and
+/// resource roots, looks them up by resource URI (the model id is `uri.toString()`), destroys
+/// them, and restores undo stack / version ids when a same-URI/same-content model is recreated.
+pub struct ModelService {
+    pub os: TrpOs = .Windows
+    pub default_eol: TrpEolSetting = .Auto
+    priv eol_overrides: Vec<ModelEolOverride> = []
+    priv models: Map<str, TextModel>
+    priv disposed: Map<str, DisposedModelInfo>
+}
+
+pub fn ModelService.new() -> ModelService {
+    ModelService {
+        os: .Windows
+        default_eol: .Auto
+        eol_overrides: []
+        models: Map.new<str, TextModel>()
+        disposed: Map.new<str, DisposedModelInfo>()
+    }
+}
+
+pub fn ModelService.set_default_eol(mut s: ModelService, setting: TrpEolSetting) {
+    s.default_eol = setting
+}
+
+pub fn ModelService.set_resource_eol(mut s: ModelService, root: str, setting: TrpEolSetting) {
+    s.eol_overrides.push(ModelEolOverride { root: root.clone(), setting })
+}
+
+fn model_service_eol_setting(s: ModelService, resource: Option<str>) -> TrpEolSetting {
+    if resource is .Some(uri) {
+        let best_len: u64 = 0u64
+        let best: Option<TrpEolSetting> = .None
+        for o in s.eol_overrides {
+            let bounds = uri.len() == o.root.len()
+                || (uri.len() > o.root.len() && (uri.byte(o.root.len()) == 47u8 || uri.byte(o.root.len()) == 92u8))
+            let matched = o.root.len() > 0u64 && uri.starts_with(o.root) && bounds
+            if matched && o.root.len() >= best_len {
+                best_len = o.root.len()
+                best = .Some(o.setting)
+            }
+        }
+        if best is .Some(v) { return v }
+    }
+    s.default_eol
+}
+
+pub fn ModelService.get_eol(s: ModelService, resource: Option<str>, language: Option<str>) -> str {
+    let _ = language
+    match model_service_eol_setting(s, resource) {
+        .Lf => "\n"
+        .Crlf => "\r\n"
+        .Auto => trp_eol_from_configured(.None, s.os)
+    }
+}
+
+pub fn ModelCreationOptions.new() -> ModelCreationOptions {
+    ModelCreationOptions { tab_size: 4u64, indent_size: 4u64, insert_spaces: false, detect_indentation: true, default_eol: .Lf, trim_auto_whitespace: true, large_file_optimizations: true }
+}
+
+pub fn ModelService.get_creation_options(s: ModelService, language: str, resource: Option<str>) -> ModelCreationOptions {
+    let eol = s.get_eol(resource, .Some(language.clone()))
+    let de = if eol == "\r\n" { DefaultEol.Crlf } else { DefaultEol.Lf }
+    ModelCreationOptions { default_eol: de, ..ModelCreationOptions.new() }
+}
+
+/// `createModel(value, languageSelection, resource)`: `language == None` means plaintext.
+/// Adds the model under its `uri` string; reuses restored undo stack and version ids when a
+/// disposed model with the same URI had identical content (upstream SHA1 comparison).
+pub fn ModelService.create_model(mut s: ModelService, value: str, language: Option<str>, resource: Option<str>) -> TextModel {
+    let lang = match language {
+        .Some(l) => l
+        .None => "plaintext".clone()
+    }
+    let uri = match resource {
+        .Some(r) => r
+        .None => "untitled:Untitled-1".clone()
+    }
+    let options = s.get_creation_options(lang.clone(), resource.clone())
+    let opts = options.clone()
+    opts.default_eol = options.default_eol
+    let model = TextModel {
+        uri: uri.clone()
+        language: lang.clone()
+        value: value.clone()
+        default_eol: options.default_eol
+        is_for_simple_widget: false
+        version_id: 1u64
+        alternative_version_id: 1u64
+        options: opts
+        undo: []
+    }
+    if s.disposed.remove(uri.clone()) is .Some(info) {
+        if info.content == value {
+            model.undo = info.undo.clone()
+            model.version_id = info.version_id
+            model.alternative_version_id = info.alternative_version_id
+        }
+    }
+    s.models.insert(uri.clone(), model.clone())
+    model
+}
+
+/// `getModel(resource)`.
+pub fn ModelService.get_model(s: ModelService, resource: str) -> Option<TextModel> {
+    s.models.lookup(resource.clone())
+}
+
+/// `getModels()`.
+pub fn ModelService.get_models(s: ModelService) -> Vec<TextModel> {
+    let out: Vec<TextModel> = []
+    for k in s.models.keys_view() {
+        if s.models.lookup(k.clone()) is .Some(m) { out.push(m) }
+    }
+    out
+}
+
+pub fn ModelService.model_count(s: ModelService) -> u64 { s.models.len() }
+
+/// `sync_model`: persist edits made to a value-typed [[TextModel]] back into the service map.
+pub fn ModelService.sync_model(mut s: ModelService, model: TextModel) {
+    s.models.insert(model.uri.clone(), model.clone())
+}
+
+/// `destroyModel(resource)`: disposes the model and remembers its text/undo/version ids.
+pub fn ModelService.destroy_model(mut s: ModelService, resource: str) -> bool {
+    match s.models.remove(resource.clone()) {
+        .None => false
+        .Some(m) => {
+            s.disposed.insert(resource.clone(), DisposedModelInfo {
+                uri: resource.clone()
+                content: m.value.clone()
+                version_id: m.version_id
+                alternative_version_id: m.alternative_version_id
+                undo: m.undo.clone()
+            })
+            true
+        }
+    }
+}
+
+/// `updateModel(model, value)`: no-op when the line content is equal, otherwise applies the
+/// `_computeEdits` diff and pushes stack elements like upstream.
+pub fn ModelService.update_model(mut s: ModelService, mut model: TextModel, value: str) {
+    let eol = match model.default_eol { .Lf => "\n", .Crlf => "\r\n" }
+    let edits = model_compute_edits(model.value.clone(), value.clone(), eol)
+    if edits.is_empty() { return }
+    model.push_edit_operations(edits)
+    s.models.insert(model.uri.clone(), model.clone())
+}
+
+// ===========================================================================
+// 5. unicodeTextModelHighlighter.ts
+// ===========================================================================
+
+/// `IUnicodeHighlightsResult` with single-line UTF-16 ranges.
+@derive(Eq, Show)
+pub struct UnicodeRange {
+    pub line: u64
+    pub start_column: u64
+    pub end_column: u64
+}
+
+pub fn UnicodeRange.text(r: UnicodeRange) -> str {
+    "[${r.line},${r.start_column} -> ${r.line},${r.end_column}]"
+}
+
+@derive(Eq, Show)
+pub struct UnicodeHighlights {
+    pub ranges: Vec<UnicodeRange> = []
+    pub has_more: bool = false
+    pub ambiguous_character_count: u64 = 0u64
+    pub invisible_character_count: u64 = 0u64
+    pub non_basic_ascii_character_count: u64 = 0u64
+}
+
+/// `UnicodeHighlighterOptions`.
+@derive(Eq, Show)
+pub struct UnicodeHighlighterOptions {
+    pub allowed_code_points: Vec<u32> = []
+    pub allowed_locales: Vec<str> = []
+    pub ambiguous_characters: bool = true
+    pub invisible_characters: bool = true
+    pub include_comments: bool = false
+    pub include_strings: bool = false
+    pub non_basic_ascii: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnicodeReason {
+    Ambiguous
+    Invisible
+    NonBasicAscii
+}
+
+pub const UNICODE_MAX_RESULT_LENGTH: u64 = 1000u64
+
+/// `strings.isBasicASCII`: tab, LF, CR and U+0020..U+007E.
+pub fn uhl_is_basic_ascii(c: u32) -> bool {
+    c == 9u32 || c == 10u32 || c == 13u32 || (c >= 32u32 && c <= 126u32)
+}
+
+/// `isAllowedInvisibleCharacter`: space, LF and tab.
+pub fn uhl_is_allowed_invisible(c: u32) -> bool {
+    c == 32u32 || c == 10u32 || c == 9u32
+}
+
+fn uhl_lookup_sorted(table: [u32], cp: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = table.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = table[mid]
+        if v == cp { return true }
+        if v < cp { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+/// InvisibleCharacters.isInvisibleCharacter: union of every locale table.
+pub fn uhl_is_invisible(cp: u32) -> bool {
+    uhl_lookup_sorted(INVISIBLE, cp)
+}
+
+fn uhl_lookup_pairs(pairs: [u32], cp: u32) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = pairs.len() / 2u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let key = pairs[mid * 2u64]
+        if key == cp { return .Some(pairs[mid * 2u64 + 1u64]) }
+        if key < cp { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// Locale table keys in `AmbiguousCharacters.getLocales()` order.
+pub fn uhl_locales() -> Vec<str> {
+    ["cs".clone(), "de".clone(), "es".clone(), "fr".clone(), "it".clone(), "ja".clone(), "ko".clone(), "pl".clone(), "pt-BR".clone(), "qps-ploc".clone(), "ru".clone(), "tr".clone(), "zh-hans".clone(), "zh-hant".clone()]
+}
+
+fn uhl_has_table(locale: str) -> bool {
+    match locale {
+        "_common" | "_default" | "cs" | "de" | "es" | "fr" | "it" | "ja" | "ko" | "pl"
+        | "pt-BR" | "qps-ploc" | "ru" | "tr" | "zh-hans" | "zh-hant" => true
+        _ => false
+    }
+}
+
+fn uhl_table_lookup(locale: str, cp: u32) -> Option<u32> {
+    match locale {
+        "_common" => uhl_lookup_pairs(AMBIG__COMMON, cp)
+        "_default" => uhl_lookup_pairs(AMBIG__DEFAULT, cp)
+        "cs" => uhl_lookup_pairs(AMBIG_CS, cp)
+        "de" => uhl_lookup_pairs(AMBIG_DE, cp)
+        "es" => uhl_lookup_pairs(AMBIG_ES, cp)
+        "fr" => uhl_lookup_pairs(AMBIG_FR, cp)
+        "it" => uhl_lookup_pairs(AMBIG_IT, cp)
+        "ja" => uhl_lookup_pairs(AMBIG_JA, cp)
+        "ko" => uhl_lookup_pairs(AMBIG_KO, cp)
+        "pl" => uhl_lookup_pairs(AMBIG_PL, cp)
+        "pt-BR" => uhl_lookup_pairs(AMBIG_PT_BR, cp)
+        "qps-ploc" => uhl_lookup_pairs(AMBIG_QPS_PLOC, cp)
+        "ru" => uhl_lookup_pairs(AMBIG_RU, cp)
+        "tr" => uhl_lookup_pairs(AMBIG_TR, cp)
+        "zh-hans" => uhl_lookup_pairs(AMBIG_ZH_HANS, cp)
+        "zh-hant" => uhl_lookup_pairs(AMBIG_ZH_HANT, cp)
+        _ => .None
+    }
+}
+
+fn uhl_table_keys(pairs: [u32], mut out: Vec<u32>) {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        out.push(pairs[i])
+        i += 2u64
+    }
+}
+
+fn uhl_locale_keys(locale: str, mut out: Vec<u32>) {
+    match locale {
+        "cs" => uhl_table_keys(AMBIG_CS, mut out)
+        "de" => uhl_table_keys(AMBIG_DE, mut out)
+        "es" => uhl_table_keys(AMBIG_ES, mut out)
+        "fr" => uhl_table_keys(AMBIG_FR, mut out)
+        "it" => uhl_table_keys(AMBIG_IT, mut out)
+        "ja" => uhl_table_keys(AMBIG_JA, mut out)
+        "ko" => uhl_table_keys(AMBIG_KO, mut out)
+        "pl" => uhl_table_keys(AMBIG_PL, mut out)
+        "pt-BR" => uhl_table_keys(AMBIG_PT_BR, mut out)
+        "qps-ploc" => uhl_table_keys(AMBIG_QPS_PLOC, mut out)
+        "ru" => uhl_table_keys(AMBIG_RU, mut out)
+        "tr" => uhl_table_keys(AMBIG_TR, mut out)
+        "zh-hans" => uhl_table_keys(AMBIG_ZH_HANS, mut out)
+        "zh-hant" => uhl_table_keys(AMBIG_ZH_HANT, mut out)
+        _ => uhl_table_keys(AMBIG__DEFAULT, mut out)
+    }
+}
+
+fn uhl_find_pair_index(pairs: [u32], cp: u32) -> u64 {
+    let n = pairs.len() / 2u64
+    let i: u64 = 0u64
+    while i < n && pairs[i * 2u64] < cp { i += 1u64 }
+    i
+}
+
+/// Insert or replace `(cp, value)` in a sorted alternating pair vector.
+fn uhl_put_pair(mut out: Vec<u32>, cp: u32, value: u32) {
+    let idx = uhl_find_pair_index(out, cp)
+    if idx < out.len() / 2u64 && out[idx * 2u64] == cp {
+        out[idx * 2u64 + 1u64] = value
+        return
+    }
+    let at = idx * 2u64
+    let next: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < at {
+        next.push(out[i])
+        i += 1u64
+    }
+    next.push(cp)
+    next.push(value)
+    while i < out.len() {
+        next.push(out[i])
+        i += 1u64
+    }
+    out.clear()
+    for v in next { out.push(v) }
+}
+
+fn uhl_merge_table(mut out: Vec<u32>, pairs: [u32]) {
+    let i: u64 = 0u64
+    while i + 1u64 < pairs.len() {
+        uhl_put_pair(mut out, pairs[i], pairs[i + 1u64])
+        i += 2u64
+    }
+}
+
+/// AmbiguousCharacters.getInstance(locales): `_common` merged with confusables shared by every
+/// recognised locale in the list; `_default` when none is recognised. Sorted alternating pairs.
+fn uhl_ambiguous_map(locales_list: [str]) -> Vec<u32> {
+    let filtered: Vec<str> = []
+    for locale in locales_list {
+        if !locale.starts_with("_") && uhl_has_table(locale) {
+            filtered.push(locale.clone())
+        }
+    }
+    if filtered.is_empty() { filtered.push("_default".clone()) }
+    let out: Vec<u32> = []
+    uhl_merge_table(mut out, AMBIG__COMMON)
+    if filtered.len() == 1u64 && filtered[0] == "_default" {
+        uhl_merge_table(mut out, AMBIG__DEFAULT)
+        return out
+    }
+    // Shared locale entries: keys present in the first table and in every selected locale.
+    let first = filtered[0]
+    let keys: Vec<u32> = []
+    uhl_locale_keys(first, mut keys)
+    for cp in keys {
+        let all = true
+        let j: u64 = 0u64
+        while j < filtered.len() {
+            if uhl_table_lookup(filtered[j], cp) is .None { all = false; break }
+            j += 1u64
+        }
+        if all {
+            if uhl_table_lookup(first, cp) is .Some(v) {
+                uhl_put_pair(mut out, cp, v)
+            }
+        }
+    }
+    out
+}
+
+fn uhl_is_ambiguous(map: [u32], cp: u32) -> bool {
+    uhl_lookup_pairs(map, cp).is_some()
+}
+
+fn uhl_primary_confusable(map: [u32], cp: u32) -> u32 {
+    match uhl_lookup_pairs(map, cp) {
+        .Some(v) => v
+        .None => cp
+    }
+}
+
+fn uhl_is_candidate(options: UnicodeHighlighterOptions, amb: [u32], cp: u32) -> bool {
+    if options.non_basic_ascii { return !uhl_is_basic_ascii(cp) }
+    if options.allowed_code_points.contains(cp) { return false }
+    if options.invisible_characters && uhl_is_invisible(cp) && !uhl_is_allowed_invisible(cp) { return true }
+    if options.ambiguous_characters && uhl_is_ambiguous(amb, cp) { return true }
+    false
+}
+
+fn uhl_word_at(line: str, byte_at: u64) -> Option<str> {
+    let n = line.len()
+    let start = byte_at
+    while start > 0u64 {
+        let prev = std.text.char_start_before(line, start)
+        let d = std.text.decode_char(line, prev)
+        if uhl_is_word_break(d.c) { break }
+        start = prev
+    }
+    let end = byte_at
+    while end < n {
+        let d = std.text.decode_char(line, end)
+        if uhl_is_word_break(d.c) { break }
+        end += d.len
+    }
+    if end <= byte_at { return .None }
+    .Some(line[start..end].clone())
+}
+
+fn uhl_is_word_break(c: u32) -> bool {
+    if uhl_is_js_space(c) { return true }
+    match c {
+        96u32 | 126u32 | 33u32 | 64u32 | 35u32 | 36u32 | 37u32 | 94u32 | 38u32 | 42u32
+        | 40u32 | 41u32 | 45u32 | 61u32 | 43u32 | 91u32 | 123u32 | 93u32 | 125u32
+        | 92u32 | 124u32 | 59u32 | 58u32 | 39u32 | 34u32 | 44u32 | 46u32 | 60u32 | 62u32
+        | 47u32 | 63u32 => true
+        _ => false
+    }
+}
+
+fn uhl_is_js_space(c: u32) -> bool {
+    if c == 32u32 || c == 9u32 || c == 10u32 || c == 11u32 || c == 12u32 || c == 13u32 { return true }
+    if c == 160u32 || c == 5760u32 || c == 8232u32 || c == 8233u32 || c == 8239u32
+        || c == 8287u32 || c == 12288u32 || c == 65279u32 || c == 0x202Fu32 || c == 0x205Fu32 { return true }
+    c >= 8192u32 && c <= 8202u32
+}
+
+fn uhl_reason_with(cp: u32, word: Option<str>, options: UnicodeHighlighterOptions, amb: [u32]) -> Option<UnicodeReason> {
+    if options.allowed_code_points.contains(cp) { return .None }
+    if options.non_basic_ascii { return .Some(.NonBasicAscii) }
+    let has_basic_ascii = false
+    let has_non_confusable_non_basic = false
+    if word is .Some(w) {
+        for wc in w.chars() {
+            let basic = uhl_is_basic_ascii(wc)
+            if basic { has_basic_ascii = true }
+            if !basic && !uhl_is_ambiguous(amb, wc) && !uhl_is_invisible(wc) {
+                has_non_confusable_non_basic = true
+            }
+        }
+    }
+    if !has_basic_ascii && has_non_confusable_non_basic { return .None }
+    if options.invisible_characters && !uhl_is_allowed_invisible(cp) && uhl_is_invisible(cp) {
+        return .Some(.Invisible)
+    }
+    if options.ambiguous_characters && uhl_is_ambiguous(amb, cp) {
+        return .Some(.Ambiguous)
+    }
+    .None
+}
+
+/// `CodePointHighlighter.shouldHighlightNonBasicASCII`.
+pub fn unicode_highlight_reason(cp: u32, word: Option<str>, options: UnicodeHighlighterOptions) -> Option<UnicodeReason> {
+    let amb = uhl_ambiguous_map(options.allowed_locales.clone())
+    uhl_reason_with(cp, word, options, amb)
+}
+
+fn uhl_line_has_candidate_bytes(line: str, options: UnicodeHighlighterOptions) -> bool {
+    let n = line.len()
+    let i: u64 = 0u64
+    if options.non_basic_ascii {
+        while i < n {
+            let b = line.byte(i)
+            if !(b == 9u8 || b == 10u8 || (b >= 32u8 && b <= 126u8)) { return true }
+            i += 1u64
+        }
+        return false
+    }
+    while i < n {
+        if line.byte(i) >= 128u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// `UnicodeTextModelHighlighter.computeUnicodeHighlights`, restricted to 1-based inclusive
+/// `[start_line, end_line]`. Columns are 1-based UTF-16 code units, as upstream.
+pub fn compute_unicode_highlights(text: str, options: UnicodeHighlighterOptions, start_line: u64, end_line: u64) -> UnicodeHighlights {
+    let lines = model_split_lines(text)
+    let amb = uhl_ambiguous_map(options.allowed_locales.clone())
+    let result = UnicodeHighlights {}
+    if !(options.non_basic_ascii || options.ambiguous_characters || options.invisible_characters) {
+        return result
+    }
+    let last_line = if end_line < lines.len() { end_line } else { lines.len() }
+    let ln: u64 = if start_line < 1u64 { 1u64 } else { start_line }
+    let has_more = false
+    while ln <= last_line {
+        let line = lines[ln - 1u64].clone()
+        if uhl_line_has_candidate_bytes(line, options) {
+            let n = line.len()
+            let i: u64 = 0u64
+            let c16: u64 = 0u64
+            while i < n {
+                let d = std.text.decode_char(line, i)
+                let cp = d.c
+                let cp_width: u64 = if cp > 0xFFFFu32 { 2u64 } else { 1u64 }
+                if uhl_is_candidate(options, amb, cp) {
+                    let word = uhl_word_at(line, i)
+                    let reason = uhl_reason_with(cp, word, options, amb)
+                    if reason is .Some(r) {
+                        match r {
+                            .Ambiguous => result.ambiguous_character_count += 1u64
+                            .Invisible => result.invisible_character_count += 1u64
+                            .NonBasicAscii => result.non_basic_ascii_character_count += 1u64
+                        }
+                        if result.ranges.len() >= UNICODE_MAX_RESULT_LENGTH {
+                            has_more = true
+                            break
+                        }
+                        result.ranges.push(UnicodeRange { line: ln, start_column: c16 + 1u64, end_column: c16 + 1u64 + cp_width })
+                    }
+                }
+                c16 += cp_width
+                i += d.len
+            }
+        }
+        if has_more { break }
+        ln += 1u64
+    }
+    result.has_more = has_more
+    result
+}
+
+/// `computeUnicodeHighlights` over the whole model.
+pub fn compute_unicode_highlights_all(text: str, options: UnicodeHighlighterOptions) -> UnicodeHighlights {
+    let lines = model_split_lines(text)
+    let count = lines.len()
+    compute_unicode_highlights(text, options, 1u64, count)
+}
+
+/// Full reason for `computeUnicodeHighlightReason`: ambiguous carries primary confusable and
+/// the locales in which the code point is not ambiguous.
+pub fn unicode_reason_ambiguous_info(cp: u32, options: UnicodeHighlighterOptions) -> (u32, Vec<str>) {
+    let amb = uhl_ambiguous_map(options.allowed_locales.clone())
+    let primary = uhl_primary_confusable(amb, cp)
+    let locales: Vec<str> = []
+    for loc in uhl_locales() {
+        let combined: Vec<str> = []
+        for allowed in options.allowed_locales { combined.push(allowed.clone()) }
+        combined.push(loc.clone())
+        let local_amb = uhl_ambiguous_map(combined)
+        if !uhl_is_ambiguous(local_amb, cp) { locales.push(loc.clone()) }
+    }
+    (primary, locales)
+}
+
+// Embedded upstream Unicode tables (`base/common/strings.ts` AmbiguousCharacters/InvisibleCharacters)
+// follow at the end of this file.
+
+pub const LOCALE_COUNT: u64 = 14u64
+pub fn locales() -> Vec<str> {
+    ["cs", "de", "es", "fr", "it", "ja", "ko", "pl", "pt-BR", "qps-ploc", "ru", "tr", "zh-hans", "zh-hant"]
+}
+
+const AMBIG__COMMON: [u32; 3148] = [
+    184u32, 44u32, 383u32, 102u32, 388u32, 98u32, 397u32, 103u32, 422u32, 82u32, 423u32, 50u32, 439u32, 51u32, 444u32,
+    53u32, 445u32, 115u32, 448u32, 73u32, 451u32, 33u32, 540u32, 51u32, 546u32, 56u32, 547u32, 56u32, 577u32, 63u32,
+    593u32, 97u32, 609u32, 103u32, 611u32, 121u32, 617u32, 105u32, 618u32, 105u32, 623u32, 119u32, 651u32, 117u32,
+    655u32, 121u32, 660u32, 63u32, 697u32, 96u32, 699u32, 96u32, 700u32, 96u32, 701u32, 96u32, 702u32, 96u32, 706u32,
+    60u32, 707u32, 62u32, 708u32, 94u32, 710u32, 94u32, 712u32, 96u32, 714u32, 96u32, 715u32, 96u32, 720u32, 58u32,
+    727u32, 45u32, 731u32, 105u32, 732u32, 126u32, 756u32, 96u32, 760u32, 58u32, 884u32, 96u32, 890u32, 105u32, 894u32,
+    59u32, 895u32, 74u32, 900u32, 96u32, 913u32, 65u32, 914u32, 66u32, 917u32, 69u32, 918u32, 90u32, 919u32, 72u32,
+    922u32, 75u32, 924u32, 77u32, 925u32, 78u32, 927u32, 79u32, 929u32, 80u32, 932u32, 84u32, 933u32, 89u32, 935u32,
+    88u32, 945u32, 97u32, 947u32, 121u32, 953u32, 105u32, 957u32, 118u32, 959u32, 111u32, 961u32, 112u32, 963u32, 111u32,
+    965u32, 117u32, 978u32, 89u32, 988u32, 70u32, 1000u32, 50u32, 1010u32, 99u32, 1011u32, 106u32, 1017u32, 67u32,
+    1018u32, 77u32, 1029u32, 83u32, 1030u32, 73u32, 1032u32, 74u32, 1109u32, 115u32, 1110u32, 105u32, 1112u32, 106u32,
+    1121u32, 119u32, 1140u32, 86u32, 1141u32, 118u32, 1198u32, 89u32, 1199u32, 121u32, 1211u32, 104u32, 1213u32, 101u32,
+    1216u32, 73u32, 1231u32, 105u32, 1248u32, 51u32, 1281u32, 100u32, 1292u32, 71u32, 1307u32, 113u32, 1308u32, 87u32,
+    1309u32, 119u32, 1357u32, 85u32, 1359u32, 83u32, 1365u32, 79u32, 1370u32, 96u32, 1373u32, 96u32, 1377u32, 119u32,
+    1379u32, 113u32, 1382u32, 113u32, 1392u32, 104u32, 1400u32, 110u32, 1404u32, 110u32, 1405u32, 117u32, 1409u32,
+    103u32, 1412u32, 102u32, 1413u32, 111u32, 1417u32, 58u32, 1472u32, 108u32, 1475u32, 58u32, 1493u32, 108u32, 1496u32,
+    118u32, 1497u32, 96u32, 1503u32, 108u32, 1505u32, 111u32, 1523u32, 96u32, 1549u32, 44u32, 1575u32, 108u32, 1607u32,
+    111u32, 1632u32, 46u32, 1633u32, 108u32, 1637u32, 111u32, 1639u32, 86u32, 1643u32, 44u32, 1645u32, 42u32, 1726u32,
+    111u32, 1729u32, 111u32, 1748u32, 45u32, 1749u32, 111u32, 1776u32, 46u32, 1777u32, 73u32, 1781u32, 111u32, 1783u32,
+    86u32, 1793u32, 46u32, 1794u32, 46u32, 1795u32, 58u32, 1796u32, 58u32, 1984u32, 79u32, 1994u32, 108u32, 2036u32,
+    96u32, 2037u32, 96u32, 2042u32, 95u32, 2307u32, 58u32, 2406u32, 111u32, 2429u32, 63u32, 2534u32, 79u32, 2538u32,
+    56u32, 2541u32, 57u32, 2662u32, 111u32, 2663u32, 57u32, 2666u32, 56u32, 2691u32, 58u32, 2790u32, 111u32, 2819u32,
+    56u32, 2848u32, 79u32, 2918u32, 79u32, 2920u32, 57u32, 3046u32, 111u32, 3074u32, 111u32, 3174u32, 111u32, 3202u32,
+    111u32, 3302u32, 111u32, 3330u32, 111u32, 3360u32, 111u32, 3430u32, 111u32, 3437u32, 57u32, 3458u32, 111u32, 3664u32,
+    111u32, 3792u32, 111u32, 4125u32, 111u32, 4160u32, 111u32, 4327u32, 121u32, 4351u32, 111u32, 4608u32, 85u32, 4816u32,
+    79u32, 5024u32, 68u32, 5025u32, 82u32, 5026u32, 84u32, 5029u32, 105u32, 5033u32, 89u32, 5034u32, 65u32, 5035u32,
+    74u32, 5036u32, 69u32, 5038u32, 63u32, 5043u32, 87u32, 5047u32, 77u32, 5051u32, 72u32, 5053u32, 89u32, 5056u32,
+    71u32, 5058u32, 104u32, 5059u32, 90u32, 5070u32, 52u32, 5071u32, 98u32, 5074u32, 82u32, 5076u32, 87u32, 5077u32,
+    83u32, 5081u32, 86u32, 5082u32, 83u32, 5086u32, 76u32, 5087u32, 67u32, 5090u32, 80u32, 5094u32, 75u32, 5095u32,
+    100u32, 5102u32, 54u32, 5107u32, 71u32, 5108u32, 66u32, 5120u32, 61u32, 5167u32, 86u32, 5171u32, 62u32, 5176u32,
+    60u32, 5194u32, 96u32, 5196u32, 85u32, 5229u32, 80u32, 5231u32, 100u32, 5234u32, 98u32, 5261u32, 74u32, 5290u32,
+    76u32, 5311u32, 50u32, 5441u32, 120u32, 5500u32, 72u32, 5501u32, 120u32, 5511u32, 82u32, 5551u32, 98u32, 5556u32,
+    70u32, 5573u32, 65u32, 5598u32, 68u32, 5610u32, 68u32, 5616u32, 77u32, 5623u32, 66u32, 5741u32, 88u32, 5742u32,
+    120u32, 5760u32, 32u32, 5810u32, 60u32, 5815u32, 88u32, 5825u32, 73u32, 5836u32, 96u32, 5845u32, 75u32, 5846u32,
+    77u32, 5868u32, 58u32, 5869u32, 43u32, 5941u32, 47u32, 6147u32, 58u32, 6153u32, 58u32, 7428u32, 99u32, 7439u32,
+    111u32, 7441u32, 111u32, 7452u32, 117u32, 7456u32, 118u32, 7457u32, 119u32, 7458u32, 122u32, 7462u32, 114u32,
+    7555u32, 103u32, 7564u32, 121u32, 7837u32, 102u32, 7935u32, 121u32, 8125u32, 96u32, 8126u32, 105u32, 8127u32, 96u32,
+    8128u32, 126u32, 8175u32, 96u32, 8189u32, 96u32, 8190u32, 96u32, 8192u32, 32u32, 8193u32, 32u32, 8194u32, 32u32,
+    8195u32, 32u32, 8196u32, 32u32, 8197u32, 32u32, 8198u32, 32u32, 8199u32, 32u32, 8200u32, 32u32, 8201u32, 32u32,
+    8202u32, 32u32, 8208u32, 45u32, 8209u32, 45u32, 8210u32, 45u32, 8219u32, 96u32, 8228u32, 46u32, 8232u32, 32u32,
+    8233u32, 32u32, 8239u32, 32u32, 8242u32, 96u32, 8249u32, 60u32, 8250u32, 62u32, 8257u32, 47u32, 8259u32, 45u32,
+    8260u32, 47u32, 8270u32, 42u32, 8275u32, 126u32, 8282u32, 58u32, 8287u32, 32u32, 8450u32, 67u32, 8458u32, 103u32,
+    8459u32, 72u32, 8460u32, 72u32, 8461u32, 72u32, 8462u32, 104u32, 8464u32, 73u32, 8465u32, 73u32, 8466u32, 76u32,
+    8467u32, 108u32, 8469u32, 78u32, 8473u32, 80u32, 8474u32, 81u32, 8475u32, 82u32, 8476u32, 82u32, 8477u32, 82u32,
+    8484u32, 90u32, 8488u32, 90u32, 8490u32, 75u32, 8492u32, 66u32, 8493u32, 67u32, 8494u32, 101u32, 8495u32, 101u32,
+    8496u32, 69u32, 8497u32, 70u32, 8499u32, 77u32, 8500u32, 111u32, 8505u32, 105u32, 8509u32, 121u32, 8517u32, 68u32,
+    8518u32, 100u32, 8519u32, 101u32, 8520u32, 105u32, 8521u32, 106u32, 8544u32, 73u32, 8548u32, 86u32, 8553u32, 88u32,
+    8556u32, 76u32, 8557u32, 67u32, 8558u32, 68u32, 8559u32, 77u32, 8560u32, 105u32, 8564u32, 118u32, 8569u32, 120u32,
+    8572u32, 73u32, 8573u32, 99u32, 8574u32, 100u32, 8722u32, 45u32, 8725u32, 47u32, 8726u32, 92u32, 8727u32, 42u32,
+    8739u32, 73u32, 8744u32, 118u32, 8746u32, 85u32, 8758u32, 58u32, 8764u32, 126u32, 8868u32, 84u32, 8897u32, 118u32,
+    8899u32, 85u32, 8959u32, 69u32, 9075u32, 105u32, 9076u32, 112u32, 9082u32, 97u32, 9213u32, 73u32, 9585u32, 47u32,
+    9587u32, 88u32, 10088u32, 40u32, 10089u32, 41u32, 10094u32, 60u32, 10095u32, 62u32, 10098u32, 40u32, 10099u32, 41u32,
+    10100u32, 123u32, 10101u32, 125u32, 10133u32, 43u32, 10134u32, 45u32, 10187u32, 47u32, 10189u32, 92u32, 10201u32,
+    84u32, 10539u32, 120u32, 10540u32, 120u32, 10741u32, 92u32, 10744u32, 47u32, 10745u32, 92u32, 10799u32, 120u32,
+    11397u32, 114u32, 11406u32, 72u32, 11410u32, 73u32, 11412u32, 75u32, 11416u32, 77u32, 11418u32, 78u32, 11422u32,
+    79u32, 11423u32, 111u32, 11426u32, 80u32, 11427u32, 112u32, 11428u32, 67u32, 11429u32, 99u32, 11430u32, 84u32,
+    11432u32, 89u32, 11436u32, 88u32, 11450u32, 45u32, 11462u32, 47u32, 11466u32, 57u32, 11468u32, 51u32, 11472u32,
+    76u32, 11474u32, 54u32, 11576u32, 86u32, 11577u32, 69u32, 11599u32, 73u32, 11601u32, 33u32, 11604u32, 79u32,
+    11605u32, 81u32, 11613u32, 88u32, 11840u32, 61u32, 12034u32, 92u32, 12035u32, 47u32, 12295u32, 79u32, 12308u32,
+    40u32, 12309u32, 41u32, 12339u32, 47u32, 12448u32, 61u32, 12755u32, 47u32, 12756u32, 92u32, 20022u32, 92u32,
+    20031u32, 47u32, 42192u32, 66u32, 42193u32, 80u32, 42194u32, 100u32, 42195u32, 68u32, 42196u32, 84u32, 42198u32,
+    71u32, 42199u32, 75u32, 42201u32, 74u32, 42202u32, 67u32, 42204u32, 90u32, 42205u32, 70u32, 42207u32, 77u32,
+    42208u32, 78u32, 42209u32, 76u32, 42210u32, 83u32, 42211u32, 82u32, 42214u32, 86u32, 42215u32, 72u32, 42218u32,
+    87u32, 42219u32, 88u32, 42220u32, 89u32, 42222u32, 65u32, 42224u32, 69u32, 42226u32, 73u32, 42227u32, 79u32,
+    42228u32, 85u32, 42232u32, 46u32, 42233u32, 44u32, 42237u32, 58u32, 42239u32, 61u32, 42510u32, 46u32, 42564u32,
+    50u32, 42567u32, 105u32, 42719u32, 86u32, 42731u32, 63u32, 42735u32, 50u32, 42801u32, 115u32, 42842u32, 50u32,
+    42858u32, 51u32, 42862u32, 57u32, 42872u32, 38u32, 42889u32, 58u32, 42892u32, 96u32, 42904u32, 70u32, 42905u32,
+    102u32, 42911u32, 117u32, 42923u32, 51u32, 42930u32, 74u32, 42931u32, 88u32, 42932u32, 66u32, 43826u32, 101u32,
+    43829u32, 102u32, 43837u32, 111u32, 43847u32, 114u32, 43848u32, 114u32, 43854u32, 117u32, 43858u32, 117u32, 43866u32,
+    121u32, 43893u32, 105u32, 43905u32, 114u32, 43907u32, 119u32, 43923u32, 122u32, 43945u32, 118u32, 43946u32, 115u32,
+    43951u32, 99u32, 64422u32, 111u32, 64423u32, 111u32, 64424u32, 111u32, 64425u32, 111u32, 64426u32, 111u32, 64427u32,
+    111u32, 64428u32, 111u32, 64429u32, 111u32, 64830u32, 40u32, 64831u32, 41u32, 65072u32, 58u32, 65101u32, 95u32,
+    65102u32, 95u32, 65103u32, 95u32, 65112u32, 45u32, 65128u32, 92u32, 65165u32, 108u32, 65166u32, 108u32, 65257u32,
+    111u32, 65258u32, 111u32, 65259u32, 111u32, 65260u32, 111u32, 65282u32, 34u32, 65283u32, 35u32, 65284u32, 36u32,
+    65285u32, 37u32, 65286u32, 38u32, 65287u32, 96u32, 65290u32, 42u32, 65291u32, 43u32, 65293u32, 45u32, 65294u32,
+    46u32, 65295u32, 47u32, 65296u32, 48u32, 65298u32, 50u32, 65299u32, 51u32, 65300u32, 52u32, 65301u32, 53u32,
+    65302u32, 54u32, 65303u32, 55u32, 65304u32, 56u32, 65305u32, 57u32, 65308u32, 60u32, 65309u32, 61u32, 65310u32,
+    62u32, 65312u32, 64u32, 65313u32, 65u32, 65314u32, 66u32, 65315u32, 67u32, 65316u32, 68u32, 65317u32, 69u32,
+    65318u32, 70u32, 65319u32, 71u32, 65320u32, 72u32, 65321u32, 73u32, 65322u32, 74u32, 65323u32, 75u32, 65324u32,
+    76u32, 65325u32, 77u32, 65326u32, 78u32, 65327u32, 79u32, 65328u32, 80u32, 65329u32, 81u32, 65330u32, 82u32,
+    65331u32, 83u32, 65332u32, 84u32, 65333u32, 85u32, 65334u32, 86u32, 65335u32, 87u32, 65336u32, 88u32, 65337u32,
+    89u32, 65338u32, 90u32, 65339u32, 91u32, 65340u32, 92u32, 65341u32, 93u32, 65342u32, 94u32, 65343u32, 95u32,
+    65344u32, 96u32, 65345u32, 97u32, 65346u32, 98u32, 65347u32, 99u32, 65348u32, 100u32, 65349u32, 101u32, 65350u32,
+    102u32, 65351u32, 103u32, 65352u32, 104u32, 65353u32, 105u32, 65354u32, 106u32, 65355u32, 107u32, 65356u32, 108u32,
+    65357u32, 109u32, 65358u32, 110u32, 65359u32, 111u32, 65360u32, 112u32, 65361u32, 113u32, 65362u32, 114u32, 65363u32,
+    115u32, 65364u32, 116u32, 65365u32, 117u32, 65366u32, 118u32, 65367u32, 119u32, 65368u32, 120u32, 65369u32, 121u32,
+    65370u32, 122u32, 65371u32, 123u32, 65372u32, 124u32, 65373u32, 125u32, 65512u32, 73u32, 66178u32, 66u32, 66182u32,
+    69u32, 66183u32, 70u32, 66186u32, 124u32, 66192u32, 88u32, 66194u32, 79u32, 66197u32, 80u32, 66198u32, 83u32,
+    66199u32, 84u32, 66203u32, 43u32, 66208u32, 65u32, 66209u32, 66u32, 66210u32, 67u32, 66213u32, 70u32, 66219u32,
+    79u32, 66224u32, 77u32, 66225u32, 84u32, 66226u32, 89u32, 66228u32, 88u32, 66255u32, 72u32, 66293u32, 90u32,
+    66305u32, 66u32, 66306u32, 67u32, 66313u32, 124u32, 66321u32, 77u32, 66325u32, 84u32, 66327u32, 88u32, 66330u32,
+    56u32, 66335u32, 42u32, 66336u32, 108u32, 66338u32, 88u32, 66564u32, 79u32, 66581u32, 67u32, 66587u32, 76u32,
+    66592u32, 83u32, 66604u32, 111u32, 66621u32, 99u32, 66632u32, 115u32, 66740u32, 82u32, 66754u32, 79u32, 66766u32,
+    85u32, 66770u32, 55u32, 66794u32, 111u32, 66806u32, 117u32, 66835u32, 78u32, 66838u32, 79u32, 66840u32, 75u32,
+    66844u32, 67u32, 66845u32, 86u32, 66853u32, 70u32, 66854u32, 76u32, 66855u32, 88u32, 68176u32, 46u32, 70864u32,
+    79u32, 71430u32, 118u32, 71434u32, 119u32, 71438u32, 119u32, 71439u32, 119u32, 71840u32, 86u32, 71842u32, 70u32,
+    71843u32, 76u32, 71844u32, 89u32, 71846u32, 69u32, 71849u32, 90u32, 71852u32, 57u32, 71854u32, 69u32, 71855u32,
+    52u32, 71858u32, 76u32, 71861u32, 79u32, 71864u32, 85u32, 71867u32, 53u32, 71868u32, 84u32, 71872u32, 118u32,
+    71873u32, 115u32, 71874u32, 70u32, 71875u32, 105u32, 71876u32, 122u32, 71878u32, 55u32, 71880u32, 111u32, 71882u32,
+    51u32, 71884u32, 57u32, 71893u32, 54u32, 71894u32, 57u32, 71895u32, 111u32, 71896u32, 117u32, 71900u32, 121u32,
+    71904u32, 79u32, 71909u32, 90u32, 71910u32, 87u32, 71913u32, 67u32, 71916u32, 88u32, 71919u32, 87u32, 71922u32,
+    67u32, 93960u32, 86u32, 93962u32, 84u32, 93974u32, 76u32, 93992u32, 73u32, 94005u32, 82u32, 94010u32, 83u32,
+    94011u32, 51u32, 94015u32, 62u32, 94016u32, 65u32, 94018u32, 85u32, 94019u32, 89u32, 94033u32, 96u32, 94034u32,
+    96u32, 117974u32, 65u32, 117975u32, 66u32, 117976u32, 67u32, 117977u32, 68u32, 117978u32, 69u32, 117979u32, 70u32,
+    117980u32, 71u32, 117981u32, 72u32, 117982u32, 108u32, 117983u32, 74u32, 117984u32, 75u32, 117985u32, 76u32,
+    117986u32, 77u32, 117987u32, 78u32, 117988u32, 79u32, 117989u32, 80u32, 117990u32, 81u32, 117991u32, 82u32,
+    117992u32, 83u32, 117993u32, 84u32, 117994u32, 85u32, 117995u32, 86u32, 117996u32, 87u32, 117997u32, 88u32,
+    117998u32, 89u32, 117999u32, 90u32, 118000u32, 79u32, 118001u32, 108u32, 118002u32, 50u32, 118003u32, 51u32,
+    118004u32, 52u32, 118005u32, 53u32, 118006u32, 54u32, 118007u32, 55u32, 118008u32, 56u32, 118009u32, 57u32,
+    119060u32, 123u32, 119149u32, 46u32, 119302u32, 51u32, 119309u32, 86u32, 119311u32, 92u32, 119314u32, 55u32,
+    119315u32, 70u32, 119318u32, 82u32, 119338u32, 76u32, 119350u32, 60u32, 119351u32, 62u32, 119354u32, 47u32,
+    119355u32, 92u32, 119808u32, 65u32, 119809u32, 66u32, 119810u32, 67u32, 119811u32, 68u32, 119812u32, 69u32,
+    119813u32, 70u32, 119814u32, 71u32, 119815u32, 72u32, 119816u32, 73u32, 119817u32, 74u32, 119818u32, 75u32,
+    119819u32, 76u32, 119820u32, 77u32, 119821u32, 78u32, 119822u32, 79u32, 119823u32, 80u32, 119824u32, 81u32,
+    119825u32, 82u32, 119826u32, 83u32, 119827u32, 84u32, 119828u32, 85u32, 119829u32, 86u32, 119830u32, 87u32,
+    119831u32, 88u32, 119832u32, 89u32, 119833u32, 90u32, 119834u32, 97u32, 119835u32, 98u32, 119836u32, 99u32,
+    119837u32, 100u32, 119838u32, 101u32, 119839u32, 102u32, 119840u32, 103u32, 119841u32, 104u32, 119842u32, 105u32,
+    119843u32, 106u32, 119844u32, 107u32, 119845u32, 108u32, 119846u32, 109u32, 119847u32, 110u32, 119848u32, 111u32,
+    119849u32, 112u32, 119850u32, 113u32, 119851u32, 114u32, 119852u32, 115u32, 119853u32, 116u32, 119854u32, 117u32,
+    119855u32, 118u32, 119856u32, 119u32, 119857u32, 120u32, 119858u32, 121u32, 119859u32, 122u32, 119860u32, 65u32,
+    119861u32, 66u32, 119862u32, 67u32, 119863u32, 68u32, 119864u32, 69u32, 119865u32, 70u32, 119866u32, 71u32,
+    119867u32, 72u32, 119868u32, 73u32, 119869u32, 74u32, 119870u32, 75u32, 119871u32, 76u32, 119872u32, 77u32,
+    119873u32, 78u32, 119874u32, 79u32, 119875u32, 80u32, 119876u32, 81u32, 119877u32, 82u32, 119878u32, 83u32,
+    119879u32, 84u32, 119880u32, 85u32, 119881u32, 86u32, 119882u32, 87u32, 119883u32, 88u32, 119884u32, 89u32,
+    119885u32, 90u32, 119886u32, 97u32, 119887u32, 98u32, 119888u32, 99u32, 119889u32, 100u32, 119890u32, 101u32,
+    119891u32, 102u32, 119892u32, 103u32, 119894u32, 105u32, 119895u32, 106u32, 119896u32, 107u32, 119897u32, 108u32,
+    119899u32, 110u32, 119900u32, 111u32, 119901u32, 112u32, 119902u32, 113u32, 119903u32, 114u32, 119904u32, 115u32,
+    119905u32, 116u32, 119906u32, 117u32, 119907u32, 118u32, 119908u32, 119u32, 119909u32, 120u32, 119910u32, 121u32,
+    119911u32, 122u32, 119912u32, 65u32, 119913u32, 66u32, 119914u32, 67u32, 119915u32, 68u32, 119916u32, 69u32,
+    119917u32, 70u32, 119918u32, 71u32, 119919u32, 72u32, 119920u32, 73u32, 119921u32, 74u32, 119922u32, 75u32,
+    119923u32, 76u32, 119924u32, 77u32, 119925u32, 78u32, 119926u32, 79u32, 119927u32, 80u32, 119928u32, 81u32,
+    119929u32, 82u32, 119930u32, 83u32, 119931u32, 84u32, 119932u32, 85u32, 119933u32, 86u32, 119934u32, 87u32,
+    119935u32, 88u32, 119936u32, 89u32, 119937u32, 90u32, 119938u32, 97u32, 119939u32, 98u32, 119940u32, 99u32,
+    119941u32, 100u32, 119942u32, 101u32, 119943u32, 102u32, 119944u32, 103u32, 119945u32, 104u32, 119946u32, 105u32,
+    119947u32, 106u32, 119948u32, 107u32, 119949u32, 108u32, 119951u32, 110u32, 119952u32, 111u32, 119953u32, 112u32,
+    119954u32, 113u32, 119955u32, 114u32, 119956u32, 115u32, 119957u32, 116u32, 119958u32, 117u32, 119959u32, 118u32,
+    119960u32, 119u32, 119961u32, 120u32, 119962u32, 121u32, 119963u32, 122u32, 119964u32, 65u32, 119966u32, 67u32,
+    119967u32, 68u32, 119970u32, 71u32, 119973u32, 74u32, 119974u32, 75u32, 119977u32, 78u32, 119978u32, 79u32,
+    119979u32, 80u32, 119980u32, 81u32, 119982u32, 83u32, 119983u32, 84u32, 119984u32, 85u32, 119985u32, 86u32,
+    119986u32, 87u32, 119987u32, 88u32, 119988u32, 89u32, 119989u32, 90u32, 119990u32, 97u32, 119991u32, 98u32,
+    119992u32, 99u32, 119993u32, 100u32, 119995u32, 102u32, 119997u32, 104u32, 119998u32, 105u32, 119999u32, 106u32,
+    120000u32, 107u32, 120001u32, 108u32, 120003u32, 110u32, 120005u32, 112u32, 120006u32, 113u32, 120007u32, 114u32,
+    120008u32, 115u32, 120009u32, 116u32, 120010u32, 117u32, 120011u32, 118u32, 120012u32, 119u32, 120013u32, 120u32,
+    120014u32, 121u32, 120015u32, 122u32, 120016u32, 65u32, 120017u32, 66u32, 120018u32, 67u32, 120019u32, 68u32,
+    120020u32, 69u32, 120021u32, 70u32, 120022u32, 71u32, 120023u32, 72u32, 120024u32, 73u32, 120025u32, 74u32,
+    120026u32, 75u32, 120027u32, 76u32, 120028u32, 77u32, 120029u32, 78u32, 120030u32, 79u32, 120031u32, 80u32,
+    120032u32, 81u32, 120033u32, 82u32, 120034u32, 83u32, 120035u32, 84u32, 120036u32, 85u32, 120037u32, 86u32,
+    120038u32, 87u32, 120039u32, 88u32, 120040u32, 89u32, 120041u32, 90u32, 120042u32, 97u32, 120043u32, 98u32,
+    120044u32, 99u32, 120045u32, 100u32, 120046u32, 101u32, 120047u32, 102u32, 120048u32, 103u32, 120049u32, 104u32,
+    120050u32, 105u32, 120051u32, 106u32, 120052u32, 107u32, 120053u32, 108u32, 120055u32, 110u32, 120056u32, 111u32,
+    120057u32, 112u32, 120058u32, 113u32, 120059u32, 114u32, 120060u32, 115u32, 120061u32, 116u32, 120062u32, 117u32,
+    120063u32, 118u32, 120064u32, 119u32, 120065u32, 120u32, 120066u32, 121u32, 120067u32, 122u32, 120068u32, 65u32,
+    120069u32, 66u32, 120071u32, 68u32, 120072u32, 69u32, 120073u32, 70u32, 120074u32, 71u32, 120077u32, 74u32,
+    120078u32, 75u32, 120079u32, 76u32, 120080u32, 77u32, 120081u32, 78u32, 120082u32, 79u32, 120083u32, 80u32,
+    120084u32, 81u32, 120086u32, 83u32, 120087u32, 84u32, 120088u32, 85u32, 120089u32, 86u32, 120090u32, 87u32,
+    120091u32, 88u32, 120092u32, 89u32, 120094u32, 97u32, 120095u32, 98u32, 120096u32, 99u32, 120097u32, 100u32,
+    120098u32, 101u32, 120099u32, 102u32, 120100u32, 103u32, 120101u32, 104u32, 120102u32, 105u32, 120103u32, 106u32,
+    120104u32, 107u32, 120105u32, 73u32, 120107u32, 110u32, 120108u32, 111u32, 120109u32, 112u32, 120110u32, 113u32,
+    120111u32, 114u32, 120112u32, 115u32, 120113u32, 116u32, 120114u32, 117u32, 120115u32, 118u32, 120116u32, 119u32,
+    120117u32, 120u32, 120118u32, 121u32, 120119u32, 122u32, 120120u32, 65u32, 120121u32, 66u32, 120123u32, 68u32,
+    120124u32, 69u32, 120125u32, 70u32, 120126u32, 71u32, 120128u32, 73u32, 120129u32, 74u32, 120130u32, 75u32,
+    120131u32, 76u32, 120132u32, 77u32, 120134u32, 79u32, 120138u32, 83u32, 120139u32, 84u32, 120140u32, 85u32,
+    120141u32, 86u32, 120142u32, 87u32, 120143u32, 88u32, 120144u32, 89u32, 120146u32, 97u32, 120147u32, 98u32,
+    120148u32, 99u32, 120149u32, 100u32, 120150u32, 101u32, 120151u32, 102u32, 120152u32, 103u32, 120153u32, 104u32,
+    120154u32, 105u32, 120155u32, 106u32, 120156u32, 107u32, 120157u32, 73u32, 120159u32, 110u32, 120160u32, 111u32,
+    120161u32, 112u32, 120162u32, 113u32, 120163u32, 114u32, 120164u32, 115u32, 120165u32, 116u32, 120166u32, 117u32,
+    120167u32, 118u32, 120168u32, 119u32, 120169u32, 120u32, 120170u32, 121u32, 120171u32, 122u32, 120172u32, 65u32,
+    120173u32, 66u32, 120174u32, 67u32, 120175u32, 68u32, 120176u32, 69u32, 120177u32, 70u32, 120178u32, 71u32,
+    120179u32, 72u32, 120180u32, 73u32, 120181u32, 74u32, 120182u32, 75u32, 120183u32, 76u32, 120184u32, 77u32,
+    120185u32, 78u32, 120186u32, 79u32, 120187u32, 80u32, 120188u32, 81u32, 120189u32, 82u32, 120190u32, 83u32,
+    120191u32, 84u32, 120192u32, 85u32, 120193u32, 86u32, 120194u32, 87u32, 120195u32, 88u32, 120196u32, 89u32,
+    120197u32, 90u32, 120198u32, 97u32, 120199u32, 98u32, 120200u32, 99u32, 120201u32, 100u32, 120202u32, 101u32,
+    120203u32, 102u32, 120204u32, 103u32, 120205u32, 104u32, 120206u32, 105u32, 120207u32, 106u32, 120208u32, 107u32,
+    120209u32, 73u32, 120211u32, 110u32, 120212u32, 111u32, 120213u32, 112u32, 120214u32, 113u32, 120215u32, 114u32,
+    120216u32, 115u32, 120217u32, 116u32, 120218u32, 117u32, 120219u32, 118u32, 120220u32, 119u32, 120221u32, 120u32,
+    120222u32, 121u32, 120223u32, 122u32, 120224u32, 65u32, 120225u32, 66u32, 120226u32, 67u32, 120227u32, 68u32,
+    120228u32, 69u32, 120229u32, 70u32, 120230u32, 71u32, 120231u32, 72u32, 120232u32, 73u32, 120233u32, 74u32,
+    120234u32, 75u32, 120235u32, 76u32, 120236u32, 77u32, 120237u32, 78u32, 120238u32, 79u32, 120239u32, 80u32,
+    120240u32, 81u32, 120241u32, 82u32, 120242u32, 83u32, 120243u32, 84u32, 120244u32, 85u32, 120245u32, 86u32,
+    120246u32, 87u32, 120247u32, 88u32, 120248u32, 89u32, 120249u32, 90u32, 120250u32, 97u32, 120251u32, 98u32,
+    120252u32, 99u32, 120253u32, 100u32, 120254u32, 101u32, 120255u32, 102u32, 120256u32, 103u32, 120257u32, 104u32,
+    120258u32, 105u32, 120259u32, 106u32, 120260u32, 107u32, 120261u32, 73u32, 120263u32, 110u32, 120264u32, 111u32,
+    120265u32, 112u32, 120266u32, 113u32, 120267u32, 114u32, 120268u32, 115u32, 120269u32, 116u32, 120270u32, 117u32,
+    120271u32, 118u32, 120272u32, 119u32, 120273u32, 120u32, 120274u32, 121u32, 120275u32, 122u32, 120276u32, 65u32,
+    120277u32, 66u32, 120278u32, 67u32, 120279u32, 68u32, 120280u32, 69u32, 120281u32, 70u32, 120282u32, 71u32,
+    120283u32, 72u32, 120284u32, 73u32, 120285u32, 74u32, 120286u32, 75u32, 120287u32, 76u32, 120288u32, 77u32,
+    120289u32, 78u32, 120290u32, 79u32, 120291u32, 80u32, 120292u32, 81u32, 120293u32, 82u32, 120294u32, 83u32,
+    120295u32, 84u32, 120296u32, 85u32, 120297u32, 86u32, 120298u32, 87u32, 120299u32, 88u32, 120300u32, 89u32,
+    120301u32, 90u32, 120302u32, 97u32, 120303u32, 98u32, 120304u32, 99u32, 120305u32, 100u32, 120306u32, 101u32,
+    120307u32, 102u32, 120308u32, 103u32, 120309u32, 104u32, 120310u32, 105u32, 120311u32, 106u32, 120312u32, 107u32,
+    120313u32, 73u32, 120315u32, 110u32, 120316u32, 111u32, 120317u32, 112u32, 120318u32, 113u32, 120319u32, 114u32,
+    120320u32, 115u32, 120321u32, 116u32, 120322u32, 117u32, 120323u32, 118u32, 120324u32, 119u32, 120325u32, 120u32,
+    120326u32, 121u32, 120327u32, 122u32, 120328u32, 65u32, 120329u32, 66u32, 120330u32, 67u32, 120331u32, 68u32,
+    120332u32, 69u32, 120333u32, 70u32, 120334u32, 71u32, 120335u32, 72u32, 120336u32, 73u32, 120337u32, 74u32,
+    120338u32, 75u32, 120339u32, 76u32, 120340u32, 77u32, 120341u32, 78u32, 120342u32, 79u32, 120343u32, 80u32,
+    120344u32, 81u32, 120345u32, 82u32, 120346u32, 83u32, 120347u32, 84u32, 120348u32, 85u32, 120349u32, 86u32,
+    120350u32, 87u32, 120351u32, 88u32, 120352u32, 89u32, 120353u32, 90u32, 120354u32, 97u32, 120355u32, 98u32,
+    120356u32, 99u32, 120357u32, 100u32, 120358u32, 101u32, 120359u32, 102u32, 120360u32, 103u32, 120361u32, 104u32,
+    120362u32, 105u32, 120363u32, 106u32, 120364u32, 107u32, 120365u32, 73u32, 120367u32, 110u32, 120368u32, 111u32,
+    120369u32, 112u32, 120370u32, 113u32, 120371u32, 114u32, 120372u32, 115u32, 120373u32, 116u32, 120374u32, 117u32,
+    120375u32, 118u32, 120376u32, 119u32, 120377u32, 120u32, 120378u32, 121u32, 120379u32, 122u32, 120380u32, 65u32,
+    120381u32, 66u32, 120382u32, 67u32, 120383u32, 68u32, 120384u32, 69u32, 120385u32, 70u32, 120386u32, 71u32,
+    120387u32, 72u32, 120388u32, 73u32, 120389u32, 74u32, 120390u32, 75u32, 120391u32, 76u32, 120392u32, 77u32,
+    120393u32, 78u32, 120394u32, 79u32, 120395u32, 80u32, 120396u32, 81u32, 120397u32, 82u32, 120398u32, 83u32,
+    120399u32, 84u32, 120400u32, 85u32, 120401u32, 86u32, 120402u32, 87u32, 120403u32, 88u32, 120404u32, 89u32,
+    120405u32, 90u32, 120406u32, 97u32, 120407u32, 98u32, 120408u32, 99u32, 120409u32, 100u32, 120410u32, 101u32,
+    120411u32, 102u32, 120412u32, 103u32, 120413u32, 104u32, 120414u32, 105u32, 120415u32, 106u32, 120416u32, 107u32,
+    120417u32, 73u32, 120419u32, 110u32, 120420u32, 111u32, 120421u32, 112u32, 120422u32, 113u32, 120423u32, 114u32,
+    120424u32, 115u32, 120425u32, 116u32, 120426u32, 117u32, 120427u32, 118u32, 120428u32, 119u32, 120429u32, 120u32,
+    120430u32, 121u32, 120431u32, 122u32, 120432u32, 65u32, 120433u32, 66u32, 120434u32, 67u32, 120435u32, 68u32,
+    120436u32, 69u32, 120437u32, 70u32, 120438u32, 71u32, 120439u32, 72u32, 120440u32, 73u32, 120441u32, 74u32,
+    120442u32, 75u32, 120443u32, 76u32, 120444u32, 77u32, 120445u32, 78u32, 120446u32, 79u32, 120447u32, 80u32,
+    120448u32, 81u32, 120449u32, 82u32, 120450u32, 83u32, 120451u32, 84u32, 120452u32, 85u32, 120453u32, 86u32,
+    120454u32, 87u32, 120455u32, 88u32, 120456u32, 89u32, 120457u32, 90u32, 120458u32, 97u32, 120459u32, 98u32,
+    120460u32, 99u32, 120461u32, 100u32, 120462u32, 101u32, 120463u32, 102u32, 120464u32, 103u32, 120465u32, 104u32,
+    120466u32, 105u32, 120467u32, 106u32, 120468u32, 107u32, 120469u32, 73u32, 120471u32, 110u32, 120472u32, 111u32,
+    120473u32, 112u32, 120474u32, 113u32, 120475u32, 114u32, 120476u32, 115u32, 120477u32, 116u32, 120478u32, 117u32,
+    120479u32, 118u32, 120480u32, 119u32, 120481u32, 120u32, 120482u32, 121u32, 120483u32, 122u32, 120484u32, 105u32,
+    120488u32, 65u32, 120489u32, 66u32, 120492u32, 69u32, 120493u32, 90u32, 120494u32, 72u32, 120496u32, 73u32,
+    120497u32, 75u32, 120499u32, 77u32, 120500u32, 78u32, 120502u32, 79u32, 120504u32, 80u32, 120507u32, 84u32,
+    120508u32, 89u32, 120510u32, 88u32, 120514u32, 97u32, 120516u32, 121u32, 120522u32, 105u32, 120526u32, 118u32,
+    120528u32, 111u32, 120530u32, 112u32, 120532u32, 111u32, 120534u32, 117u32, 120544u32, 112u32, 120546u32, 65u32,
+    120547u32, 66u32, 120550u32, 69u32, 120551u32, 90u32, 120552u32, 72u32, 120554u32, 73u32, 120555u32, 75u32,
+    120557u32, 77u32, 120558u32, 78u32, 120560u32, 79u32, 120562u32, 80u32, 120565u32, 84u32, 120566u32, 89u32,
+    120568u32, 88u32, 120572u32, 97u32, 120574u32, 121u32, 120580u32, 105u32, 120584u32, 118u32, 120586u32, 111u32,
+    120588u32, 112u32, 120590u32, 111u32, 120592u32, 117u32, 120602u32, 112u32, 120604u32, 65u32, 120605u32, 66u32,
+    120608u32, 69u32, 120609u32, 90u32, 120610u32, 72u32, 120612u32, 73u32, 120613u32, 75u32, 120615u32, 77u32,
+    120616u32, 78u32, 120618u32, 79u32, 120620u32, 80u32, 120623u32, 84u32, 120624u32, 89u32, 120626u32, 88u32,
+    120630u32, 97u32, 120632u32, 121u32, 120638u32, 105u32, 120642u32, 118u32, 120644u32, 111u32, 120646u32, 112u32,
+    120648u32, 111u32, 120650u32, 117u32, 120660u32, 112u32, 120662u32, 65u32, 120663u32, 66u32, 120666u32, 69u32,
+    120667u32, 90u32, 120668u32, 72u32, 120670u32, 73u32, 120671u32, 75u32, 120673u32, 77u32, 120674u32, 78u32,
+    120676u32, 79u32, 120678u32, 80u32, 120681u32, 84u32, 120682u32, 89u32, 120684u32, 88u32, 120688u32, 97u32,
+    120690u32, 121u32, 120696u32, 105u32, 120700u32, 118u32, 120702u32, 111u32, 120704u32, 112u32, 120706u32, 111u32,
+    120708u32, 117u32, 120718u32, 112u32, 120720u32, 65u32, 120721u32, 66u32, 120724u32, 69u32, 120725u32, 90u32,
+    120726u32, 72u32, 120728u32, 73u32, 120729u32, 75u32, 120731u32, 77u32, 120732u32, 78u32, 120734u32, 79u32,
+    120736u32, 80u32, 120739u32, 84u32, 120740u32, 89u32, 120742u32, 88u32, 120746u32, 97u32, 120748u32, 121u32,
+    120754u32, 105u32, 120758u32, 118u32, 120760u32, 111u32, 120762u32, 112u32, 120764u32, 111u32, 120766u32, 117u32,
+    120776u32, 112u32, 120778u32, 70u32, 120782u32, 79u32, 120783u32, 73u32, 120784u32, 50u32, 120785u32, 51u32,
+    120786u32, 52u32, 120787u32, 53u32, 120788u32, 54u32, 120789u32, 55u32, 120790u32, 56u32, 120791u32, 57u32,
+    120792u32, 79u32, 120793u32, 73u32, 120794u32, 50u32, 120795u32, 51u32, 120796u32, 52u32, 120797u32, 53u32,
+    120798u32, 54u32, 120799u32, 55u32, 120800u32, 56u32, 120801u32, 57u32, 120802u32, 79u32, 120803u32, 73u32,
+    120804u32, 50u32, 120805u32, 51u32, 120806u32, 52u32, 120807u32, 53u32, 120808u32, 54u32, 120809u32, 55u32,
+    120810u32, 56u32, 120811u32, 57u32, 120812u32, 79u32, 120813u32, 73u32, 120814u32, 50u32, 120815u32, 51u32,
+    120816u32, 52u32, 120817u32, 53u32, 120818u32, 54u32, 120819u32, 55u32, 120820u32, 56u32, 120821u32, 57u32,
+    120822u32, 79u32, 120823u32, 73u32, 120824u32, 50u32, 120825u32, 51u32, 120826u32, 52u32, 120827u32, 53u32,
+    120828u32, 54u32, 120829u32, 55u32, 120830u32, 56u32, 120831u32, 57u32, 125127u32, 108u32, 125131u32, 56u32,
+    126464u32, 108u32, 126500u32, 111u32, 126564u32, 111u32, 126592u32, 108u32, 126596u32, 111u32, 128844u32, 67u32,
+    128872u32, 84u32, 130032u32, 79u32, 130033u32, 73u32, 130034u32, 50u32, 130035u32, 51u32, 130036u32, 52u32,
+    130037u32, 53u32, 130038u32, 54u32, 130039u32, 55u32, 130040u32, 56u32, 130041u32, 57u32,
+]
+
+const AMBIG__DEFAULT: [u32; 88] = [
+    160u32, 32u32, 180u32, 96u32, 215u32, 120u32, 305u32, 105u32, 921u32, 73u32, 1009u32, 112u32, 1040u32, 65u32,
+    1042u32, 66u32, 1045u32, 69u32, 1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32,
+    1056u32, 80u32, 1057u32, 67u32, 1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32,
+    1073u32, 54u32, 1075u32, 114u32, 1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32,
+    1093u32, 120u32, 8211u32, 45u32, 8216u32, 96u32, 8217u32, 96u32, 8218u32, 44u32, 8245u32, 96u32, 12494u32, 47u32,
+    65281u32, 33u32, 65288u32, 40u32, 65289u32, 41u32, 65292u32, 44u32, 65297u32, 49u32, 65306u32, 58u32, 65307u32,
+    59u32, 65311u32, 63u32, 65374u32, 126u32,
+]
+
+const AMBIG_CS: [u32; 80] = [
+    180u32, 96u32, 305u32, 105u32, 921u32, 73u32, 1009u32, 112u32, 1040u32, 65u32, 1042u32, 66u32, 1045u32, 69u32,
+    1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32, 1056u32, 80u32, 1057u32, 67u32,
+    1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32, 1073u32, 54u32, 1075u32, 114u32,
+    1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32, 1093u32, 120u32, 8216u32, 96u32,
+    8218u32, 44u32, 8245u32, 96u32, 12494u32, 47u32, 65281u32, 33u32, 65288u32, 40u32, 65289u32, 41u32, 65292u32, 44u32,
+    65297u32, 49u32, 65306u32, 58u32, 65307u32, 59u32, 65311u32, 63u32, 65374u32, 126u32,
+]
+
+const AMBIG_DE: [u32; 76] = [
+    180u32, 96u32, 305u32, 105u32, 921u32, 73u32, 1009u32, 112u32, 1040u32, 65u32, 1042u32, 66u32, 1045u32, 69u32,
+    1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32, 1056u32, 80u32, 1057u32, 67u32,
+    1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32, 1073u32, 54u32, 1075u32, 114u32,
+    1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32, 1093u32, 120u32, 8245u32, 96u32,
+    12494u32, 47u32, 65281u32, 33u32, 65288u32, 40u32, 65289u32, 41u32, 65292u32, 44u32, 65297u32, 49u32, 65306u32,
+    58u32, 65307u32, 59u32, 65311u32, 63u32, 65374u32, 126u32,
+]
+
+const AMBIG_ES: [u32; 80] = [
+    180u32, 96u32, 215u32, 120u32, 305u32, 105u32, 1009u32, 112u32, 1040u32, 65u32, 1042u32, 66u32, 1045u32, 69u32,
+    1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32, 1056u32, 80u32, 1057u32, 67u32,
+    1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32, 1073u32, 54u32, 1075u32, 114u32,
+    1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32, 1093u32, 120u32, 8211u32, 45u32,
+    8218u32, 44u32, 8245u32, 96u32, 12494u32, 47u32, 65281u32, 33u32, 65288u32, 40u32, 65289u32, 41u32, 65292u32, 44u32,
+    65297u32, 49u32, 65306u32, 58u32, 65307u32, 59u32, 65311u32, 63u32, 65374u32, 126u32,
+]
+
+const AMBIG_FR: [u32; 80] = [
+    215u32, 120u32, 305u32, 105u32, 921u32, 73u32, 1009u32, 112u32, 1040u32, 65u32, 1042u32, 66u32, 1045u32, 69u32,
+    1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32, 1056u32, 80u32, 1057u32, 67u32,
+    1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32, 1073u32, 54u32, 1075u32, 114u32,
+    1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32, 1093u32, 120u32, 8216u32, 96u32,
+    8218u32, 44u32, 8245u32, 96u32, 12494u32, 47u32, 65281u32, 33u32, 65288u32, 40u32, 65289u32, 41u32, 65292u32, 44u32,
+    65297u32, 49u32, 65306u32, 58u32, 65307u32, 59u32, 65311u32, 63u32, 65374u32, 126u32,
+]
+
+const AMBIG_IT: [u32; 84] = [
+    160u32, 32u32, 180u32, 96u32, 215u32, 120u32, 305u32, 105u32, 921u32, 73u32, 1009u32, 112u32, 1040u32, 65u32,
+    1042u32, 66u32, 1045u32, 69u32, 1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32,
+    1056u32, 80u32, 1057u32, 67u32, 1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32,
+    1073u32, 54u32, 1075u32, 114u32, 1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32,
+    1093u32, 120u32, 8211u32, 45u32, 8218u32, 44u32, 8245u32, 96u32, 12494u32, 47u32, 65281u32, 33u32, 65288u32, 40u32,
+    65289u32, 41u32, 65292u32, 44u32, 65297u32, 49u32, 65306u32, 58u32, 65307u32, 59u32, 65311u32, 63u32, 65374u32,
+    126u32,
+]
+
+const AMBIG_JA: [u32; 72] = [
+    180u32, 96u32, 215u32, 120u32, 305u32, 105u32, 921u32, 73u32, 1009u32, 112u32, 1040u32, 65u32, 1042u32, 66u32,
+    1045u32, 69u32, 1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32, 1056u32, 80u32,
+    1057u32, 67u32, 1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32, 1073u32, 54u32,
+    1075u32, 114u32, 1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32, 1093u32, 120u32,
+    8211u32, 45u32, 8216u32, 96u32, 8218u32, 44u32, 8245u32, 96u32, 65281u32, 33u32, 65292u32, 44u32, 65297u32, 49u32,
+    65307u32, 59u32,
+]
+
+const AMBIG_KO: [u32; 82] = [
+    180u32, 96u32, 215u32, 120u32, 305u32, 105u32, 921u32, 73u32, 1009u32, 112u32, 1040u32, 65u32, 1042u32, 66u32,
+    1045u32, 69u32, 1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32, 1056u32, 80u32,
+    1057u32, 67u32, 1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32, 1073u32, 54u32,
+    1075u32, 114u32, 1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32, 1093u32, 120u32,
+    8211u32, 45u32, 8218u32, 44u32, 8245u32, 96u32, 12494u32, 47u32, 65281u32, 33u32, 65288u32, 40u32, 65289u32, 41u32,
+    65292u32, 44u32, 65297u32, 49u32, 65306u32, 58u32, 65307u32, 59u32, 65311u32, 63u32, 65374u32, 126u32,
+]
+
+const AMBIG_PL: [u32; 80] = [
+    180u32, 96u32, 215u32, 120u32, 305u32, 105u32, 921u32, 73u32, 1009u32, 112u32, 1040u32, 65u32, 1042u32, 66u32,
+    1045u32, 69u32, 1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32, 1056u32, 80u32,
+    1057u32, 67u32, 1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32, 1073u32, 54u32,
+    1075u32, 114u32, 1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32, 1093u32, 120u32,
+    8216u32, 96u32, 8245u32, 96u32, 12494u32, 47u32, 65281u32, 33u32, 65288u32, 40u32, 65289u32, 41u32, 65292u32, 44u32,
+    65297u32, 49u32, 65306u32, 58u32, 65307u32, 59u32, 65311u32, 63u32, 65374u32, 126u32,
+]
+
+const AMBIG_PT_BR: [u32; 82] = [
+    180u32, 96u32, 215u32, 120u32, 305u32, 105u32, 921u32, 73u32, 1009u32, 112u32, 1040u32, 65u32, 1042u32, 66u32,
+    1045u32, 69u32, 1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32, 1056u32, 80u32,
+    1057u32, 67u32, 1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32, 1073u32, 54u32,
+    1075u32, 114u32, 1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32, 1093u32, 120u32,
+    8216u32, 96u32, 8218u32, 44u32, 8245u32, 96u32, 12494u32, 47u32, 65281u32, 33u32, 65288u32, 40u32, 65289u32, 41u32,
+    65292u32, 44u32, 65297u32, 49u32, 65306u32, 58u32, 65307u32, 59u32, 65311u32, 63u32, 65374u32, 126u32,
+]
+
+const AMBIG_QPS_PLOC: [u32; 84] = [
+    160u32, 32u32, 180u32, 96u32, 215u32, 120u32, 305u32, 105u32, 921u32, 73u32, 1040u32, 65u32, 1042u32, 66u32, 1045u32,
+    69u32, 1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32, 1056u32, 80u32, 1057u32,
+    67u32, 1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32, 1073u32, 54u32, 1075u32,
+    114u32, 1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32, 1093u32, 120u32, 8211u32,
+    45u32, 8216u32, 96u32, 8218u32, 44u32, 8245u32, 96u32, 12494u32, 47u32, 65281u32, 33u32, 65288u32, 40u32, 65289u32,
+    41u32, 65292u32, 44u32, 65297u32, 49u32, 65306u32, 58u32, 65307u32, 59u32, 65311u32, 63u32, 65374u32, 126u32,
+]
+
+const AMBIG_RU: [u32; 36] = [
+    180u32, 96u32, 215u32, 120u32, 305u32, 105u32, 921u32, 73u32, 1009u32, 112u32, 8216u32, 96u32, 8218u32, 44u32,
+    8245u32, 96u32, 12494u32, 47u32, 65281u32, 33u32, 65288u32, 40u32, 65289u32, 41u32, 65292u32, 44u32, 65297u32, 49u32,
+    65306u32, 58u32, 65307u32, 59u32, 65311u32, 63u32, 65374u32, 126u32,
+]
+
+const AMBIG_TR: [u32; 82] = [
+    160u32, 32u32, 180u32, 96u32, 215u32, 120u32, 921u32, 73u32, 1009u32, 112u32, 1040u32, 65u32, 1042u32, 66u32,
+    1045u32, 69u32, 1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32, 1056u32, 80u32,
+    1057u32, 67u32, 1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32, 1073u32, 54u32,
+    1075u32, 114u32, 1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32, 1093u32, 120u32,
+    8211u32, 45u32, 8218u32, 44u32, 8245u32, 96u32, 12494u32, 47u32, 65281u32, 33u32, 65288u32, 40u32, 65289u32, 41u32,
+    65292u32, 44u32, 65297u32, 49u32, 65306u32, 58u32, 65307u32, 59u32, 65311u32, 63u32, 65374u32, 126u32,
+]
+
+const AMBIG_ZH_HANS: [u32; 68] = [
+    160u32, 32u32, 180u32, 96u32, 215u32, 120u32, 305u32, 105u32, 921u32, 73u32, 1009u32, 112u32, 1040u32, 65u32,
+    1042u32, 66u32, 1045u32, 69u32, 1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32,
+    1056u32, 80u32, 1057u32, 67u32, 1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32,
+    1073u32, 54u32, 1075u32, 114u32, 1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32,
+    1093u32, 120u32, 8218u32, 44u32, 8245u32, 96u32, 12494u32, 47u32, 65297u32, 49u32, 65374u32, 126u32,
+]
+
+const AMBIG_ZH_HANT: [u32; 64] = [
+    180u32, 96u32, 215u32, 120u32, 305u32, 105u32, 921u32, 73u32, 1009u32, 112u32, 1040u32, 65u32, 1042u32, 66u32,
+    1045u32, 69u32, 1047u32, 51u32, 1050u32, 75u32, 1052u32, 77u32, 1053u32, 72u32, 1054u32, 79u32, 1056u32, 80u32,
+    1057u32, 67u32, 1058u32, 84u32, 1059u32, 89u32, 1061u32, 88u32, 1068u32, 98u32, 1072u32, 97u32, 1073u32, 54u32,
+    1075u32, 114u32, 1077u32, 101u32, 1086u32, 111u32, 1088u32, 112u32, 1089u32, 99u32, 1091u32, 121u32, 1093u32, 120u32,
+    8211u32, 45u32, 8218u32, 44u32, 12494u32, 47u32, 65374u32, 126u32,
+]
+
+const INVISIBLE: [u32; 465] = [
+    11u32, 12u32, 13u32, 127u32, 160u32, 173u32, 847u32, 1564u32, 4447u32, 4448u32, 6068u32, 6069u32, 6155u32, 6156u32,
+    6157u32, 6158u32, 7355u32, 7356u32, 8192u32, 8193u32, 8194u32, 8195u32, 8196u32, 8197u32, 8198u32, 8199u32, 8200u32,
+    8201u32, 8202u32, 8203u32, 8204u32, 8205u32, 8206u32, 8207u32, 8234u32, 8235u32, 8236u32, 8237u32, 8238u32, 8239u32,
+    8287u32, 8288u32, 8289u32, 8290u32, 8291u32, 8292u32, 8293u32, 8294u32, 8295u32, 8296u32, 8297u32, 8298u32, 8299u32,
+    8300u32, 8301u32, 8302u32, 8303u32, 10240u32, 12288u32, 12644u32, 65024u32, 65025u32, 65026u32, 65027u32, 65028u32,
+    65029u32, 65030u32, 65031u32, 65032u32, 65033u32, 65034u32, 65035u32, 65036u32, 65037u32, 65038u32, 65039u32,
+    65279u32, 65440u32, 65520u32, 65521u32, 65522u32, 65523u32, 65524u32, 65525u32, 65526u32, 65527u32, 65528u32,
+    65532u32, 78844u32, 119155u32, 119156u32, 119157u32, 119158u32, 119159u32, 119160u32, 119161u32, 119162u32,
+    917504u32, 917505u32, 917506u32, 917507u32, 917508u32, 917509u32, 917510u32, 917511u32, 917512u32, 917513u32,
+    917514u32, 917515u32, 917516u32, 917517u32, 917518u32, 917519u32, 917520u32, 917521u32, 917522u32, 917523u32,
+    917524u32, 917525u32, 917526u32, 917527u32, 917528u32, 917529u32, 917530u32, 917531u32, 917532u32, 917533u32,
+    917534u32, 917535u32, 917536u32, 917537u32, 917538u32, 917539u32, 917540u32, 917541u32, 917542u32, 917543u32,
+    917544u32, 917545u32, 917546u32, 917547u32, 917548u32, 917549u32, 917550u32, 917551u32, 917552u32, 917553u32,
+    917554u32, 917555u32, 917556u32, 917557u32, 917558u32, 917559u32, 917560u32, 917561u32, 917562u32, 917563u32,
+    917564u32, 917565u32, 917566u32, 917567u32, 917568u32, 917569u32, 917570u32, 917571u32, 917572u32, 917573u32,
+    917574u32, 917575u32, 917576u32, 917577u32, 917578u32, 917579u32, 917580u32, 917581u32, 917582u32, 917583u32,
+    917584u32, 917585u32, 917586u32, 917587u32, 917588u32, 917589u32, 917590u32, 917591u32, 917592u32, 917593u32,
+    917594u32, 917595u32, 917596u32, 917597u32, 917598u32, 917599u32, 917600u32, 917601u32, 917602u32, 917603u32,
+    917604u32, 917605u32, 917606u32, 917607u32, 917608u32, 917609u32, 917610u32, 917611u32, 917612u32, 917613u32,
+    917614u32, 917615u32, 917616u32, 917617u32, 917618u32, 917619u32, 917620u32, 917621u32, 917622u32, 917623u32,
+    917624u32, 917625u32, 917626u32, 917627u32, 917628u32, 917629u32, 917630u32, 917631u32, 917760u32, 917761u32,
+    917762u32, 917763u32, 917764u32, 917765u32, 917766u32, 917767u32, 917768u32, 917769u32, 917770u32, 917771u32,
+    917772u32, 917773u32, 917774u32, 917775u32, 917776u32, 917777u32, 917778u32, 917779u32, 917780u32, 917781u32,
+    917782u32, 917783u32, 917784u32, 917785u32, 917786u32, 917787u32, 917788u32, 917789u32, 917790u32, 917791u32,
+    917792u32, 917793u32, 917794u32, 917795u32, 917796u32, 917797u32, 917798u32, 917799u32, 917800u32, 917801u32,
+    917802u32, 917803u32, 917804u32, 917805u32, 917806u32, 917807u32, 917808u32, 917809u32, 917810u32, 917811u32,
+    917812u32, 917813u32, 917814u32, 917815u32, 917816u32, 917817u32, 917818u32, 917819u32, 917820u32, 917821u32,
+    917822u32, 917823u32, 917824u32, 917825u32, 917826u32, 917827u32, 917828u32, 917829u32, 917830u32, 917831u32,
+    917832u32, 917833u32, 917834u32, 917835u32, 917836u32, 917837u32, 917838u32, 917839u32, 917840u32, 917841u32,
+    917842u32, 917843u32, 917844u32, 917845u32, 917846u32, 917847u32, 917848u32, 917849u32, 917850u32, 917851u32,
+    917852u32, 917853u32, 917854u32, 917855u32, 917856u32, 917857u32, 917858u32, 917859u32, 917860u32, 917861u32,
+    917862u32, 917863u32, 917864u32, 917865u32, 917866u32, 917867u32, 917868u32, 917869u32, 917870u32, 917871u32,
+    917872u32, 917873u32, 917874u32, 917875u32, 917876u32, 917877u32, 917878u32, 917879u32, 917880u32, 917881u32,
+    917882u32, 917883u32, 917884u32, 917885u32, 917886u32, 917887u32, 917888u32, 917889u32, 917890u32, 917891u32,
+    917892u32, 917893u32, 917894u32, 917895u32, 917896u32, 917897u32, 917898u32, 917899u32, 917900u32, 917901u32,
+    917902u32, 917903u32, 917904u32, 917905u32, 917906u32, 917907u32, 917908u32, 917909u32, 917910u32, 917911u32,
+    917912u32, 917913u32, 917914u32, 917915u32, 917916u32, 917917u32, 917918u32, 917919u32, 917920u32, 917921u32,
+    917922u32, 917923u32, 917924u32, 917925u32, 917926u32, 917927u32, 917928u32, 917929u32, 917930u32, 917931u32,
+    917932u32, 917933u32, 917934u32, 917935u32, 917936u32, 917937u32, 917938u32, 917939u32, 917940u32, 917941u32,
+    917942u32, 917943u32, 917944u32, 917945u32, 917946u32, 917947u32, 917948u32, 917949u32, 917950u32, 917951u32,
+    917952u32, 917953u32, 917954u32, 917955u32, 917956u32, 917957u32, 917958u32, 917959u32, 917960u32, 917961u32,
+    917962u32, 917963u32, 917964u32, 917965u32, 917966u32, 917967u32, 917968u32, 917969u32, 917970u32, 917971u32,
+    917972u32, 917973u32, 917974u32, 917975u32, 917976u32, 917977u32, 917978u32, 917979u32, 917980u32, 917981u32,
+    917982u32, 917983u32, 917984u32, 917985u32, 917986u32, 917987u32, 917988u32, 917989u32, 917990u32, 917991u32,
+    917992u32, 917993u32, 917994u32, 917995u32, 917996u32, 917997u32, 917998u32, 917999u32,
+]
+

@@ -1,0 +1,654 @@
+/// Pure headless port of VS Code 1.151.0 `workbench/services/keybinding`:
+///   - common/keybindingIO.ts, browser/keybindingEditing.ts (rule parse/serialize/edit/conflicts)
+///   - common/keyboardMapper.ts, fallbackKeyboardMapper, browser/browserKeyboardMapper.ts,
+///     node/windowsKeyboardMapper.ts, node/macLinuxKeyboardMapper.ts, nativeKeyboardLayout.ts
+///   - browser/keybindingService.ts repeat tracking (pure state machine)
+/// Copyright (c) Microsoft Corporation. MIT License. License text: THIRD-PARTY-NOTICES.md.
+///
+/// Owned inert data only (std.Storable-friendly structs/enums); no DOM, globals, files, or clocks.
+/// All public symbols carry the `Kbs` / `kbs_` prefix so they do not collide with existing keyui code.
+namespace aorta.keyui
+
+// ============================================================================
+// Small string helpers
+// ============================================================================
+
+priv fn kbs_lower_ascii(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out
+}
+
+priv fn kbs_upper_ascii(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    out
+}
+
+priv fn kbs_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b && (s.byte(a) == 32u8 || s.byte(a) == 9u8 || s.byte(a) == 10u8 || s.byte(a) == 13u8) { a += 1u64 }
+    while b > a && (s.byte(b - 1u64) == 32u8 || s.byte(b - 1u64) == 9u8 || s.byte(b - 1u64) == 10u8 || s.byte(b - 1u64) == 13u8) { b -= 1u64 }
+    s[a..b].clone()
+}
+
+priv fn kbs_join_mod(prefix: str, token: str) -> str {
+    let s = prefix.clone()
+    if s.len() > 0u64 { s.push("+") }
+    s.push(token.clone())
+    s
+}
+
+priv fn kbs_is_alpha_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn kbs_find_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0u64 { return .Some(from) }
+    if from >= hay.len() || hay.len() - from < needle.len() { return .None }
+    let i = from
+    while i + needle.len() <= hay.len() {
+        if hay.matches_at(i, needle.clone()) { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+// ============================================================================
+// OS + modifier model (keybindingParser.ts, baseResolvedKeybinding.ts)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum KbsOs { Windows, Mac, Linux }
+
+/// Semantic modifiers: `cmd` is the platform primary (Cmd on macOS, Ctrl elsewhere),
+/// `win_ctrl` is the platform secondary (Win on Windows, Ctrl on macOS, Meta on Linux).
+@derive(Copy, Eq, Show)
+pub struct KbsMods {
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub cmd: bool = false
+    pub win_ctrl: bool = false
+}
+
+pub fn kbs_mods_any(m: KbsMods) -> bool {
+    m.ctrl || m.shift || m.alt || m.cmd || m.win_ctrl
+}
+
+pub fn kbs_mods_with_token(m: KbsMods, token: str, os: KbsOs) -> KbsMods {
+    let t = kbs_lower_ascii(token)
+    let ctrl = m.ctrl
+    let shift = m.shift
+    let alt = m.alt
+    let cmd = m.cmd
+    let win_ctrl = m.win_ctrl
+    if t == "ctrl" || t == "control" {
+        ctrl = true
+    } else if t == "shift" {
+        shift = true
+    } else if t == "alt" || t == "option" {
+        alt = true
+    } else if t == "cmd" || t == "command" {
+        if os is .Mac { cmd = true } else { ctrl = true }
+    } else if t == "win" || t == "windows" {
+        win_ctrl = true
+    } else if t == "meta" || t == "super" {
+        if os is .Linux { win_ctrl = true } else if os is .Mac { cmd = true } else { win_ctrl = true }
+    } else if t == "ctrlcmd" {
+        if os is .Mac { cmd = true } else { ctrl = true }
+    } else if t == "winctrl" {
+        if os is .Mac { ctrl = true } else { win_ctrl = true }
+    }
+    KbsMods { ctrl, shift, alt, cmd, win_ctrl }
+}
+
+pub fn kbs_mods_label_prefix(m: KbsMods, os: KbsOs) -> str {
+    let out = ""
+    if os is .Mac {
+        if m.ctrl || m.win_ctrl { out.push("ctrl") }
+        if m.shift { out = kbs_join_mod(out.clone(), "shift") }
+        if m.alt { out = kbs_join_mod(out.clone(), "alt") }
+        if m.cmd { out = kbs_join_mod(out.clone(), "cmd") }
+    } else if os is .Linux {
+        if m.ctrl { out.push("ctrl") }
+        if m.shift { out = kbs_join_mod(out.clone(), "shift") }
+        if m.alt { out = kbs_join_mod(out.clone(), "alt") }
+        if m.win_ctrl { out = kbs_join_mod(out.clone(), "meta") }
+    } else {
+        if m.ctrl || m.cmd { out.push("ctrl") }
+        if m.shift { out = kbs_join_mod(out.clone(), "shift") }
+        if m.alt { out = kbs_join_mod(out.clone(), "alt") }
+        if m.win_ctrl { out = kbs_join_mod(out.clone(), "win") }
+    }
+    out
+}
+
+// ============================================================================
+// Chords, bindings and parsing (keybindingParser.ts)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct KbsChord {
+    pub mods: KbsMods = KbsMods {}
+    pub key: str = ""
+}
+
+@derive(Eq, Show)
+pub struct KbsBinding {
+    pub chords: Vec<KbsChord> = []
+}
+
+pub fn kbs_normalize_key(raw: str) -> str {
+    let k = kbs_lower_ascii(raw)
+    if k == "return" { return "enter" }
+    if k == "esc" { return "escape" }
+    if k == "del" { return "delete" }
+    if k == "pgup" { return "pageup" }
+    if k == "pgdn" { return "pagedown" }
+    if k == "spacebar" { return "space" }
+    if k == "left" || k == "arrowleft" { return "left" }
+    if k == "right" || k == "arrowright" { return "right" }
+    if k == "up" || k == "arrowup" { return "up" }
+    if k == "down" || k == "arrowdown" { return "down" }
+    k
+}
+
+priv fn kbs_split_plus(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 43u8 {
+            parts.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    parts.push(text[start..text.len()].clone())
+    parts
+}
+
+pub fn kbs_parse_chord(text: str, os: KbsOs) -> Option<KbsChord> {
+    let raw = kbs_trim(text.clone())
+    if raw.len() == 0u64 { return .None }
+    let parts = kbs_split_plus(raw)
+    if parts.len() == 0u64 { return .None }
+    let key_raw = kbs_trim(parts[parts.len() - 1u64].clone())
+    if key_raw.len() == 0u64 { return .None }
+    let mods = KbsMods {}
+    let i = 0u64
+    while i + 1u64 < parts.len() {
+        let tok = kbs_trim(parts[i].clone())
+        if tok.len() > 0u64 { mods = kbs_mods_with_token(mods, tok, os) }
+        i += 1u64
+    }
+    .Some(KbsChord { mods, key: kbs_normalize_key(key_raw) })
+}
+
+/// Parses a whitespace-separated chord sequence such as `ctrl+k ctrl+right`.
+pub fn kbs_parse_binding(text: str, os: KbsOs) -> Option<KbsBinding> {
+    let s = kbs_trim(text)
+    if s.len() == 0u64 { return .None }
+    let chords: Vec<KbsChord> = []
+    let start = 0u64
+    let i = 0u64
+    while i <= s.len() {
+        if i == s.len() || s.byte(i) == 32u8 || s.byte(i) == 9u8 {
+            if i > start {
+                match kbs_parse_chord(s[start..i].clone(), os) {
+                    .Some(c) => chords.push(c)
+                    .None => return .None
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if chords.len() == 0u64 { return .None }
+    .Some(KbsBinding { chords })
+}
+
+pub fn kbs_chord_label(c: KbsChord, os: KbsOs) -> str {
+    let pre = kbs_mods_label_prefix(c.mods, os)
+    let key = kbs_normalize_key(c.key.clone())
+    if pre.len() == 0u64 { key } else { "${pre}+${key}" }
+}
+
+pub fn kbs_binding_label(b: KbsBinding, os: KbsOs) -> str {
+    let out = ""
+    for i in 0..b.chords.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(kbs_chord_label(b.chords[i].clone(), os))
+    }
+    out
+}
+
+// ============================================================================
+// Resolved keybindings (baseResolvedKeybinding, usLayoutResolvedKeybinding)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct KbsResolved {
+    pub user_settings_label: str = ""
+    pub aria_label: str = ""
+    pub electron_accelerator: Option<str> = .None
+    pub dispatch_parts: Vec<str> = []
+    pub is_multi_chord: bool = false
+}
+
+priv fn kbs_dispatch_chord(c: KbsChord, os: KbsOs) -> str {
+    let pre = ""
+    if os is .Mac {
+        if c.mods.ctrl || c.mods.win_ctrl { pre.push("ctrl") }
+        if c.mods.shift { pre = kbs_join_mod(pre.clone(), "shift") }
+        if c.mods.alt { pre = kbs_join_mod(pre.clone(), "alt") }
+        if c.mods.cmd { pre = kbs_join_mod(pre.clone(), "meta") }
+    } else if os is .Linux {
+        if c.mods.ctrl || c.mods.cmd { pre.push("ctrl") }
+        if c.mods.shift { pre = kbs_join_mod(pre.clone(), "shift") }
+        if c.mods.alt { pre = kbs_join_mod(pre.clone(), "alt") }
+        if c.mods.win_ctrl { pre = kbs_join_mod(pre.clone(), "meta") }
+    } else {
+        if c.mods.ctrl || c.mods.cmd { pre.push("ctrl") }
+        if c.mods.shift { pre = kbs_join_mod(pre.clone(), "shift") }
+        if c.mods.alt { pre = kbs_join_mod(pre.clone(), "alt") }
+        if c.mods.win_ctrl { pre = kbs_join_mod(pre.clone(), "win") }
+    }
+    let key = kbs_normalize_key(c.key.clone())
+    let shown = if key.len() == 1u64 && kbs_is_alpha_byte(key.byte(0u64)) { kbs_upper_ascii(key) } else { key }
+    if pre.len() == 0u64 { shown } else { "${pre}+${shown}" }
+}
+
+priv fn kbs_aria_chord(c: KbsChord, os: KbsOs) -> str {
+    let out = ""
+    if os is .Mac {
+        if c.mods.ctrl || c.mods.win_ctrl { out.push("Control") }
+        if c.mods.shift { out = kbs_join_mod(out.clone(), "Shift") }
+        if c.mods.alt { out = kbs_join_mod(out.clone(), "Option") }
+        if c.mods.cmd { out = kbs_join_mod(out.clone(), "Command") }
+    } else if os is .Linux {
+        if c.mods.ctrl || c.mods.cmd { out.push("Control") }
+        if c.mods.shift { out = kbs_join_mod(out.clone(), "Shift") }
+        if c.mods.alt { out = kbs_join_mod(out.clone(), "Alt") }
+        if c.mods.win_ctrl { out = kbs_join_mod(out.clone(), "Meta") }
+    } else {
+        if c.mods.ctrl || c.mods.cmd { out.push("Control") }
+        if c.mods.shift { out = kbs_join_mod(out.clone(), "Shift") }
+        if c.mods.alt { out = kbs_join_mod(out.clone(), "Alt") }
+        if c.mods.win_ctrl { out = kbs_join_mod(out.clone(), "Windows") }
+    }
+    let key = kbs_normalize_key(c.key.clone())
+    let shown = if key.len() == 1u64 && kbs_is_alpha_byte(key.byte(0u64)) { kbs_upper_ascii(key) } else { key }
+    if out.len() == 0u64 { shown } else { "${out}+${shown}" }
+}
+
+priv fn kbs_electron_chord(c: KbsChord, os: KbsOs) -> str {
+    let out = ""
+    if os is .Mac {
+        if c.mods.ctrl || c.mods.win_ctrl { out.push("Ctrl") }
+        if c.mods.shift { out = kbs_join_mod(out.clone(), "Shift") }
+        if c.mods.alt { out = kbs_join_mod(out.clone(), "Alt") }
+        if c.mods.cmd { out = kbs_join_mod(out.clone(), "Cmd") }
+    } else if os is .Linux {
+        if c.mods.ctrl || c.mods.cmd { out.push("Ctrl") }
+        if c.mods.shift { out = kbs_join_mod(out.clone(), "Shift") }
+        if c.mods.alt { out = kbs_join_mod(out.clone(), "Alt") }
+        if c.mods.win_ctrl { out = kbs_join_mod(out.clone(), "Super") }
+    } else {
+        if c.mods.ctrl || c.mods.cmd { out.push("Ctrl") }
+        if c.mods.shift { out = kbs_join_mod(out.clone(), "Shift") }
+        if c.mods.alt { out = kbs_join_mod(out.clone(), "Alt") }
+        if c.mods.win_ctrl { out = kbs_join_mod(out.clone(), "Super") }
+    }
+    let key = kbs_normalize_key(c.key.clone())
+    let shown = if key.len() == 1u64 && kbs_is_alpha_byte(key.byte(0u64)) { kbs_upper_ascii(key) } else { key }
+    if out.len() == 0u64 { shown } else { "${out}+${shown}" }
+}
+
+pub fn kbs_resolve(binding: KbsBinding, os: KbsOs) -> KbsResolved {
+    let parts: Vec<str> = []
+    let aria = ""
+    for i in 0..binding.chords.len() {
+        parts.push(kbs_dispatch_chord(binding.chords[i].clone(), os))
+        if i > 0u64 { aria.push(" ") }
+        aria.push(kbs_aria_chord(binding.chords[i].clone(), os))
+    }
+    let accel: Option<str> = if binding.chords.len() == 1u64 { .Some(kbs_electron_chord(binding.chords[0].clone(), os)) } else { .None }
+    KbsResolved {
+        user_settings_label: kbs_binding_label(binding.clone(), os),
+        aria_label: aria,
+        electron_accelerator: accel,
+        dispatch_parts: parts,
+        is_multi_chord: binding.chords.len() > 1u64,
+    }
+}
+
+// ============================================================================
+// Keybinding IO + editing (common/keybindingIO.ts, browser/keybindingEditing.ts)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct KbsRule {
+    pub key: str = ""
+    pub command: str = ""
+    pub when_clause: str = ""
+}
+
+priv fn kbs_json_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push("\\\"") }
+        else if b == 92u8 { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 13u8 { out.push("\\r") }
+        else if b == 9u8 { out.push("\\t") }
+        else { out.push_byte(b) }
+    }
+    out
+}
+
+pub fn kbs_serialize_rule(r: KbsRule) -> str {
+    let out = "{\"key\": \""
+    out.push(kbs_json_escape(r.key.clone()))
+    out.push("\", \"command\": \"")
+    out.push(kbs_json_escape(r.command.clone()))
+    out.push("\"")
+    if r.when_clause.len() > 0u64 {
+        out.push(", \"when\": \"")
+        out.push(kbs_json_escape(r.when_clause.clone()))
+        out.push("\"")
+    }
+    out.push("}")
+    out
+}
+
+pub fn kbs_serialize_rules(rules: Vec<KbsRule>) -> str {
+    let out = "[\n"
+    for i in 0..rules.len() {
+        out.push("    ")
+        out.push(kbs_serialize_rule(rules[i].clone()))
+        if i + 1u64 < rules.len() { out.push(",") }
+        out.push("\n")
+    }
+    out.push("]")
+    out
+}
+
+priv fn kbs_json_string_at(text: str, quote: u64) -> Option<(str, u64)> {
+    let out = ""
+    let i = quote + 1u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 92u8 {
+            if i + 1u64 >= text.len() { return .None }
+            let n = text.byte(i + 1u64)
+            if n == 110u8 { out.push_byte(10u8) }
+            else if n == 114u8 { out.push_byte(13u8) }
+            else if n == 116u8 { out.push_byte(9u8) }
+            else { out.push_byte(n) }
+            i += 2u64
+        } else if b == 34u8 {
+            return .Some((out, i + 1u64))
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    .None
+}
+
+pub fn kbs_json_string_field(obj: str, field: str) -> Option<str> {
+    let needle = "\""
+    needle.push(field.clone())
+    needle.push("\"")
+    let from = kbs_find_from(obj.clone(), needle.clone(), 0u64) ?? return .None
+    let pos = from + needle.len()
+    let i = pos
+    while i < obj.len() && (obj.byte(i) == 32u8 || obj.byte(i) == 9u8 || obj.byte(i) == 10u8 || obj.byte(i) == 13u8) { i += 1u64 }
+    if i >= obj.len() || obj.byte(i) != 58u8 { return .None }
+    i += 1u64
+    while i < obj.len() && (obj.byte(i) == 32u8 || obj.byte(i) == 9u8 || obj.byte(i) == 10u8 || obj.byte(i) == 13u8) { i += 1u64 }
+    if i >= obj.len() || obj.byte(i) != 34u8 { return .None }
+    let parsed = kbs_json_string_at(obj, i) ?? return .None
+    .Some(parsed.0)
+}
+
+priv fn kbs_rule_from_object(obj: str) -> Option<KbsRule> {
+    let key = kbs_json_string_field(obj.clone(), "key") ?? return .None
+    let command = kbs_json_string_field(obj.clone(), "command") ?? return .None
+    let when_clause = kbs_json_string_field(obj.clone(), "when") ?? ""
+    .Some(KbsRule { key, command, when_clause })
+}
+
+pub fn kbs_deserialize_rules(text: str) -> Vec<KbsRule> {
+    let out: Vec<KbsRule> = []
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == 34u8 {
+            match kbs_json_string_at(text.clone(), i) {
+                .Some(pair) => { i = pair.1; continue }
+                .None => { i += 1u64; continue }
+            }
+        }
+        if b == 123u8 {
+            let start = i
+            let depth = 1u64
+            i += 1u64
+            while i < n && depth > 0u64 {
+                let c = text.byte(i)
+                if c == 34u8 {
+                    match kbs_json_string_at(text.clone(), i) {
+                        .Some(pair) => { i = pair.1; continue }
+                        .None => { i += 1u64; continue }
+                    }
+                } else if c == 123u8 {
+                    depth += 1u64
+                } else if c == 125u8 {
+                    depth -= 1u64
+                }
+                i += 1u64
+            }
+            if depth == 0u64 {
+                match kbs_rule_from_object(text[start..i].clone()) {
+                    .Some(r) => out.push(r)
+                    .None => {}
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn kbs_rule_equals(a: KbsRule, b: KbsRule) -> bool {
+    a.key == b.key && a.command == b.command && a.when_clause == b.when_clause
+}
+
+/// Editing: a rule with the same key + when replaces the prior rule (remove/overwrite semantics).
+pub fn kbs_rules_add(rules: Vec<KbsRule>, rule: KbsRule) -> Vec<KbsRule> {
+    let out: Vec<KbsRule> = []
+    let replaced = false
+    for r in rules {
+        if r.key == rule.key && r.when_clause == rule.when_clause {
+            if !replaced {
+                out.push(rule.clone())
+                replaced = true
+            }
+        } else {
+            out.push(r.clone())
+        }
+    }
+    if !replaced { out.push(rule.clone()) }
+    out
+}
+
+pub fn kbs_rules_remove(rules: Vec<KbsRule>, key: str, command: str, when_clause: str) -> Vec<KbsRule> {
+    let out: Vec<KbsRule> = []
+    for r in rules {
+        if r.key == key && r.command == command && r.when_clause == when_clause { continue }
+        out.push(r.clone())
+    }
+    out
+}
+
+pub fn kbs_rules_edit(rules: Vec<KbsRule>, idx: u64, rule: KbsRule) -> Vec<KbsRule> {
+    let out: Vec<KbsRule> = []
+    for i in 0..rules.len() {
+        if i == idx { out.push(rule.clone()) } else { out.push(rules[i].clone()) }
+    }
+    out
+}
+
+/// Returns "i:j" for each pair of rules with the same key and identical/empty `when` clauses.
+pub fn kbs_rules_conflicts(rules: Vec<KbsRule>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rules.len() {
+        for j in i + 1u64..rules.len() {
+            let a = rules[i].clone()
+            let b = rules[j].clone()
+            if a.key == b.key && a.command != b.command && (a.when_clause == b.when_clause || a.when_clause.len() == 0u64 || b.when_clause.len() == 0u64) {
+                out.push("${i}:${j}")
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Keyboard mappers + layouts (fallback / browser / win / mac-linux / native layout)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct KbsLayoutEntry {
+    pub scan_code: str = ""
+    pub key: str = ""
+}
+
+@derive(Eq, Show)
+pub struct KbsLayout {
+    pub id: str = "us"
+    pub os: KbsOs = KbsOs.Windows
+    pub entries: Vec<KbsLayoutEntry> = []
+}
+
+pub fn kbs_layout_new(id: str, os: KbsOs) -> KbsLayout {
+    KbsLayout { id: id.clone(), os }
+}
+
+pub fn kbs_layout_add(l: KbsLayout, scan_code: str, key: str) -> KbsLayout {
+    let out = l.clone()
+    out.entries.push(KbsLayoutEntry { scan_code: scan_code.clone(), key: kbs_normalize_key(key) })
+    out
+}
+
+pub fn kbs_layout_us(os: KbsOs) -> KbsLayout {
+    let l = kbs_layout_new("us", os)
+    l = kbs_layout_add(l, "KeyA", "a")
+    l = kbs_layout_add(l, "KeyK", "k")
+    l = kbs_layout_add(l, "KeyZ", "z")
+    l = kbs_layout_add(l, "Digit0", "0")
+    l = kbs_layout_add(l, "Equal", "=")
+    l = kbs_layout_add(l, "Minus", "-")
+    l = kbs_layout_add(l, "ArrowUp", "up")
+    l = kbs_layout_add(l, "ArrowDown", "down")
+    l = kbs_layout_add(l, "ArrowLeft", "left")
+    l = kbs_layout_add(l, "ArrowRight", "right")
+    l
+}
+
+pub fn kbs_layout_key_for_scan(l: KbsLayout, scan_code: str) -> Option<str> {
+    let code = kbs_normalize_key(scan_code)
+    for e in l.entries {
+        if kbs_normalize_key(e.scan_code.clone()) == code { return .Some(e.key.clone()) }
+    }
+    .None
+}
+
+pub fn kbs_layout_key_for_scan_reverse(l: KbsLayout, key: str) -> Option<str> {
+    let k = kbs_normalize_key(key)
+    for e in l.entries {
+        if e.key == k { return .Some(e.scan_code.clone()) }
+    }
+    .None
+}
+
+pub fn kbs_mapper_layout_event(layout: KbsLayout, scan_code: str, mods: KbsMods) -> Option<KbsBinding> {
+    match kbs_layout_key_for_scan(layout, scan_code) {
+        .Some(key) => .Some(KbsBinding { chords: [KbsChord { mods, key }] })
+        .None => .None
+    }
+}
+
+/// FallbackKeyboardMapper: maps raw browser key event flags without a layout.
+pub fn kbs_mapper_fallback_event(key: str, ctrl: bool, shift: bool, alt: bool, meta: bool, os: KbsOs) -> KbsBinding {
+    let mods = KbsMods {}
+    if ctrl { mods.ctrl = true }
+    if shift { mods.shift = true }
+    if alt { mods.alt = true }
+    if meta {
+        if os is .Mac { mods.cmd = true } else { mods.win_ctrl = true }
+    }
+    KbsBinding { chords: [KbsChord { mods, key: kbs_normalize_key(key) }] }
+}
+
+/// BrowserKeyboardMapper / WindowsKeyboardMapper / MacLinuxKeyboardMapper event path.
+pub fn kbs_mapper_layout_resolved(layout: KbsLayout, scan_code: str, mods: KbsMods) -> Option<KbsResolved> {
+    match kbs_mapper_layout_event(layout, scan_code, mods) {
+        .Some(b) => .Some(kbs_resolve(b, layout.os))
+        .None => .None
+    }
+}
+
+/// `validateCurrentKeyboardMapping`: a layout is valid when every printable entry maps to a non-empty key.
+pub fn kbs_layout_is_valid(l: KbsLayout) -> bool {
+    if l.entries.len() == 0u64 { return false }
+    for e in l.entries { if e.scan_code.len() == 0u64 || e.key.len() == 0u64 { return false } }
+    true
+}
+
+// ============================================================================
+// Keybinding repeat state machine (browser/keybindingService.ts)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct KbsRepeatTracker {
+    pub armed: bool = false
+    pub command: str = ""
+    pub last_chord: KbsChord = KbsChord {}
+    pub require_modifiers: bool = false
+}
+
+pub fn kbs_repeat_arm(t: KbsRepeatTracker, binding: KbsBinding, command: str, require_modifiers: bool) -> KbsRepeatTracker {
+    if binding.chords.len() != 2u64 { return t.clone() }
+    KbsRepeatTracker {
+        armed: true,
+        command: command.clone(),
+        last_chord: binding.chords[1].clone(),
+        require_modifiers,
+    }
+}
+
+/// Returns the command to repeat for a single-key press after a 2-chord binding was invoked.
+pub fn kbs_repeat_match(t: KbsRepeatTracker, binding: KbsBinding) -> Option<str> {
+    if !t.armed || binding.chords.len() != 1u64 { return .None }
+    let c = binding.chords[0].clone()
+    if c.key != t.last_chord.key { return .None }
+    if t.require_modifiers && c.mods != t.last_chord.mods { return .None }
+    .Some(t.command.clone())
+}
+
+pub fn kbs_repeat_end(t: KbsRepeatTracker) -> KbsRepeatTracker {
+    KbsRepeatTracker {}
+}

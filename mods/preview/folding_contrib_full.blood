@@ -1,0 +1,2021 @@
+/// Pure, headless Blood port of VS Code 1.151.0 `editor/contrib/folding`:
+/// - `browser/foldingRanges.ts`: `FoldSource`, `FoldRange`, `FoldingRegions`,
+///   `FoldingRegion`, `MAX_FOLDING_REGIONS`, `MAX_LINE_NUMBER`, `sanitizeAndMerge`,
+///   `fromFoldRanges`, bit fields for collapsed/user-defined/recovered state, types.
+/// - `browser/indentRangeProvider.ts`: `computeIndentLevel`, `RangesCollector`,
+///   `computeRanges` with off-side handling, marker start/end regexps and indent limits.
+/// - `browser/syntaxRangeProvider.ts`: `SyntaxRangeProvider`, `collectSyntaxRanges`,
+///   `sanitizeRanges` with provider rank, nesting-level limiting and fallback provider.
+/// - `browser/foldingModel.ts`: `FoldingModel`, `FoldingRegion` views, decoration
+///   bookkeeping, `update`, `updatePost`, `removeManualRanges`, mementos,
+///   `getRegionAtLine`, `getAllRegionsAtLine`, `getRegionsInside`, and all
+///   `setCollapseState*` / fold-jump helpers.
+/// - `browser/hiddenRangeModel.ts`: `HiddenRangeModel` (`hiddenRanges`, `hasRanges`,
+///   `isHidden`, selection adjustment, content-change notification).
+/// - `browser/folding.ts`: `SelectedLines` / `toSelectedLines` selection helper.
+///
+/// No I/O, no GUI, no clipboard, no FFI, no globals. Everything is plain owned data
+/// (`std.Storable`) and every operation returns its updated state explicitly.
+namespace aorta.preview
+
+// ---------------------------------------------------------------------------------------------
+// Upstream constants (`foldingRanges.ts`, `indentRangeProvider.ts`, `syntaxRangeProvider.ts`)
+
+pub const FC_MAX_FOLDING_REGIONS: u64 = 0xFFFFu64
+pub const FC_MAX_LINE_NUMBER: u64 = 0xFFFFFFu64
+pub const FC_MAX_FOLDING_REGIONS_FOR_INDENT_DEFAULT: u64 = 5000u64
+pub const FC_MAX_ALL_LEVELS: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const FC_ID_INDENT_PROVIDER: str = "indent"
+pub const FC_ID_SYNTAX_PROVIDER: str = "syntax"
+
+// ---------------------------------------------------------------------------------------------
+// Upstream: foldingRanges.ts — FoldSource, FoldRange, FoldingRegions, FoldingRegion
+
+@derive(Copy, Eq)
+pub enum FcFoldSource { Provider, UserDefined, Recovered }
+
+pub fn fc_fold_source_abbr(source: FcFoldSource) -> str {
+    match source {
+        .Provider => " "
+        .UserDefined => "u"
+        .Recovered => "r"
+    }
+}
+
+/// Stable numeric intern of an upstream fold `type` string (0 = `undefined`).
+pub fn fc_type_id(name: str) -> u64 {
+    if name.len() == 0u64 { return 0u64 }
+    let h: u64 = 2166136261u64
+    for i in 0..name.len() {
+        h = h ^ name.byte(i).to_u64()
+        h = h.wrapping_mul(16777619u64)
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// `FoldRange`. `type_id` is 0 when upstream's `type` is `undefined`.
+@derive(Copy, Eq)
+pub struct FcFoldRange {
+    pub start_line: u64 = 0u64
+    pub end_line: u64 = 0u64
+    pub type_id: u64 = 0u64
+    pub is_collapsed: bool = false
+    pub source: FcFoldSource = FcFoldSource.Provider
+}
+
+pub fn fc_fold_range(start_line: u64, end_line: u64) -> FcFoldRange {
+    FcFoldRange { start_line: start_line, end_line: end_line }
+}
+
+pub fn fc_fold_range_full(start_line: u64, end_line: u64, is_collapsed: bool, source: FcFoldSource) -> FcFoldRange {
+    FcFoldRange { start_line: start_line, end_line: end_line, is_collapsed: is_collapsed, source: source }
+}
+
+pub fn fc_fold_range_typed(start_line: u64, end_line: u64, type_name: str, is_collapsed: bool, source: FcFoldSource) -> FcFoldRange {
+    FcFoldRange { start_line: start_line, end_line: end_line, type_id: fc_type_id(type_name), is_collapsed: is_collapsed, source: source }
+}
+
+/// `SelectedLines` from `folding.ts` (`toSelectedLines` over 1-based selection start lines).
+@derive(Eq)
+pub struct FcSelectedLines {
+    pub starts: Vec<u64> = []
+}
+
+pub fn fc_selected_lines(starts: Vec<u64>) -> FcSelectedLines {
+    FcSelectedLines { starts: starts.clone() }
+}
+
+pub fn fc_selected_lines_none() -> FcSelectedLines {
+    FcSelectedLines { starts: [] }
+}
+
+pub fn fc_selected_starts_inside(selection: FcSelectedLines, start_line: u64, end_line: u64) -> bool {
+    for line in selection.starts.clone() {
+        if line >= start_line && line <= end_line { return true }
+    }
+    false
+}
+
+/// `FoldingRegions`: parallel arrays with cached parent indices and bit states.
+pub struct FcFoldingRegions {
+    pub starts: Vec<u64> = []
+    pub ends: Vec<u64> = []
+    pub parents: Vec<i64> = []
+    pub collapsed: Vec<bool> = []
+    pub user_defined: Vec<bool> = []
+    pub recovered: Vec<bool> = []
+    pub types: Vec<u64> = []
+    pub has_types: bool = false
+}
+
+/// Builds the parent stack exactly like `ensureParentIndices`.
+pub fn fc_regions_new(move starts: Vec<u64>, move ends: Vec<u64>, move types: Vec<u64>, has_types: bool) -> FcFoldingRegions {
+    let count = starts.len()
+    let parents: Vec<i64> = []
+    let stack: Vec<u64> = []
+    let collapsed: Vec<bool> = Vec.filled(count, false)
+    let user_defined: Vec<bool> = Vec.filled(count, false)
+    let recovered: Vec<bool> = Vec.filled(count, false)
+    if count != ends.len() || count > FC_MAX_FOLDING_REGIONS {
+        // Upstream throws for mismatched / oversized arrays; keep a safe empty result.
+        return FcFoldingRegions { starts: [], ends: [], parents: [], collapsed: [], user_defined: [], recovered: [], types: [], has_types: false }
+    }
+    for i in 0..count {
+        let s = starts[i]
+        let e = ends[i]
+        loop {
+            if stack.len() == 0 { break }
+            let top = stack[stack.len() - 1]
+            if starts[top] <= s && ends[top] >= e { break }
+            let _ = stack.pop() ?? 0u64
+        }
+        if stack.len() > 0 { parents.push(stack[stack.len() - 1].to_i64()) } else { parents.push(-1i64) }
+        stack.push(i)
+    }
+    let out_types: Vec<u64> = []
+    for i in 0..count {
+        if has_types && i < types.len() { out_types.push(types[i]) } else { out_types.push(0u64) }
+    }
+    FcFoldingRegions {
+        starts: move starts,
+        ends: move ends,
+        parents: move parents,
+        collapsed: collapsed,
+        user_defined: user_defined,
+        recovered: recovered,
+        types: out_types,
+        has_types: has_types,
+    }
+}
+
+pub fn fc_regions_empty() -> FcFoldingRegions {
+    FcFoldingRegions {}
+}
+
+pub fn fc_regions_len(r: FcFoldingRegions) -> u64 { r.starts.len() }
+
+pub fn fc_regions_start_line(r: FcFoldingRegions, index: u64) -> u64 { r.starts[index] }
+
+pub fn fc_regions_end_line(r: FcFoldingRegions, index: u64) -> u64 { r.ends[index] }
+
+pub fn fc_regions_get_type_id(r: FcFoldingRegions, index: u64) -> u64 {
+    if r.has_types && index < r.types.len() { r.types[index] } else { 0u64 }
+}
+
+pub fn fc_regions_get_type(r: FcFoldingRegions, index: u64) -> Option<u64> {
+    let t = fc_regions_get_type_id(r, index)
+    if t != 0u64 { return .Some(t) }
+    .None
+}
+
+pub fn fc_regions_has_types(r: FcFoldingRegions) -> bool { r.has_types }
+
+pub fn fc_regions_is_collapsed(r: FcFoldingRegions, index: u64) -> bool { r.collapsed[index] }
+
+pub fn fc_regions_set_collapsed(mut r: FcFoldingRegions, index: u64, new_state: bool) {
+    r.collapsed[index] = new_state
+}
+
+pub fn fc_regions_is_user_defined(r: FcFoldingRegions, index: u64) -> bool { r.user_defined[index] }
+
+pub fn fc_regions_set_user_defined(mut r: FcFoldingRegions, index: u64, new_state: bool) {
+    r.user_defined[index] = new_state
+}
+
+pub fn fc_regions_is_recovered(r: FcFoldingRegions, index: u64) -> bool { r.recovered[index] }
+
+pub fn fc_regions_set_recovered(mut r: FcFoldingRegions, index: u64, new_state: bool) {
+    r.recovered[index] = new_state
+}
+
+pub fn fc_regions_get_source(r: FcFoldingRegions, index: u64) -> FcFoldSource {
+    if r.user_defined[index] { return FcFoldSource.UserDefined }
+    if r.recovered[index] { return FcFoldSource.Recovered }
+    FcFoldSource.Provider
+}
+
+pub fn fc_regions_set_source(mut r: FcFoldingRegions, index: u64, source: FcFoldSource) {
+    match source {
+        .UserDefined => {
+            r.user_defined[index] = true
+            r.recovered[index] = false
+        }
+        .Recovered => {
+            r.user_defined[index] = false
+            r.recovered[index] = true
+        }
+        .Provider => {
+            r.user_defined[index] = false
+            r.recovered[index] = false
+        }
+    }
+}
+
+pub fn fc_regions_set_collapsed_all_of_type(mut r: FcFoldingRegions, type_name: str, new_state: bool) -> bool {
+    let has_changed = false
+    let wanted = fc_type_id(type_name)
+    if r.has_types {
+        for i in 0..r.types.len() {
+            if r.types[i] == wanted {
+                r.collapsed[i] = new_state
+                has_changed = true
+            }
+        }
+    }
+    has_changed
+}
+
+pub fn fc_regions_parent_index(r: FcFoldingRegions, index: u64) -> i64 {
+    r.parents[index]
+}
+
+pub fn fc_regions_contains(r: FcFoldingRegions, index: u64, line: u64) -> bool {
+    r.starts[index] <= line && r.ends[index] >= line
+}
+
+/// `FoldingRegions.findIndex`: last reg whose start is <= `line`, or -1.
+pub fn fc_regions_find_index(r: FcFoldingRegions, line: u64) -> i64 {
+    let high = r.starts.len()
+    if high == 0u64 { return -1i64 }
+    let low: u64 = 0u64
+    while low < high {
+        let mid = low + (high - low) / 2u64
+        if line < r.starts[mid] { high = mid } else { low = mid + 1u64 }
+    }
+    low.to_i64() - 1i64
+}
+
+/// `FoldingRegions.findRange`: innermost reg containing `line` or `.None`.
+pub fn fc_regions_find_range(r: FcFoldingRegions, line: u64) -> Option<u64> {
+    let idx = fc_regions_find_index(r, line)
+    if idx >= 0 {
+        let index = idx.to_u64()
+        if r.ends[index] >= line { return .Some(index) }
+        let parent = r.parents[index]
+        if parent < 0 { return .None }
+        index = parent.to_u64()
+        while true {
+            if fc_regions_contains(r, index, line) { return .Some(index) }
+            let p = r.parents[index]
+            if p < 0 { return .None }
+            index = p.to_u64()
+        }
+    }
+    .None
+}
+
+pub fn fc_regions_to_fold_range(r: FcFoldingRegions, index: u64) -> FcFoldRange {
+    FcFoldRange {
+        start_line: r.starts[index],
+        end_line: r.ends[index],
+        type_id: fc_regions_get_type_id(r, index),
+        is_collapsed: r.collapsed[index],
+        source: fc_regions_get_source(r, index),
+    }
+}
+
+pub fn fc_regions_to_string(r: FcFoldingRegions) -> str {
+    let out = ""
+    for i in 0..r.starts.len() {
+        if i > 0u64 { out = "${out}, " }
+        let abbr = fc_fold_source_abbr(fc_regions_get_source(r, i))
+        let sign = if r.collapsed[i] { "+" } else { "-" }
+        out = "${out}[${abbr}${sign}] ${r.starts[i]}/${r.ends[i]}"
+    }
+    out
+}
+
+/// `FoldingRegions.fromFoldRanges`.
+pub fn fc_regions_from_fold_ranges(ranges: Vec<FcFoldRange>) -> FcFoldingRegions {
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let types: Vec<u64> = []
+    let got_types = false
+    for i in 0..ranges.len() {
+        let range = ranges[i]
+        starts.push(range.start_line)
+        ends.push(range.end_line)
+        types.push(range.type_id)
+        if range.type_id != 0u64 { got_types = true }
+    }
+    let regions = fc_regions_new(move starts, move ends, types, got_types)
+    for i in 0..ranges.len() {
+        let range = ranges[i]
+        if range.is_collapsed { fc_regions_set_collapsed(mut regions, i, true) }
+        fc_regions_set_source(mut regions, i, range.source)
+    }
+    regions
+}
+
+/// `FoldingRegions.sanitizeAndMerge` over two FoldRange lists.
+pub fn fc_sanitize_and_merge(ranges_a: Vec<FcFoldRange>, ranges_b: Vec<FcFoldRange>, max_line: u64, selection: FcSelectedLines) -> Vec<FcFoldRange> {
+    let index_a: u64 = 0u64
+    let index_b: u64 = 0u64
+    let stacked_ranges: Vec<FcFoldRange> = []
+    let top_stacked: Option<FcFoldRange> = .None
+    let prev_line: u64 = 0u64
+    let result: Vec<FcFoldRange> = []
+    while index_a < ranges_a.len() || index_b < ranges_b.len() {
+        let has_a = index_a < ranges_a.len()
+        let has_b = index_b < ranges_b.len()
+        let next_a: Option<FcFoldRange> = if has_a { .Some(ranges_a[index_a]) } else { .None }
+        let next_b: Option<FcFoldRange> = if has_b { .Some(ranges_b[index_b]) } else { .None }
+        let use_range: Option<FcFoldRange> = .None
+        if next_b is .Some(nb) && (!has_a || fan_start_a(ranges_a, index_a) >= nb.start_line) {
+            let b = nb
+            if has_a && ranges_a[index_a].start_line == b.start_line {
+                let a = ranges_a[index_a]
+                if b.source is .UserDefined {
+                    use_range = .Some(b)
+                } else {
+                    let collapsed = b.is_collapsed && (a.end_line == b.end_line || !fc_selected_starts_inside(selection, a.start_line + 1u64, a.end_line))
+                    use_range = .Some(FcFoldRange { start_line: a.start_line, end_line: a.end_line, type_id: a.type_id, is_collapsed: collapsed, source: FcFoldSource.Provider })
+                }
+                index_a += 1u64
+            } else {
+                let range = b
+                if b.is_collapsed && b.source is .Provider {
+                    range.source = FcFoldSource.Recovered
+                }
+                use_range = .Some(range)
+            }
+            index_b += 1u64
+        } else if next_a is .Some(a) {
+            let scan_index = index_b
+            let skip_a = false
+            while scan_index < ranges_b.len() {
+                let pb = ranges_b[scan_index]
+                if pb.start_line > a.end_line { break }
+                if pb.source is .UserDefined && pb.end_line > a.end_line {
+                    skip_a = true
+                    break
+                }
+                scan_index += 1u64
+            }
+            if !skip_a { use_range = .Some(a) }
+            index_a += 1u64
+        }
+        if use_range is .Some(range) {
+            loop {
+                let shrink = match top_stacked {
+                    .Some(t) => t.end_line < range.start_line
+                    .None => false
+                }
+                if !shrink { break }
+                if stacked_ranges.len() > 0u64 {
+                    let prev = stacked_ranges.pop() ?? range
+                    top_stacked = .Some(prev)
+                } else {
+                    top_stacked = .None
+                }
+            }
+            let under = match top_stacked {
+                .Some(t) => t.end_line >= range.end_line
+                .None => true
+            }
+            if range.end_line > range.start_line && range.start_line > prev_line && range.end_line <= max_line && under {
+                match top_stacked {
+                    .Some(t) => stacked_ranges.push(t)
+                    .None => ()
+                }
+                top_stacked = .Some(range)
+                prev_line = range.start_line
+                result.push(range)
+            }
+        }
+    }
+    result
+}
+
+fn fan_start_a(ranges: Vec<FcFoldRange>, index: u64) -> u64 {
+    ranges[index].start_line
+}
+
+/// `sanitizeAndMerge` where the first input is a `FoldingRegions`.
+pub fn fc_sanitize_and_merge_regions(a: FcFoldingRegions, b: Vec<FcFoldRange>, max_line: u64, selection: FcSelectedLines) -> Vec<FcFoldRange> {
+    let list_a: Vec<FcFoldRange> = []
+    for i in 0..a.starts.len() { list_a.push(fc_regions_to_fold_range(a, i)) }
+    fc_sanitize_and_merge(list_a, b, max_line, selection)
+}
+
+/// `FoldingRegion` view. Owned snapshot of one `FoldingRegions` entry.
+@derive(Copy, Eq)
+pub struct FcFoldingRegion {
+    pub start_line: u64 = 0u64
+    pub end_line: u64 = 0u64
+    pub region_index: u64 = 0u64
+    pub parent_index: i64 = -1i64
+    pub is_collapsed: bool = false
+}
+
+pub fn fc_regions_to_region(r: FcFoldingRegions, index: u64) -> FcFoldingRegion {
+    FcFoldingRegion {
+        start_line: r.starts[index],
+        end_line: r.ends[index],
+        region_index: index,
+        parent_index: r.parents[index],
+        is_collapsed: r.collapsed[index],
+    }
+}
+
+pub fn fc_region_contained_by(reg: FcFoldingRegion, range_start: u64, range_end: u64) -> bool {
+    range_start <= reg.start_line && range_end >= reg.end_line
+}
+
+pub fn fc_region_contains_line(reg: FcFoldingRegion, line: u64) -> bool {
+    reg.start_line <= line && line <= reg.end_line
+}
+
+pub fn fc_region_hides_line(reg: FcFoldingRegion, line: u64) -> bool {
+    reg.start_line < line && line <= reg.end_line
+}
+
+// ---------------------------------------------------------------------------------------------
+// Minimal regexp subset used by folding markers / line matching
+// (`^`, `$`, `\s*`, `\b`, escaped literals, literals, `.`, case-insensitive flag `i`).
+
+fn fc_regex_is_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn fc_regex_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+fn fc_regex_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn fc_regex_char_eq(a: u8, b: u8, case_insensitive: bool) -> bool {
+    if case_insensitive { fc_regex_lower(a) == fc_regex_lower(b) } else { a == b }
+}
+
+fn fc_regex_here(pat: str, pi: u64, text: str, ti: u64, ci: bool) -> bool {
+    if pi >= pat.len() { return true }
+    let b = pat.byte(pi)
+    if b == 94u8 { // ^
+        if pi == 0u64 && ti == 0u64 { return fc_regex_here(pat, pi + 1u64, text, ti, ci) }
+        return false
+    }
+    if b == 36u8 && pi + 1u64 == pat.len() { // $
+        return ti == text.len()
+    }
+    if b == 92u8 && pi + 1u64 < pat.len() { // backslash
+        let next = pat.byte(pi + 1u64)
+        if next == 115u8 { // \s
+            if pi + 2u64 < pat.len() && pat.byte(pi + 2u64) == 42u8 { // \s*
+                let max = ti
+                while max < text.len() && fc_regex_is_space(text.byte(max)) { max += 1u64 }
+                let k = max
+                loop {
+                    if fc_regex_here(pat, pi + 3u64, text, k, ci) { return true }
+                    if k == ti { break }
+                    k -= 1u64
+                }
+                return false
+            }
+            if ti < text.len() && fc_regex_is_space(text.byte(ti)) {
+                return fc_regex_here(pat, pi + 2u64, text, ti + 1u64, ci)
+            }
+            return false
+        }
+        if next == 98u8 { // \b
+            let prev_word = ti > 0u64 && fc_regex_is_word(text.byte(ti - 1u64))
+            let next_word = ti < text.len() && fc_regex_is_word(text.byte(ti))
+            if prev_word != next_word { return fc_regex_here(pat, pi + 2u64, text, ti, ci) }
+            return false
+        }
+        if next == 100u8 { // \d
+            if ti < text.len() && text.byte(ti) >= 48u8 && text.byte(ti) <= 57u8 {
+                return fc_regex_here(pat, pi + 2u64, text, ti + 1u64, ci)
+            }
+            return false
+        }
+        if next == 119u8 { // \w
+            if ti < text.len() && fc_regex_is_word(text.byte(ti)) {
+                return fc_regex_here(pat, pi + 2u64, text, ti + 1u64, ci)
+            }
+            return false
+        }
+        if ti < text.len() && fc_regex_char_eq(text.byte(ti), next, ci) {
+            return fc_regex_here(pat, pi + 2u64, text, ti + 1u64, ci)
+        }
+        return false
+    }
+    if b == 46u8 { // .
+        if ti < text.len() { return fc_regex_here(pat, pi + 1u64, text, ti + 1u64, ci) }
+        return false
+    }
+    // Generic atom with optional `*` quantifier.
+    if pi + 1u64 < pat.len() && pat.byte(pi + 1u64) == 42u8 {
+        let max = ti
+        while max < text.len() && fc_regex_char_eq(text.byte(max), b, ci) { max += 1u64 }
+        let k = max
+        loop {
+            if fc_regex_here(pat, pi + 2u64, text, k, ci) { return true }
+            if k == ti { break }
+            k -= 1u64
+        }
+        return false
+    }
+    if ti < text.len() && fc_regex_char_eq(text.byte(ti), b, ci) {
+        return fc_regex_here(pat, pi + 1u64, text, ti + 1u64, ci)
+    }
+    false
+}
+
+/// `RegExp.test(source, flags, text)` for the folding marker subset.
+pub fn fc_regex_test(source: str, flags: str, text: str) -> bool {
+    if source.len() == 0 { return false }
+    let ci = fc_regex_has_flag(flags, 105u8) // 'i'
+    if source.byte(0u64) == 94u8 { // anchored
+        return fc_regex_here(source, 0u64, text, 0u64, ci)
+    }
+    let start = 0u64
+    while start <= text.len() {
+        if fc_regex_here(source, 0u64, text, start, ci) { return true }
+        start += 1u64
+    }
+    false
+}
+
+fn fc_regex_has_flag(flags: str, flag: u8) -> bool {
+    for i in 0..flags.len() {
+        if flags.byte(i) == flag { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text model subset (`ITextModel` lines/options/edit operations used by folding).
+
+pub struct FcTextModel {
+    pub id: u64 = 0u64
+    pub lines: Vec<str> = []
+    pub tab_size: u64 = 4u64
+}
+
+fn fc_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 {
+            let end = if i > start && text.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(text[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(text[start..n].clone())
+    out
+}
+
+pub fn fc_text_model_new(text: str) -> FcTextModel {
+    FcTextModel { lines: fc_split_lines(text), tab_size: 4u64 }
+}
+
+pub fn fc_text_model_with_tab_size(text: str, tab_size: u64) -> FcTextModel {
+    FcTextModel { lines: fc_split_lines(text), tab_size: tab_size }
+}
+
+pub fn fc_text_line_count(m: FcTextModel) -> u64 { m.lines.len() }
+
+pub fn fc_text_line_content(m: FcTextModel, line: u64) -> str {
+    if line == 0u64 || line > m.lines.len() { return "" }
+    m.lines[line - 1u64].clone()
+}
+
+pub fn fc_text_line_max_column(m: FcTextModel, line: u64) -> u64 {
+    if line == 0u64 || line > m.lines.len() { return 1u64 }
+    m.lines[line - 1u64].len() + 1u64
+}
+
+/// Applies VS Code `EditOperation.insert(new Position(line, col), text)`.
+pub fn fc_text_apply_insert(mut m: FcTextModel, line: u64, col: u64, text: str) {
+    if m.lines.len() == 0u64 { m.lines.push("") }
+    let li = if line == 0u64 { 0u64 } else { line - 1u64 }
+    let idx = if li >= m.lines.len() { m.lines.len() - 1u64 } else { li }
+    let l = m.lines[idx].clone()
+    let c = if col == 0u64 { 0u64 } else { col - 1u64 }
+    let split = if c > l.len() { l.len() } else { c }
+    let prefix = l[0..split].clone()
+    let suffix = l[split..l.len()].clone()
+    let pieces = fc_split_lines(text)
+    if pieces.len() == 1u64 {
+        m.lines[idx] = "${prefix}${pieces[0]}${suffix}"
+        return
+    }
+    let first = "${prefix}${pieces[0]}"
+    let last = "${pieces[pieces.len() - 1u64]}${suffix}"
+    let new_lines: Vec<str> = []
+    for i in 0..m.lines.len() {
+        if i == idx {
+            new_lines.push(first.clone())
+            for j in 1..pieces.len() - 1u64 { new_lines.push(pieces[j].clone()) }
+            new_lines.push(last.clone())
+        } else {
+            new_lines.push(m.lines[i].clone())
+        }
+    }
+    m.lines = move new_lines
+}
+
+/// Applies `EditOperation.delete(new Range(sl, sc, el, ec))`. Columns are 1-based; 0 is
+/// treated as 1, matching the Buffer conversion used by the upstream tests.
+pub fn fc_text_apply_delete(mut m: FcTextModel, sl: u64, sc: u64, el: u64, ec: u64) {
+    let start_line = sl
+    let start_col = if sc == 0u64 { 1u64 } else { sc }
+    let end_line = el
+    let end_col = if ec == 0u64 { 1u64 } else { ec }
+    let swap = false
+    if start_line > end_line { swap = true }
+    else if start_line == end_line && start_col > end_col { swap = true }
+    if swap {
+        let tl = start_line
+        let tc = start_col
+        start_line = end_line
+        start_col = end_col
+        end_line = tl
+        end_col = tc
+    }
+    if start_line == 0u64 { start_line = 1u64 }
+    if end_line == 0u64 { end_line = 1u64 }
+    let sli = start_line - 1u64
+    let eli = end_line - 1u64
+    if sli >= m.lines.len() { return }
+    let eidx = if eli >= m.lines.len() { m.lines.len() - 1u64 } else { eli }
+    let a = m.lines[sli].clone()
+    let b = m.lines[eidx].clone()
+    let ac = if start_col == 0u64 { 0u64 } else { start_col - 1u64 }
+    let bc = if end_col == 0u64 { 0u64 } else { end_col - 1u64 }
+    let a_cut = if ac > a.len() { a.len() } else { ac }
+    let b_cut = if bc > b.len() { b.len() } else { bc }
+    let merged = "${a[0..a_cut]}${b[b_cut..b.len()]}"
+    let out: Vec<str> = []
+    for i in 0..m.lines.len() {
+        if i == sli {
+            out.push(merged.clone())
+        } else if i > sli && i <= eidx {
+            // removed
+        } else {
+            out.push(m.lines[i].clone())
+        }
+    }
+    m.lines = move out
+}
+
+/// `computeIndentLevel` (`editor/common/model/utils.ts`): -1 for whitespace-only lines.
+pub fn fc_compute_indent_level(line: str, tab_size: u64) -> i64 {
+    let tab = if tab_size == 0u64 { 1u64 } else { tab_size }
+    let indent: u64 = 0u64
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32u8 {
+            indent += 1u64
+        } else if b == 9u8 {
+            indent = indent - indent % tab + tab
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    if i == line.len() { return -1i64 }
+    indent.to_i64()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Upstream: indentRangeProvider.ts — FoldingLimitReporter, RangesCollector, computeRanges
+
+/// `FoldingLimitReporter` pure state. `reported` mirrors the upstream `limited` argument
+/// passed to `update(computed, limited)` (`None` = `false`, `Some(limit)` = numeric limit).
+@derive(Copy, Eq)
+pub struct FcLimitReporter {
+    pub limit: u64 = FC_MAX_FOLDING_REGIONS_FOR_INDENT_DEFAULT
+    pub computed: u64 = 0u64
+    pub reported: Option<u64> = .None
+}
+
+pub fn fc_limit_reporter(limit: u64) -> FcLimitReporter {
+    FcLimitReporter { limit: limit, computed: 0u64, reported: .None }
+}
+
+pub fn fc_limit_reporter_default() -> FcLimitReporter {
+    FcLimitReporter { limit: FC_MAX_FOLDING_REGIONS_FOR_INDENT_DEFAULT, computed: 0u64, reported: .None }
+}
+
+pub fn fc_limit_update(r: FcLimitReporter, computed: u64, limited: bool) -> FcLimitReporter {
+    let reported: Option<u64> = if limited { .Some(r.limit) } else { .None }
+    FcLimitReporter { limit: r.limit, computed: computed, reported: reported }
+}
+
+/// `FoldingMarkers` regexp pair.
+@derive(Eq)
+pub struct FcFoldingMarkers {
+    pub has_markers: bool = false
+    pub start_source: str = ""
+    pub start_flags: str = ""
+    pub end_source: str = ""
+    pub end_flags: str = ""
+}
+
+pub fn fc_markers_none() -> FcFoldingMarkers {
+    FcFoldingMarkers {}
+}
+
+pub fn fc_markers(start_source: str, start_flags: str, end_source: str, end_flags: str) -> FcFoldingMarkers {
+    FcFoldingMarkers {
+        has_markers: true,
+        start_source: start_source.clone(),
+        start_flags: start_flags.clone(),
+        end_source: end_source.clone(),
+        end_flags: end_flags.clone(),
+    }
+}
+
+/// `RangesCollector` (indent provider): records ranges bottom-up.
+pub struct FcIndentRangesCollector {
+    pub start_indexes: Vec<u64> = []
+    pub end_indexes: Vec<u64> = []
+    pub indent_occurrences: Vec<u64> = []
+    pub length: u64 = 0u64
+}
+
+pub fn fc_indent_collector_new() -> FcIndentRangesCollector {
+    FcIndentRangesCollector {}
+}
+
+pub fn fc_indent_collector_insert_first(mut c: FcIndentRangesCollector, start_line: u64, end_line: u64, indent: u64) {
+    if start_line > FC_MAX_LINE_NUMBER || end_line > FC_MAX_LINE_NUMBER { return }
+    c.start_indexes.push(start_line)
+    c.end_indexes.push(end_line)
+    c.length += 1u64
+    if indent < 1000u64 {
+        while c.indent_occurrences.len() <= indent { c.indent_occurrences.push(0u64) }
+        c.indent_occurrences[indent] += 1u64
+    }
+}
+
+/// `RangesCollector.toIndentRanges(model)`: reverses collected ranges and applies the indent
+/// limit by keeping the least indented regions first.
+pub fn fc_indent_collector_to_ranges(c: FcIndentRangesCollector, model: FcTextModel, limit: FcLimitReporter) -> (FcFoldingRegions, FcLimitReporter) {
+    let l = limit.limit
+    let reporter = limit
+    if c.length <= l {
+        reporter = fc_limit_update(reporter, c.length, false)
+        let starts: Vec<u64> = []
+        let ends: Vec<u64> = []
+        let i = c.length
+        while i > 0u64 {
+            i -= 1u64
+            starts.push(c.start_indexes[i])
+            ends.push(c.end_indexes[i])
+        }
+        (fc_regions_new(move starts, move ends, [], false), reporter)
+    } else {
+        reporter = fc_limit_update(reporter, c.length, true)
+        let entries: u64 = 0u64
+        let max_indent = c.indent_occurrences.len()
+        let idx: u64 = 0u64
+        while idx < c.indent_occurrences.len() {
+            let n = c.indent_occurrences[idx]
+            if n > 0u64 {
+                if n + entries > l {
+                    max_indent = idx
+                    break
+                }
+                entries += n
+            }
+            idx += 1u64
+        }
+        let starts: Vec<u64> = []
+        let ends: Vec<u64> = []
+        let i = c.length
+        let tab_size = model.tab_size
+        while i > 0u64 {
+            i -= 1u64
+            let start_index = c.start_indexes[i]
+            let line_content = fc_text_line_content(model, start_index)
+            let indent_i = fc_compute_indent_level(line_content, tab_size)
+            let indent = if indent_i < 0i64 { 0u64 } else { indent_i.to_u64() }
+            let take = false
+            if indent < max_indent {
+                take = true
+            } else if indent == max_indent {
+                if entries < l {
+                    entries += 1u64
+                    take = true
+                } else {
+                    entries += 1u64
+                }
+            }
+            if take {
+                starts.push(start_index)
+                ends.push(c.end_indexes[i])
+            }
+        }
+        (fc_regions_new(move starts, move ends, [], false), reporter)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FcPreviousRegion {
+    pub indent: i64 = 0i64
+    pub end_above: u64 = 0u64
+    pub line: u64 = 0u64
+}
+
+/// `computeRanges(model, offSide, markers, foldingRangesLimit)`.
+pub fn fc_compute_ranges(model: FcTextModel, off_side: bool, markers: FcFoldingMarkers, limit: FcLimitReporter) -> (FcFoldingRegions, FcLimitReporter) {
+    let tab_size = model.tab_size
+    let collector = fc_indent_collector_new()
+    let previous: Vec<FcPreviousRegion> = []
+    let line_count = model.lines.len()
+    previous.push(FcPreviousRegion { indent: -1i64, end_above: line_count + 1u64, line: line_count + 1u64 })
+    let line = line_count
+    while line > 0u64 {
+        let line_content = fc_text_line_content(model, line)
+        let indent = fc_compute_indent_level(line_content, tab_size)
+        let previous_region = previous[previous.len() - 1u64]
+        if indent == -1i64 {
+            if off_side {
+                previous[previous.len() - 1u64].end_above = line
+            }
+            line -= 1u64
+            continue
+        }
+        let is_start_match = false
+        let is_end_match = false
+        if markers.has_markers {
+            is_start_match = fc_regex_test(markers.start_source, markers.start_flags, line_content.clone())
+            if !is_start_match {
+                is_end_match = fc_regex_test(markers.end_source, markers.end_flags, line_content.clone())
+            }
+        }
+        if is_start_match || is_end_match {
+            if is_start_match {
+                let i = previous.len() - 1u64
+                while i > 0u64 && previous[i].indent != -2i64 {
+                    i -= 1u64
+                }
+                if i > 0u64 {
+                    while previous.len() > i + 1u64 {
+                        let _ = previous.pop() ?? previous[0]
+                    }
+                    previous_region = previous[i]
+                    fc_indent_collector_insert_first(mut collector, line, previous_region.line, indent.to_u64())
+                    previous[i].line = line
+                    previous[i].indent = indent
+                    previous[i].end_above = line
+                    line -= 1u64
+                    continue
+                }
+            } else {
+                previous.push(FcPreviousRegion { indent: -2i64, end_above: line, line: line })
+                line -= 1u64
+                continue
+            }
+        }
+        previous_region = previous[previous.len() - 1u64]
+        if previous_region.indent > indent {
+            loop {
+                let _ = previous.pop() ?? previous_region
+                previous_region = previous[previous.len() - 1u64]
+                if previous_region.indent <= indent { break }
+            }
+            let end_line_number = previous_region.end_above - 1u64
+            if end_line_number >= line + 1u64 {
+                fc_indent_collector_insert_first(mut collector, line, end_line_number, indent.to_u64())
+            }
+        }
+        previous_region = previous[previous.len() - 1u64]
+        if previous_region.indent == indent {
+            previous[previous.len() - 1u64].end_above = line
+        } else {
+            previous.push(FcPreviousRegion { indent: indent, end_above: line, line: line })
+        }
+        line -= 1u64
+    }
+    fc_indent_collector_to_ranges(collector, model, limit)
+}
+
+/// Convenience wrapper using the default indent limit.
+pub fn fc_compute_ranges_default(model: FcTextModel, off_side: bool, markers: FcFoldingMarkers) -> FcFoldingRegions {
+    let (r, _rep) = fc_compute_ranges(model, off_side, markers, fc_limit_reporter_default())
+    r
+}
+
+/// `IndentRangeProvider` state.
+pub struct FcIndentRangeProvider {
+    pub id: str = FC_ID_INDENT_PROVIDER
+    pub model: FcTextModel = FcTextModel {}
+    pub off_side: bool = false
+    pub markers: FcFoldingMarkers = FcFoldingMarkers {}
+    pub limit: FcLimitReporter = FcLimitReporter {}
+}
+
+pub fn fc_indent_range_provider(move model: FcTextModel, off_side: bool, move markers: FcFoldingMarkers, move limit: FcLimitReporter) -> FcIndentRangeProvider {
+    FcIndentRangeProvider { model: model, off_side: off_side, markers: markers, limit: limit }
+}
+
+pub fn fc_indent_range_provider_compute(p: FcIndentRangeProvider) -> (FcFoldingRegions, FcLimitReporter) {
+    fc_compute_ranges(p.model, p.off_side, p.markers, p.limit)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Upstream: syntaxRangeProvider.ts — collectSyntaxRanges, sanitizeRanges, SyntaxRangeProvider
+
+/// `FoldingRange` (1-based start/end lines; kind empty = undefined).
+@derive(Copy, Eq)
+pub struct FcFoldingRange {
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+    pub kind_id: u64 = 0u64
+}
+
+pub fn fc_folding_range(start: u64, end: u64) -> FcFoldingRange {
+    FcFoldingRange { start: start, end: end }
+}
+
+pub fn fc_folding_range_kind(start: u64, end: u64, kind: str) -> FcFoldingRange {
+    FcFoldingRange { start: start, end: end, kind_id: fc_type_id(kind) }
+}
+
+/// `FoldingRangeProvider` pure stand-in: provides `ranges` when the model id matches.
+pub struct FcSyntaxProvider {
+    pub model_id: u64 = 0u64
+    pub ranges: Vec<FcFoldingRange> = []
+    pub returns_null: bool = false
+}
+
+pub fn fc_syntax_provider(model_id: u64, ranges: Vec<FcFoldingRange>) -> FcSyntaxProvider {
+    FcSyntaxProvider { model_id: model_id, ranges: ranges.clone(), returns_null: false }
+}
+
+pub fn fc_syntax_provider_null() -> FcSyntaxProvider {
+    FcSyntaxProvider { model_id: 0u64, ranges: [], returns_null: true }
+}
+
+@derive(Copy, Eq)
+pub struct FcFoldingRangeData {
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+    pub rank: u64 = 0u64
+    pub kind_id: u64 = 0u64
+    pub has_kind: bool = false
+}
+
+pub fn fc_collect_syntax_ranges(providers: Vec<FcSyntaxProvider>, model: FcTextModel, cancelled: bool) -> Option<Vec<FcFoldingRangeData>> {
+    if cancelled { return .None }
+    let range_data: Vec<FcFoldingRangeData> = []
+    let any_array = false
+    let n_lines = model.lines.len()
+    for i in 0..providers.len() {
+        let p = providers[i]
+        if p.returns_null { continue }
+        if p.model_id != model.id { continue }
+        any_array = true
+        for j in 0..p.ranges.len() {
+            let r = p.ranges[j]
+            if r.start > 0u64 && r.end > r.start && r.end <= n_lines {
+                let has_kind = r.kind_id != 0u64
+                range_data.push(FcFoldingRangeData { start: r.start, end: r.end, rank: i, kind_id: r.kind_id, has_kind: has_kind })
+            }
+        }
+    }
+    if any_array { .Some(range_data) } else { .None }
+}
+
+/// `sanitizeRanges` sorting helper: stable insertion sort by `(start, rank)`.
+fn fc_sort_range_data(data: Vec<FcFoldingRangeData>) -> Vec<FcFoldingRangeData> {
+    let out: Vec<FcFoldingRangeData> = []
+    for i in 0..data.len() {
+        let cur = data[i]
+        let pos = out.len()
+        let j = out.len()
+        while j > 0u64 {
+            j -= 1u64
+            let prev = out[j]
+            let after = prev.start > cur.start || (prev.start == cur.start && prev.rank > cur.rank)
+            if after { pos = j } else { break }
+        }
+        out.push(cur)
+        let k = out.len() - 1u64
+        while k > pos {
+            out[k] = out[k - 1u64]
+            k -= 1u64
+        }
+        out[pos] = cur
+    }
+    out
+}
+
+/// `RangesCollector` of syntaxRangeProvider.ts.
+pub struct FcSyntaxRangesCollector {
+    pub start_indexes: Vec<u64> = []
+    pub end_indexes: Vec<u64> = []
+    pub nesting_levels: Vec<u64> = []
+    pub nesting_level_counts: Vec<u64> = []
+    pub types: Vec<u64> = []
+    pub length: u64 = 0u64
+}
+
+pub fn fc_syntax_collector_new() -> FcSyntaxRangesCollector {
+    FcSyntaxRangesCollector {}
+}
+
+pub fn fc_syntax_collector_add(mut c: FcSyntaxRangesCollector, start_line: u64, end_line: u64, type_id: u64, nesting_level: u64) {
+    if start_line > FC_MAX_LINE_NUMBER || end_line > FC_MAX_LINE_NUMBER { return }
+    c.start_indexes.push(start_line)
+    c.end_indexes.push(end_line)
+    c.nesting_levels.push(nesting_level)
+    c.types.push(type_id)
+    c.length += 1u64
+    if nesting_level < 30u64 {
+        while c.nesting_level_counts.len() <= nesting_level { c.nesting_level_counts.push(0u64) }
+        c.nesting_level_counts[nesting_level] += 1u64
+    }
+}
+
+pub fn fc_syntax_collector_to_ranges(c: FcSyntaxRangesCollector, limit: FcLimitReporter) -> (FcFoldingRegions, FcLimitReporter) {
+    let l = limit.limit
+    let reporter = limit
+    if c.length <= l {
+        reporter = fc_limit_update(reporter, c.length, false)
+        let types: Vec<u64> = []
+        for i in 0..c.length { types.push(c.types[i]) }
+        (fc_regions_new(c.start_indexes.clone(), c.end_indexes.clone(), move types, true), reporter)
+    } else {
+        reporter = fc_limit_update(reporter, c.length, true)
+        let entries: u64 = 0u64
+        let max_level = c.nesting_level_counts.len()
+        let idx: u64 = 0u64
+        while idx < c.nesting_level_counts.len() {
+            let n = c.nesting_level_counts[idx]
+            if n > 0u64 {
+                if n + entries > l {
+                    max_level = idx
+                    break
+                }
+                entries += n
+            }
+            idx += 1u64
+        }
+        let starts: Vec<u64> = []
+        let ends: Vec<u64> = []
+        let types: Vec<u64> = []
+        for i in 0..c.length {
+            let level = c.nesting_levels[i]
+            let take = false
+            if level < max_level {
+                take = true
+            } else if level == max_level {
+                if entries < l {
+                    entries += 1u64
+                    take = true
+                } else {
+                    entries += 1u64
+                }
+            }
+            if take {
+                starts.push(c.start_indexes[i])
+                ends.push(c.end_indexes[i])
+                types.push(c.types[i])
+            }
+        }
+        (fc_regions_new(move starts, move ends, types, true), reporter)
+    }
+}
+
+/// `sanitizeRanges(rangeData, foldingRangesLimit)`.
+pub fn fc_sanitize_ranges(range_data: Vec<FcFoldingRangeData>, limit: FcLimitReporter) -> (FcFoldingRegions, FcLimitReporter) {
+    let sorted = fc_sort_range_data(range_data)
+    let collector = fc_syntax_collector_new()
+    let top: Option<FcFoldingRangeData> = .None
+    let previous: Vec<FcFoldingRangeData> = []
+    for i in 0..sorted.len() {
+        let entry = sorted[i]
+        if top is .None {
+            top = .Some(entry)
+            fc_syntax_collector_add(mut collector, entry.start, entry.end, entry.kind_id, previous.len())
+        } else if top is .Some(t) {
+            if entry.start > t.start {
+                if entry.end <= t.end {
+                    previous.push(t)
+                    top = .Some(entry)
+                    fc_syntax_collector_add(mut collector, entry.start, entry.end, entry.kind_id, previous.len())
+                } else {
+                    if entry.start > t.end {
+                        let cur_top: Option<FcFoldingRangeData> = top
+                        loop {
+                            match cur_top {
+                                .Some(ct) => {
+                                    if entry.start > ct.end {
+                                        if previous.len() > 0u64 {
+                                            cur_top = .Some(previous.pop() ?? ct)
+                                        } else {
+                                            cur_top = .None
+                                        }
+                                        top = cur_top
+                                    } else {
+                                        break
+                                    }
+                                }
+                                .None => break
+                            }
+                        }
+                        match top {
+                            .Some(tt) => previous.push(tt)
+                            .None => ()
+                        }
+                    }
+                    top = .Some(entry)
+                    fc_syntax_collector_add(mut collector, entry.start, entry.end, entry.kind_id, previous.len())
+                }
+            }
+        }
+    }
+    fc_syntax_collector_to_ranges(collector, limit)
+}
+
+/// `SyntaxRangeProvider` state. `fallback` is `(has_fallback, off_side, markers, limit)`.
+pub struct FcSyntaxRangeProvider {
+    pub id: str = FC_ID_SYNTAX_PROVIDER
+    pub model: FcTextModel = FcTextModel {}
+    pub providers: Vec<FcSyntaxProvider> = []
+    pub limit: FcLimitReporter = FcLimitReporter {}
+    pub has_fallback: bool = false
+    pub fallback_off_side: bool = false
+    pub fallback_markers: FcFoldingMarkers = FcFoldingMarkers {}
+    pub fallback_limit: FcLimitReporter = FcLimitReporter {}
+    pub handle_folding_ranges_change_count: u64 = 0u64
+}
+
+pub fn fc_syntax_range_provider(move model: FcTextModel, move providers: Vec<FcSyntaxProvider>, move limit: FcLimitReporter) -> FcSyntaxRangeProvider {
+    FcSyntaxRangeProvider { model: model, providers: providers, limit: limit }
+}
+
+pub fn fc_syntax_range_provider_with_fallback(move model: FcTextModel, move providers: Vec<FcSyntaxProvider>, move limit: FcLimitReporter, off_side: bool, move markers: FcFoldingMarkers, move fallback_limit: FcLimitReporter) -> FcSyntaxRangeProvider {
+    FcSyntaxRangeProvider {
+        model: model,
+        providers: providers,
+        limit: limit,
+        has_fallback: true,
+        fallback_off_side: off_side,
+        fallback_markers: markers,
+        fallback_limit: fallback_limit,
+    }
+}
+
+/// `SyntaxRangeProvider.compute(cancellationToken)`.
+pub fn fc_syntax_range_provider_compute(p: FcSyntaxRangeProvider, cancelled: bool) -> (Option<FcFoldingRegions>, FcLimitReporter) {
+    match fc_collect_syntax_ranges(p.providers, p.model, cancelled) {
+        .Some(data) => {
+            let (regions, reporter) = fc_sanitize_ranges(data, p.limit)
+            (.Some(regions), reporter)
+        }
+        .None => {
+            if p.has_fallback {
+                let (regions, reporter) = fc_compute_ranges(p.model, p.fallback_off_side, p.fallback_markers, p.fallback_limit)
+                (.Some(regions), reporter)
+            } else {
+                (.None, p.limit)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Upstream: foldingModel.ts — decorations, FoldingModel, mementos, collapse/jump helpers
+
+@derive(Copy, Eq)
+pub enum FcDecorationKind { Expanded, Collapsed, Hidden }
+
+pub fn fc_decoration_kind_str(kind: FcDecorationKind) -> str {
+    match kind {
+        .Expanded => "expanded"
+        .Collapsed => "collapsed"
+        .Hidden => "hidden"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FcDecoration {
+    pub start_line: u64 = 0u64
+    pub end_line: u64 = 0u64
+    pub kind: FcDecorationKind = FcDecorationKind.Expanded
+}
+
+/// `IRange` / `Range` subset used by `removeManualRanges` and selections.
+@derive(Copy, Eq)
+pub struct FcTextRange {
+    pub start_line: u64 = 0u64
+    pub start_col: u64 = 0u64
+    pub end_line: u64 = 0u64
+    pub end_col: u64 = 0u64
+}
+
+pub fn fc_range_empty(r: FcTextRange) -> bool {
+    r.start_line == r.end_line && r.start_col == r.end_col
+}
+
+pub fn fc_range_single_line(line: u64, col: u64) -> FcTextRange {
+    FcTextRange { start_line: line, start_col: col, end_line: line, end_col: col }
+}
+
+@derive(Copy, Eq)
+pub struct FcSelection {
+    pub start_line: u64 = 0u64
+    pub start_col: u64 = 0u64
+    pub end_line: u64 = 0u64
+    pub end_col: u64 = 0u64
+}
+
+/// `toSelectedLines(selections)`.
+pub fn fc_to_selected_lines(selections: Vec<FcSelection>) -> FcSelectedLines {
+    let starts: Vec<u64> = []
+    for s in selections { starts.push(s.start_line) }
+    FcSelectedLines { starts: starts }
+}
+
+/// `ILineMemento` for collapse mementos.
+@derive(Copy, Eq)
+pub struct FcLineMemento {
+    pub start_line: u64 = 0u64
+    pub end_line: u64 = 0u64
+    pub is_collapsed: bool = false
+    pub source: FcFoldSource = FcFoldSource.Provider
+    pub checksum: u64 = 0u64
+}
+
+pub struct FcFoldingModel {
+    pub text: FcTextModel = FcTextModel {}
+    pub regions: FcFoldingRegions = FcFoldingRegions {}
+    pub decorations: Vec<FcDecoration> = []
+    pub change_count: u64 = 0u64
+}
+
+fn fc_hash_str(s: str) -> u64 {
+    // Deterministic FNV-1a; memento checksums only need to be stable across calls.
+    let h: u64 = 2166136261u64
+    for i in 0..s.len() {
+        h = h ^ s.byte(i).to_u64()
+        h = h.wrapping_mul(16777619u64)
+    }
+    h
+}
+
+pub fn fc_folding_model_new(move text: FcTextModel) -> FcFoldingModel {
+    FcFoldingModel { text: text, regions: fc_regions_empty(), decorations: [], change_count: 0u64 }
+}
+
+pub fn fc_fm_decorations(m: FcFoldingModel) -> Vec<FcDecoration> { m.decorations.clone() }
+
+fn fc_dec_kind_for(is_collapsed: bool, end_line: u64, last_hidden_line: u64) -> FcDecorationKind {
+    if end_line <= last_hidden_line { return FcDecorationKind.Hidden }
+    if is_collapsed { FcDecorationKind.Collapsed } else { FcDecorationKind.Expanded }
+}
+
+/// Recomputes decoration kinds for existing decoration ranges from current reg states.
+fn fc_fm_refresh_decoration_kinds(mut m: FcFoldingModel) {
+    let last_hidden_line: i64 = -1i64
+    for i in 0..m.decorations.len() {
+        if i >= m.regions.starts.len() { break }
+        let end_line = m.regions.ends[i]
+        let is_collapsed = m.regions.collapsed[i]
+        let hidden_until = if last_hidden_line < 0 { 0u64 } else { last_hidden_line.to_u64() }
+        let kind = if last_hidden_line >= 0 && end_line <= hidden_until {
+            FcDecorationKind.Hidden
+        } else if is_collapsed {
+            FcDecorationKind.Collapsed
+        } else {
+            FcDecorationKind.Expanded
+        }
+        m.decorations[i].kind = kind
+        if is_collapsed && (last_hidden_line < 0 || end_line.to_i64() > last_hidden_line) {
+            last_hidden_line = end_line.to_i64()
+        }
+    }
+}
+
+/// `FoldingModel.updatePost(newRegions)`: rebuilds decorations and swaps regions.
+pub fn fc_fm_update_post(mut m: FcFoldingModel, move new_regions: FcFoldingRegions) {
+    let new_decorations: Vec<FcDecoration> = []
+    let last_hidden_line: i64 = -1i64
+    for index in 0..new_regions.starts.len() {
+        let start_line = new_regions.starts[index]
+        let end_line = new_regions.ends[index]
+        let is_collapsed = new_regions.collapsed[index]
+        let hidden_until = if last_hidden_line < 0 { 0u64 } else { last_hidden_line.to_u64() }
+        let kind = if last_hidden_line >= 0 && end_line <= hidden_until {
+            FcDecorationKind.Hidden
+        } else if is_collapsed {
+            FcDecorationKind.Collapsed
+        } else {
+            FcDecorationKind.Expanded
+        }
+        new_decorations.push(FcDecoration { start_line: start_line, end_line: end_line, kind: kind })
+        if is_collapsed && (last_hidden_line < 0 || end_line.to_i64() > last_hidden_line) {
+            last_hidden_line = end_line.to_i64()
+        }
+    }
+    m.decorations = move new_decorations
+    m.regions = move new_regions
+    m.change_count += 1u64
+}
+
+/// `FoldingModel.toggleCollapseState(toggledRegions)`.
+pub fn fc_fm_toggle_collapse_state(mut m: FcFoldingModel, toggled: Vec<FcFoldingRegion>) {
+    if toggled.len() == 0u64 { return }
+    // Stable sort by regionIndex ascending.
+    let sorted: Vec<FcFoldingRegion> = []
+    for i in 0..toggled.len() {
+        let cur = toggled[i]
+        let pos = sorted.len()
+        let j = sorted.len()
+        while j > 0u64 {
+            j -= 1u64
+            if sorted[j].region_index > cur.region_index { pos = j } else { break }
+        }
+        sorted.push(cur)
+        let k = sorted.len() - 1u64
+        while k > pos {
+            sorted[k] = sorted[k - 1u64]
+            k -= 1u64
+        }
+        sorted[pos] = cur
+    }
+    // Upstream deduplicates toggled regions through the decoration id map: a region that
+    // appears twice (for example from overlapping `setCollapseStateLevelsUp` lines) toggles once.
+    let last_index: i64 = -1i64
+    for i in 0..sorted.len() {
+        let index = sorted[i].region_index
+        if index.to_i64() == last_index { continue }
+        last_index = index.to_i64()
+        if index < m.regions.starts.len() {
+            let new_state = !m.regions.collapsed[index]
+            m.regions.collapsed[index] = new_state
+        }
+    }
+    fc_fm_refresh_decoration_kinds(mut m)
+    m.change_count += 1u64
+}
+
+/// `FoldingModel._currentFoldedOrManualRanges(selection)`.
+pub fn fc_fm_current_folded_or_manual_ranges(m: FcFoldingModel, selection: FcSelectedLines) -> Vec<FcFoldRange> {
+    let folded: Vec<FcFoldRange> = []
+    for i in 0..m.regions.starts.len() {
+        let is_collapsed = m.regions.collapsed[i]
+        let source = fc_regions_get_source(m.regions, i)
+        if is_collapsed || !(source is .Provider) {
+            let fold_range = fc_regions_to_fold_range(m.regions, i)
+            if i < m.decorations.len() {
+                let dec = m.decorations[i]
+                let collapsed = is_collapsed
+                if collapsed && fc_selected_starts_inside(selection, dec.start_line + 1u64, dec.end_line) {
+                    collapsed = false
+                }
+                folded.push(FcFoldRange {
+                    start_line: dec.start_line,
+                    end_line: dec.end_line,
+                    type_id: fold_range.type_id,
+                    is_collapsed: collapsed,
+                    source: source,
+                })
+            }
+        }
+    }
+    folded
+}
+
+/// `FoldingModel.update(newRegions, selection)`.
+pub fn fc_fm_update(mut m: FcFoldingModel, move new_regions: FcFoldingRegions, selection: FcSelectedLines) {
+    let folded_or_manual = fc_fm_current_folded_or_manual_ranges(m, selection)
+    let max_line = m.text.lines.len()
+    let new_ranges = fc_sanitize_and_merge_regions(new_regions, folded_or_manual, max_line, selection)
+    fc_fm_update_post(mut m, move fc_regions_from_fold_ranges(new_ranges))
+}
+
+/// `FoldingModel.update(newRegions)` without a selection.
+pub fn fc_fm_update_no_selection(mut m: FcFoldingModel, move new_regions: FcFoldingRegions) {
+    fc_fm_update(mut m, move new_regions, fc_selected_lines_none())
+}
+
+/// `FoldingModel.removeManualRanges(ranges)`.
+pub fn fc_fm_remove_manual_ranges(mut m: FcFoldingModel, ranges: Vec<FcTextRange>) {
+    let range_indexes_to_remove: Vec<u64> = []
+    let remove_all = false
+    for i in 0..ranges.len() {
+        if fc_range_empty(ranges[i]) {
+            let index: i64 = match fc_regions_find_range(m.regions, ranges[i].start_line) {
+                .Some(idx) => idx.to_i64()
+                .None => -1i64
+            }
+            while index >= 0 && fc_regions_get_source(m.regions, index.to_u64()) is .Provider {
+                index = m.regions.parents[index.to_u64()]
+            }
+            if index < 0 {
+                remove_all = true
+            } else {
+                range_indexes_to_remove.push(index.to_u64())
+            }
+        }
+    }
+    let new_ranges: Vec<FcFoldRange> = []
+    for i in 0..m.regions.starts.len() {
+        let fold_range = fc_regions_to_fold_range(m.regions, i)
+        let source_provider = fold_range.source is .Provider
+        let intersects = false
+        for j in 0..ranges.len() {
+            let r = ranges[j]
+            if !fc_range_empty(r) && !(r.start_line > fold_range.end_line || fold_range.start_line > r.end_line) {
+                intersects = true
+                break
+            }
+        }
+        let in_remove_set = false
+        for k in 0..range_indexes_to_remove.len() {
+            if range_indexes_to_remove[k] == i { in_remove_set = true; break }
+        }
+        if source_provider || (!remove_all && !in_remove_set && !intersects) {
+            new_ranges.push(fold_range)
+        }
+    }
+    fc_fm_update_post(mut m, move fc_regions_from_fold_ranges(new_ranges))
+}
+
+fn fc_fm_lines_checksum(m: FcFoldingModel, line1: u64, line2: u64) -> u64 {
+    let joined = "${fc_text_line_content(m.text, line1)}${fc_text_line_content(m.text, line2)}"
+    let h = fc_hash_str(joined)
+    h % 1000000u64
+}
+
+/// `FoldingModel.getMemento()`.
+pub fn fc_fm_get_memento(m: FcFoldingModel) -> Option<Vec<FcLineMemento>> {
+    let folded = fc_fm_current_folded_or_manual_ranges(m, fc_selected_lines_none())
+    let result: Vec<FcLineMemento> = []
+    let max_line = m.text.lines.len()
+    for i in 0..folded.len() {
+        let r = folded[i]
+        if r.start_line >= r.end_line || r.start_line < 1u64 || r.end_line > max_line { continue }
+        let checksum = fc_fm_lines_checksum(m, r.start_line + 1u64, r.end_line)
+        result.push(FcLineMemento {
+            start_line: r.start_line,
+            end_line: r.end_line,
+            is_collapsed: r.is_collapsed,
+            source: r.source,
+            checksum: checksum,
+        })
+    }
+    if result.len() > 0u64 { .Some(result) } else { .None }
+}
+
+/// `FoldingModel.applyMemento(state)`.
+pub fn fc_fm_apply_memento(mut m: FcFoldingModel, state: Vec<FcLineMemento>) {
+    let ranges_to_restore: Vec<FcFoldRange> = []
+    let max_line = m.text.lines.len()
+    for i in 0..state.len() {
+        let r = state[i]
+        if r.start_line >= r.end_line || r.start_line < 1u64 || r.end_line > max_line { continue }
+        let checksum = fc_fm_lines_checksum(m, r.start_line + 1u64, r.end_line)
+        if r.checksum == 0u64 || checksum == r.checksum {
+            ranges_to_restore.push(FcFoldRange {
+                start_line: r.start_line,
+                end_line: r.end_line,
+                type_id: 0u64,
+                is_collapsed: r.is_collapsed,
+                source: r.source,
+            })
+        }
+    }
+    let new_ranges = fc_sanitize_and_merge_regions(m.regions, ranges_to_restore, max_line, fc_selected_lines_none())
+    fc_fm_update_post(mut m, move fc_regions_from_fold_ranges(new_ranges))
+}
+
+/// `FoldingModel.dispose()`: drops tracked decorations.
+pub fn fc_fm_dispose(mut m: FcFoldingModel) {
+    m.decorations = []
+}
+
+/// Shifts decoration line ranges for a text insertion (tracked range behaviour).
+fn fc_track_insert_line(start_line: u64, end_line: u64, at_line: u64, nl_count: u64) -> (u64, u64) {
+    let s = start_line
+    let e = end_line
+    if s >= at_line { s += nl_count }
+    if e >= at_line { e += nl_count }
+    (s, e)
+}
+
+fn fc_track_delete_line(start_line: u64, end_line: u64, sl: u64, el: u64) -> (u64, u64) {
+    let removed = el - sl
+    let new_start = if start_line > el {
+        start_line - removed
+    } else if start_line >= sl {
+        sl
+    } else { start_line }
+    let new_end = if end_line > el {
+        end_line - removed
+    } else if end_line >= sl {
+        sl
+    } else { end_line }
+    (new_start, new_end)
+}
+
+fn fc_text_newline_count(text: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) == 10u8 { n += 1u64 }
+    }
+    n
+}
+
+/// Applies an insertion edit to the model text and tracks decoration lines.
+pub fn fc_fm_apply_insert(mut m: FcFoldingModel, line: u64, col: u64, text: str) {
+    let nl = fc_text_newline_count(text.clone())
+    if nl > 0u64 {
+        for i in 0..m.decorations.len() {
+            let (s, e) = fc_track_insert_line(m.decorations[i].start_line, m.decorations[i].end_line, line, nl)
+            m.decorations[i].start_line = s
+            m.decorations[i].end_line = e
+        }
+    }
+    fc_text_apply_insert(mut m.text, line, col, text)
+}
+
+/// Applies a delete edit to the model text and tracks decoration lines.
+pub fn fc_fm_apply_delete(mut m: FcFoldingModel, sl: u64, sc: u64, el: u64, ec: u64) {
+    if el > sl {
+        for i in 0..m.decorations.len() {
+            let (s, e) = fc_track_delete_line(m.decorations[i].start_line, m.decorations[i].end_line, sl, el)
+            m.decorations[i].start_line = s
+            m.decorations[i].end_line = e
+        }
+    }
+    fc_text_apply_delete(mut m.text, sl, sc, el, ec)
+}
+
+/// `FoldingModel.getAllRegionsAtLine(lineNumber, filter?)`: innermost to outermost.
+pub fn fc_fm_get_all_regions_at_line(m: FcFoldingModel, line_number: u64) -> Vec<FcFoldingRegion> {
+    let result: Vec<FcFoldingRegion> = []
+    match fc_regions_find_range(m.regions, line_number) {
+        .Some(idx) => {
+            let index = idx.to_i64()
+            while index >= 0 {
+                let cur = fc_regions_to_region(m.regions, index.to_u64())
+                result.push(cur)
+                index = cur.parent_index
+            }
+        }
+        .None => ()
+    }
+    result
+}
+
+/// `getAllRegionsAtLine` filtered by a max level (`level <= max_level`).
+pub fn fc_fm_get_all_regions_at_line_level(m: FcFoldingModel, line_number: u64, max_level: u64) -> Vec<FcFoldingRegion> {
+    let result: Vec<FcFoldingRegion> = []
+    let all = fc_fm_get_all_regions_at_line(m, line_number)
+    for i in 0..all.len() {
+        if i + 1u64 <= max_level { result.push(all[i]) }
+    }
+    result
+}
+
+/// `FoldingModel.getRegionAtLine(lineNumber)`.
+pub fn fc_fm_get_region_at_line(m: FcFoldingModel, line_number: u64) -> Option<FcFoldingRegion> {
+    match fc_regions_find_range(m.regions, line_number) {
+        .Some(idx) => .Some(fc_regions_to_region(m.regions, idx))
+        .None => .None
+    }
+}
+
+/// `FoldingModel.getRegionsInside(reg, filter?)` core. Filters are explicit values instead of
+/// closures: `level_eq`, `level_lt`, `not_collapsed_when` (`r.isCollapsed !== value`),
+/// `hides_line`.
+pub fn fc_fm_regions_inside_filtered(
+    m: FcFoldingModel,
+    reg: Option<FcFoldingRegion>,
+    has_reg: bool,
+    level_eq: Option<u64>,
+    level_lt: Option<u64>,
+    not_collapsed_when: Option<bool>,
+    hides_line: Option<u64>,
+) -> Vec<FcFoldingRegion> {
+    let result: Vec<FcFoldingRegion> = []
+    let index = if has_reg {
+        match reg {
+            .Some(r) => r.region_index + 1u64
+            .None => 0u64
+        }
+    } else { 0u64 }
+    let end_line = if has_reg {
+        match reg {
+            .Some(r) => r.end_line
+            .None => FC_MAX_ALL_LEVELS
+        }
+    } else { FC_MAX_ALL_LEVELS }
+    let level_stack: Vec<FcFoldingRegion> = []
+    for i in index..m.regions.starts.len() {
+        let current = fc_regions_to_region(m.regions, i)
+        if m.regions.starts[i] < end_line {
+            loop {
+                if level_stack.len() == 0u64 { break }
+                let top = level_stack[level_stack.len() - 1u64]
+                if fc_region_contained_by(current, top.start_line, top.end_line) { break }
+                let _ = level_stack.pop() ?? top
+            }
+            level_stack.push(current)
+            let level = level_stack.len()
+            let keep = true
+            match level_eq {
+                .Some(v) => { if level != v { keep = false } }
+                .None => ()
+            }
+            match level_lt {
+                .Some(v) => { if level >= v { keep = false } }
+                .None => ()
+            }
+            match not_collapsed_when {
+                .Some(v) => { if current.is_collapsed == v { keep = false } }
+                .None => ()
+            }
+            match hides_line {
+                .Some(line) => { if !fc_region_hides_line(current, line) { keep = false } }
+                .None => ()
+            }
+            if keep { result.push(current) }
+        } else {
+            break
+        }
+    }
+    result
+}
+
+/// `FoldingModel.getRegionsInside(reg)` without a filter.
+pub fn fc_fm_get_regions_inside(m: FcFoldingModel, reg: Option<FcFoldingRegion>) -> Vec<FcFoldingRegion> {
+    let has_reg = match reg { .Some(_) => true, .None => false }
+    fc_fm_regions_inside_filtered(m, reg, has_reg, .None, .None, .None, .None)
+}
+
+/// `getRegionsInside` with a level-equality filter (test helper used by upstream tests).
+pub fn fc_fm_get_regions_inside_level_eq(m: FcFoldingModel, reg: Option<FcFoldingRegion>, level: u64) -> Vec<FcFoldingRegion> {
+    let has_reg = match reg { .Some(_) => true, .None => false }
+    fc_fm_regions_inside_filtered(m, reg, has_reg, .Some(level), .None, .None, .None)
+}
+
+/// `getRegionsInside` with a `hidesLine` filter (upstream test uses `r.hidesLine(9)`).
+pub fn fc_fm_get_regions_inside_hides_line(m: FcFoldingModel, reg: Option<FcFoldingRegion>, line: u64) -> Vec<FcFoldingRegion> {
+    let has_reg = match reg { .Some(_) => true, .None => false }
+    fc_fm_regions_inside_filtered(m, reg, has_reg, .None, .None, .None, .Some(line))
+}
+
+// --- collapse state helpers ---
+
+/// `toggleCollapseState(foldingModel, levels, lineNumbers)`.
+pub fn fc_toggle_collapse_state(mut m: FcFoldingModel, levels: u64, line_numbers: Vec<u64>) {
+    let to_toggle: Vec<FcFoldingRegion> = []
+    for line in line_numbers {
+        match fc_fm_get_region_at_line(m, line) {
+            .Some(reg) => {
+                let do_collapse = !reg.is_collapsed
+                to_toggle.push(reg)
+                if levels > 1u64 {
+                    let inside = fc_fm_regions_inside_filtered(m, .Some(reg), true, .None, .Some(levels), .Some(do_collapse), .None)
+                    for r in inside { to_toggle.push(r) }
+                }
+            }
+            .None => ()
+        }
+    }
+    fc_fm_toggle_collapse_state(mut m, to_toggle)
+}
+
+/// `setCollapseStateLevelsDown`.
+pub fn fc_set_collapse_state_levels_down(mut m: FcFoldingModel, do_collapse: bool, levels: u64, line_numbers: Vec<u64>) {
+    let to_toggle: Vec<FcFoldingRegion> = []
+    if line_numbers.len() > 0u64 {
+        for line in line_numbers {
+            match fc_fm_get_region_at_line(m, line) {
+                .Some(reg) => {
+                    if reg.is_collapsed != do_collapse { to_toggle.push(reg) }
+                    if levels > 1u64 {
+                        let inside = fc_fm_regions_inside_filtered(m, .Some(reg), true, .None, .Some(levels), .Some(do_collapse), .None)
+                        for r in inside { to_toggle.push(r) }
+                    }
+                }
+                .None => ()
+            }
+        }
+    } else {
+        let inside = fc_fm_regions_inside_filtered(m, .None, false, .None, .Some(levels), .Some(do_collapse), .None)
+        for r in inside { to_toggle.push(r) }
+    }
+    fc_fm_toggle_collapse_state(mut m, to_toggle)
+}
+
+/// `setCollapseStateLevelsUp`.
+pub fn fc_set_collapse_state_levels_up(mut m: FcFoldingModel, do_collapse: bool, levels: u64, line_numbers: Vec<u64>) {
+    let to_toggle: Vec<FcFoldingRegion> = []
+    for line in line_numbers {
+        let regions = fc_fm_get_all_regions_at_line_level(m, line, levels)
+        for r in regions {
+            if r.is_collapsed != do_collapse { to_toggle.push(r) }
+        }
+    }
+    fc_fm_toggle_collapse_state(mut m, to_toggle)
+}
+
+/// `setCollapseStateUp`.
+pub fn fc_set_collapse_state_up(mut m: FcFoldingModel, do_collapse: bool, line_numbers: Vec<u64>) {
+    let to_toggle: Vec<FcFoldingRegion> = []
+    for line in line_numbers {
+        let regions = fc_fm_get_all_regions_at_line(m, line)
+        for r in regions {
+            if r.is_collapsed != do_collapse {
+                to_toggle.push(r)
+                break
+            }
+        }
+    }
+    fc_fm_toggle_collapse_state(mut m, to_toggle)
+}
+
+/// `setCollapseStateAtLevel`.
+pub fn fc_set_collapse_state_at_level(mut m: FcFoldingModel, fold_level: u64, do_collapse: bool, blocked: Vec<u64>) {
+    let candidates = fc_fm_regions_inside_filtered(m, .None, false, .Some(fold_level), .None, .Some(do_collapse), .None)
+    let to_toggle: Vec<FcFoldingRegion> = []
+    for r in candidates {
+        let hit = false
+        for b in blocked.clone() {
+            if fc_region_contains_line(r, b) { hit = true; break }
+        }
+        if !hit { to_toggle.push(r) }
+    }
+    fc_fm_toggle_collapse_state(mut m, to_toggle)
+}
+
+/// `setCollapseStateForRest`.
+pub fn fc_set_collapse_state_for_rest(mut m: FcFoldingModel, do_collapse: bool, blocked: Vec<u64>) {
+    let filtered: Vec<FcFoldingRegion> = []
+    for line in blocked {
+        let regions = fc_fm_get_all_regions_at_line(m, line)
+        if regions.len() > 0u64 { filtered.push(regions[0]) }
+    }
+    let candidates = fc_fm_regions_inside_filtered(m, .None, false, .None, .None, .Some(do_collapse), .None)
+    let to_toggle: Vec<FcFoldingRegion> = []
+    for reg in candidates {
+        let clash = false
+        for f in filtered.clone() {
+            let f_in_r = fc_region_contained_by(f, reg.start_line, reg.end_line)
+            let r_in_f = fc_region_contained_by(reg, f.start_line, f.end_line)
+            if f_in_r || r_in_f { clash = true; break }
+        }
+        if !clash { to_toggle.push(reg) }
+    }
+    fc_fm_toggle_collapse_state(mut m, to_toggle)
+}
+
+/// `setCollapseStateForMatchingLines(foldingModel, regExp, doCollapse)`.
+pub fn fc_set_collapse_state_for_matching_lines(mut m: FcFoldingModel, pattern: str, flags: str, do_collapse: bool) {
+    let to_toggle: Vec<FcFoldingRegion> = []
+    let count = m.regions.starts.len()
+    let i = count
+    while i > 0u64 {
+        i -= 1u64
+        if do_collapse != m.regions.collapsed[i] {
+            let start_line = m.regions.starts[i]
+            if fc_regex_test(pattern.clone(), flags.clone(), fc_text_line_content(m.text, start_line)) {
+                to_toggle.push(fc_regions_to_region(m.regions, i))
+            }
+        }
+    }
+    fc_fm_toggle_collapse_state(mut m, to_toggle)
+}
+
+/// `setCollapseStateForType(foldingModel, type, doCollapse)`.
+pub fn fc_set_collapse_state_for_type(mut m: FcFoldingModel, type_name: str, do_collapse: bool) {
+    let to_toggle: Vec<FcFoldingRegion> = []
+    let count = m.regions.starts.len()
+    let i = count
+    while i > 0u64 {
+        i -= 1u64
+        if do_collapse != m.regions.collapsed[i] && m.regions.has_types && m.regions.types[i] == fc_type_id(type_name) {
+            to_toggle.push(fc_regions_to_region(m.regions, i))
+        }
+    }
+    fc_fm_toggle_collapse_state(mut m, to_toggle)
+}
+
+// --- fold jumping ---
+
+/// `getParentFoldLine(lineNumber, foldingModel)`.
+pub fn fc_get_parent_fold_line(line_number: u64, m: FcFoldingModel) -> Option<u64> {
+    match fc_fm_get_region_at_line(m, line_number) {
+        .Some(reg) => {
+            if line_number != reg.start_line { return .Some(reg.start_line) }
+            if reg.parent_index >= 0 {
+                return .Some(m.regions.starts[reg.parent_index.to_u64()])
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// `getPreviousFoldLine(lineNumber, foldingModel)`.
+pub fn fc_get_previous_fold_line(line_number: u64, m: FcFoldingModel) -> Option<u64> {
+    let hit = fc_fm_get_region_at_line(m, line_number)
+    if hit is .Some(reg) && reg.start_line == line_number {
+        let expected_parent = reg.parent_index
+        let min_line: u64 = 0u64
+        if expected_parent >= 0 { min_line = m.regions.starts[expected_parent.to_u64()] }
+        let idx = reg.region_index
+        while idx > 0u64 {
+            idx -= 1u64
+            let prev = fc_regions_to_region(m.regions, idx)
+            if prev.start_line <= min_line { return .None }
+            if prev.parent_index == expected_parent { return .Some(prev.start_line) }
+        }
+        return .None
+    }
+    let count = m.regions.starts.len()
+    let i = count
+    while i > 0u64 {
+        i -= 1u64
+        if m.regions.starts[i] < line_number { return .Some(m.regions.starts[i]) }
+    }
+    .None
+}
+
+/// `getNextFoldLine(lineNumber, foldingModel)`.
+pub fn fc_get_next_fold_line(line_number: u64, m: FcFoldingModel) -> Option<u64> {
+    let hit = fc_fm_get_region_at_line(m, line_number)
+    if hit is .Some(reg) && reg.start_line == line_number {
+        let expected_parent = reg.parent_index
+        let max_line: u64 = if expected_parent >= 0 {
+            m.regions.ends[expected_parent.to_u64()]
+        } else if m.regions.starts.len() == 0u64 {
+            return .None
+        } else {
+            m.regions.ends[m.regions.starts.len() - 1u64]
+        }
+        let idx = reg.region_index
+        while idx + 1u64 < m.regions.starts.len() {
+            idx += 1u64
+            let next = fc_regions_to_region(m.regions, idx)
+            if next.start_line >= max_line { return .None }
+            if next.parent_index == expected_parent { return .Some(next.start_line) }
+        }
+        return .None
+    }
+    for i in 0..m.regions.starts.len() {
+        if m.regions.starts[i] > line_number { return .Some(m.regions.starts[i]) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Upstream: hiddenRangeModel.ts
+
+@derive(Copy, Eq)
+pub struct FcHiddenRange {
+    pub start_line: u64 = 0u64
+    pub end_line: u64 = 0u64
+}
+
+pub struct FcHiddenRangeModel {
+    pub model: FcFoldingModel = FcFoldingModel {},
+    pub hidden: Vec<FcHiddenRange> = [],
+    pub has_line_changes: bool = false,
+    pub change_count: u64 = 0u64,
+}
+
+pub fn fc_hidden_range_model_new(move model: FcFoldingModel) -> FcHiddenRangeModel {
+    let hm = FcHiddenRangeModel { model: model, hidden: [], has_line_changes: false, change_count: 0u64 }
+    if hm.model.regions.starts.len() > 0u64 {
+        fc_hm_update_hidden_ranges(mut hm)
+    }
+    hm
+}
+
+/// Recomputes `hiddenRanges` from the folding model (listener callback).
+pub fn fc_hm_update_hidden_ranges(mut h: FcHiddenRangeModel) {
+    let new_hidden: Vec<FcHiddenRange> = []
+    let last_start: i64 = -1i64
+    let last_end: i64 = -1i64
+    let count = h.model.regions.starts.len()
+    for i in 0..count {
+        if !h.model.regions.collapsed[i] { continue }
+        let start_line = h.model.regions.starts[i] + 1u64
+        let end_line = h.model.regions.ends[i]
+        let contained = last_start >= 0 && last_start.to_u64() <= start_line && end_line <= last_end.to_u64()
+        if contained { continue }
+        new_hidden.push(FcHiddenRange { start_line: start_line, end_line: end_line })
+        last_start = start_line.to_i64()
+        last_end = end_line.to_i64()
+    }
+    h.hidden = move new_hidden
+    h.has_line_changes = false
+    h.change_count += 1u64
+}
+
+/// `notifyChangeModelContent`: records line-changing content events while ranges are hidden.
+pub fn fc_hm_notify_change_model_content(mut h: FcHiddenRangeModel, has_line_change: bool) {
+    if h.hidden.len() > 0u64 && !h.has_line_changes && has_line_change {
+        h.has_line_changes = true
+    }
+}
+
+pub fn fc_hm_has_ranges(h: FcHiddenRangeModel) -> bool { h.hidden.len() > 0u64 }
+
+/// Find hidden range containing `line`: last range whose start <= line with end >= line.
+pub fn fc_hm_find_range(h: FcHiddenRangeModel, line: u64) -> Option<FcHiddenRange> {
+    let result_idx: i64 = -1i64
+    for i in 0..h.hidden.len() {
+        if h.hidden[i].start_line <= line { result_idx = i.to_i64() } else { break }
+    }
+    if result_idx >= 0 {
+        let r = h.hidden[result_idx.to_u64()]
+        if r.end_line >= line { return .Some(r) }
+    }
+    .None
+}
+
+pub fn fc_hm_is_hidden(h: FcHiddenRangeModel, line: u64) -> bool {
+    match fc_hm_find_range(h, line) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// `adjustSelections(selections)`: moves selection endpoints hidden in folded regions to the
+/// end of the line above the hidden range.
+pub fn fc_hm_adjust_selections(h: FcHiddenRangeModel, selections: Vec<FcSelection>) -> (bool, Vec<FcSelection>) {
+    let has_changes = false
+    let out: Vec<FcSelection> = []
+    for i in 0..selections.len() {
+        let sel = selections[i]
+        let start_adjusted: Option<u64> = match fc_hm_find_range(h, sel.start_line) {
+            .Some(r) => {
+                let line = r.start_line - 1u64
+                if line > 0u64 { .Some(line) } else { .None }
+            }
+            .None => .None
+        }
+        match start_adjusted {
+            .Some(line) => {
+                sel.start_line = line
+                sel.start_col = fc_text_line_max_column(h.model.text, line)
+                has_changes = true
+            }
+            .None => ()
+        }
+        let end_adjusted: Option<u64> = match fc_hm_find_range(h, sel.end_line) {
+            .Some(r) => {
+                let line = r.start_line - 1u64
+                if line > 0u64 { .Some(line) } else { .None }
+            }
+            .None => .None
+        }
+        match end_adjusted {
+            .Some(line) => {
+                sel.end_line = line
+                sel.end_col = fc_text_line_max_column(h.model.text, line)
+                has_changes = true
+            }
+            .None => ()
+        }
+        out.push(sel)
+    }
+    (has_changes, out)
+}
+
+/// `HiddenRangeModel.dispose()`.
+pub fn fc_hm_dispose(mut h: FcHiddenRangeModel) {
+    h.hidden = []
+}
+
+// --- Convenience forwarders on the hidden-range model owner (keeps model & hidden in sync) ---
+
+pub fn fc_hm_get_region_at_line(h: FcHiddenRangeModel, line: u64) -> Option<FcFoldingRegion> {
+    fc_fm_get_region_at_line(h.model, line)
+}
+
+pub fn fc_hm_toggle_lines(mut h: FcHiddenRangeModel, lines: Vec<u64>) {
+    let toggled: Vec<FcFoldingRegion> = []
+    for line in lines {
+        match fc_fm_get_region_at_line(h.model, line) {
+            .Some(r) => toggled.push(r)
+            .None => ()
+        }
+    }
+    fc_fm_toggle_collapse_state(mut h.model, toggled)
+    fc_hm_update_hidden_ranges(mut h)
+}
+
+pub fn fc_hm_update_regions(mut h: FcHiddenRangeModel, move regions: FcFoldingRegions) {
+    fc_fm_update_no_selection(mut h.model, move regions)
+    fc_hm_update_hidden_ranges(mut h)
+}

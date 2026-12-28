@@ -1,0 +1,358 @@
+/// Code OSS `search.useIgnoreFiles` / `search.useGlobalIgnoreFiles` / `search.useParentIgnoreFiles`
+/// parity: gitignore-style rule parsing, source precedence, path evaluation and explanation.
+///
+/// Pure data over `walk.Glob` and `walk.EntryKind`; no files, threads or UI here. Rules are grouped
+/// into precedence tiers ([[IgnoreSource]], lowest to highest) and, within a tier, keep the order
+/// they were added: the last matching rule wins. Add root ignore files first and nested ones
+/// afterwards so a nested `sub/.gitignore` overrides the root file, as a directory walk would.
+///
+/// Evaluation matches gitignore rules:
+/// - a rule only applies below its `base_dir` (`src/.gitignore` rules are scoped under `src/`),
+/// - a trailing `/` makes a rule match directories only,
+/// - a leading `/` or an interior `/` anchors the pattern to `base_dir`,
+/// - `!` re-includes, but a path cannot be re-included while one of its parent directories is
+///   ignored without being re-included itself; descendants of an ignored directory stay ignored.
+namespace aorta.search
+
+/// Where an ignore rule came from. The order is lowest to highest precedence, matching ripgrep
+/// and Code OSS: global gitignore, `.git/info/exclude`, parent `.gitignore`s, `.gitignore`,
+/// `.ignore`, `.rgignore`.
+@derive(Copy, Eq, Show)
+pub enum IgnoreSource {
+    GlobalGitIgnore
+    GitInfoExclude
+    ParentGitIgnore
+    GitIgnore
+    IgnoreFile
+    RgIgnore
+}
+
+/// Code OSS `search.useIgnoreFiles`, `search.useGlobalIgnoreFiles` and
+/// `search.useParentIgnoreFiles` switches, plus optional ASCII case folding.
+///
+/// The defaults are all-on and case-sensitive. `use_ignore_files` is the master switch (like
+/// ripgrep's `--no-ignore`); see [[ignore_source_enabled]].
+pub struct IgnorePolicy {
+    use_ignore_files: bool = true,
+    use_global_ignore_files: bool = true,
+    use_parent_ignore_files: bool = true,
+    case_insensitive: bool = false,
+}
+
+/// One parsed non-empty, non-comment line of an ignore file.
+///
+/// `line` is the 1-based physical line number in the file (blank lines and comments count).
+/// `raw` is the line as written with the BOM and line ending removed, before trailing-space
+/// trimming. `pattern` is the glob that is matched: the leading `!`, trailing `/` and leading `/`
+/// have been removed and recorded in `negated`, `dir_only` and `anchored`; backslash escapes
+/// (`\#`, `\!`, `\ `) are kept so `walk.Glob` interprets them. `base_dir` is the normalized
+/// relative directory of the ignore file (`""` for the search root); the rule only applies to
+/// paths strictly below it.
+pub struct IgnoreRule {
+    line: u64,
+    raw: str,
+    pattern: str,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    source: IgnoreSource,
+    base_dir: str,
+}
+
+/// The result of evaluating one path: whether it is ignored and the rule that decided it.
+///
+/// When no rule matched, `ignored` is false and `rule` is `.None`. When a `!` rule re-included the
+/// path, `ignored` is false and `rule` is that negated rule. When an ancestor directory is
+/// ignored, `ignored` is true and `rule` is the rule that ignored that ancestor.
+pub struct IgnoreDecision { ignored: bool, rule: Option<IgnoreRule> }
+
+/// A stack of parsed ignore rules plus whether its rules match ASCII case-insensitively.
+///
+/// `policy.case_insensitive` folds as well; either switch makes matching (and `base_dir`
+/// scoping) ASCII case-insensitive.
+pub struct IgnoreSet {
+    rules: Vec<IgnoreRule> = [],
+    case_insensitive: bool = false,
+    /// Precompiled glob for every rule in `rules`, in both case modes, so evaluating a path does
+    /// not re-parse (and re-expand braces of) the pattern for every ancestor and every call.
+    priv globs_cs: Vec<walk.Glob> = [],
+    priv globs_ci: Vec<walk.Glob> = [],
+}
+
+/// Number of precedence tiers in [[IgnoreSource]].
+priv const IGNORE_SOURCE_COUNT: u64 = 6u64
+
+/// Strips one leading UTF-8 BOM (`EF BB BF`) from `text`, if present. A second BOM is left alone.
+pub fn ignore_strip_bom(text: str) -> str {
+    if text.len >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
+        return text[3u64..text.len].clone()
+    }
+    text.clone()
+}
+
+/// Parses the text of one ignore file into rules, in file order.
+///
+/// A leading UTF-8 BOM is stripped once. Lines are split on LF or CRLF. For each line:
+/// - a single trailing `\r` is removed with its line ending,
+/// - unescaped trailing ASCII spaces are trimmed, while a space escaped by an odd number of
+///   backslashes (`foo\ `) and its escaping backslashes are kept,
+/// - empty lines and lines starting with an unescaped `#` are skipped,
+/// - a leading unescaped `!` sets `negated`; `\#` and `\!` stay escaped patterns matching a
+///   literal `#` / `!`,
+/// - a trailing `/` sets `dir_only` and is removed,
+/// - a leading `/` sets `anchored` and is removed; an interior `/` also sets `anchored`,
+/// - lines that are only `!`, `/` or `!/`, or that end in a dangling unescaped `\`, are skipped.
+pub fn ignore_parse_file(text: str, source: IgnoreSource, base_dir: str) -> Vec<IgnoreRule> {
+    let out: Vec<IgnoreRule> = []
+    let body = ignore_strip_bom(text)
+    let base = ignore_normalize_dir(base_dir)
+    let n = body.len
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < n {
+        line += 1
+        let stop = at
+        while stop < n && body.byte(stop) != 10u8 { stop += 1 }
+        let raw_end = stop
+        if raw_end > at && body.byte(raw_end - 1) == 13u8 { raw_end -= 1 }
+        let raw = body[at..raw_end].clone()
+        let hi = raw_end
+        while hi > at && body.byte(hi - 1) == 32u8 {
+            if ignore_trailing_bs_odd(body, at, hi - 1) { break }
+            hi -= 1
+        }
+        ignore_push_line(mut out, line, raw, body, at, hi, source, base.clone())
+        at = if stop < n { stop + 1 } else { n }
+    }
+    out
+}
+
+/// Appends the rules of one ignore file's text to `set`, tagging them with `source` and scoping
+/// them below the relative directory `base_dir`. Returns nothing; the rules keep file order.
+pub fn ignore_add_file(mut set: IgnoreSet, text: str, source: IgnoreSource, base_dir: str) {
+    let parsed = ignore_parse_file(text, source, base_dir)
+    for rule in parsed {
+        let glob_text = ignore_glob_text(rule.clone())
+        set.globs_cs.push(walk.Glob.parse(glob_text.clone()))
+        set.globs_ci.push(walk.Glob.parse_case_insensitive(glob_text))
+        set.rules.push(rule.clone())
+    }
+}
+
+/// Whether rules from `source` take part in evaluation under `policy`.
+///
+/// `use_ignore_files` is the master switch: when it is false, no ignore source is enabled, like
+/// ripgrep's `--no-ignore`. When it is true, `use_global_ignore_files` gates
+/// `.GlobalGitIgnore` and `use_parent_ignore_files` gates `.ParentGitIgnore`; the remaining
+/// sources (`.GitInfoExclude`, `.GitIgnore`, `.IgnoreFile`, `.RgIgnore`) are always enabled.
+pub fn ignore_source_enabled(source: IgnoreSource, policy: IgnorePolicy) -> bool {
+    if !policy.use_ignore_files { return false }
+    match source {
+        IgnoreSource.GlobalGitIgnore => policy.use_global_ignore_files,
+        IgnoreSource.GitInfoExclude => true,
+        IgnoreSource.ParentGitIgnore => policy.use_parent_ignore_files,
+        IgnoreSource.GitIgnore => true,
+        IgnoreSource.IgnoreFile => true,
+        IgnoreSource.RgIgnore => true,
+    }
+}
+
+/// Evaluates `rel` (relative to the search root, `/` or `\` separated) against `set`.
+///
+/// Enabled rules are checked in precedence order (lowest [[IgnoreSource]] first, then file order
+/// within a source) and the last match wins. A rule only participates while its `base_dir` is a
+/// proper ancestor of the path, with the pattern matched against the path relative to `base_dir`.
+///
+/// First every proper ancestor directory of `rel` is evaluated as a directory, shallowest first.
+/// The first ancestor that is ignored decides the path immediately: descendants of an ignored
+/// directory cannot be re-included, matching gitignore. Note that rules scoped inside that
+/// ancestor's own directory do not apply to the ancestor itself, so a nested ignore file cannot
+/// rescue a directory its parent ignored.
+///
+/// If no ancestor is ignored, `rel` itself is matched with `kind`. The returned decision names the
+/// winning rule (which may be a `!` re-inclusion), or has `rule == .None` when nothing matched.
+pub fn ignore_evaluate(set: IgnoreSet, rel: str, kind: walk.EntryKind, policy: IgnorePolicy) -> IgnoreDecision {
+    if set.rules.len() == 0u64 { return IgnoreDecision { ignored: false, rule: .None } }
+    let norm = ignore_normalize_dir(rel)
+    if norm.is_empty() { return IgnoreDecision { ignored: false, rule: .None } }
+    let i: u64 = 0
+    while i < norm.len {
+        if norm.byte(i) == 47u8 {
+            let ancestor = norm[0u64..i].clone()
+            let decided = ignore_verdict_self(set, ancestor, walk.EntryKind.Dir, policy)
+            if decided.ignored { return decided }
+        }
+        i += 1
+    }
+    ignore_verdict_self(set, norm, kind, policy)
+}
+
+/// Whether `rel` is ignored by `set` under `policy` (see [[ignore_evaluate]]).
+pub fn ignore_is_ignored(set: IgnoreSet, rel: str, kind: walk.EntryKind, policy: IgnorePolicy) -> bool {
+    ignore_evaluate(set, rel, kind, policy).ignored
+}
+
+/// The paths of `paths` that are not ignored, in input order. Every path is treated as a file
+/// path; a directory-only rule such as `build/` therefore drops `build/out.o` (through its ignored
+/// ancestor `build`) but keeps a bare `build`, which would only match as a directory. Use
+/// [[ignore_evaluate]] when directory kinds are known.
+pub fn ignore_filter_paths(set: IgnoreSet, paths: [str], policy: IgnorePolicy) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in paths {
+        if !ignore_is_ignored(set, path, walk.EntryKind.File, policy) { out.push(path.clone()) }
+    }
+    out
+}
+
+// Parsing helpers
+
+/// Appends the rule for one trimmed line `body[start..end]`, unless it is empty, a comment or
+/// leaves nothing to match.
+priv fn ignore_push_line(
+    mut out: Vec<IgnoreRule>, line: u64, raw: str, body: str, start: u64, end: u64, source: IgnoreSource, base_dir: str,
+) {
+    let lo = start
+    let hi = end
+    if hi <= lo { return }
+    if body.byte(lo) == 35u8 { return }
+    let negated = body.byte(lo) == 33u8
+    if negated { lo += 1 }
+    if hi <= lo { return }
+    let dir_only = body.byte(hi - 1) == 47u8
+    if dir_only { hi -= 1 }
+    let lead = hi > lo && body.byte(lo) == 47u8
+    if lead { lo += 1 }
+    if hi <= lo { return }
+    if ignore_trailing_bs_odd(body, lo, hi) { return }
+    let anchored = lead || ignore_has_byte(body, lo, hi, 47u8)
+    let pattern = body[lo..hi].clone()
+    out.push(IgnoreRule { line, raw: raw.clone(), pattern, negated, dir_only, anchored, source, base_dir: base_dir.clone() })
+}
+
+/// Whether `text[lo..hi]` contains `needle`.
+priv fn ignore_has_byte(text: str, lo: u64, hi: u64, needle: u8) -> bool {
+    let i = lo
+    while i < hi {
+        if text.byte(i) == needle { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether `text[lo..hi]` ends with an odd number of consecutive `\` bytes (a trailing unescaped
+/// backslash).
+priv fn ignore_trailing_bs_odd(text: str, lo: u64, hi: u64) -> bool {
+    let k = hi
+    while k > lo && text.byte(k - 1u64) == 92u8 { k -= 1u64 }
+    ((hi - k) & 1u64) == 1u64
+}
+
+/// Normalizes a relative directory or path: `\` becomes `/`, leading `/` and `./` are removed,
+/// trailing `/` and `/.` segments are dropped, and `.` stands for the root (`""`).
+priv fn ignore_normalize_dir(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let s = raw.replace("\\", "/")
+    let i: u64 = 0
+    while i < s.len && s.byte(i) == 47u8 { i += 1 }
+    let body = s[i..s.len].clone()
+    while body.starts_with("./") { body = body[2u64..body.len].clone() }
+    let end = body.len
+    loop {
+        while end > 0u64 && body.byte(end - 1u64) == 47u8 { end -= 1u64 }
+        if end >= 2u64 && body.byte(end - 1u64) == 46u8 && body.byte(end - 2u64) == 47u8 {
+            end -= 2u64
+        } else {
+            break
+        }
+    }
+    if end != body.len { body = body[0u64..end].clone() }
+    if body == "." { return "" }
+    body
+}
+
+// Evaluation helpers
+
+/// Evaluates `rel` itself (no ancestor scan) against `set`: enabled sources from lowest to highest
+/// precedence, rules in file order, last match wins.
+priv fn ignore_verdict_self(set: IgnoreSet, rel: str, kind: walk.EntryKind, policy: IgnorePolicy) -> IgnoreDecision {
+    let sources: [IgnoreSource; 6] = [
+        IgnoreSource.GlobalGitIgnore,
+        IgnoreSource.GitInfoExclude,
+        IgnoreSource.ParentGitIgnore,
+        IgnoreSource.GitIgnore,
+        IgnoreSource.IgnoreFile,
+        IgnoreSource.RgIgnore,
+    ]
+    let fold = set.case_insensitive || policy.case_insensitive
+    let decision = IgnoreDecision { ignored: false, rule: .None }
+    let r: u64 = 0
+    while r < IGNORE_SOURCE_COUNT {
+        let source = sources[r]
+        if ignore_source_enabled(source, policy) {
+            let rank = ignore_source_rank(source)
+            let i: u64 = 0
+            while i < set.rules.len() {
+                let rule = set.rules[i].clone()
+                i += 1
+                if ignore_source_rank(rule.source) != rank { continue }
+                if rule.dir_only && !(kind is walk.EntryKind.Dir) { continue }
+                let .Some(sub) = ignore_base_sub(rel, rule.base_dir, fold) else { continue }
+                let scoped = if sub == 0u64 { rel.clone() } else { rel[sub..rel.len].clone() }
+                let glob = if fold { set.globs_ci[i - 1u64].clone() } else { set.globs_cs[i - 1u64].clone() }
+                if glob.matches(scoped, kind) {
+                    decision = IgnoreDecision { ignored: !rule.negated, rule: .Some(rule.clone()) }
+                }
+            }
+        }
+        r += 1
+    }
+    decision
+}
+
+/// Precedence rank of `source` (0 = lowest, 5 = highest).
+priv fn ignore_source_rank(source: IgnoreSource) -> u8 {
+    match source {
+        IgnoreSource.GlobalGitIgnore => 0u8,
+        IgnoreSource.GitInfoExclude => 1u8,
+        IgnoreSource.ParentGitIgnore => 2u8,
+        IgnoreSource.GitIgnore => 3u8,
+        IgnoreSource.IgnoreFile => 4u8,
+        IgnoreSource.RgIgnore => 5u8,
+    }
+}
+
+/// The offset in `rel` where the path relative to `base_dir` begins, or `.None` when `rel` is not
+/// strictly below `base_dir`. `base_dir == ""` covers the whole tree.
+priv fn ignore_base_sub(rel: str, base_dir: str, fold: bool) -> Option<u64> {
+    if base_dir.is_empty() { return .Some(0u64) }
+    let blen = base_dir.len
+    if rel.len <= blen || rel.byte(blen) != 47u8 { return .None }
+    let i: u64 = 0
+    while i < blen {
+        let a = rel.byte(i)
+        let b = base_dir.byte(i)
+        if fold {
+            if ignore_fold_byte(a) != ignore_fold_byte(b) { return .None }
+        } else if a != b { return .None }
+        i += 1
+    }
+    .Some(blen + 1u64)
+}
+
+/// ASCII lower-case fold of one byte.
+priv fn ignore_fold_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Rebuilds the glob text `walk.Glob.parse` expects from a rule: `/` prefix for anchored rules,
+/// a trailing `/` for directory-only rules, and an escaped first `!` so a pattern such as `!!x`
+/// (negated rule matching a literal `!x`) is not mistaken for a second negation. Brace patterns
+/// keep working because `walk.Glob` expands braces after handling the leading `/` and trailing `/`.
+priv fn ignore_glob_text(rule: IgnoreRule) -> str {
+    let text = ""
+    if rule.anchored { text.push("/") }
+    if rule.pattern.starts_with("!") { text.push("\\") }
+    text.push(rule.pattern.clone())
+    if rule.dir_only { text.push("/") }
+    text
+}

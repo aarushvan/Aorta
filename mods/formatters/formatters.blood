@@ -1,0 +1,1119 @@
+/// Format-on-save and range-formatting orchestration for Aorta buffers.
+///
+/// The package is pure state. The app registers buffers, reports edits, asks to save or format,
+/// sends the returned requests to whatever formatter it uses (LSP, a child process, a built-in
+/// provider), calls `reply` with byte edits against the requested snapshot, and calls `poll`
+/// once a frame. Nothing here writes files, reads a clock, blocks or owns a handle.
+///
+/// Rules:
+/// - A format request is tied to one buffer and one exact revision. A reply is accepted only
+///   for the active request id, the same buffer, the same reply revision, a still-current
+///   buffer revision, and a clock reading before the deadline (`now >= deadline` is late).
+/// - A save request always ends in a save when its buffer stays open: formatted text plus a
+///   save at the next revision, an unchanged save at the same revision, or the current
+///   unformatted revision when the reply is stale, late, refused or timed out. A newer save or
+///   format request supersedes an older request for the same buffer.
+/// - Returned edits are UTF-8 byte edits over the requested text. They are validated, sorted,
+///   no-op edits are dropped, overlapping or out-of-range edits are refused as a whole, and a
+///   range request refuses any effective edit outside its range.
+/// - Cursors (anchor/caret byte offsets) are mapped through the accepted edits. A caret at an
+///   insertion moves after the inserted text; an endpoint at the start of a replacement stays
+///   before it; an endpoint strictly inside a replacement moves to its end. Direction is kept.
+namespace aorta.formatters
+
+/// Default deadline for one format request, in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 2_000
+const TIME_MAX: u64 = 18446744073709551615u64
+
+/// What a request asks a formatter for.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Whole-document formatting started by a save (format on save).
+    Save
+    /// Whole-document formatting requested directly by the user.
+    Document
+    /// Formatting of bytes `lo..hi` (normalised so `lo <= hi`).
+    Range { lo: u64, hi: u64 }
+}
+
+/// A request the app sends to its formatter. `id` is this package's correlation id, not the
+/// transport's ticket. `save` is true when a save is waiting for this request.
+@derive(Copy, Eq, Show)
+pub struct Request {
+    pub id: u64
+    pub buffer: u64
+    pub revision: u64
+    pub kind: Kind
+    pub deadline: u64
+    pub save: bool
+}
+
+/// A save the app should perform now. Check `still_current` before writing.
+@derive(Copy, Eq, Show)
+pub struct Save {
+    pub buffer: u64
+    pub revision: u64
+}
+
+/// What the app should do after asking to save or format.
+@derive(Eq)
+pub enum Action {
+    /// No work: unknown buffer, stale revision, or an empty range.
+    Idle
+    /// Save this revision now without formatting.
+    Save(Save)
+    /// Send `request` to the formatter. If `superseded` is present, drop or cancel that older
+    /// request; its eventual reply is stale.
+    Request { request: Request, superseded: Option<u64> }
+    /// An active request for this buffer already covers the call; do nothing.
+    Wait { request: Request }
+}
+
+/// One selection in UTF-8 byte offsets. The direction is kept through formatting edits.
+@derive(Copy, Eq, Show)
+pub struct Cursor {
+    pub anchor: u64
+    pub caret: u64
+}
+
+/// Replace bytes `lo..hi` with `text`, using offsets into the requested snapshot.
+@derive(Eq)
+pub struct Edit {
+    pub lo: u64
+    pub hi: u64
+    pub text: str
+}
+
+/// Why a formatter reply was refused. Nothing is applied when a reply is refused.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// `lo > hi` or `hi` is past the end of the text.
+    OutOfBounds
+    /// `lo` or `hi` falls inside a UTF-8 character.
+    SplitCharacter
+    /// Two effective edits overlap (insertions at one point are allowed).
+    Overlap
+    /// A range request returned an effective edit outside `lo..hi`.
+    OutsideRange
+}
+
+/// The accepted formatting of a document. `text` is the whole new text, `edits` the sorted
+/// effective edits, `cursors` the input cursors mapped into `text`, and `new_revision` the
+/// revision the app must assign when it applies the result (`request.revision + 1`).
+@derive(Eq)
+pub struct Formatted {
+    pub request: Request
+    pub text: str
+    pub edits: Vec<Edit>
+    pub cursors: Vec<Cursor>
+    pub new_revision: u64
+}
+
+/// What happened to a formatter reply.
+@derive(Eq)
+pub enum Reply {
+    /// Edits were accepted. Apply `formatted` as one edit and assign `formatted.new_revision`.
+    /// `save` is present when a save was waiting: saving `formatted.new_revision` after the
+    /// apply completes that save.
+    Applied { formatted: Formatted, save: Option<Save> }
+    /// The reply was valid but changed nothing (empty, or only no-op edits).
+    Unchanged { request: Request, save: Option<Save> }
+    /// The edits were malformed; nothing was applied. A waiting save falls back to the
+    /// current unformatted revision in `save`.
+    Refused { request: Request, why: Refused, save: Option<Save> }
+    /// The reply arrived at or after the deadline even if `poll` had not expired it yet. A
+    /// waiting save falls back to the current unformatted revision in `save`.
+    Late { request: Request, save: Option<Save> }
+    /// The reply matched no active request, the wrong buffer, or a revision that is no longer
+    /// current. `request` is present when a live job was dropped because of a revision race;
+    /// `save` then carries the buffer's current unformatted revision when a save was waiting.
+    Stale { request: Option<Request>, save: Option<Save> }
+}
+
+/// One request expired during `poll`. `save` is present when a save was waiting.
+@derive(Copy, Eq, Show)
+pub struct TimedOut {
+    pub request: Request
+    pub save: Option<Save>
+}
+
+/// Counters since creation. `issued` counts new requests, `superseded` replaced live jobs,
+/// `timeouts` counts jobs expired by `poll` or by a late reply, `late` counts late replies,
+/// `stale` counts stale replies, and the rest count reply outcomes.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub issued: u64
+    pub applied: u64
+    pub unchanged: u64
+    pub refused: u64
+    pub late: u64
+    pub stale: u64
+    pub timeouts: u64
+    pub superseded: u64
+}
+
+@derive(Copy, Eq)
+struct Buf {
+    id: u64
+    revision: u64
+}
+
+@derive(Copy, Eq)
+struct Job {
+    id: u64
+    buffer: u64
+    revision: u64
+    kind: Kind
+    deadline: u64
+    save: bool
+}
+
+@derive(Copy, Eq)
+struct Cut {
+    lo: u64
+    hi: u64
+    ix: u64
+}
+
+priv enum Checked {
+    Good(Vec<Edit>)
+    Bad(Refused)
+}
+
+/// Formatting orchestration state for every open buffer. Plain owned data; fits `std.Storable`.
+pub struct Formatters {
+    format_on_save: bool = false
+    timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+    next_id: u64 = 1
+    buffers: Vec<Buf> = []
+    jobs: Vec<Job> = []
+    stats: Stats = Stats {
+        issued: 0, applied: 0, unchanged: 0, refused: 0
+        late: 0, stale: 0, timeouts: 0, superseded: 0
+    }
+}
+
+pub fn Formatters.new() -> Formatters {
+    Formatters {}
+}
+
+pub fn Formatters.format_on_save(s: Formatters) -> bool { s.format_on_save }
+pub fn Formatters.timeout_ms(s: Formatters) -> u64 { s.timeout_ms }
+pub fn Formatters.stats(s: Formatters) -> Stats { s.stats }
+pub fn Formatters.pending_len(s: Formatters) -> u64 { s.jobs.len() }
+
+/// Change format-on-save and the timeout used for new requests. Requests already issued keep
+/// their deadline and waiting save. Format-on-save starts off; the default timeout is 2000 ms.
+pub fn configure(mut s: Formatters, format_on_save: bool, timeout_ms: u64) {
+    s.format_on_save = format_on_save
+    s.timeout_ms = timeout_ms
+}
+
+priv fn after(now_ms: u64, delta_ms: u64) -> u64 {
+    if now_ms > TIME_MAX - delta_ms { TIME_MAX } else { now_ms + delta_ms }
+}
+
+priv fn buf_index(s: Formatters, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.buffers.len() {
+        if s.buffers[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn job_index(s: Formatters, buffer: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.jobs.len() {
+        if s.jobs[i].buffer == buffer { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn job_at(s: Formatters, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.jobs.len() {
+        if s.jobs[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn drop_job(mut s: Formatters, i: u64) {
+    let j = i
+    while j + 1 < s.jobs.len() {
+        s.jobs[j] = s.jobs[j + 1]
+        j += 1
+    }
+    s.jobs.truncate(s.jobs.len() - 1)
+}
+
+priv fn drop_buffer_jobs(mut s: Formatters, buffer: u64) {
+    let kept: Vec<Job> = []
+    let i: u64 = 0
+    while i < s.jobs.len() {
+        if s.jobs[i].buffer != buffer { kept.push(s.jobs[i]) }
+        i += 1
+    }
+    s.jobs = kept
+}
+
+priv fn request_of(j: Job) -> Request {
+    Request {
+        id: j.id, buffer: j.buffer, revision: j.revision
+        kind: j.kind, deadline: j.deadline, save: j.save
+    }
+}
+
+priv fn save_of(s: Formatters, buffer: u64) -> Option<Save> {
+    match buf_index(s, buffer) {
+        .Some(i) => .Some(Save { buffer: buffer, revision: s.buffers[i].revision })
+        .None => .None
+    }
+}
+
+/// Register or replace an open buffer at `revision`. Replacing a buffer drops its live requests.
+pub fn open(mut s: Formatters, buffer: u64, revision: u64) -> bool {
+    let b = Buf { id: buffer, revision: revision }
+    match buf_index(s, buffer) {
+        .Some(i) => { s.buffers[i] = b }
+        .None => { s.buffers.push(b) }
+    }
+    drop_buffer_jobs(mut s, buffer)
+    true
+}
+
+/// Report an edit. Revisions at or below the last seen one are ignored as stale. A live format
+/// request is not changed here; its reply will be stale and a waiting save falls back to the
+/// buffer's current revision.
+pub fn edit(mut s: Formatters, buffer: u64, revision: u64) -> bool {
+    let i = match buf_index(s, buffer) { .Some(i) => i, .None => return false }
+    if revision <= s.buffers[i].revision { return false }
+    s.buffers[i].revision = revision
+    true
+}
+
+/// Remove a closed buffer and drop its live requests. Late replies become stale and never save.
+pub fn close(mut s: Formatters, buffer: u64) -> bool {
+    let i = match buf_index(s, buffer) { .Some(i) => i, .None => return false }
+    let j = i
+    while j + 1 < s.buffers.len() {
+        s.buffers[j] = s.buffers[j + 1]
+        j += 1
+    }
+    s.buffers.truncate(s.buffers.len() - 1)
+    drop_buffer_jobs(mut s, buffer)
+    true
+}
+
+/// Latest revision registered for `buffer`, if it is open.
+pub fn revision(s: Formatters, buffer: u64) -> Option<u64> {
+    match buf_index(s, buffer) {
+        .Some(i) => .Some(s.buffers[i].revision)
+        .None => .None
+    }
+}
+
+/// Whether `revision` is still the buffer's latest revision.
+pub fn still_current(s: Formatters, buffer: u64, revision: u64) -> bool {
+    match buf_index(s, buffer) {
+        .Some(i) => s.buffers[i].revision == revision
+        .None => false
+    }
+}
+
+/// The active request for `buffer`, if any.
+pub fn pending(s: Formatters, buffer: u64) -> Option<Request> {
+    match job_index(s, buffer) {
+        .Some(i) => .Some(request_of(s.jobs[i]))
+        .None => .None
+    }
+}
+
+/// Ask to save `buffer` at `revision`. With format-on-save off, `formattable` false, an
+/// unknown buffer or a stale revision, this either returns `.Save` or `.Idle`. Otherwise it
+/// starts a `.Save` request, coalesces with an active request for the same revision (`Wait`),
+/// or supersedes an older request for the buffer.
+pub fn save(mut s: Formatters, buffer: u64, revision: u64, formattable: bool, now_ms: u64) -> Action {
+    let bi = match buf_index(s, buffer) { .Some(i) => i, .None => return .Idle }
+    if s.buffers[bi].revision != revision { return .Idle }
+    if !s.format_on_save || !formattable {
+        return .Save(Save { buffer: buffer, revision: revision })
+    }
+    match job_index(s, buffer) {
+        .Some(i) => {
+            if s.jobs[i].revision == revision {
+                s.jobs[i].save = true
+                return .Wait { request: request_of(s.jobs[i]) }
+            }
+            let old = s.jobs[i]
+            let job = Job {
+                id: s.next_id, buffer: buffer, revision: revision, kind: .Save
+                deadline: after(now_ms, s.timeout_ms), save: true
+            }
+            s.next_id += 1
+            s.jobs[i] = job
+            s.stats.issued += 1
+            s.stats.superseded += 1
+            .Request { request: request_of(job), superseded: .Some(old.id) }
+        }
+        .None => {
+            let job = Job {
+                id: s.next_id, buffer: buffer, revision: revision, kind: .Save
+                deadline: after(now_ms, s.timeout_ms), save: true
+            }
+            s.next_id += 1
+            s.jobs.push(job)
+            s.stats.issued += 1
+            .Request { request: request_of(job), superseded: .None }
+        }
+    }
+}
+
+priv fn start_explicit(mut s: Formatters, buffer: u64, revision: u64, kind: Kind, now_ms: u64) -> Action {
+    let bi = match buf_index(s, buffer) { .Some(i) => i, .None => return .Idle }
+    if s.buffers[bi].revision != revision { return .Idle }
+    match job_index(s, buffer) {
+        .Some(i) => {
+            let old = s.jobs[i]
+            if old.revision == revision && old.kind == kind {
+                return .Wait { request: request_of(old) }
+            }
+            let job = Job {
+                id: s.next_id, buffer: buffer, revision: revision, kind: kind
+                deadline: after(now_ms, s.timeout_ms), save: old.save
+            }
+            s.next_id += 1
+            s.jobs[i] = job
+            s.stats.issued += 1
+            s.stats.superseded += 1
+            .Request { request: request_of(job), superseded: .Some(old.id) }
+        }
+        .None => {
+            let job = Job {
+                id: s.next_id, buffer: buffer, revision: revision, kind: kind
+                deadline: after(now_ms, s.timeout_ms), save: false
+            }
+            s.next_id += 1
+            s.jobs.push(job)
+            s.stats.issued += 1
+            .Request { request: request_of(job), superseded: .None }
+        }
+    }
+}
+
+/// Request whole-document formatting, independent of the format-on-save setting. It does not
+/// save; a save already waiting for this buffer stays waiting. Unknown buffers and stale
+/// revisions return `.Idle`; the same active request returns `.Wait`; another active request
+/// for the buffer is superseded.
+pub fn format_document(mut s: Formatters, buffer: u64, revision: u64, now_ms: u64) -> Action {
+    start_explicit(mut s, buffer, revision, .Document, now_ms)
+}
+
+/// Request formatting of bytes `lo..hi` in `buffer` at `revision`. Reversed bounds are
+/// normalised; an empty range or stale revision returns `.Idle`. It does not save by itself,
+/// but a save already waiting for this buffer stays waiting. Edits outside the range are
+/// refused when the reply is checked.
+pub fn format_range(mut s: Formatters, buffer: u64, revision: u64, lo: u64, hi: u64, now_ms: u64) -> Action {
+    let a = if lo <= hi { lo } else { hi }
+    let b = if lo <= hi { hi } else { lo }
+    if a == b { return .Idle }
+    start_explicit(mut s, buffer, revision, .Range { lo: a, hi: b }, now_ms)
+}
+
+/// Expire requests whose deadline is at or before `now_ms`, in job registration order. For a
+/// waiting save the timed-out event carries the buffer's current revision so the app can save
+/// immediately without formatting.
+pub fn poll(mut s: Formatters, now_ms: u64) -> Vec<TimedOut> {
+    let out: Vec<TimedOut> = []
+    let kept: Vec<Job> = []
+    let i: u64 = 0
+    while i < s.jobs.len() {
+        let j = s.jobs[i]
+        if j.deadline <= now_ms {
+            s.stats.timeouts += 1
+            let save: Option<Save> = if j.save { save_of(s, j.buffer) } else { .None }
+            out.push(TimedOut { request: request_of(j), save: save })
+        } else {
+            kept.push(j)
+        }
+        i += 1
+    }
+    s.jobs = kept
+    out
+}
+
+/// Largest UTF-8 boundary at or before `at`, clamped to `text.len()`.
+priv fn snap(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if at >= n { return n }
+    let p = at
+    while p > 0 && !text.is_char_boundary(p) { p -= 1 }
+    p
+}
+
+/// Drop no-op edits, sort by position, and refuse invalid, overlapping or out-of-range edits.
+priv fn check_edits(text: str, edits: Vec<Edit>, kind: Kind) -> Checked {
+    let n = text.len()
+    let cuts: Vec<Cut> = []
+    let i: u64 = 0
+    while i < edits.len() {
+        let e = edits[i]
+        if e.lo > e.hi || e.hi > n { return .Bad(.OutOfBounds) }
+        if !text.is_char_boundary(e.lo) || !text.is_char_boundary(e.hi) { return .Bad(.SplitCharacter) }
+        let empty = e.lo == e.hi && e.text.len() == 0
+        let same = e.text == text[e.lo..e.hi]
+        if !empty && !same { cuts.push(Cut { lo: e.lo, hi: e.hi, ix: i }) }
+        i += 1
+    }
+    cuts.sort_by { a, b =>
+        if a.lo != b.lo { a.lo.cmp(b.lo) } else if a.hi != b.hi { a.hi.cmp(b.hi) } else { a.ix.cmp(b.ix) }
+    }
+    let rlo: u64 = match kind {
+        .Range { lo, .. } => if lo > n { n } else { lo }
+        _ => 0
+    }
+    let rhi: u64 = match kind {
+        .Range { hi, .. } => if hi > n { n } else { hi }
+        _ => n
+    }
+    let clean: Vec<Edit> = []
+    let prev_hi: u64 = 0
+    let first = true
+    let k: u64 = 0
+    while k < cuts.len() {
+        let c = cuts[k]
+        if !first && c.lo < prev_hi { return .Bad(.Overlap) }
+        if c.lo < rlo || c.hi > rhi { return .Bad(.OutsideRange) }
+        clean.push(Edit { lo: c.lo, hi: c.hi, text: edits[c.ix].text.clone() })
+        prev_hi = c.hi
+        first = false
+        k += 1
+    }
+    .Good(clean)
+}
+
+priv fn apply_clean(text: str, edits: Vec<Edit>) -> str {
+    let out = std.text.Builder.with_capacity(text.len() + 64)
+    let at: u64 = 0
+    for e in edits {
+        out.push_str(text[at..e.lo])
+        out.push_str(e.text)
+        at = e.hi
+    }
+    out.push_str(text[at..text.len()])
+    out.finish()
+}
+
+/// Move one offset through sorted, non-overlapping edits. `q` follows the intermediate text as
+/// edits are applied left to right, so several insertions at one point all end before it.
+priv fn map_offset(start: u64, edits: Vec<Edit>) -> u64 {
+    let q = start
+    let shift: i64 = 0
+    for e in edits {
+        let at = (e.lo.to_i64() + shift).to_u64()
+        let old_len = e.hi - e.lo
+        let new_len = e.text.len()
+        if q < at { break }
+        if q == at {
+            if old_len == 0 { q = at + new_len }
+        } else if q <= at + old_len {
+            q = at + new_len
+        } else {
+            q = q - old_len + new_len
+        }
+        shift += new_len.to_i64() - old_len.to_i64()
+    }
+    q
+}
+
+/// Map cursors through already validated, sorted, non-overlapping edits. Both endpoints map
+/// independently, so selection direction is preserved. Most callers use the cursors returned
+/// by `reply`; this is exposed for custom edit flows and tests.
+pub fn map_cursors(cursors: Vec<Cursor>, edits: Vec<Edit>) -> Vec<Cursor> {
+    let out: Vec<Cursor> = []
+    for c in cursors {
+        out.push(Cursor { anchor: map_offset(c.anchor, edits.clone()), caret: map_offset(c.caret, edits) })
+    }
+    out
+}
+
+/// Accept a formatter reply for request `request_id` of `buffer`. `reply_revision` is the
+/// revision the formatter answered for; `text` is the buffer's current text, which must be
+/// the snapshot from that revision when the reply is accepted. `cursors` are the current
+/// cursors, mapped through accepted edits into the new text.
+pub fn reply(
+    mut s: Formatters,
+    buffer: u64,
+    request_id: u64,
+    reply_revision: u64,
+    text: str,
+    cursors: Vec<Cursor>,
+    edits: Vec<Edit>,
+    now_ms: u64
+) -> Reply {
+    let ji = match job_at(s, request_id) {
+        .Some(i) => i,
+        .None => {
+            s.stats.stale += 1
+            return .Stale { request: .None, save: .None }
+        }
+    }
+    let job = s.jobs[ji]
+    // A reply addressed to another buffer must not disturb this buffer's live request.
+    if job.buffer != buffer {
+        s.stats.stale += 1
+        return .Stale { request: .None, save: .None }
+    }
+    let req = request_of(job)
+    if now_ms >= job.deadline {
+        drop_job(mut s, ji)
+        s.stats.late += 1
+        s.stats.timeouts += 1
+        let save: Option<Save> = if job.save { save_of(s, buffer) } else { .None }
+        return .Late { request: req, save: save }
+    }
+    let bi = match buf_index(s, buffer) { .Some(i) => i, .None => return .Stale { request: .None, save: .None } }
+    if reply_revision != job.revision || s.buffers[bi].revision != job.revision {
+        drop_job(mut s, ji)
+        s.stats.stale += 1
+        let save: Option<Save> = if job.save { save_of(s, buffer) } else { .None }
+        return .Stale { request: .Some(req), save: save }
+    }
+    let checked = check_edits(text, edits, job.kind)
+    let clean = match checked {
+        .Good(list) => list
+        .Bad(why) => {
+            drop_job(mut s, ji)
+            s.stats.refused += 1
+            let save: Option<Save> = if job.save { .Some(Save { buffer: buffer, revision: job.revision }) } else { .None }
+            return .Refused { request: req, why: why, save: save }
+        }
+    }
+    if clean.is_empty() {
+        drop_job(mut s, ji)
+        s.stats.unchanged += 1
+        let save: Option<Save> = if job.save { .Some(Save { buffer: buffer, revision: job.revision }) } else { .None }
+        return .Unchanged { request: req, save: save }
+    }
+    let new_text = apply_clean(text, clean.clone())
+    if new_text == text {
+        drop_job(mut s, ji)
+        s.stats.unchanged += 1
+        let save: Option<Save> = if job.save { .Some(Save { buffer: buffer, revision: job.revision }) } else { .None }
+        return .Unchanged { request: req, save: save }
+    }
+    let seated: Vec<Cursor> = []
+    for c in cursors {
+        seated.push(Cursor { anchor: snap(text, c.anchor), caret: snap(text, c.caret) })
+    }
+    let moved = map_cursors(seated, clean.clone())
+    let new_revision = job.revision + 1
+    drop_job(mut s, ji)
+    s.stats.applied += 1
+    let save: Option<Save> = if job.save { .Some(Save { buffer: buffer, revision: new_revision }) } else { .None }
+    let formatted = Formatted {
+        request: req, text: new_text, edits: clean, cursors: moved, new_revision: new_revision
+    }
+    .Applied { formatted: formatted, save: save }
+}
+
+// ---- tests ----
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn req_of(a: Action) -> Request {
+    match a {
+        .Request { request, .. } => request,
+        .Wait { request } => request,
+        _ => Request { id: 0, buffer: 0, revision: 0, kind: .Save, deadline: 0, save: false }
+    }
+}
+
+test "new state defaults and public types satisfy std.Storable" {
+    needs_storable<Formatters>()
+    needs_storable<Request>()
+    needs_storable<Save>()
+    needs_storable<Action>()
+    needs_storable<Cursor>()
+    needs_storable<Edit>()
+    needs_storable<Formatted>()
+    needs_storable<Reply>()
+    needs_storable<TimedOut>()
+    needs_storable<Stats>()
+    let s = Formatters.new()
+    assert !s.format_on_save()
+    assert s.timeout_ms() == DEFAULT_TIMEOUT_MS
+    assert s.pending_len() == 0
+    assert revision(s, 1) is .None
+    assert pending(s, 1) is .None
+    let st = s.stats()
+    assert st == Stats {
+        issued: 0, applied: 0, unchanged: 0, refused: 0
+        late: 0, stale: 0, timeouts: 0, superseded: 0
+    }
+    let copy = s.clone()
+    assert copy.pending_len() == 0
+}
+
+test "saves skip formatting when disabled, not formattable, unknown or stale" {
+    let s = Formatters.new()
+    assert open(mut s, 1, 6)
+    let a = save(mut s, 1, 6, true, 100)
+    assert a is .Save(sv) && sv.buffer == 1 && sv.revision == 6 && s.pending_len() == 0
+    assert save(mut s, 1, 5, true, 100) is .Idle
+    assert save(mut s, 99, 6, true, 100) is .Idle
+    configure(mut s, true, 500)
+    let b = save(mut s, 1, 6, false, 100)
+    assert b is .Save(sv) && sv.revision == 6 && s.pending_len() == 0
+    assert s.stats().issued == 0
+}
+
+test "enabled save issues one request and coalesces a repeated save at the same revision" {
+    let s = Formatters.new()
+    configure(mut s, true, 500)
+    assert open(mut s, 7, 3)
+    let a = save(mut s, 7, 3, true, 100)
+    match a {
+        .Request { request, superseded } => {
+            assert request.id == 1 && request.buffer == 7 && request.revision == 3
+            assert request.kind == .Save && request.deadline == 600 && request.save
+            assert superseded is .None
+        }
+        _ => assert false
+    }
+    assert s.pending_len() == 1
+    assert pending(s, 7) is .Some(preq) && preq.id == 1
+    let b = save(mut s, 7, 3, true, 200)
+    assert b is .Wait(preq2) && preq2.id == 1 && preq2.deadline == 600
+    assert s.pending_len() == 1
+    assert s.stats().issued == 1 && s.stats().superseded == 0
+}
+
+test "applied formatting returns text, normalized edits, preserved cursors and a save at the next revision" {
+    let s = Formatters.new()
+    configure(mut s, true, 500)
+    let text = "let  x=1\n"
+    assert open(mut s, 1, 10)
+    let req = req_of(save(mut s, 1, 10, true, 0))
+    // "let  x=1\n" -> "let x = 1\n": collapse the double space, insert a space before and
+    // after '='.
+    let edits: Vec<Edit> = [
+        Edit { lo: 7, hi: 7, text: " " },
+        Edit { lo: 6, hi: 6, text: " " },
+        Edit { lo: 3, hi: 5, text: " " }
+    ]
+    let cursors: Vec<Cursor> = [
+        Cursor { anchor: 3, caret: 7 },   // selection from the double space through '='
+        Cursor { anchor: 7, caret: 3 }    // reversed selection over the same area
+    ]
+    let r = reply(mut s, 1, req.id, 10, text, cursors, edits, 50)
+    match r {
+        .Applied { formatted, save } => {
+            assert formatted.text == "let x = 1\n"
+            assert formatted.edits.len() == 3
+            assert formatted.edits[0] == Edit { lo: 3, hi: 5, text: " " }
+            assert formatted.edits[1] == Edit { lo: 6, hi: 6, text: " " }
+            assert formatted.edits[2] == Edit { lo: 7, hi: 7, text: " " }
+            // "let x = 1\n": indices l0 e1 t2 ' '3 x4 ' '5 '='6 ' '7 '1'8. Anchor 3 stays at the
+            // replacement start; caret 7 sits at the second insertion point and moves after the
+            // inserted space, staying just before '1' (index 8).
+            assert formatted.cursors[0] == Cursor { anchor: 3, caret: 8 }
+            // The reversed selection maps to (8, 3) and stays reversed.
+            assert formatted.cursors[1] == Cursor { anchor: 8, caret: 3 }
+            assert formatted.new_revision == 11
+            assert save is .Some(sv) && sv.buffer == 1 && sv.revision == 11
+        }
+        _ => assert false
+    }
+    assert s.pending_len() == 0
+    assert s.stats().applied == 1 && s.stats().issued == 1
+}
+
+test "valid replies that change nothing still complete the waiting save" {
+    let s = Formatters.new()
+    configure(mut s, true, 100)
+    let text = "abc\n"
+    assert open(mut s, 1, 1)
+    let req = req_of(save(mut s, 1, 1, true, 0))
+    let r = reply(mut s, 1, req.id, 1, text, [Cursor { anchor: 1, caret: 1 }], [], 10)
+    assert r is .Unchanged { request, save } && request.id == req.id && save is .Some(sv1) && sv1.revision == 1
+    assert s.pending_len() == 0 && s.stats().unchanged == 1
+
+    // No-op edits are dropped before the range check, so no-ops outside `0..2` do not refuse
+    // the reply; there is simply nothing left to apply.
+    let req2 = req_of(format_range(mut s, 1, 1, 0, 2, 20))
+    let noops: Vec<Edit> = [
+        Edit { lo: 1, hi: 2, text: "b" },
+        Edit { lo: 2, hi: 3, text: "c" },
+        Edit { lo: 2, hi: 2, text: "" },
+        Edit { lo: 4, hi: 4, text: "" }
+    ]
+    let r2 = reply(mut s, 1, req2.id, 1, text, [Cursor { anchor: 1, caret: 1 }], noops, 30)
+    assert r2 is .Unchanged { request, save } && request.id == req2.id && save is .None
+    assert s.pending_len() == 0
+    assert s.stats().unchanged == 2 && s.stats().applied == 0 && s.stats().refused == 0
+}
+
+test "an edit during formatting drops the stale result and saves the current revision unformatted" {
+    let s = Formatters.new()
+    configure(mut s, true, 500)
+    let text = "a  b\n"
+    assert open(mut s, 1, 20)
+    let req = req_of(save(mut s, 1, 20, true, 100))
+    assert edit(mut s, 1, 21)
+    assert !edit(mut s, 1, 21) && !edit(mut s, 1, 19)
+    assert revision(s, 1) == .Some(21) && still_current(s, 1, 21) && !still_current(s, 1, 20)
+    let r = reply(mut s, 1, req.id, 20, text, [Cursor { anchor: 1, caret: 1 }], [Edit { lo: 1, hi: 3, text: " " }], 200)
+    match r {
+        .Stale { request, save } => {
+            assert request is .Some(old) && old.id == req.id && old.revision == 20
+            assert save is .Some(sv) && sv.buffer == 1 && sv.revision == 21
+        }
+        _ => assert false
+    }
+    assert s.pending_len() == 0
+    assert s.stats().stale == 1 && s.stats().applied == 0
+}
+
+test "a newer save supersedes an older job and late replies for the old job do nothing" {
+    let s = Formatters.new()
+    configure(mut s, true, 500)
+    let text = "a  b\n"
+    assert open(mut s, 1, 1)
+    let r1 = req_of(save(mut s, 1, 1, true, 0))
+    assert edit(mut s, 1, 2)
+    let a = save(mut s, 1, 2, true, 100)
+    match a {
+        .Request { request, superseded } => {
+            assert request.id == 2 && request.revision == 2 && request.kind == .Save && request.deadline == 600
+            assert superseded is .Some(old) && old == r1.id
+        }
+        _ => assert false
+    }
+    // The old reply matches no active job; it must not save or disturb request 2.
+    let stale = reply(mut s, 1, r1.id, 1, text, [Cursor { anchor: 0, caret: 0 }], [Edit { lo: 1, hi: 3, text: " " }], 150)
+    assert stale is .Stale { request: sreq, save: ssv } && sreq is .None && ssv is .None
+    assert s.pending_len() == 1 && pending(s, 1) is .Some(cur) && cur.id == 2
+    let done = reply(mut s, 1, 2, 2, text, [Cursor { anchor: 4, caret: 4 }], [Edit { lo: 1, hi: 3, text: " " }], 200)
+    assert done is .Applied { save } && save is .Some(sv1) && sv1.revision == 3
+    assert s.stats().superseded == 1 && s.stats().stale == 1 && s.stats().applied == 1
+}
+
+test "wrong buffer, unknown id and a stale reply revision are distinguished" {
+    let s = Formatters.new()
+    configure(mut s, true, 500)
+    let text = "a  b\n"
+    assert open(mut s, 1, 1)
+    assert open(mut s, 2, 4)
+    let req = req_of(save(mut s, 1, 1, true, 0))
+    // Another buffer's reply must leave request 1 live.
+    let wrong = reply(mut s, 2, req.id, 1, text, [Cursor { anchor: 0, caret: 0 }], [Edit { lo: 1, hi: 3, text: " " }], 10)
+    assert wrong is .Stale { request: wreq2, save: wsv } && wreq2 is .None && wsv is .None
+    assert s.pending_len() == 1
+    let unknown = reply(mut s, 1, 999, 1, text, [Cursor { anchor: 0, caret: 0 }], [], 20)
+    assert unknown is .Stale { request: ureq, save: usv } && ureq is .None && usv is .None
+    assert s.pending_len() == 1
+    // The matching request but a reply revision that does not match it is dropped and saves.
+    let mismatch = reply(mut s, 1, req.id, 0, text, [Cursor { anchor: 0, caret: 0 }], [Edit { lo: 1, hi: 3, text: " " }], 30)
+    match mismatch {
+        .Stale { request, save } => {
+            assert request is .Some(old) && old.id == req.id
+            assert save is .Some(sv) && sv.revision == 1
+        }
+        _ => assert false
+    }
+    assert s.pending_len() == 0
+    assert s.stats().stale == 3 && s.stats().applied == 0
+}
+
+test "poll expires requests at the exact deadline and returns a current-revision save" {
+    let s = Formatters.new()
+    configure(mut s, true, 500)
+    assert open(mut s, 1, 1)
+    assert open(mut s, 2, 5)
+    let r1 = req_of(save(mut s, 1, 1, true, 100))
+    let r2 = req_of(format_document(mut s, 2, 5, 300))
+    assert r1.deadline == 600 && r2.deadline == 800
+    assert poll(mut s, 599).len() == 0
+    assert edit(mut s, 1, 2)
+    let events = poll(mut s, 600)
+    assert events.len() == 1
+    assert events[0].request.id == r1.id && events[0].request.kind == .Save
+    assert events[0].save is .Some(sv) && sv.buffer == 1 && sv.revision == 2
+    // Only the due job expired; the explicit job on buffer 2 stays live with its own deadline.
+    assert s.pending_len() == 1 && pending(s, 2) is .Some(preq) && preq.id == r2.id
+    assert s.stats().timeouts == 1
+    let late = reply(mut s, 1, r1.id, 1, "x", [Cursor { anchor: 0, caret: 0 }], [], 700)
+    assert late is .Stale { request: lreq, save: lsv } && lreq is .None && lsv is .None
+    assert s.stats().stale == 1
+    let done = reply(mut s, 2, r2.id, 5, "a  b\n", [Cursor { anchor: 0, caret: 0 }], [Edit { lo: 1, hi: 3, text: " " }], 700)
+    assert done is .Applied { save, .. } && save is .None
+    assert s.pending_len() == 0 && poll(mut s, 800).len() == 0
+}
+
+test "a late reply expires the job without waiting for poll and saves when poll was skipped" {
+    let s = Formatters.new()
+    configure(mut s, true, 100)
+    let text = "a  b\n"
+    assert open(mut s, 1, 1)
+    let req = req_of(save(mut s, 1, 1, true, 0))
+    assert edit(mut s, 1, 2)
+    assert poll(mut s, 99).len() == 0
+    let r = reply(mut s, 1, req.id, 1, text, [Cursor { anchor: 0, caret: 0 }], [Edit { lo: 1, hi: 3, text: " " }], 100)
+    match r {
+        .Late { request, save } => {
+            assert request.id == req.id
+            assert save is .Some(sv) && sv.revision == 2
+        }
+        _ => assert false
+    }
+    assert s.pending_len() == 0
+    let st = s.stats()
+    assert st.late == 1 && st.timeouts == 1 && st.stale == 0 && st.applied == 0
+    assert poll(mut s, 200).len() == 0
+
+    // An explicit request has no save to fall back to.
+    let d = Formatters.new()
+    configure(mut d, true, 100)
+    assert open(mut d, 1, 1)
+    let dreq = req_of(format_document(mut d, 1, 1, 0))
+    let dr = reply(mut d, 1, dreq.id, 1, text, [Cursor { anchor: 0, caret: 0 }], [], 100)
+    assert dr is .Late { request, save } && request.id == dreq.id && save is .None
+}
+
+test "deadlines saturate instead of wrapping" {
+    let s = Formatters.new()
+    configure(mut s, true, TIME_MAX)
+    assert open(mut s, 1, 1)
+    let a = save(mut s, 1, 1, true, 10)
+    let req = req_of(a)
+    assert req.deadline == TIME_MAX
+    assert poll(mut s, TIME_MAX - 1).len() == 0
+    let events = poll(mut s, TIME_MAX)
+    assert events.len() == 1 && events[0].save is .Some(sv) && sv.revision == 1
+}
+
+test "explicit document formatting works with format-on-save off and never saves" {
+    let s = Formatters.new()
+    assert open(mut s, 1, 4)
+    assert !s.format_on_save()
+    let req = req_of(format_document(mut s, 1, 4, 50))
+    assert req.kind == .Document && !req.save && req.deadline == 50 + DEFAULT_TIMEOUT_MS
+    // A second request for the same kind and revision coalesces.
+    let wait = format_document(mut s, 1, 4, 60)
+    assert wait is .Wait(preq) && preq.id == req.id
+    let r = reply(mut s, 1, req.id, 4, "a  b\n", [Cursor { anchor: 4, caret: 4 }], [Edit { lo: 1, hi: 3, text: " " }], 70)
+    match r {
+        .Applied { formatted, save } => {
+            assert formatted.text == "a b\n" && formatted.new_revision == 5
+            // Original offset 4 (before 'b' -> index 3 after the edit, then +1 for following text)
+            assert formatted.cursors[0] == Cursor { anchor: 3, caret: 3 }
+            assert save is .None
+        }
+        _ => assert false
+    }
+    assert s.stats().applied == 1
+    assert format_document(mut s, 1, 3, 80) is .Idle
+    assert format_document(mut s, 9, 4, 80) is .Idle
+}
+
+test "range formatting normalizes reversed bounds and refuses edits outside the range" {
+    let s = Formatters.new()
+    configure(mut s, true, 500)
+    let text = "aéb\ncd\n"
+    // bytes: a0 é1..3 b3 \n4 c5 d6 \n7
+    assert open(mut s, 1, 1)
+    let req = req_of(format_range(mut s, 1, 1, 5, 1, 0))
+    assert req.kind == .Range { lo: 1, hi: 5 }
+    let bad: Vec<Edit> = [Edit { lo: 0, hi: 1, text: "A" }]
+    let r = reply(mut s, 1, req.id, 1, text, [Cursor { anchor: 0, caret: 0 }], bad, 10)
+    assert r is .Refused { request, why, save } && request.id == req.id && why == .OutsideRange && save is .None
+    assert s.pending_len() == 0 && s.stats().refused == 1
+
+    // Both edits lie within 1..5, including an insertion exactly at the end boundary.
+    let req2 = req_of(format_range(mut s, 1, 1, 1, 5, 20))
+    let good: Vec<Edit> = [
+        Edit { lo: 5, hi: 5, text: "!" },
+        Edit { lo: 1, hi: 3, text: "E" }
+    ]
+    let cursors: Vec<Cursor> = [
+        Cursor { anchor: 0, caret: 1 },       // caret at the replacement start stays before it
+        Cursor { anchor: 2, caret: 3 },       // entire old é -> end of replacement, then stays before b
+        Cursor { anchor: 4, caret: 5 }        // newline to insertion point
+    ]
+    let r2 = reply(mut s, 1, req2.id, 1, text, cursors, good, 30)
+    match r2 {
+        .Applied { formatted, save } => {
+            // "a" + "E" + "b" + "\n" + "!" + "cd\n"
+            assert formatted.text == "aEb\n!cd\n"
+            assert formatted.cursors[0] == Cursor { anchor: 0, caret: 1 }
+            // anchor 2 snaps left to 1 (replacement start), caret 3 moves to the replacement end 2
+            assert formatted.cursors[1] == Cursor { anchor: 1, caret: 2 }
+            // original newline 4 shifts left by one to 3 (before '!'); original 5 is the insertion
+            // point and moves after '!' to 5, staying just before 'c'
+            assert formatted.cursors[2] == Cursor { anchor: 3, caret: 5 }
+            assert save is .None
+        }
+        _ => assert false
+    }
+    // Empty ranges are ignored; ranges entirely past the text clamp to an empty range at the end.
+    assert format_range(mut s, 1, 1, 4, 4, 40) is .Idle
+    assert format_range(mut s, 1, 1, 9, 9, 40) is .Idle
+}
+
+test "malformed edits are refused as a whole: bounds, split characters and overlap" {
+    let s = Formatters.new()
+    configure(mut s, true, 500)
+    let text = "aéb\ncd\n"
+    // bytes: a0 é1..3 b3 \n4 c5 d6 \n7
+    assert open(mut s, 1, 1)
+    let bad_bounds: Vec<Edit> = [
+        Edit { lo: 0, hi: 1, text: "A" },
+        Edit { lo: 6, hi: 9, text: "Z" }
+    ]
+    let req = req_of(save(mut s, 1, 1, true, 0))
+    let r = reply(mut s, 1, req.id, 1, text, [Cursor { anchor: 0, caret: 0 }], bad_bounds, 10)
+    assert r is .Refused { why, save, .. } && why == .OutOfBounds && save is .Some(sv1) && sv1.revision == 1
+
+    let backwards: Vec<Edit> = [Edit { lo: 3, hi: 1, text: "x" }]
+    let req2 = req_of(save(mut s, 1, 1, true, 20))
+    let r2 = reply(mut s, 1, req2.id, 1, text, [Cursor { anchor: 0, caret: 0 }], backwards, 30)
+    assert r2 is .Refused { why, save, .. } && why == .OutOfBounds && save is .Some(sv2) && sv2.revision == 1
+
+    let split: Vec<Edit> = [Edit { lo: 2, hi: 3, text: "x" }]
+    let req3 = req_of(save(mut s, 1, 1, true, 40))
+    let r3 = reply(mut s, 1, req3.id, 1, text, [Cursor { anchor: 0, caret: 0 }], split, 50)
+    assert r3 is .Refused { why, save, .. } && why == .SplitCharacter && save is .Some(sv3) && sv3.revision == 1
+
+    let overlap: Vec<Edit> = [
+        Edit { lo: 5, hi: 7, text: "X" },
+        Edit { lo: 6, hi: 7, text: "Y" }
+    ]
+    let req4 = req_of(save(mut s, 1, 1, true, 60))
+    let r4 = reply(mut s, 1, req4.id, 1, text, [Cursor { anchor: 0, caret: 0 }], overlap, 70)
+    assert r4 is .Refused { why, save, .. } && why == .Overlap && save is .Some(sv4) && sv4.revision == 1
+    assert s.pending_len() == 0 && s.stats().refused == 4 && s.stats().applied == 0
+
+    // Insertions at the same point are not an overlap and keep their given order.
+    let req5 = req_of(format_document(mut s, 1, 1, 80))
+    let inserts: Vec<Edit> = [
+        Edit { lo: 0, hi: 0, text: "B" },
+        Edit { lo: 0, hi: 0, text: "A" }
+    ]
+    let r5 = reply(mut s, 1, req5.id, 1, text, [Cursor { anchor: 0, caret: 0 }], inserts, 90)
+    match r5 {
+        .Applied { formatted, .. } => {
+            // Sorted by original index at the same point: "B" was listed first, so it stays first.
+            assert formatted.text == "BAaéb\ncd\n"
+            assert formatted.cursors[0] == Cursor { anchor: 2, caret: 2 }
+        }
+        _ => assert false
+    }
+}
+
+test "cursor mapping covers insertions, replacement boundaries, deletions and multiple edits" {
+    let edits: Vec<Edit> = [
+        Edit { lo: 0, hi: 0, text: "XX" },     // insert at start
+        Edit { lo: 2, hi: 4, text: "Z" },      // replace "cd"
+        Edit { lo: 5, hi: 6, text: "" }        // delete "f"
+    ]
+    // "abcdef" -> "XXabZe"
+    let starts: Vec<Cursor> = [
+        Cursor { anchor: 0, caret: 1 },
+        Cursor { anchor: 2, caret: 3 },
+        Cursor { anchor: 4, caret: 5 },
+        Cursor { anchor: 6, caret: 3 }
+    ]
+    let got = map_cursors(starts, edits)
+    assert got[0] == Cursor { anchor: 2, caret: 3 }   // insert at 0 shifts both; 1 is before 'b'
+    assert got[1] == Cursor { anchor: 4, caret: 5 }   // 2 stays at replacement start; 3 -> end of "Z"
+    assert got[2] == Cursor { anchor: 5, caret: 6 }   // 4 at old 'e' -> 5; 5 at deleted 'f' start -> 6
+    assert got[3] == Cursor { anchor: 6, caret: 5 }   // end -> 6; reversed (3,6) stays reversed
+
+    // A collapsed caret in the middle of a replacement and an equal-length replacement.
+    let eq: Vec<Edit> = [Edit { lo: 1, hi: 3, text: "WXYZ" }]
+    let mid = map_cursors([Cursor { anchor: 2, caret: 2 }], eq)
+    assert mid[0] == Cursor { anchor: 5, caret: 5 }   // 1 + len("WXYZ")
+    let no_op_change: Vec<Edit> = [Edit { lo: 1, hi: 3, text: "ZZZZ" }]
+    let edge = map_cursors([Cursor { anchor: 1, caret: 3 }], no_op_change)
+    assert edge[0] == Cursor { anchor: 1, caret: 5 }  // start stays before, end goes after
+}
+
+test "reply clamps out-of-range cursors and snaps split-character cursors to a boundary" {
+    let s = Formatters.new()
+    configure(mut s, true, 500)
+    let text = "aéb\n"  // bytes: a0 é1..3 b3 \n4
+    assert open(mut s, 1, 1)
+    let req = req_of(format_document(mut s, 1, 1, 0))
+    let cursors: Vec<Cursor> = [
+        Cursor { anchor: 2, caret: 999 },   // 2 is inside é, 999 is past the end
+        Cursor { anchor: 0, caret: 3 }
+    ]
+    let edits: Vec<Edit> = [Edit { lo: 3, hi: 4, text: "B" }]
+    let r = reply(mut s, 1, req.id, 1, text, cursors, edits, 10)
+    match r {
+        .Applied { formatted, .. } => {
+            assert formatted.text == "aéB\n"
+            // cursor 1: (1, 5) -> insertion-free replacement end shifts +1 to (1, 5)
+            assert formatted.cursors[0] == Cursor { anchor: 1, caret: 5 }
+            // cursor 2: 0 stays; old 3 at the replacement start stays 3
+            assert formatted.cursors[1] == Cursor { anchor: 0, caret: 3 }
+        }
+        _ => assert false
+    }
+}
+
+test "close drops live requests and a later reply never saves; reopen starts clean" {
+    let s = Formatters.new()
+    configure(mut s, true, 500)
+    assert open(mut s, 1, 1)
+    let req = req_of(save(mut s, 1, 1, true, 0))
+    assert close(mut s, 1)
+    assert !close(mut s, 1)
+    assert s.pending_len() == 0 && revision(s, 1) is .None
+    let r = reply(mut s, 1, req.id, 1, "x", [Cursor { anchor: 0, caret: 0 }], [Edit { lo: 0, hi: 1, text: "y" }], 10)
+    assert r is .Stale { request: creq, save: csv } && creq is .None && csv is .None
+    assert s.stats().stale == 1 && s.stats().timeouts == 0
+    assert open(mut s, 1, 5)
+    assert revision(s, 1) == .Some(5) && s.pending_len() == 0
+    // Reopening drops an active job too, so its reply has no save fallback.
+    let req2 = req_of(save(mut s, 1, 5, true, 20))
+    assert open(mut s, 1, 6)
+    assert s.pending_len() == 0
+    let r2 = reply(mut s, 1, req2.id, 5, "x", [Cursor { anchor: 0, caret: 0 }], [], 30)
+    assert r2 is .Stale { request: r2req, save: r2sv } && r2req is .None && r2sv is .None
+}
+
+test "a pending save carried by a document or range request survives supersession" {
+    let s = Formatters.new()
+    configure(mut s, true, 500)
+    assert open(mut s, 1, 1)
+    // Explicit document request, then a save at the same revision: it waits and marks the job.
+    let dreq = req_of(format_document(mut s, 1, 1, 0))
+    assert !dreq.save
+    let wait = save(mut s, 1, 1, true, 10)
+    assert wait is .Wait(wreq) && wreq.id == dreq.id && wreq.save && wreq.deadline == dreq.deadline
+    // A range request for a different revision supersedes it and keeps the pending save.
+    assert edit(mut s, 1, 2)
+    let r = format_range(mut s, 1, 2, 0, 2, 20)
+    match r {
+        .Request { request, superseded } => {
+            assert request.id == 2 && request.kind == .Range { lo: 0, hi: 2 } && request.save
+            assert request.deadline == 520
+            assert superseded is .Some(old) && old == dreq.id
+        }
+        _ => assert false
+    }
+    // With format-on-save disabled a save returns immediately and leaves the explicit job live.
+    configure(mut s, false, 500)
+    let direct = save(mut s, 1, 2, true, 30)
+    assert direct is .Save(sv) && sv.revision == 2
+    assert s.pending_len() == 1 && pending(s, 1) is .Some(preq) && preq.id == 2
+    let done = reply(mut s, 1, 2, 2, "abcd", [Cursor { anchor: 2, caret: 2 }], [Edit { lo: 1, hi: 3, text: "X" }], 40)
+    // Range 0..2 excludes the edit [1,3), so it is refused; because the job still carries the
+    // pending save, the refusal falls back to saving the current revision 2.
+    assert done is .Refused { why, save, .. } && why == .OutsideRange && save is .Some(sv2) && sv2.revision == 2
+    assert s.stats().superseded == 1 && s.stats().refused == 1
+}

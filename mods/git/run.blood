@@ -1,0 +1,173 @@
+/// Finding the installed Git and running it. Every argument is its own array element; no shell is
+/// involved, so a path or branch name can never become a command.
+namespace aorta.git
+
+priv const READ_NS: u64 = 60_000_000_000
+/// Commits and checkouts may run the project's hooks, so they get longer.
+priv const WRITE_NS: u64 = 600_000_000_000
+/// Network commands may wait on a remote, but never forever.
+priv const NET_NS: u64 = 180_000_000_000
+
+/// Why a Git action did not happen.
+@derive(Eq, Show)
+pub enum Problem {
+    /// No Git program was found, or it could not be started.
+    Missing
+    /// The folder is not inside a repository with a working tree.
+    NoRepo
+    TimedOut
+    /// The file moved on since the caller last looked. Nothing was changed.
+    Stale
+    /// Git, or a check here, refused. `message` is ready to show.
+    Failed { message: str }
+}
+
+pub fn Problem.text(p: Problem) -> str {
+    match p {
+        .Missing => "Git was not found. Install Git, then restart Aorta."
+        .NoRepo => "This folder is not in a Git repository."
+        .TimedOut => "Git took too long and was stopped."
+        .Stale => "The file changed since it was last read. Nothing was done. Look again, then retry."
+        .Failed { message } => message.clone()
+    }
+}
+
+/// The Git program and the two environments it runs with.
+pub struct Git {
+    program: str
+    /// English messages and no Git overrides inherited from whatever started the editor.
+    read_env: Vec<str>
+    /// The user's own language and tools, for commands that may run hooks.
+    write_env: Vec<str>
+}
+
+/// Read: local queries that must not run repository programs. Write: local changes that may run the
+/// user's hooks. Net: fetch, pull, push and sync; uses the user's own Git login and never prompts
+/// on the terminal for credentials.
+enum Mode { Read, Write, Net }
+
+struct Ran { code: u8, out: Vec<u8>, err: str }
+
+/// Variables that would point Git at another repository, or change how paths are read.
+priv fn redirects(key: str) -> bool {
+    let k = std.text.ascii_upper_str(key)
+    k == "GIT_DIR" || k == "GIT_WORK_TREE" || k == "GIT_INDEX_FILE" || k == "GIT_COMMON_DIR"
+        || k == "GIT_PREFIX" || k == "GIT_NAMESPACE" || k == "GIT_OBJECT_DIRECTORY"
+        || k == "GIT_LITERAL_PATHSPECS" || k == "GIT_GLOB_PATHSPECS"
+        || k == "GIT_NOGLOB_PATHSPECS" || k == "GIT_ICASE_PATHSPECS" || k == "GIT_EXTERNAL_DIFF"
+}
+
+/// The Git executable path, for callers that launch their own argument-array process (no shell).
+pub fn Git.program(g: Git) -> str { g.program.clone() }
+
+/// Find Git on `PATH`, or where the Windows installer and Homebrew put it.
+pub fn locate() -> Option<Git> needs { std.sys.Env, std.sys.Fs } {
+    let hit = std.sys.which("git", .BinaryOnly)
+    if hit is .None {
+        let guesses: Vec<str> = if std.os.target() is .Windows {
+            let out: Vec<str> = []
+            for key in ["ProgramFiles", "LOCALAPPDATA"] {
+                if std.sys.Env.var(key) is .Some(base) {
+                    out.push("$base\\Git\\cmd\\git.exe")
+                    out.push("$base\\Programs\\Git\\cmd\\git.exe")
+                }
+            }
+            out
+        } else { ["/opt/homebrew/bin/git", "/usr/local/bin/git"] }
+        for g in guesses {
+            if std.path.is_abs_in(std.path.host_flavor(), g) && (std.sys.Fs.exists(g) ?? false) {
+                hit = .Some(g.clone())
+                break
+            }
+        }
+    }
+    let .Some(program) = hit else { return .None }
+    let read_env: Vec<str> = []
+    let write_env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (k, v) = pair
+        if redirects(k) { continue }
+        write_env.push("$k=$v")
+        let up = std.text.ascii_upper_str(k)
+        if up != "LC_ALL" && up != "LANGUAGE" { read_env.push("$k=$v") }
+    }
+    read_env.push("LC_ALL=C")
+    .Some(Git { program, read_env, write_env })
+}
+
+priv fn io_problem(e: std.sys.IoError) -> Problem {
+    match e.kind {
+        .NotFound => .Missing
+        .TimedOut => .TimedOut
+        _ => .Failed { message: "Git could not run: ${e.kind.message()}" }
+    }
+}
+
+/// Run Git in `dir`. A nonzero exit is data here; `ok` turns it into a problem.
+fn Git.run(g: Git, dir: str, mode: Mode, args: Vec<str>, input: Option<str> = .None) -> Ran
+    needs { std.sys.Process } fails { Problem }
+{
+    let cmd = std.sys.command(g.program)
+    cmd.args.push("--no-pager")
+    if mode is .Read { cmd.args.push("--no-optional-locks") }
+    cmd.args.push("-C")
+    cmd.args.push(dir.clone())
+    // A repository's own config may name a program for this; reading status must not start it.
+    cmd.args.push("-c")
+    cmd.args.push("core.fsmonitor=false")
+    // Background upkeep would be cut off when this process handle closes.
+    cmd.args.push("-c")
+    cmd.args.push("gc.auto=0")
+    cmd.args.push("-c")
+    cmd.args.push("maintenance.auto=false")
+    for a in args { cmd.args.push(a.clone()) }
+    let env = if mode is .Read { g.read_env.clone() } else { g.write_env.clone() }
+    if mode is .Net {
+        // The user's configured credential helper still runs; Git itself must not wait for typed input.
+        env.push("GIT_TERMINAL_PROMPT=0")
+    }
+    cmd.env = .Some(env)
+    cmd.timeout_ns = match mode {
+        .Read => READ_NS
+        .Write => WRITE_NS
+        .Net => NET_NS
+    }
+    let .Some(text) = input else {
+        let got = try { std.sys.run_bytes(cmd, 0)? } catch { e => fail io_problem(e) }
+        if got.truncated { fail .Failed { message: "Git returned more than Aorta can show." } }
+        return Ran { code: exit_code(got.status), out: got.stdout, err: std.text.from_utf8_lossy(got.stderr) }
+    }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { e => fail io_problem(e) }
+    // If Git stops reading early, its own message explains why.
+    let _ = try child.write_all(text)
+    let done = try { std.sys.IoChild.close(move child)? } catch { e => fail io_problem(e) }
+    if done.timed_out { fail .TimedOut }
+    Ran { code: exit_code(done.status), out: std.bytes.of_str(done.stdout), err: done.stderr }
+}
+
+priv fn exit_code(e: std.sys.Exit) -> u8 {
+    match e { .Code { code } => code, _ => 255u8 }
+}
+
+fn Ran.message(r: Ran) -> str {
+    let s = r.err.trim()
+    if s.is_empty() { s = std.text.from_utf8_lossy(r.out).trim() }
+    if s.is_empty() { return "Git stopped with code ${r.code.to_u64()}." }
+    if s.len() > 1200 { s = s[0..s.floor_char_boundary(1200)].clone() }
+    s
+}
+
+fn Ran.text(r: Ran) -> str fails { Problem } {
+    try { std.text.from_utf8_slice(r.out)? } catch {
+        std.Malformed { .. } => fail .Failed { message: "Git returned a name that is not valid UTF-8." }
+    }
+}
+
+/// Run Git and require success.
+fn Git.ok(g: Git, dir: str, mode: Mode, args: Vec<str>, input: Option<str> = .None) -> Ran
+    needs { std.sys.Process } fails { Problem }
+{
+    let r = g.run(dir, mode, args, input)?
+    if r.code != 0u8 { fail .Failed { message: r.message() } }
+    r
+}

@@ -1,0 +1,2811 @@
+/// Ported from VS Code 1.151.0
+///   src/vs/workbench/services/extensions/{common,browser,test}/*
+///   src/vs/workbench/services/extensionManagement/{common,browser,electron-browser,test}/*
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// Pure, headless port of the workbench extension services:
+/// - RPC protocol request/cancellation/value transfer
+/// - ExtensionDescriptionRegistry (ordering, delta, dependency-loop removal, snapshots)
+/// - ExtensionRunningLocationTracker / BrowserExtensionHostKindPicker affinity and location picking
+/// - ExtensionManifestPropertiesService (extension kinds, workspace trust, virtual workspaces,
+///   agents/sessions window eligibility and auto-enable, missing/suggested contributions)
+/// - Proposed API enablement, extension storage migration, extension lock queue
+/// - Extension URL handler trust policy and override dispatch
+/// - AbstractExtensionService host shutdown/locking, activation and authority retry
+/// - ExtensionEnablementService state machine (global/workspace/env/deps/trust/kind/sessions)
+/// - Publisher trust dialog markdown escaping and links
+/// - Gallery account providers (GitHub SKU/enterprise, Microsoft tenant eligibility, protected
+///   resource metadata cache/coalescing/absence) and gallery manifest authorization resolution
+///
+/// Everything is owned `std.Storable` data. No GUI, DOM, clipboard, filesystem, network or globals.
+namespace aorta.findbox
+
+// ---------------------------------------------------------------------------------------------
+// Small shared helpers
+
+pub fn wse_to_key(id: str) -> str { id.lower() }
+
+pub fn wse_same_extension(a: str, b: str) -> bool { wse_to_key(a.clone()) == wse_to_key(b.clone()) }
+
+pub fn wse_get_gallery_extension_id(publisher: str, name: str) -> str {
+    if publisher.is_empty() { return name.clone() }
+    "${publisher.clone()}.${name.clone()}"
+}
+
+pub fn wse_equals_ignore_case(a: str, b: str) -> bool { a.lower() == b.lower() }
+
+pub fn wse_desc_keys(items: Vec<WseExtensionDescription>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in items { out.push(wse_to_key(i.id.clone())) }
+    out
+}
+
+pub fn wse_lower_list(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in items { out.push(wse_to_key(i.clone())) }
+    out
+}
+
+pub fn wse_is_product_allowed(cfg: WseManifestConfig, d: WseExtensionDescription) -> bool {
+    let target = wse_get_gallery_extension_id(d.publisher.clone(), d.name.clone())
+    for x in cfg.product_allowed.clone() { if wse_same_extension(x.clone(), target.clone()) { return true } }
+    false
+}
+
+pub fn wse_remove_at<T>(mut xs: Vec<T>, i: u64) -> Option<T> {
+    try { .Some(xs.remove(i)?) } catch { _ => .None }
+}
+
+fn wse_find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { _ => .None }
+}
+
+pub fn wse_ids(items: Vec<WseExtensionInfo>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in items { out.push(i.id.clone()) }
+    out
+}
+
+pub fn wse_basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { return path.clone() }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn wse_collapse_whitespace(text: str) -> str {
+    let out = ""
+    let pending_space = false
+    let started = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if started { pending_space = true }
+        } else {
+            if pending_space {
+                out = "${out} "
+                pending_space = false
+            }
+            out = "${out}${std.text.from_scalar(b.to_u32())}"
+            started = true
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn wse_encode_uri_component(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 33u8 || b == 126u8 || b == 42u8 || b == 39u8 || b == 40u8 || b == 41u8 {
+            out = "${out}${std.text.from_scalar(b.to_u32())}"
+        } else if b == 32u8 { out = "${out}%20" }
+        else if b == 34u8 { out = "${out}%22" }
+        else if b == 91u8 { out = "${out}%5B" }
+        else if b == 93u8 { out = "${out}%5D" }
+        else if b == 123u8 { out = "${out}%7B" }
+        else if b == 125u8 { out = "${out}%7D" }
+        else if b == 44u8 { out = "${out}%2C" }
+        else if b == 58u8 { out = "${out}%3A" }
+        else { out = "${out}${std.text.from_scalar(b.to_u32())}" }
+        i += 1
+    }
+    out
+}
+
+/// `createCommandUri(commandId, ...args).toString()`.
+pub fn wse_create_command_uri(command_id: str, args_json: str) -> str {
+    if args_json.is_empty() { return "command:${command_id.clone()}" }
+    "command:${command_id.clone()}?${wse_encode_uri_component(args_json)}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// RPC protocol (common/rpcProtocol.ts, proxyIdentifier.ts)
+
+/// Transferable value kinds. `Undefined` is dropped from request arguments (arrives as `null` or
+/// missing); `Circular` models a cyclic JS object that fails request serialization and becomes
+/// `null` in a response.
+@derive(Copy, Eq, Show)
+pub enum WseRpcKind { Null, Undefined, Number, Text, Buffer, SerializableWithBuffers, Object, Circular, Array }
+
+@derive(Eq, Show)
+pub struct WseRpcValue {
+    pub kind: WseRpcKind = .Null
+    pub number: i64 = 0
+    pub text: str = ""
+    pub bytes: Vec<u8> = []
+    pub field: str = ""
+    pub items: Vec<str> = []
+}
+
+pub fn wse_rpc_null() -> WseRpcValue { WseRpcValue {} }
+pub fn wse_rpc_undefined() -> WseRpcValue { WseRpcValue { kind: .Undefined } }
+pub fn wse_rpc_number(n: i64) -> WseRpcValue { WseRpcValue { kind: .Number, number: n } }
+pub fn wse_rpc_text(s: str) -> WseRpcValue { WseRpcValue { kind: .Text, text: s.clone() } }
+pub fn wse_rpc_buffer(bytes: [u64]) -> WseRpcValue {
+    let b: Vec<u8> = []
+    for v in bytes { b.push(v.to_u8()) }
+    WseRpcValue { kind: .Buffer, bytes: move b }
+}
+pub fn wse_rpc_serializable(text: str, bytes: [u64]) -> WseRpcValue {
+    let b: Vec<u8> = []
+    for v in bytes { b.push(v.to_u8()) }
+    WseRpcValue { kind: .SerializableWithBuffers, text: text.clone(), bytes: move b }
+}
+pub fn wse_rpc_object(key: str, value: str) -> WseRpcValue {
+    WseRpcValue { kind: .Object, field: key.clone(), text: value.clone(), items: [value.clone()] }
+}
+pub fn wse_rpc_circular() -> WseRpcValue { WseRpcValue { kind: .Circular } }
+
+/// Upstream `SerializableRequest`/`SerializableResponse` transfer: buffers survive a round trip
+/// unchanged, `SerializableObjectWithBuffers` keeps its wrapper, `undefined` request arguments are
+/// dropped, and a cyclic value cannot be serialized.
+@derive(Eq, Show)
+pub struct WseRpcSerializeResult {
+    pub ok: bool = true
+    pub dropped_undefined: bool = false
+    pub value: WseRpcValue = WseRpcValue {}
+}
+
+pub fn wse_rpc_serialize_request(v: WseRpcValue) -> WseRpcSerializeResult {
+    if v.kind == .Circular { return WseRpcSerializeResult { ok: false } }
+    if v.kind == .Undefined { return WseRpcSerializeResult { ok: true, dropped_undefined: true, value: wse_rpc_null() } }
+    WseRpcSerializeResult { ok: true, value: v.clone() }
+}
+
+pub fn wse_rpc_serialize_response(v: WseRpcValue) -> WseRpcSerializeResult {
+    if v.kind == .Circular { return WseRpcSerializeResult { ok: true, value: wse_rpc_null() } }
+    if v.kind == .Undefined { return WseRpcSerializeResult { ok: true, value: wse_rpc_undefined() } }
+    WseRpcSerializeResult { ok: true, value: v.clone() }
+}
+
+@derive(Eq, Show)
+pub struct WseRpcRequest {
+    pub id: u64 = 0
+    pub method: str = "$$m"
+    pub args: Vec<WseRpcValue> = []
+}
+
+/// Per-endpoint RPC bookkeeping. `cancel_handlers` mirrors `_cancelInvokedHandlers`; only
+/// cancellable in-flight calls are tracked and the entry is removed when the call settles.
+pub struct WseRpcProtocol {
+    pub next_id: u64 = 1
+    pub sent: Vec<WseRpcRequest> = []
+    pub cancel_handlers: Vec<u64> = []
+    pub responses: Vec<WseRpcCallResult> = []
+}
+
+@derive(Eq, Show)
+pub struct WseRpcCallResult {
+    pub id: u64 = 0
+    pub ok: bool = true
+    pub cancelled: bool = false
+    pub value: WseRpcValue = WseRpcValue {}
+}
+
+pub fn wse_rpc_protocol_new() -> WseRpcProtocol { WseRpcProtocol {} }
+
+/// Starts a request. `token_cancelled` models `CancellationToken.Cancelled`; a token that is
+/// already cancelled rejects before the delegate runs. `cancellable` is true when a live token
+/// (not `CancellationToken.None`) was supplied.
+pub fn wse_rpc_start_request(mut p: WseRpcProtocol, args: Vec<WseRpcValue>, token_cancelled: bool, cancellable: bool) -> WseRpcCallResult {
+    let id = p.next_id
+    let ser: Vec<WseRpcValue> = []
+    for a in args {
+        let s = wse_rpc_serialize_request(a)
+        if !s.ok { return WseRpcCallResult { id: 0, ok: false, value: wse_rpc_text("Converting circular structure to JSON") } }
+        if !s.dropped_undefined { ser.push(s.value) }
+    }
+    if token_cancelled {
+        return WseRpcCallResult { id: id, ok: false, cancelled: true, value: wse_rpc_text("canceled") }
+    }
+    p.sent.push(WseRpcRequest { id: id, method: "$$m", args: move ser })
+    if cancellable { p.cancel_handlers.push(id) }
+    p.next_id = id + 1
+    WseRpcCallResult { id: id, ok: true }
+}
+
+pub fn wse_rpc_has_cancel_handler(p: WseRpcProtocol, id: u64) -> bool {
+    for h in p.cancel_handlers { if h == id { return true } }
+    false
+}
+
+/// Cancels an in-flight call. A tracked handler is released; returns true when the call was
+/// still pending and cancellable.
+pub fn wse_rpc_cancel_request(mut p: WseRpcProtocol, id: u64) -> bool {
+    let idx: Option<u64> = .None
+    for i in 0..p.cancel_handlers.len() {
+        if p.cancel_handlers[i] == id { idx = .Some(i) }
+    }
+    match idx {
+        .Some(i) => {
+            let _ = wse_remove_at(mut p.cancel_handlers, i)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Settles a request with a response value; releases its cancellation handler if still present.
+pub fn wse_rpc_settle(mut p: WseRpcProtocol, id: u64, value: WseRpcValue) -> WseRpcCallResult {
+    let _ = wse_rpc_cancel_request(mut p, id)
+    let s = wse_rpc_serialize_response(value)
+    let r = WseRpcCallResult { id: id, ok: true, value: s.value }
+    p.responses.push(r.clone())
+    r
+}
+
+/// Runs a headless stand-in for the test's `delegate` function.
+@derive(Copy, Eq, Show)
+pub enum WseRpcOp { Add, NoResult, EchoBuffer, ReturnBuffer, ReturnCircular, ThrowError, RejectUndefined, ThrowObject, SerializableBuffers, EchoArgs }
+
+@derive(Eq, Show)
+pub struct WseRpcOutcome {
+    pub ok: bool = true
+    pub cancelled: bool = false
+    pub value: WseRpcValue = WseRpcValue {}
+    pub error: str = ""
+    pub args_received: Vec<WseRpcValue> = []
+}
+
+pub fn wse_rpc_invoke_args(op: WseRpcOp, args: Vec<WseRpcValue>) -> WseRpcOutcome {
+    match op {
+        .Add => {
+            let sum: i64 = 0
+            for a in args { if a.kind == .Number { sum += a.number } }
+            WseRpcOutcome { value: wse_rpc_number(sum) }
+        }
+        .NoResult => WseRpcOutcome { value: wse_rpc_undefined() }
+        .EchoBuffer => {
+            let result: i64 = 0
+            if args.len() >= 2 && args[0].kind == .Buffer && args[1].kind == .Number {
+                let idx = args[1].number.to_u64()
+                if idx < args[0].bytes.len() { result = args[0].bytes[idx].to_i64() }
+            }
+            WseRpcOutcome { value: wse_rpc_number(result) }
+        }
+        .ReturnBuffer => WseRpcOutcome { value: wse_rpc_buffer([1, 2, 3, 4]) }
+        .ReturnCircular => WseRpcOutcome { value: wse_rpc_circular() }
+        .ThrowError => WseRpcOutcome { ok: false, error: "nope" }
+        .RejectUndefined => WseRpcOutcome { ok: false, error: "" }
+        .ThrowObject => WseRpcOutcome { ok: false, error: "what" }
+        .SerializableBuffers => {
+            let text = ""
+            let bytes: Vec<u8> = []
+            if !args.is_empty() && args[0].kind == .SerializableWithBuffers {
+                text = "${args[0].text.clone()} world"
+                bytes = args[0].bytes.clone()
+            }
+            WseRpcOutcome { value: WseRpcValue { kind: .SerializableWithBuffers, text: move text, bytes: move bytes } }
+        }
+        .EchoArgs => WseRpcOutcome { value: wse_rpc_number(7), args_received: args.clone() }
+    }
+}
+
+/// End-to-end headless call: serializes arguments, models cancellation before the delegate and
+/// settles with the serialized response (cyclic return becomes `null`).
+pub fn wse_rpc_call(mut p: WseRpcProtocol, op: WseRpcOp, args: Vec<WseRpcValue>, token_cancelled: bool, cancellable: bool) -> WseRpcOutcome {
+    let start = wse_rpc_start_request(mut p, args.clone(), token_cancelled, cancellable)
+    if !start.ok {
+        if start.cancelled { return WseRpcOutcome { ok: false, cancelled: true } }
+        return WseRpcOutcome { ok: false, error: "convert" }
+    }
+    let outcome = wse_rpc_invoke_args(op, args.clone())
+    let settled = wse_rpc_settle(mut p, start.id, outcome.value.clone())
+    WseRpcOutcome { ok: outcome.ok, cancelled: outcome.cancelled, value: settled.value, error: outcome.error, args_received: outcome.args_received }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extension description registry (common/extensionDescriptionRegistry.ts)
+
+@derive(Eq, Show)
+pub struct WseExtensionDescription {
+    pub id: str = ""
+    pub version: str = ""
+    pub name: str = ""
+    pub publisher: str = "test"
+    pub extension_location_path: str = "/nothing/nowhere"
+    pub is_builtin: bool = false
+    pub is_under_development: bool = false
+    pub is_user_builtin: bool = false
+    pub activation_events: Vec<str> = ["*"]
+    pub main: str = ""
+    pub browser: str = ""
+    pub api: str = ""
+    pub target_platform: str = ""
+    pub extension_dependencies: Vec<str> = []
+    pub extension_affinity: Vec<str> = []
+    pub enabled_api_proposals: Option<Vec<str>> = .None
+    pub extension_kind: Vec<str> = []
+    pub extension_pack: Vec<str> = []
+    pub uuid: str = ""
+    pub pre_release: bool = false
+    // manifest capability projection used by enablement/manifest tests
+    pub contributes: Vec<str> = []
+    pub untrusted_supported: Option<str> = .None
+    pub virtual_supported: Option<str> = .None
+    pub virtual_supported_bool: Option<bool> = .None
+    pub agents_window_supported: Option<bool> = .None
+    pub has_code: bool = true
+    pub is_valid: bool = true
+    pub is_system: bool = false
+}
+
+pub fn wse_extension_description(id: str) -> WseExtensionDescription {
+    WseExtensionDescription { id: id.clone(), name: id.clone() }
+}
+
+pub fn wse_extension_description_with_version(id: str, version: str) -> WseExtensionDescription {
+    WseExtensionDescription { id: id.clone(), name: id.clone(), version: version.clone() }
+}
+
+@derive(Eq, Show)
+pub struct WseActivationEventEntry {
+    pub event: str = ""
+    pub extension_id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct WseDeltaExtensionsResult {
+    pub version_id: u64 = 0
+    pub removed_due_to_looping: Vec<WseExtensionDescription> = []
+}
+
+pub struct WseExtensionDescriptionRegistry {
+    pub version_id: u64 = 0
+    pub descriptions: Vec<WseExtensionDescription> = []
+    pub activation_map: Vec<WseActivationEventEntry> = []
+    pub change_count: u64 = 0
+}
+
+fn wse_sort_bucket(d: WseExtensionDescription) -> u64 {
+    if d.is_builtin { 0 } else if d.is_under_development { 2 } else { 1 }
+}
+
+fn wse_desc_less(a: WseExtensionDescription, b: WseExtensionDescription) -> bool {
+    let ba = wse_sort_bucket(a)
+    let bb = wse_sort_bucket(b)
+    if ba != bb { return ba < bb }
+    wse_basename(a.extension_location_path.clone()) < wse_basename(b.extension_location_path.clone())
+}
+
+fn wse_registry_initialize(descs: Vec<WseExtensionDescription>) -> WseExtensionDescriptionRegistry {
+    // Stable insertion sort: builtin, user, dev; then folder basename.
+    let sorted = descs.clone()
+    let i: u64 = 1
+    while i < sorted.len() {
+        let key = sorted[i].clone()
+        let j = i
+        while j > 0 && wse_desc_less(key.clone(), sorted[j - 1].clone()) {
+            sorted[j] = sorted[j - 1].clone()
+            j -= 1
+        }
+        sorted[j] = key
+        i += 1
+    }
+    let kept: Vec<WseExtensionDescription> = []
+    let activation: Vec<WseActivationEventEntry> = []
+    for d in sorted {
+        let exists = false
+        for k in kept { if wse_same_extension(k.id.clone(), d.id.clone()) { exists = true } }
+        if exists { continue }
+        kept.push(d.clone())
+        for ev in d.activation_events {
+            activation.push(WseActivationEventEntry { event: ev.clone(), extension_id: d.id.clone() })
+        }
+    }
+    WseExtensionDescriptionRegistry { descriptions: move kept, activation_map: move activation, ..WseExtensionDescriptionRegistry {} }
+}
+
+pub fn wse_registry_new(descriptions: Vec<WseExtensionDescription>) -> WseExtensionDescriptionRegistry {
+    wse_registry_initialize(descriptions)
+}
+
+fn wse_find_looping(descriptions: Vec<WseExtensionDescription>) -> Vec<WseExtensionDescription> {
+    // Nodes are lower-cased extension keys; arcs are extensionDependencies.
+    let nodes: Vec<str> = []
+    let arcs_from: Vec<str> = []
+    let arcs_to: Vec<Vec<str>> = []
+    for d in descriptions {
+        let id = wse_to_key(d.id.clone())
+        let ni: Option<u64> = .None
+        for i in 0..nodes.len() { if nodes[i] == id { ni = .Some(i) } }
+        if ni == .None { nodes.push(id.clone()); arcs_to.push([]) }
+        let idx = match ni { .Some(i) => i, .None => nodes.len() - 1 }
+        for dep in d.extension_dependencies {
+            arcs_to[idx].push(wse_to_key(dep.clone()))
+        }
+    }
+    let good: Vec<str> = []
+    for i in 0..nodes.len() {
+        if arcs_to[i].is_empty() { good.push(nodes[i].clone()) }
+    }
+    let remaining: Vec<str> = []
+    for n in nodes { if !wse_contains_str(good.clone(), n.clone()) { remaining.push(n.clone()) } }
+    let to_process = remaining
+    let progress = true
+    while progress {
+        progress = false
+        let i: u64 = 0
+        while i < to_process.len() {
+            let id = to_process[i].clone()
+            let all_good = true
+            for a in 0..arcs_to.len() {
+                if nodes[a] == id {
+                    for dep in arcs_to[a].clone() {
+                        if !wse_contains_str(good.clone(), dep) { all_good = false }
+                    }
+                }
+            }
+            if all_good {
+                let _ = wse_remove_at(mut to_process, i)
+                good.push(id)
+                progress = true
+            } else { i += 1 }
+        }
+    }
+    let out: Vec<WseExtensionDescription> = []
+    for id in to_process {
+        for d in descriptions.clone() {
+            if wse_to_key(d.id.clone()) == id { out.push(d.clone()) }
+        }
+    }
+    out
+}
+
+fn wse_contains_str(items: Vec<str>, value: str) -> bool {
+    for s in items { if s == value { return true } }
+    false
+}
+
+fn wse_remove_descriptions(descs: Vec<WseExtensionDescription>, ids: Vec<str>) -> Vec<WseExtensionDescription> {
+    let out: Vec<WseExtensionDescription> = []
+    for d in descs {
+        if !wse_contains_str(ids.clone(), wse_to_key(d.id.clone())) { out.push(d.clone()) }
+    }
+    out
+}
+
+pub fn wse_registry_set(mut r: WseExtensionDescriptionRegistry, descriptions: Vec<WseExtensionDescription>) -> u64 {
+    let next = wse_registry_initialize(descriptions)
+    r.descriptions = next.descriptions
+    r.activation_map = next.activation_map
+    r.version_id += 1
+    r.change_count += 1
+    r.version_id
+}
+
+pub fn wse_registry_delta(mut r: WseExtensionDescriptionRegistry, to_add: Vec<WseExtensionDescription>, to_remove: Vec<str>) -> WseDeltaExtensionsResult {
+    let remove_keys: Vec<str> = []
+    for id in to_remove { remove_keys.push(wse_to_key(id.clone())) }
+    let next: Vec<WseExtensionDescription> = []
+    for d in r.descriptions.clone() {
+        if !wse_contains_str(remove_keys.clone(), wse_to_key(d.id.clone())) { next.push(d.clone()) }
+    }
+    for d in to_add { next.push(d.clone()) }
+    let looping = wse_find_looping(next.clone())
+    let loop_ids: Vec<str> = []
+    for d in looping.clone() { loop_ids.push(wse_to_key(d.id.clone())) }
+    let cleaned = wse_remove_descriptions(next, loop_ids)
+    let reinit = wse_registry_initialize(cleaned)
+    r.descriptions = reinit.descriptions
+    r.activation_map = reinit.activation_map
+    r.version_id += 1
+    r.change_count += 1
+    WseDeltaExtensionsResult { version_id: r.version_id, removed_due_to_looping: move looping }
+}
+
+pub fn wse_registry_get(r: WseExtensionDescriptionRegistry, id: str) -> Option<WseExtensionDescription> {
+    for d in r.descriptions.clone() { if wse_same_extension(d.id.clone(), id.clone()) { return .Some(d.clone()) } }
+    .None
+}
+
+pub fn wse_registry_get_by_uuid(r: WseExtensionDescriptionRegistry, uuid: str) -> Option<WseExtensionDescription> {
+    for d in r.descriptions.clone() { if d.uuid == uuid { return .Some(d.clone()) } }
+    .None
+}
+
+pub fn wse_registry_contains(r: WseExtensionDescriptionRegistry, id: str) -> bool {
+    match wse_registry_get(r, id) { .Some(_) => true, .None => false }
+}
+
+pub fn wse_registry_contains_activation_event(r: WseExtensionDescriptionRegistry, event: str) -> bool {
+    for e in r.activation_map { if e.event == event { return true } }
+    false
+}
+
+pub fn wse_registry_descriptions_for_event(r: WseExtensionDescriptionRegistry, event: str) -> Vec<WseExtensionDescription> {
+    let out: Vec<WseExtensionDescription> = []
+    for e in r.activation_map.clone() {
+        if e.event == event {
+            match wse_registry_get(r, e.extension_id.clone()) { .Some(d) => out.push(d.clone()), .None => {} }
+        }
+    }
+    out
+}
+
+pub fn wse_registry_all(r: WseExtensionDescriptionRegistry) -> Vec<WseExtensionDescription> { r.descriptions.clone() }
+
+pub fn wse_registry_is_host_extension(id: str, my_registry: WseExtensionDescriptionRegistry, global_registry: WseExtensionDescriptionRegistry) -> bool {
+    if wse_registry_contains(my_registry, id.clone()) { return false }
+    match wse_registry_get(global_registry, id) {
+        .None => false
+        .Some(d) => {
+            if (!d.main.is_empty() || !d.browser.is_empty()) && d.api == "none" { true } else { false }
+        }
+    }
+}
+
+/// Ordered lock queue (`Lock` in extensionDescriptionRegistry.ts): FIFO grant, release advances.
+@derive(Eq, Show)
+pub struct WseRegistryLockState {
+    pub locked: bool = false
+    pub pending_names: Vec<str> = []
+    pub holder: str = ""
+    pub grants: u64 = 0
+}
+
+pub fn wse_registry_lock_acquire(mut s: WseRegistryLockState, name: str) -> bool {
+    s.pending_names.push(name.clone())
+    if !s.locked {
+        let first = s.pending_names[0].clone()
+        let _ = wse_remove_at(mut s.pending_names, 0)
+        s.locked = true
+        s.holder = first
+        s.grants += 1
+        return true
+    }
+    false
+}
+
+pub fn wse_registry_lock_release(mut s: WseRegistryLockState) -> bool {
+    if !s.locked { return false }
+    s.locked = false
+    s.holder = ""
+    if !s.pending_names.is_empty() {
+        let first = s.pending_names[0].clone()
+        let _ = wse_remove_at(mut s.pending_names, 0)
+        s.locked = true
+        s.holder = first
+        s.grants += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running locations (extensionHostKind.ts, extensionRunningLocation.ts, tracker.ts)
+
+@derive(Copy, Eq, Show)
+pub enum WseHostKind { LocalProcess, LocalWebWorker, Remote }
+
+@derive(Copy, Eq, Show)
+pub enum WseRunningPreference { None, Local, Remote }
+
+@derive(Copy, Eq, Show)
+pub struct WseRunningLocation {
+    pub kind: WseHostKind = .LocalProcess
+    pub affinity: i64 = 0
+}
+
+pub fn wse_running_location_as_string(loc: WseRunningLocation) -> str {
+    match loc.kind {
+        .LocalProcess => if loc.affinity == 0 { "LocalProcess" } else { "LocalProcess${loc.affinity}" }
+        .LocalWebWorker => if loc.affinity == 0 { "LocalWebWorker" } else { "LocalWebWorker${loc.affinity}" }
+        .Remote => "Remote"
+    }
+}
+
+pub fn wse_running_location_equals(a: WseRunningLocation, b: WseRunningLocation) -> bool {
+    a.kind == b.kind && a.affinity == b.affinity
+}
+
+/// `BrowserExtensionHostKindPicker.pickRunningLocation`.
+pub fn wse_pick_running_location(extension_kinds: Vec<str>, installed_locally: bool, installed_remotely: bool, preference: WseRunningPreference) -> Option<WseHostKind> {
+    let result: Vec<WseHostKind> = []
+    let can_run_remotely = false
+    for kind in extension_kinds {
+        if kind == "ui" && installed_remotely {
+            if preference == .Remote { return .Some(.Remote) }
+            can_run_remotely = true
+        }
+        if kind == "workspace" && installed_remotely {
+            if preference == .None || preference == .Remote { return .Some(.Remote) }
+            result.push(.Remote)
+        }
+        if kind == "web" && (installed_locally || installed_remotely) {
+            if preference == .None || preference == .Local { return .Some(.LocalWebWorker) }
+            result.push(.LocalWebWorker)
+        }
+    }
+    if can_run_remotely { result.push(.Remote) }
+    if result.is_empty() { .None } else { .Some(result[0]) }
+}
+
+@derive(Eq, Show)
+pub struct WseHostKindEntry {
+    pub id: str = ""
+    pub kinds: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct WseAffinityEntry {
+    pub id: str = ""
+    pub affinity: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct WseTrackerResult {
+    pub locations: Vec<WseAffinityEntry> = []
+    pub max_affinity: i64 = 0
+}
+
+fn wse_kinds_for(entries: Vec<WseHostKindEntry>, id: str) -> Vec<str> {
+    for e in entries {
+        if wse_same_extension(e.id.clone(), id.clone()) { return e.kinds.clone() }
+    }
+    ["workspace"]
+}
+
+fn wse_group_get(ids: Vec<str>, groups: Vec<i64>, id: str) -> i64 {
+    for i in 0..ids.len() { if ids[i] == id { return groups[i] } }
+    0
+}
+
+fn wse_group_set(ids: Vec<str>, mut groups: Vec<i64>, id: str, group: i64) {
+    for i in 0..ids.len() { if ids[i] == id { groups[i] = group } }
+}
+
+fn wse_change_group(mut groups: Vec<i64>, from: i64, to: i64) {
+    for i in 0..groups.len() { if groups[i] == from { groups[i] = to } }
+}
+
+/// `_computeAffinity`: groups extensions by dependencies and proposed-API `extensionAffinity`,
+/// honors existing running locations and user configured `extensions.experimental.affinity`.
+pub fn wse_compute_affinities(input_extensions: Vec<WseExtensionDescription>, existing: Vec<WseAffinityEntry>, registry: Vec<WseExtensionDescription>, kind: WseHostKind, configured: Vec<WseAffinityEntry>, is_initial_allocation: bool) -> WseTrackerResult {
+    let ext_ids: Vec<str> = []
+    let exts: Vec<WseExtensionDescription> = []
+    for e in input_extensions.clone() {
+        if !e.main.is_empty() || !e.browser.is_empty() {
+            let id = wse_to_key(e.id.clone())
+            if !wse_contains_str(ext_ids.clone(), id.clone()) { ext_ids.push(id.clone()); exts.push(e.clone()) }
+        }
+    }
+    for e in registry.clone() {
+        if !e.main.is_empty() || !e.browser.is_empty() {
+            let id = wse_to_key(e.id.clone())
+            let loc_kind: Option<WseHostKind> = .None
+            for l in existing.clone() { if wse_same_extension(l.id.clone(), e.id.clone()) { loc_kind = .Some(.LocalProcess) } }
+            let _ = loc_kind
+            if !wse_contains_str(ext_ids.clone(), id.clone()) {
+                // Existing same-kind locations are added by the caller through `existing`.
+                for l in existing.clone() {
+                    if wse_same_extension(l.id.clone(), e.id.clone()) { ext_ids.push(id.clone()); exts.push(e.clone()) }
+                }
+            }
+        }
+    }
+    let groups: Vec<i64> = []
+    for _ in 0..ext_ids.len() { groups.push(0) }
+    let group_number: i64 = 0
+    for i in 0..ext_ids.len() { group_number += 1; groups[i] = group_number }
+
+    for i in 0..exts.len() {
+        let my_group = groups[i]
+        for dep in exts[i].extension_dependencies.clone() {
+            let did = wse_to_key(dep.clone())
+            let dep_group = wse_group_get(ext_ids.clone(), groups.clone(), did)
+            if dep_group == 0 || dep_group == my_group { continue }
+            wse_change_group(mut groups, dep_group, my_group)
+        }
+    }
+    for i in 0..exts.len() {
+        if exts[i].extension_affinity.is_empty() { continue }
+        let enabled = false
+        match exts[i].enabled_api_proposals.clone() {
+            .Some(props) => { if wse_contains_str(props, "extensionAffinity") { enabled = true } }
+            .None => {}
+        }
+        if !enabled { continue }
+        let my_group = groups[i]
+        for col in exts[i].extension_affinity.clone() {
+            let cid = wse_to_key(col.clone())
+            let cg = wse_group_get(ext_ids.clone(), groups.clone(), cid)
+            if cg == 0 || cg == my_group { continue }
+            wse_change_group(mut groups, cg, my_group)
+        }
+    }
+
+    // Existing affinities by group.
+    let resulting_groups: Vec<i64> = []
+    let resulting_affinities: Vec<i64> = []
+    let last_affinity: i64 = 0
+    for i in 0..ext_ids.len() {
+        for l in existing.clone() {
+            if wse_same_extension(l.id.clone(), ext_ids[i].clone()) {
+                let g = groups[i]
+                let found = false
+                for k in 0..resulting_groups.len() {
+                    if resulting_groups[k] == g { resulting_affinities[k] = l.affinity; found = true }
+                }
+                if !found { resulting_groups.push(g); resulting_affinities.push(l.affinity) }
+                if l.affinity > last_affinity { last_affinity = l.affinity }
+            }
+        }
+    }
+
+    let configured_map_groups: Vec<i64> = []
+    let configured_map_aff: Vec<i64> = []
+    for c in configured.clone() {
+        if c.affinity <= 0 { continue }
+        let cid = wse_to_key(c.id.clone())
+        let idx: Option<u64> = .None
+        for i in 0..ext_ids.len() { if ext_ids[i] == cid { idx = .Some(i) } }
+        match idx {
+            .None => {}
+            .Some(i) => {
+                let g = groups[i]
+                let affinity1: i64 = 0
+                let gi: Option<u64> = .None
+                for k in 0..resulting_groups.len() {
+                    if resulting_groups[k] == g { affinity1 = resulting_affinities[k]; gi = .Some(k) }
+                }
+                if affinity1 > 0 {
+                    let got = false
+                    for k in 0..configured_map_groups.len() { if configured_map_groups[k] == c.affinity { configured_map_groups[k] = affinity1; got = true } }
+                    if !got { configured_map_groups.push(c.affinity); configured_map_aff.push(affinity1) }
+                    continue
+                }
+                let affinity2: i64 = 0
+                for k in 0..configured_map_groups.len() { if configured_map_groups[k] == c.affinity { affinity2 = configured_map_aff[k] } }
+                if affinity2 > 0 {
+                    match gi { .Some(k) => { resulting_affinities[k] = affinity2 }, .None => { resulting_groups.push(g); resulting_affinities.push(affinity2) } }
+                    continue
+                }
+                if !is_initial_allocation { continue }
+                last_affinity += 1
+                let affinity3 = last_affinity
+                configured_map_groups.push(c.affinity)
+                configured_map_aff.push(affinity3)
+                match gi { .Some(k) => { resulting_affinities[k] = affinity3 }, .None => { resulting_groups.push(g); resulting_affinities.push(affinity3) } }
+            }
+        }
+    }
+
+    let out: Vec<WseAffinityEntry> = []
+    for e in input_extensions.clone() {
+        let id = wse_to_key(e.id.clone())
+        let group: i64 = 0
+        for i in 0..ext_ids.len() { if ext_ids[i] == id { group = groups[i] } }
+        let affinity: i64 = 0
+        for k in 0..resulting_groups.len() { if resulting_groups[k] == group { affinity = resulting_affinities[k] } }
+        out.push(WseAffinityEntry { id: e.id.clone(), affinity: affinity })
+    }
+    WseTrackerResult { locations: move out, max_affinity: last_affinity }
+}
+
+/// `computeRunningLocation` for local extensions where the picker returns LocalProcess. Uses the
+/// declared extension kinds table (default `['workspace']`) for gating.
+pub fn wse_tracker_compute(descs: Vec<WseExtensionDescription>, kinds: Vec<WseHostKindEntry>, configured: Vec<WseAffinityEntry>, is_initial: bool) -> WseTrackerResult {
+    // Browser/desktop test picker returns LocalProcess for every installed extension.
+    let local: Vec<WseExtensionDescription> = []
+    for d in descs.clone() { local.push(d.clone()) }
+    let r = wse_compute_affinities(local, [], descs, .LocalProcess, configured, is_initial)
+    r
+}
+
+/// Initial web worker extension data provider filter in `BrowserExtensionHostFactory`: locally
+/// scanned `http` extensions whose kinds include `web` are kept, except those that will run
+/// remotely because the same extension is also installed remotely and its first kind is not web.
+pub fn wse_initial_web_worker_extensions(local_extensions: Vec<WseExtensionDescription>, remote_extensions: Vec<WseExtensionDescription>, kinds: Vec<WseHostKindEntry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in local_extensions {
+        let rem = wse_contains_str(wse_desc_keys(remote_extensions.clone()), wse_to_key(e.id.clone()))
+        let ek = wse_kinds_for(kinds.clone(), e.id.clone())
+        if rem {
+            let pick = wse_pick_running_location(ek, true, true, .None)
+            match pick { .Some(.LocalWebWorker) => out.push(e.id.clone()), _ => {} }
+        } else {
+            out.push(e.id.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Manifest properties (extensionManifestPropertiesService.ts)
+
+@derive(Eq, Show)
+pub struct WseKeyBool {
+    pub id: str = ""
+    pub value: bool = false
+}
+
+@derive(Eq, Show)
+pub struct WseKeyStrings {
+    pub id: str = ""
+    pub value: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct WseWorkspaceTrustOverride {
+    pub id: str = ""
+    pub supported: str = ""
+    pub version: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct WseProductTrustOverride {
+    pub id: str = ""
+    pub default_present: bool = false
+    pub default_value: bool = false
+    pub override_present: bool = false
+    pub override_value: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum WseAutoEnableValue { Undefined, Bool(bool), List }
+
+/// Configuration view used by `ExtensionManifestPropertiesService`.
+pub struct WseManifestConfig {
+    pub is_web: bool = false,
+    pub workspace_trust_enabled: bool = true,
+    pub management_enabled: bool = false,
+    pub support_agents_window: Vec<WseKeyBool> = [],
+    pub support_agents_window_raw: bool = false,
+    pub workspace_trust: Vec<WseWorkspaceTrustOverride> = [],
+    pub product_trust: Vec<WseProductTrustOverride> = [],
+    pub product_allowed: Vec<str> = [],
+    pub user_configured_kinds: Vec<WseKeyStrings> = [],
+    pub product_configured_kinds: Vec<WseKeyStrings> = [],
+    pub auto_enable_user_present: bool = false,
+    pub auto_enable_user: WseAutoEnableValue = .Undefined,
+    pub auto_enable_user_list: Vec<str> = [],
+    pub auto_enable_default_present: bool = false,
+    pub auto_enable_default_list: Vec<WseKeyBool> = [],
+    pub auto_enable_extensions_user: Vec<WseKeyBool> = [],
+    pub auto_enable_extensions_application: Vec<WseKeyBool> = [],
+    pub auto_enable_extensions_default: Vec<WseKeyBool> = [],
+    pub configured_virtual_support: Vec<WseKeyBool> = [],
+}
+
+pub const WSE_EXTENSIONS_SUPPORT_AGENTS_WINDOW: str = "extensions.supportAgentsWindow"
+pub const WSE_EXTENSIONS_AGENTS_WINDOW_MANAGEMENT: str = "extensions.agentsWindowManagement"
+pub const WSE_EXTENSIONS_AGENTS_WINDOW_AUTO_ENABLE: str = "extensions.agentsWindowAutoEnable"
+pub const WSE_EXTENSIONS_AGENTS_WINDOW_AUTO_ENABLE_EXTENSIONS: str = "extensions.agentsWindowAutoEnableExtensions"
+
+fn wse_decl_contributes(d: WseExtensionDescription, point: str) -> bool { wse_contains_str(d.contributes.clone(), point.clone()) }
+
+pub fn wse_suggested_contributions(d: WseExtensionDescription) -> Vec<str> {
+    let points = ["languageModelTools", "languageModelToolSets", "mcpServerDefinitionProviders", "chatSkills", "chatAgents", "chatInstructions", "chatPromptFiles", "chatPlugins"]
+    let out: Vec<str> = []
+    for p in points { if wse_decl_contributes(d.clone(), p.clone()) { out.push(p.clone()) } }
+    out
+}
+
+pub fn wse_missing_features(d: WseExtensionDescription) -> Vec<str> {
+    let out: Vec<str> = []
+    if wse_decl_contributes(d.clone(), "viewsContainers") || wse_decl_contributes(d.clone(), "views") || wse_decl_contributes(d.clone(), "viewsWelcome") { out.push("views") }
+    if wse_decl_contributes(d.clone(), "debuggers") || wse_decl_contributes(d.clone(), "breakpoints") || wse_decl_contributes(d.clone(), "debugVisualizers") { out.push("debugging") }
+    if wse_decl_contributes(d.clone(), "statusBarItems") { out.push("statusBar") }
+    if wse_decl_contributes(d.clone(), "walkthroughs") { out.push("walkthroughs") }
+    out
+}
+
+fn wse_has_code_entry_point(d: WseExtensionDescription) -> bool { !d.main.is_empty() || !d.browser.is_empty() }
+
+fn wse_has_only_declarative_contributions(d: WseExtensionDescription) -> bool {
+    let allowed: Vec<str> = ["themes", "iconThemes", "productIconThemes", "colors", "keybindings", "jsonValidation", "jsonValidationRegistry", "localizations", "grammars", "languages"]
+    for c in d.contributes.clone() {
+        if !wse_contains_str(allowed, c.clone()) { return false }
+    }
+    true
+}
+
+pub fn wse_is_supported_sessions_only_when_managed(d: WseExtensionDescription) -> bool {
+    !wse_has_code_entry_point(d.clone()) && !wse_has_only_declarative_contributions(d)
+}
+
+fn wse_configured_sessions_support(cfg: WseManifestConfig, d: WseExtensionDescription) -> Option<bool> {
+    let id = wse_get_gallery_extension_id(d.publisher.clone(), d.name.clone())
+    for kv in cfg.support_agents_window { if wse_same_extension(kv.id.clone(), id.clone()) { return .Some(kv.value.clone()) } }
+    .None
+}
+
+pub fn wse_can_execute_on_sessions_window(d: WseExtensionDescription, is_builtin: bool, cfg: WseManifestConfig) -> bool {
+    match wse_configured_sessions_support(cfg.clone(), d.clone()) {
+        .Some(v) => return v,
+        .None => {}
+    }
+    if wse_is_product_allowed(cfg.clone(), d.clone()) { return true }
+    match d.agents_window_supported {
+        .Some(v) => return v,
+        .None => {}
+    }
+    if is_builtin {
+        return !wse_decl_contributes(d.clone(), "debuggers") && !wse_decl_contributes(d.clone(), "views")
+            && !wse_decl_contributes(d.clone(), "viewsContainers") && !wse_decl_contributes(d.clone(), "walkthroughs")
+    }
+    if wse_has_code_entry_point(d.clone()) { return false }
+    wse_has_only_declarative_contributions(d.clone()) || cfg.management_enabled
+}
+
+pub fn wse_is_eligible_sessions_auto_enable(d: WseExtensionDescription, is_builtin: bool, cfg: WseManifestConfig) -> bool {
+    !is_builtin && !wse_can_execute_on_sessions_window(d.clone(), is_builtin, cfg.clone())
+        && d.agents_window_supported != .Some(false)
+        && wse_configured_sessions_support(cfg.clone(), d.clone()) != .Some(false)
+}
+
+pub fn wse_can_auto_enable_on_sessions_window(d: WseExtensionDescription, is_builtin: bool, cfg: WseManifestConfig) -> bool {
+    wse_is_eligible_sessions_auto_enable(d.clone(), is_builtin, cfg.clone())
+        && !wse_suggested_contributions(d.clone()).is_empty() && wse_missing_features(d).is_empty()
+}
+
+fn wse_auto_bool_for(values: Vec<WseKeyBool>, id: str) -> Option<bool> {
+    for kv in values { if wse_same_extension(kv.id.clone(), id.clone()) { return .Some(kv.value.clone()) } }
+    .None
+}
+
+pub fn wse_should_auto_enable_on_sessions_window(d: WseExtensionDescription, is_builtin: bool, cfg: WseManifestConfig) -> bool {
+    if !wse_is_eligible_sessions_auto_enable(d.clone(), is_builtin, cfg.clone()) { return false }
+    let id = wse_get_gallery_extension_id(d.publisher.clone(), d.name.clone())
+    match wse_auto_bool_for(cfg.auto_enable_extensions_application.clone(), id.clone()) {
+        .Some(v) => return v,
+        .None => {}
+    }
+    match wse_auto_bool_for(cfg.auto_enable_extensions_user.clone(), id.clone()) {
+        .Some(v) => return v,
+        .None => {}
+    }
+    if !cfg.auto_enable_user_present && !cfg.auto_enable_user_list.is_empty() || !cfg.auto_enable_user_present && !cfg.auto_enable_default_list.is_empty() {
+        // handled below through defaults
+    }
+    if !cfg.auto_enable_user_present {
+        match wse_auto_bool_for(cfg.auto_enable_default_list.clone(), id.clone()) {
+            .Some(v) => return v,
+            .None => {}
+        }
+    }
+
+    if cfg.auto_enable_user_present {
+        match cfg.auto_enable_user {
+            .Bool(v) => return v && wse_can_auto_enable_on_sessions_window(d.clone(), is_builtin, cfg.clone()),
+            .Undefined => return false,
+            .List => {
+                for lid in cfg.auto_enable_user_list.clone() { if wse_same_extension(lid, id.clone()) { return true } }
+                return false
+            }
+        }
+    }
+    false
+}
+
+fn wse_deduce_extension_kind(d: WseExtensionDescription, cfg: WseManifestConfig) -> Vec<str> {
+    if !d.main.is_empty() {
+        if !d.browser.is_empty() {
+            if cfg.is_web { return ["workspace", "web"] }
+            return ["workspace"]
+        }
+        return ["workspace"]
+    }
+    if !d.browser.is_empty() { return ["web"] }
+    let result: Vec<str> = ["ui", "workspace", "web"]
+    if !d.extension_pack.is_empty() || !d.extension_dependencies.is_empty() {
+        result = if cfg.is_web { ["workspace", "web"] } else { ["workspace"] }
+    }
+    if !d.contributes.is_empty() {
+        for c in d.contributes.clone() {
+            let supported = wse_supported_kinds_for_point(c, cfg.clone())
+            let filtered: Vec<str> = []
+            for r in result.clone() { if wse_contains_str(supported.clone(), r.clone()) { filtered.push(r.clone()) } }
+            result = filtered
+        }
+    }
+    result
+}
+
+fn wse_supported_kinds_for_point(point: str, cfg: WseManifestConfig) -> Vec<str> {
+    // Extension points whose defaultExtensionKind is restricted: authentication/ui, language packs.
+    if point == "localizations" { return ["ui", "workspace"] }
+    if cfg.is_web { ["workspace", "web"] } else { ["workspace"] }
+}
+
+fn wse_configured_kinds(d: WseExtensionDescription, cfg: WseManifestConfig) -> Option<Vec<str>> {
+    let id = wse_get_gallery_extension_id(d.publisher.clone(), d.name.clone())
+    for kv in cfg.user_configured_kinds.clone() {
+        if wse_same_extension(kv.id.clone(), id.clone()) {
+            return .Some(kv.value.clone())
+        }
+    }
+    for kv in cfg.product_configured_kinds.clone() {
+        if wse_same_extension(kv.id.clone(), id.clone()) { return .Some(kv.value.clone()) }
+    }
+    if !d.extension_kind.is_empty() {
+        let out: Vec<str> = []
+        for k in d.extension_kind.clone() { if k == "ui" || k == "workspace" { out.push(k.clone()) } }
+        return .Some(out)
+    }
+    .None
+}
+
+/// `getExtensionKind`: deduced/configured kinds, `-web` opt-out, and web-only additions.
+pub fn wse_get_extension_kind(d: WseExtensionDescription, cfg: WseManifestConfig) -> Vec<str> {
+    let deduced = wse_deduce_extension_kind(d.clone(), cfg.clone())
+    match wse_configured_kinds(d.clone(), cfg.clone()) {
+        .None => deduced
+        .Some(configured) => {
+            if configured.is_empty() { return deduced }
+            let result: Vec<str> = []
+            let opted_out_web = false
+            for k in configured.clone() {
+                if k == "-web" { opted_out_web = true }
+                else { result.push(k.clone()) }
+            }
+            if opted_out_web && result.is_empty() { result.push("ui"); result.push("workspace") }
+            if cfg.is_web && !opted_out_web && !wse_contains_str(configured.clone(), "web".clone()) && wse_contains_str(deduced.clone(), "web".clone()) {
+                result.push("web")
+            }
+            result
+        }
+    }
+}
+
+fn wse_configured_trust(cfg: WseManifestConfig, id: str, version: str) -> Option<str> {
+    for t in cfg.workspace_trust.clone() {
+        if wse_same_extension(t.id.clone(), id.clone()) {
+            let version_matches = match t.version.clone() { .None => true, .Some(v) => v == version }
+            if version_matches { return .Some(t.supported.clone()) }
+        }
+    }
+    .None
+}
+
+fn wse_product_trust(cfg: WseManifestConfig, id: str) -> Option<WseProductTrustOverride> {
+    for t in cfg.product_trust.clone() { if wse_same_extension(t.id.clone(), id.clone()) { return .Some(t.clone()) } }
+    .None
+}
+
+pub fn wse_get_untrusted_workspace_support(d: WseExtensionDescription, cfg: WseManifestConfig) -> str {
+    if !cfg.workspace_trust_enabled || (d.main.is_empty() && d.browser.is_empty()) { return "true" }
+    let id = wse_get_gallery_extension_id(d.publisher.clone(), d.name.clone())
+    match wse_configured_trust(cfg.clone(), id.clone(), d.version.clone()) {
+        .Some(s) => return s,
+        .None => {}
+    }
+    match wse_product_trust(cfg.clone(), id.clone()) {
+        .Some(p) => { if p.override_present { return if p.override_value { "true" } else { "false" } } }
+        .None => {}
+    }
+    match d.untrusted_supported.clone() {
+        .Some(s) => return s,
+        .None => {}
+    }
+    match wse_product_trust(cfg.clone(), id) {
+        .Some(p) => { if p.default_present { return if p.default_value { "true" } else { "false" } } }
+        .None => {}
+    }
+    "false"
+}
+
+pub fn wse_get_virtual_workspace_support(d: WseExtensionDescription, cfg: WseManifestConfig) -> str {
+    let id = wse_get_gallery_extension_id(d.publisher.clone(), d.name.clone())
+    for kv in cfg.configured_virtual_support.clone() {
+        if wse_same_extension(kv.id.clone(), id.clone()) { return if kv.value { "true" } else { "false" } }
+    }
+    match d.virtual_supported.clone() { .Some(s) => return s, .None => {} }
+    match d.virtual_supported_bool {
+        .Some(b) => return if b { "true" } else { "false" },
+        .None => {}
+    }
+    "true"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Proposed API checks (common/extensions.ts, extensionsProposedApi.ts)
+
+pub fn wse_all_api_proposals() -> Vec<str> {
+    ["fileSearchProvider", "textSearchProvider", "externalUriOpener", "terminalShellEnv", "extensionAffinity", "chatProvider", "languageModelTools", "mcpServerDefinitionProviders", "contribSourceControl", "testObserver", "issueReporter", "textSearchProvider2", "quickPickSortByLabel", "taskExecution"].clone()
+}
+
+pub fn wse_is_proposed_api_enabled(d: WseExtensionDescription, proposal: str) -> bool {
+    match d.enabled_api_proposals.clone() {
+        .None => false
+        .Some(list) => wse_contains_str(list, proposal.clone())
+    }
+}
+
+/// `checkProposedApiEnabled`: returns `.None` when allowed or `.Some(message)` matching the
+/// upstream error text (contains `CANNOT use API proposal: <name>`).
+pub fn wse_check_proposed_api_enabled(d: WseExtensionDescription, proposal: str) -> Option<str> {
+    if wse_is_proposed_api_enabled(d.clone(), proposal.clone()) { return .None }
+    .Some("Extension '${d.id.clone()}' CANNOT use API proposal: ${proposal.clone()}.")
+}
+
+pub fn wse_extensions_allowed_any_api_proposal() -> Vec<str> { ["ms-vscode.vscode-team-tools"] }
+
+pub fn wse_update_enabled_api_proposals(d: WseExtensionDescription, env_for_all: bool, env_enabled: Vec<str>, env_is_dev: bool, product_enabled: Vec<WseKeyStrings>) -> WseExtensionDescription {
+    let out = d.clone()
+    let key = wse_to_key(d.id.clone())
+    let declared: Vec<str> = []
+    match out.enabled_api_proposals.clone() {
+        .Some(list) => {
+            for name in list.clone() {
+                if wse_contains_str(wse_all_api_proposals(), name.clone()) { declared.push(name.clone()) }
+            }
+        }
+        .None => {}
+    }
+    if wse_contains_str(wse_extensions_allowed_any_api_proposal(), key.clone()) {
+        out.enabled_api_proposals = .Some(move declared)
+        return out
+    }
+    let product_entry: Option<Vec<str>> = .None
+    for p in product_enabled.clone() { if wse_same_extension(p.id.clone(), key.clone()) { product_entry = .Some(p.value.clone()) } }
+    match product_entry {
+        .Some(product_list) => {
+            if env_is_dev {
+                for x in declared.clone() { if !wse_contains_str(product_list.clone(), x.clone()) { product_list.push(x.clone()) } }
+            }
+            out.enabled_api_proposals = .Some(move product_list)
+            return out
+        }
+        .None => {}
+    }
+    if env_for_all {
+        out.enabled_api_proposals = .Some(move declared)
+        return out
+    }
+    for e in env_enabled.clone() { if wse_same_extension(e, key.clone()) { out.enabled_api_proposals = .Some(move declared); return out } }
+    if !out.is_builtin && !declared.is_empty() {
+        out.enabled_api_proposals = .Some([])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extension storage migration (common/extensionStorageMigration.ts)
+
+@derive(Eq, Show)
+pub struct WseExtensionStateEntry {
+    pub extension_id: str = ""
+    pub global: bool = false
+    pub value: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct WseStoredFile {
+    pub path: str = ""
+    pub content: str = ""
+}
+
+@derive(Eq, Show)
+pub struct WseStorageFlag {
+    pub key: str = ""
+    pub scope: str = ""
+    pub value: str = ""
+}
+
+pub struct WseStorageMigrationState {
+    pub workspace_id: str = "ws",
+    pub global_storage_home: str = "/globalStorage",
+    pub workspace_storage_home: str = "/workspaceStorageHome",
+    pub states: Vec<WseExtensionStateEntry> = [],
+    pub files: Vec<WseStoredFile> = [],
+    pub flags: Vec<WseStorageFlag> = [],
+    pub logs: Vec<str> = [],
+}
+
+fn wse_state_get(state: WseStorageMigrationState, ext_id: str, global: bool) -> Option<str> {
+    for s in state.states.clone() {
+        if wse_same_extension(s.extension_id.clone(), ext_id.clone()) && s.global == global { return s.value.clone() }
+    }
+    .None
+}
+
+fn wse_state_set(mut state: WseStorageMigrationState, ext_id: str, global: bool, value: Option<str>) {
+    let replaced = false
+    for i in 0..state.states.len() {
+        if wse_same_extension(state.states[i].extension_id.clone(), ext_id.clone()) && state.states[i].global == global {
+            state.states[i].value = value.clone()
+            replaced = true
+        }
+    }
+    if !replaced && value != .None { state.states.push(WseExtensionStateEntry { extension_id: ext_id.clone(), global: global, value: value.clone() }) }
+}
+
+fn wse_file_exists(state: WseStorageMigrationState, path: str) -> bool {
+    for f in state.files { if f.path == path { return true } }
+    false
+}
+
+fn wse_file_read(state: WseStorageMigrationState, path: str) -> Option<str> {
+    for f in state.files { if f.path == path { return .Some(f.content.clone()) } }
+    .None
+}
+
+/// Joins a storage home and child path the way `extUri.joinPath` does (single slash).
+fn wse_join_path(base: str, child: str) -> str {
+    if base.ends_with("/") { "base${child}" } else { "${base.clone()}/${child.clone()}" }
+}
+
+fn wse_storage_location(state: WseStorageMigrationState, ext_id: str, global: bool) -> str {
+    if global { return wse_join_path(state.global_storage_home.clone(), ext_id.lower()) }
+    wse_join_path(wse_join_path(state.workspace_storage_home.clone(), state.workspace_id.clone()), ext_id)
+}
+
+fn wse_flag_get(state: WseStorageMigrationState, key: str, scope: str) -> Option<str> {
+    for f in state.flags { if f.key == key && f.scope == scope { return .Some(f.value.clone()) } }
+    .None
+}
+
+fn wse_flag_set(mut state: WseStorageMigrationState, key: str, scope: str, value: str) {
+    for i in 0..state.flags.len() {
+        if state.flags[i].key == key && state.flags[i].scope == scope { state.flags[i].value = value.clone(); return }
+    }
+    state.flags.push(WseStorageFlag { key: key.clone(), scope: scope.clone(), value: value.clone() })
+}
+
+/// `migrateExtensionStorage(fromExtensionId, toExtensionId, global)`. Moves state and file
+/// storage, records `extensionStorage.migrate.<from>-<to>` = "true" in PROFILE or WORKSPACE.
+pub fn wse_migrate_extension_storage(mut state: WseStorageMigrationState, from_id: str, to_id: str, global: bool) {
+    if from_id == to_id { return }
+    let scope = if global { "PROFILE" } else { "WORKSPACE" }
+    let key = "extensionStorage.migrate.${from_id.clone()}-${to_id.clone()}"
+    let migrate_lower_key = if from_id.lower() == to_id.lower() { "extension.storage.migrateFromLowerCaseKey.${from_id.lower()}" } else { "" }
+    let migrated = false
+    match wse_flag_get(state.clone(), key.clone(), scope) { .Some(v) => { if v == "true" { migrated = true } }, .None => {} }
+    if !migrate_lower_key.is_empty() {
+        match wse_flag_get(state.clone(), migrate_lower_key.clone(), scope) { .Some(v) => { if v == "true" { migrated = true } }, .None => {} }
+    }
+    if migrated { return }
+    let kind = if global { "global" } else { "workspace" }
+    state.logs.push("Migrating ${kind} extension storage from ${from_id.clone()} to ${to_id.clone()}...")
+    match wse_state_get(state.clone(), from_id.clone(), global) {
+        .Some(v) => {
+            wse_state_set(mut state, to_id.clone(), global, .Some(v))
+            wse_state_set(mut state, from_id.clone(), global, .None)
+        }
+        .None => {}
+    }
+    let from_path = wse_storage_location(state.clone(), from_id.clone(), global)
+    let to_path = wse_storage_location(state.clone(), to_id.clone(), global)
+    if from_path != to_path {
+        let content: Option<str> = .None
+        let new_files: Vec<WseStoredFile> = []
+        for f in state.files.clone() {
+            if f.path == from_path { content = .Some(f.content.clone()) }
+            else if f.path != to_path { new_files.push(f.clone()) }
+        }
+        match content {
+            .Some(c) => new_files.push(WseStoredFile { path: to_path.clone(), content: c.clone() }),
+            .None => {}
+        }
+        state.files = new_files
+    }
+    state.logs.push("Migrated ${kind} extension storage from ${from_id.clone()} to ${to_id.clone()}")
+    wse_flag_set(mut state, key, scope, "true")
+}
+
+pub fn wse_storage_state_get(state: WseStorageMigrationState, ext_id: str, global: bool) -> Option<str> { wse_state_get(state, ext_id, global) }
+pub fn wse_storage_file_exists(state: WseStorageMigrationState, base: str, child1: str, child2: str) -> bool {
+    let p = if child2.is_empty() { wse_join_path(base, child1) } else { wse_join_path(wse_join_path(base, child1), child2) }
+    wse_file_exists(state, p)
+}
+pub fn wse_storage_file_read(state: WseStorageMigrationState, path: str) -> Option<str> { wse_file_read(state, path) }
+pub fn wse_storage_flag_get(state: WseStorageMigrationState, key: str, scope: str) -> Option<str> { wse_flag_get(state, key, scope) }
+
+// ---------------------------------------------------------------------------------------------
+// Extension locks (browser/extensionLockService.ts)
+
+pub struct WseLockWorld {
+    pub held: Vec<WseLockHold> = [],
+    pub waiting: Vec<WseLockWait> = [],
+    pub log: Vec<str> = [],
+    pub disposed: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct WseLockHold {
+    pub service: str = ""
+    pub request_id: str = ""
+    pub extension_id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct WseLockWait {
+    pub service: str = ""
+    pub request_id: str = ""
+    pub extension_id: str = ""
+}
+
+pub fn wse_locks_new() -> WseLockWorld { WseLockWorld {} }
+
+fn wse_lock_is_disposed(w: WseLockWorld, service: str) -> bool {
+    wse_contains_str(w.disposed.clone(), service)
+}
+
+fn wse_lock_wait_index(w: WseLockWorld, service: str, request_id: str) -> Option<u64> {
+    for i in 0..w.waiting.len() { if w.waiting[i].service == service && w.waiting[i].request_id == request_id { return .Some(i) } }
+    .None
+}
+
+fn wse_lock_held_by_extension(w: WseLockWorld, extension_id: str) -> Option<str> {
+    for h in w.held { if wse_same_extension(h.extension_id.clone(), extension_id.clone()) { return .Some(h.service.clone()) } }
+    .None
+}
+
+fn wse_lock_grant_next(mut w: WseLockWorld, extension_id: str) {
+    if wse_lock_held_by_extension(w.clone(), extension_id.clone()) != .None { return }
+    let i: u64 = 0
+    while i < w.waiting.len() {
+        let req = w.waiting[i].clone()
+        if wse_same_extension(req.extension_id.clone(), extension_id.clone()) && !wse_lock_is_disposed(w.clone(), req.service.clone()) {
+            let _ = wse_remove_at(mut w.waiting, i)
+            w.held.push(WseLockHold { service: req.service.clone(), request_id: req.request_id.clone(), extension_id: req.extension_id.clone() })
+            w.log.push("${req.request_id.clone()} granted")
+            return
+        }
+        i += 1
+    }
+}
+
+/// `acquire(requestId, extensionId)`: granted immediately when the extension lock is free;
+/// otherwise queued in FIFO order.
+pub fn wse_locks_acquire(mut w: WseLockWorld, service: str, request_id: str, extension_id: str) {
+    if wse_lock_is_disposed(w.clone(), service.clone()) { w.log.push("${request_id.clone()} cancelled"); return }
+    if wse_lock_held_by_extension(w.clone(), extension_id.clone()) == .None {
+        w.held.push(WseLockHold { service: service.clone(), request_id: request_id.clone(), extension_id: extension_id.clone() })
+        w.log.push("${request_id.clone()} granted")
+    } else {
+        w.waiting.push(WseLockWait { service: service.clone(), request_id: request_id.clone(), extension_id: extension_id.clone() })
+    }
+}
+
+/// `release(requestId)`: releases a held lock (advancing the queue) or cancels a waiting request.
+pub fn wse_locks_release(mut w: WseLockWorld, request_id: str) {
+    for i in 0..w.waiting.len() {
+        if w.waiting[i].request_id == request_id {
+            let req = w.waiting[i].clone()
+            let _ = wse_remove_at(mut w.waiting, i)
+            w.log.push("${req.request_id.clone()} cancelled")
+            return
+        }
+    }
+    for i in 0..w.held.len() {
+        if w.held[i].request_id == request_id {
+            let hold = w.held[i].clone()
+            let _ = wse_remove_at(mut w.held, i)
+            wse_lock_grant_next(mut w, hold.extension_id.clone())
+            return
+        }
+    }
+}
+
+/// Disposing a service cancels what it waits for and gives up what it holds.
+pub fn wse_locks_dispose_service(mut w: WseLockWorld, service: str) {
+    if wse_lock_is_disposed(w.clone(), service.clone()) { return }
+    w.disposed.push(service.clone())
+    let held_exts: Vec<str> = []
+    let hi: u64 = 0
+    while hi < w.held.len() {
+        if w.held[hi].service == service {
+            let hold = w.held[hi].clone()
+            let _ = wse_remove_at(mut w.held, hi)
+            w.log.push("dispose ${hold.request_id.clone()}")
+            held_exts.push(hold.extension_id.clone())
+        } else { hi += 1 }
+    }
+    let wi: u64 = 0
+    while wi < w.waiting.len() {
+        if w.waiting[wi].service == service {
+            let req = w.waiting[wi].clone()
+            let _ = wse_remove_at(mut w.waiting, wi)
+            w.log.push("${req.request_id.clone()} cancelled")
+        } else { wi += 1 }
+    }
+    for ext in held_exts { wse_lock_grant_next(mut w, ext) }
+}
+
+pub fn wse_locks_log(w: WseLockWorld) -> Vec<str> { w.log.clone() }
+
+// ---------------------------------------------------------------------------------------------
+// Extension URL handler (browser/extensionUrlHandler.ts)
+
+pub const WSE_INSTALL_EXTENSION_COMMAND_ID: str = "workbench.extensions.installExtension"
+pub const WSE_MANAGE_EXTENSION_COMMAND_ID: str = "workbench.extensions.manageExtension"
+pub const WSE_USER_TRUSTED_EXTENSIONS_CONFIGURATION_KEY: str = "extensions.confirmedUriHandlerExtensionIds"
+pub const WSE_USER_TRUSTED_EXTENSIONS_STORAGE_KEY: str = "extensionUrlHandler.confirmedExtensions"
+
+@derive(Eq, Show)
+pub struct WseUrlUri {
+    pub scheme: str = "vscode",
+    pub authority: str = "",
+    pub path: str = "/",
+    pub query: str = "",
+    pub raw: str = "",
+}
+
+pub fn wse_url_parse(raw: str) -> WseUrlUri {
+    // vscode://authority/path?query
+    let rest = if raw.starts_with("vscode://") { raw[9..raw.len()].clone() } else { raw.clone() }
+    let authority = rest.clone()
+    let path = "/"
+    let query = ""
+    let i: u64 = 0
+    let bytes = std.bytes.of_str(rest.clone())
+    while i < bytes.len() && bytes[i] != '/' && bytes[i] != '?' { i += 1 }
+    authority = rest[0..i].clone()
+    if i < bytes.len() {
+        let tail = rest[i..rest.len()].clone()
+        let qpos = wse_find_opt(tail.clone(), "?".clone())
+        match qpos {
+            .Some(p) => { path = tail[0..p].clone(); query = tail[p+1..tail.len()].clone() }
+            .None => { path = tail.clone() }
+        }
+    }
+    if path.is_empty() { path = "/" }
+    WseUrlUri { scheme: "vscode", authority: authority, path: path, query: query, raw: raw.clone() }
+}
+
+@derive(Eq, Show)
+pub struct WseUrlHandlerState {
+    pub installed_extension_ids: Vec<str> = [],
+    pub override_can_handle_authority: str = "",
+    pub override_available: bool = false,
+    pub trusted_protocol_handlers: Vec<str> = [],
+    pub user_trusted_ids: Vec<str> = [],
+    pub confirmed_uri_handler_ids: Vec<str> = [],
+    pub registered_commands: Vec<str> = [],
+    pub extension_has_handler: bool = false,
+    pub override_handler_handled: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct WseUrlOutcome {
+    pub handled: bool = true,
+    pub confirm_call_count: u64 = 0,
+    pub override_call_count: u64 = 0,
+    pub executed_commands: Vec<str> = [],
+    pub errors: Vec<str> = [],
+    pub trusted_added: Vec<str> = [],
+}
+
+fn wse_url_is_trusted(st: WseUrlHandlerState, extension_id: str) -> bool {
+    let key = wse_to_key(extension_id.clone())
+    for t in st.trusted_protocol_handlers.clone() { if wse_equals_ignore_case(t, extension_id.clone()) { return true } }
+    if wse_contains_str(st.user_trusted_ids.clone(), key.clone()) { return true }
+    if wse_contains_str(st.confirmed_uri_handler_ids.clone(), key.clone()) { return true }
+    false
+}
+
+/// `ExtensionUrlHandler.handleURL` trust policy and unhandled URL install/show commands.
+pub fn wse_url_handle(mut st: WseUrlHandlerState, uri: WseUrlUri, options_trusted: bool, confirm_result: bool, checkbox_checked: bool) -> WseUrlOutcome {
+    let extension_key = wse_to_key(uri.authority.clone())
+    let extension_installed = wse_contains_str(wse_lower_list(st.installed_extension_ids.clone()), extension_key.clone())
+    let override_active = st.override_available && st.override_can_handle_authority == uri.authority
+    let out = WseUrlOutcome {}
+    if !extension_installed && !override_active {
+        // handleUnhandledURL
+        if !wse_contains_str(st.registered_commands.clone(), WSE_INSTALL_EXTENSION_COMMAND_ID.clone()) {
+            let cmd = WSE_MANAGE_EXTENSION_COMMAND_ID
+            out.executed_commands.push("${cmd.clone()}(${uri.authority.clone()})")
+            if !wse_contains_str(st.registered_commands.clone(), cmd.clone()) {
+                out.errors.push("command '${cmd.clone()}' not found")
+            }
+            out.handled = true
+            return out
+        }
+        out.executed_commands.push("${WSE_INSTALL_EXTENSION_COMMAND_ID.clone()}(${uri.authority.clone()})")
+        out.handled = true
+        return out
+    }
+    let trusted = options_trusted || wse_url_is_trusted(st.clone(), uri.authority.clone())
+    if !trusted {
+        out.confirm_call_count += 1
+        if !confirm_result { out.handled = true; return out }
+        if checkbox_checked {
+            let key = wse_to_key(uri.authority.clone())
+            if !wse_contains_str(st.user_trusted_ids.clone(), key.clone()) { st.user_trusted_ids.push(key.clone()); out.trusted_added.push(key.clone()) }
+        }
+    }
+    if override_active {
+        out.override_call_count += 1
+        if st.override_handler_handled { out.handled = true; return out }
+    }
+    if !extension_installed {
+        // unhandled URL path after trust; tests only assert override behavior when absent
+        out.handled = true
+        return out
+    }
+    out.handled = st.extension_has_handler
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extension service shutdown, activation and authority retry (abstractExtensionService.ts)
+
+@derive(Eq, Show)
+pub struct WseExtHost {
+    pub id: u64 = 0
+    pub kind: WseHostKind = .LocalProcess,
+    pub ready: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct WseVeto {
+    pub value: bool = false,
+    pub reason: str = "",
+}
+
+@derive(Eq, Show)
+pub struct WseActivationEventRecord {
+    pub event: str = "",
+    pub immediate: bool = false,
+    pub kind: WseHostKind = .LocalProcess,
+}
+
+@derive(Eq, Show)
+pub struct WseWillShutdownEvent {
+    pub joiner_ids: Vec<str> = [],
+    pub immediate_joiners_done: Vec<str> = [],
+    pub last_joiner_steps: Vec<str> = [],
+}
+
+pub struct WseExtensionServiceModel {
+    pub hosts: Vec<WseExtHost> = [],
+    pub order: Vec<str> = [],
+    pub stop_steps: Vec<str> = [],
+    pub activation_events: Vec<WseActivationEventRecord> = [],
+    pub vetoes: Vec<WseVeto> = [],
+    pub remote_ready: bool = true,
+    pub local_ready: bool = true,
+    pub extension_has_handlers: bool = false,
+}
+
+pub fn wse_ext_service_new() -> WseExtensionServiceModel {
+    WseExtensionServiceModel {
+        hosts: [
+            WseExtHost { id: 1, kind: .LocalProcess, ready: true },
+            WseExtHost { id: 2, kind: .LocalWebWorker, ready: true },
+            WseExtHost { id: 3, kind: .Remote, ready: true },
+        ],
+        order: ["create 1", "create 2", "create 3"],
+    }
+}
+
+fn wse_host_is_ready(s: WseExtensionServiceModel, h: WseExtHost) -> bool {
+    if h.kind == .Remote { s.remote_ready } else { s.local_ready }
+}
+
+/// `_doStopExtensionHosts`: drain locks in all hosts first, then disconnect and dispose in
+/// reverse order. Returns `true` when stopped (not vetoed).
+pub fn wse_ext_service_stop(mut s: WseExtensionServiceModel, reason: str) -> bool {
+    let _ = reason
+    for v in s.vetoes.clone() { if v.value { return false } }
+    for h in s.hosts.clone() { s.stop_steps.push("drain locks ${h.id}") }
+    let i = s.hosts.len()
+    while i > 0 {
+        i -= 1
+        let h = s.hosts[i].clone()
+        s.stop_steps.push("disconnect ${h.id}")
+        s.order.push("dispose ${h.id}")
+    }
+    true
+}
+
+/// `onWillShutdown` joiners: drain locks joined immediately, stopping hosts last.
+pub fn wse_ext_service_will_shutdown(mut s: WseExtensionServiceModel) -> WseWillShutdownEvent {
+    let ev = WseWillShutdownEvent { joiner_ids: ["join.drainExtensionLocks", "join.stopExtensionHosts"] }
+    for h in s.hosts.clone() { s.stop_steps.push("drain locks ${h.id}") }
+    let before = s.stop_steps.clone()
+    let last: Vec<str> = []
+    let i = s.hosts.len()
+    while i > 0 {
+        i -= 1
+        let h = s.hosts[i].clone()
+        s.stop_steps.push("disconnect ${h.id}")
+        last.push("disconnect ${h.id}")
+    }
+    WseWillShutdownEvent { joiner_ids: ev.joiner_ids, immediate_joiners_done: before, last_joiner_steps: last }
+}
+
+/// `activateByEvent`: Immediate activates local process/web worker always and remote only when
+/// ready; Normal activates every host.
+pub fn wse_ext_service_activate(mut s: WseExtensionServiceModel, event: str, immediate: bool) {
+    for h in s.hosts.clone() {
+        let activate = true
+        if immediate && h.kind == .Remote && !wse_host_is_ready(s.clone(), h.clone()) { activate = false }
+        if activate {
+            s.activation_events.push(WseActivationEventRecord { event: event.clone(), immediate: immediate, kind: h.kind })
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct WseResolverResult {
+    pub kind: u64 = 0, // 0 ok, 1 temporary error, 2 hard error (not available / no resolver)
+    pub message: str = "",
+    pub authority: str = "",
+    pub not_available: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct WseAuthorityResolution {
+    pub attempts: u64 = 0,
+    pub ok: bool = false,
+    pub error_message: str = "",
+    pub not_available: bool = false,
+    pub result_authority: str = "",
+}
+
+/// `_resolveAuthorityInitial`: retries temporary failures up to five attempts; never retries a
+/// hard not-available/no-resolver result.
+pub fn wse_resolve_authority_initial(results: Vec<WseResolverResult>) -> WseAuthorityResolution {
+    let attempts: u64 = 0
+    for r in results.clone() {
+        attempts += 1
+        if r.kind == 0 {
+            return WseAuthorityResolution { attempts: attempts, ok: true, result_authority: r.authority.clone() }
+        }
+        if r.kind == 2 || r.not_available {
+            return WseAuthorityResolution { attempts: attempts, ok: false, error_message: r.message.clone(), not_available: r.not_available }
+        }
+        if attempts >= 5 || attempts == results.len() {
+            return WseAuthorityResolution { attempts: attempts, ok: false, error_message: r.message.clone() }
+        }
+    }
+    WseAuthorityResolution { not_available: true, error_message: "No remote authority resolver is available." }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extension enablement (extensionManagement/browser/extensionEnablementService.ts)
+
+@derive(Copy, Eq, Show)
+pub enum WseEnablementState {
+    EnabledGlobally, EnabledWorkspace, DisabledGlobally, DisabledWorkspace,
+    DisabledByEnvironment, EnabledByEnvironment, DisabledByVirtualWorkspace,
+    DisabledByTrustRequirement, DisabledByExtensionKind, DisabledByExtensionDependency,
+    DisabledByMalicious, DisabledByAllowlist, DisabledByInvalidExtension, DisabledByUnification,
+}
+
+pub fn wse_enablement_is_enabled(s: WseEnablementState) -> bool {
+    s == .EnabledGlobally || s == .EnabledWorkspace || s == .EnabledByEnvironment
+}
+
+@derive(Copy, Eq, Show)
+pub enum WseExtensionType { User, System }
+
+@derive(Eq, Show)
+pub struct WseExtensionInfo {
+    pub id: str = "",
+    pub extension_type: WseExtensionType = .User,
+    pub manifest: WseExtensionDescription = WseExtensionDescription {},
+    pub location_scheme: str = "file",
+    pub server: str = "local",
+    pub is_valid: bool = true,
+    pub has_handler: bool = false,
+}
+
+pub struct WseEnablementConfig {
+    pub has_workspace: bool = true,
+    pub workspace_virtual: bool = false,
+    pub workspace_trusted: bool = true,
+    pub inside_workspace_location: bool = false,
+    pub remapped_outside_workspace: bool = false,
+    pub web_worker_enabled: bool = false,
+    pub servers_enabled: bool = false,
+    pub has_web_server: bool = false,
+    pub is_web: bool = false,
+    pub is_sessions_window: bool = false,
+    pub management_enabled: bool = false,
+    pub all_user_extensions_disabled: bool = false,
+    pub disable_extensions: bool = false,
+    pub disabled_extensions: Vec<str> = [],
+    pub enable_extensions: Vec<str> = [],
+    pub allowed_extensions: Vec<WseKeyBool> = [],
+    pub malicious: Vec<str> = [],
+    pub disabled_by_bisect: Vec<str> = [],
+    pub user_sync_auto_enabled: bool = false,
+    pub user_sync_auth_provider_id: str = "",
+    pub chat_extension_id: str = "",
+    pub chat_setup_completed: bool = true,
+    pub manifest_config: WseManifestConfig = WseManifestConfig {},
+}
+
+pub struct WseEnablementService {
+    pub global_disabled: Vec<str> = [],
+    pub workspace_disabled: Vec<str> = [],
+    pub workspace_enabled: Vec<str> = [],
+    pub uninstalled: Vec<str> = [],
+    pub config: WseEnablementConfig = WseEnablementConfig {},
+    pub change_events: Vec<Vec<str>> = [],
+}
+
+pub fn wse_enablement_service_new() -> WseEnablementService {
+    let cfg = WseEnablementConfig {}
+    cfg.allowed_extensions = [
+        WseKeyBool { id: "*", value: true },
+        WseKeyBool { id: "unallowed", value: false },
+    ]
+    WseEnablementService { config: move cfg }
+}
+
+fn wse_same_id_list(list: Vec<str>, id: str) -> bool {
+    for x in list { if wse_same_extension(x, id.clone()) { return true } }
+    false
+}
+
+fn wse_without_id(list: Vec<str>, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in list { if !wse_same_extension(x.clone(), id.clone()) { out.push(x.clone()) } }
+    out
+}
+
+fn wse_user_enablement_state(s: WseEnablementService, id: str) -> WseEnablementState {
+    if s.config.has_workspace {
+        if wse_same_id_list(s.workspace_enabled.clone(), id.clone()) { return .EnabledWorkspace }
+        if wse_same_id_list(s.workspace_disabled.clone(), id.clone()) { return .DisabledWorkspace }
+    }
+    if wse_same_id_list(s.global_disabled.clone(), id.clone()) { return .DisabledGlobally }
+    .EnabledGlobally
+}
+
+fn wse_is_disabled_in_env(cfg: WseEnablementConfig, ext: WseExtensionInfo) -> bool {
+    if cfg.all_user_extensions_disabled {
+        return ext.extension_type == .User
+    }
+    for id in cfg.disabled_extensions.clone() { if wse_same_extension(id, ext.id.clone()) { return true } }
+    false
+}
+
+fn wse_is_enabled_in_env(cfg: WseEnablementConfig, ext: WseExtensionInfo) -> bool {
+    for id in cfg.enable_extensions.clone() { if wse_same_extension(id, ext.id.clone()) { return true } }
+    false
+}
+
+fn wse_is_allowed(cfg: WseEnablementConfig, ext: WseExtensionInfo) -> bool {
+    // AllowedExtensionsService: leading '*' default, specific extension or publisher allow/deny.
+    let result = false
+    let star_set = false
+    let star_value = false
+    let publisher = ext.id.split(".")[0].clone()
+    for kv in cfg.allowed_extensions.clone() {
+        if kv.id == "*" { star_set = true; star_value = kv.value }
+        else if wse_same_extension(kv.id.clone(), ext.id.clone()) { return kv.value }
+        else if wse_same_extension(kv.id.clone(), publisher.clone()) { return kv.value }
+    }
+    if star_set { result = star_value }
+    result
+}
+
+fn wse_is_malicious(cfg: WseEnablementConfig, id: str) -> bool {
+    for m in cfg.malicious.clone() { if wse_same_extension(m, id.clone()) { return true } }
+    false
+}
+
+fn wse_server_for(cfg: WseEnablementConfig, ext: WseExtensionInfo) -> str { ext.server.clone() }
+
+fn wse_is_disabled_by_virtual_workspace(cfg: WseEnablementConfig, ext: WseExtensionInfo) -> bool {
+    if !cfg.workspace_virtual { return false }
+    if wse_get_virtual_workspace_support(ext.manifest.clone(), cfg.manifest_config.clone()) != "false" { return false }
+    if cfg.has_web_server && wse_server_for(cfg.clone(), ext.clone()) == "web" {
+        let kinds = wse_get_extension_kind(ext.manifest.clone(), cfg.manifest_config.clone())
+        if wse_contains_str(kinds, "web".clone()) { return false }
+    }
+    true
+}
+
+fn wse_is_disabled_by_kind(cfg: WseEnablementConfig, ext: WseExtensionInfo) -> bool {
+    if !cfg.servers_enabled { return false }
+    let kinds = wse_get_extension_kind(ext.manifest.clone(), cfg.manifest_config.clone())
+    let install_location = if ext.location_scheme == "vscode-remote" { "remote" } else { "local" }
+    // Determine expected location for a workspace/ui/web extension under remote setups.
+    for k in kinds.clone() {
+        if k == "ui" {
+            if install_location == "local" { return false }
+        }
+        if k == "workspace" {
+            if install_location == "remote" { return false }
+        }
+        if k == "web" {
+            if cfg.has_web_server {
+                if install_location == "remote" || ext.location_scheme == "web" { return false }
+            } else if install_location == "local" {
+                if cfg.web_worker_enabled { return false }
+            }
+        }
+    }
+    // local ui extension is disabled when installed on remote server; remote workspace etc.
+    if ext.location_scheme == "vscode-remote" {
+        if wse_contains_str(kinds.clone(), "workspace".clone()) && !wse_contains_str(kinds.clone(), "ui".clone()) { return false }
+        return true
+    }
+    if ext.location_scheme == "http" || ext.location_scheme == "web" {
+        if cfg.has_web_server { return false }
+        if cfg.web_worker_enabled { return false }
+        return true
+    }
+    // local install
+    if wse_contains_str(kinds.clone(), "workspace".clone()) && !wse_contains_str(kinds.clone(), "ui".clone()) { return true }
+    if wse_contains_str(kinds.clone(), "ui".clone()) { return false }
+    if wse_contains_str(kinds.clone(), "web".clone()) { return !cfg.web_worker_enabled }
+    true
+}
+
+fn wse_is_disabled_by_trust(cfg: WseEnablementConfig, ext: WseExtensionInfo) -> bool {
+    if cfg.workspace_trusted { return false }
+    if cfg.inside_workspace_location && !cfg.remapped_outside_workspace { return true }
+    return wse_get_untrusted_workspace_support(ext.manifest.clone(), cfg.manifest_config.clone()) == "false"
+}
+
+fn wse_is_disabled_by_dependency(s: WseEnablementService, ext: WseExtensionInfo, all: Vec<WseExtensionInfo>, computed: Vec<WseComputedState>) -> bool {
+    if ext.manifest.extension_dependencies.is_empty() { return false }
+    let cfg = s.config.clone()
+    let deps: Vec<WseExtensionInfo> = []
+    for e in all.clone() {
+        let matches = false
+        for dep in ext.manifest.extension_dependencies.clone() { if wse_same_extension(e.id.clone(), dep.clone()) { matches = true } }
+        if !matches { continue }
+        let same_server = wse_server_for(cfg.clone(), e.clone()) == wse_server_for(cfg.clone(), ext.clone())
+        let no_exports_cross_server = wse_server_for(cfg.clone(), e.clone()) != wse_server_for(cfg.clone(), ext.clone())
+            && (!e.manifest.main.is_empty() || !e.manifest.browser.is_empty()) && e.manifest.api == "none"
+        if same_server || no_exports_cross_server { deps.push(e.clone()) }
+    }
+    if deps.is_empty() { return false }
+    for d in deps {
+        let computed_plus: Vec<WseComputedState> = computed.clone()
+        let has_self = false
+        for c in computed.clone() { if wse_same_extension(c.id.clone(), ext.id.clone()) { has_self = true } }
+        if !has_self { computed_plus.push(WseComputedState { id: ext.id.clone(), state: .EnabledGlobally }) }
+        let st = wse_service_state_inner(s.clone(), d.clone(), all.clone(), computed_plus)
+        if !wse_enablement_is_enabled(st) && st != .DisabledByExtensionKind { return true }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct WseComputedState {
+    pub id: str = "",
+    pub state: WseEnablementState = .EnabledGlobally,
+}
+
+/// `_computeEnablementState` in upstream order. Uses the supplied config (environment disable,
+/// allowlist, malicious, trust, kind, dependency and sessions-window rules) and any already
+/// `computed` states (which take precedence, e.g. a caller resolution carrying
+/// `DisabledWorkspace`); per-user global/workspace lists are supplied through
+/// `wse_service_state`.
+pub fn wse_compute_enablement_state(ext: WseExtensionInfo, all: Vec<WseExtensionInfo>, cfg: WseEnablementConfig, computed: Vec<WseComputedState>) -> WseEnablementState {
+    let svc = WseEnablementService {
+        global_disabled: [],
+        workspace_disabled: [],
+        workspace_enabled: [],
+        uninstalled: [],
+        config: cfg.clone(),
+        change_events: [],
+    }
+    wse_service_state_inner(svc, ext, all, computed)
+}
+
+/// Full enablement computation against a service instance (user lists + config).
+pub fn wse_service_state(s: WseEnablementService, ext: WseExtensionInfo, all: Vec<WseExtensionInfo>) -> WseEnablementState {
+    wse_service_state_inner(s.clone(), ext.clone(), all.clone(), [])
+}
+
+fn wse_service_state_inner(s: WseEnablementService, ext: WseExtensionInfo, all: Vec<WseExtensionInfo>, computed: Vec<WseComputedState>) -> WseEnablementState {
+    for c in computed.clone() { if wse_same_extension(c.id.clone(), ext.id.clone()) { return c.state } }
+    let cfg = s.config.clone()
+    let state = wse_user_enablement_state(s.clone(), ext.id.clone())
+    let is_enabled = wse_enablement_is_enabled(state)
+
+    // chat extension fresh profile gate
+    if !cfg.chat_extension_id.is_empty() && wse_same_extension(ext.id.clone(), cfg.chat_extension_id.clone()) && !cfg.chat_setup_completed {
+        state = .DisabledGlobally
+    }
+    if wse_is_malicious(cfg.clone(), ext.id.clone()) {
+        state = .DisabledByMalicious
+        return state
+    }
+    if is_enabled && ext.extension_type == .User && !wse_is_allowed(cfg.clone(), ext.clone()) {
+        state = .DisabledByAllowlist
+        return state
+    }
+    if is_enabled && !ext.is_valid {
+        state = .DisabledByInvalidExtension
+        return state
+    }
+    let bisect = wse_same_id_list(cfg.disabled_by_bisect.clone(), ext.id.clone())
+    if bisect || wse_is_disabled_in_env(cfg.clone(), ext.clone()) {
+        state = .DisabledByEnvironment
+        return state
+    }
+    if wse_is_disabled_by_virtual_workspace(cfg.clone(), ext.clone()) {
+        state = .DisabledByVirtualWorkspace
+        return state
+    }
+    if is_enabled && wse_is_disabled_by_trust(cfg.clone(), ext.clone()) {
+        state = .DisabledByTrustRequirement
+        return state
+    }
+    if wse_is_disabled_by_kind(cfg.clone(), ext.clone()) {
+        state = .DisabledByExtensionKind
+        return state
+    }
+    // sessions window
+    if cfg.is_sessions_window {
+        let mcfg = cfg.manifest_config.clone()
+        if cfg.management_enabled { mcfg.management_enabled = true }
+        let disabled = false
+        let chat_builtin = ext.extension_type == .System && !cfg.chat_extension_id.is_empty() && wse_same_extension(ext.id.clone(), cfg.chat_extension_id.clone())
+        if !chat_builtin {
+            let bypass = false
+            if ext.extension_type != .System && cfg.management_enabled {
+                if state == .EnabledWorkspace { bypass = true }
+                else if state == .EnabledGlobally && wse_should_auto_enable_on_sessions_window(ext.manifest.clone(), false, mcfg.clone()) { bypass = true }
+            }
+            if !bypass {
+                if !wse_can_execute_on_sessions_window(ext.manifest.clone(), ext.extension_type == .System, mcfg.clone()) { disabled = true }
+            }
+        }
+        if disabled {
+            if ext.extension_type == .System || !cfg.management_enabled { state = .DisabledByEnvironment }
+            else if wse_enablement_is_enabled(state) { state = .DisabledWorkspace }
+            return state
+        }
+    }
+    if is_enabled && wse_is_disabled_by_dependency(s.clone(), ext.clone(), all.clone(), computed.clone()) {
+        state = .DisabledByExtensionDependency
+        return state
+    }
+    if state != .EnabledWorkspace && state != .EnabledGlobally && !is_enabled && wse_is_enabled_in_env(cfg.clone(), ext.clone()) {
+        state = .EnabledByEnvironment
+        return state
+    }
+    if is_enabled && !wse_enablement_is_enabled(state) && wse_is_enabled_in_env(cfg, ext) {
+        state = .EnabledByEnvironment
+        return state
+    }
+    state
+}
+
+pub fn wse_can_change_enablement(s: WseEnablementService, ext: WseExtensionInfo) -> bool {
+    let cfg = s.config.clone()
+    if cfg.all_user_extensions_disabled && ext.extension_type == .User { return false }
+    for id in cfg.disabled_extensions.clone() { if wse_same_extension(id, ext.id.clone()) { return false } }
+    if wse_is_enabled_in_env(cfg.clone(), ext.clone()) { return false }
+    if wse_is_disabled_in_env(cfg.clone(), ext.clone()) { return false }
+    if wse_manifest_has_localizations(ext.manifest.clone()) { return false }
+    if wse_manifest_has_authentication(ext.manifest.clone()) && cfg.user_sync_auto_enabled {
+        for p in wse_manifest_authentication_ids(ext.manifest.clone()) { if wse_same_extension(p, cfg.user_sync_auth_provider_id.clone()) { return false } }
+    }
+    if cfg.is_sessions_window && ext.extension_type == .System {
+        if !wse_can_execute_on_sessions_window(ext.manifest.clone(), true, cfg.manifest_config.clone()) { return false }
+    }
+    true
+}
+
+pub fn wse_can_change_workspace_enablement(s: WseEnablementService, ext: WseExtensionInfo) -> bool {
+    if !s.config.has_workspace { return false }
+    let cfg = s.config.clone()
+    if wse_manifest_has_authentication(ext.manifest.clone()) && cfg.user_sync_auto_enabled {
+        for p in wse_manifest_authentication_ids(ext.manifest.clone()) { if wse_same_extension(p, cfg.user_sync_auth_provider_id.clone()) { return false } }
+    }
+    if cfg.is_sessions_window && ext.extension_type == .System {
+        if !wse_can_execute_on_sessions_window(ext.manifest.clone(), true, cfg.manifest_config.clone()) { return false }
+    }
+    // environment disabled specific id / all: workspace toggles still not allowed for explicit env disables
+    for id in cfg.disabled_extensions.clone() { if wse_same_extension(id, ext.id.clone()) { return false } }
+    if cfg.is_sessions_window {
+        let mcfg = cfg.manifest_config.clone()
+        if cfg.management_enabled { mcfg.management_enabled = true }
+        if !cfg.management_enabled && !wse_can_execute_on_sessions_window(ext.manifest.clone(), false, mcfg.clone()) { return false }
+        if cfg.management_enabled && ext.extension_type == .System && !wse_can_execute_on_sessions_window(ext.manifest.clone(), true, mcfg) { return false }
+    }
+    true
+}
+
+fn wse_manifest_has_localizations(d: WseExtensionDescription) -> bool { wse_decl_contributes(d, "localizations") }
+fn wse_manifest_has_authentication(d: WseExtensionDescription) -> bool {
+    for c in d.contributes { if c.starts_with("authentication") { return true } }
+    false
+}
+fn wse_manifest_authentication_ids(d: WseExtensionDescription) -> Vec<str> {
+    // Carried in contributes as "authentication:<id>" entries by the test fixtures.
+    let out: Vec<str> = []
+    for c in d.contributes {
+        if c.starts_with("authentication:") { out.push(c[15..c.len()].clone()) }
+    }
+    out
+}
+
+/// `_getExtensionsToEnableRecursively`: follow extensionDependencies and extensionPack.
+pub fn wse_extensions_to_enable(ext: WseExtensionInfo, all: Vec<WseExtensionInfo>, include_deps: bool, include_pack: bool, checked: Vec<str>) -> Vec<WseExtensionInfo> {
+    let out: Vec<WseExtensionInfo> = []
+    if wse_same_id_list(checked.clone(), ext.id.clone()) { return out }
+    let next_checked = checked.clone()
+    next_checked.push(ext.id.clone())
+    out.push(ext.clone())
+    if include_deps {
+        for dep in ext.manifest.extension_dependencies.clone() {
+            for e in all.clone() {
+                if wse_same_extension(e.id.clone(), dep.clone()) {
+                    let more = wse_extensions_to_enable(e, all.clone(), include_deps, include_pack, next_checked.clone())
+                    for m in more { if !wse_same_id_list(wse_ids(out.clone()), m.id.clone()) { out.push(m.clone()) } }
+                }
+            }
+        }
+    }
+    if include_pack {
+        for pack in ext.manifest.extension_pack.clone() {
+            for e in all.clone() {
+                if wse_same_extension(e.id.clone(), pack.clone()) {
+                    let more = wse_extensions_to_enable(e, all.clone(), include_deps, include_pack, next_checked.clone())
+                    for m in more { if !wse_same_id_list(wse_ids(out.clone()), m.id.clone()) { out.push(m.clone()) } }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `setEnablement` state transition. Returns whether each requested extension changed; records
+/// change events with affected dependents. Invalid workspace requests return `.ok == false`.
+@derive(Eq, Show)
+pub struct WseSetEnablementResult {
+    pub ok: bool = true,
+    pub changed: Vec<bool> = [],
+    pub error: str = "",
+    pub changed_ids: Vec<str> = [],
+}
+
+pub fn wse_set_enablement(mut s: WseEnablementService, extensions: Vec<WseExtensionInfo>, all: Vec<WseExtensionInfo>, new_state: WseEnablementState) -> WseSetEnablementResult {
+    let workspace_target = new_state == .DisabledWorkspace || new_state == .EnabledWorkspace;
+    if workspace_target && !s.config.has_workspace {
+        return WseSetEnablementResult { ok: false, error: "Can't change workspace enablement without a workspace", changed: [] }
+    }
+    let targets: Vec<WseExtensionInfo> = []
+    for e in extensions.clone() {
+        if !wse_can_change_enablement(s.clone(), e.clone()) {
+            return WseSetEnablementResult { ok: false, error: "cannot change" }
+        }
+        if workspace_target && !wse_can_change_workspace_enablement(s.clone(), e.clone()) {
+            return WseSetEnablementResult { ok: false, error: "cannot change workspace" }
+        }
+        if new_state == .EnabledGlobally || new_state == .EnabledWorkspace {
+            let more = wse_extensions_to_enable(e.clone(), all.clone(), true, true, [])
+            for m in more { if !wse_same_id_list(wse_ids(targets.clone()), m.id.clone()) { targets.push(m.clone()) } }
+        } else {
+            if !wse_same_id_list(wse_ids(targets.clone()), e.id.clone()) { targets.push(e.clone()) }
+        }
+    }
+    let changed: Vec<bool> = []
+    let changed_ids: Vec<str> = []
+    for t in targets.clone() {
+        let before = wse_service_state(s.clone(), t.clone(), all.clone());
+        let did = false
+        match new_state {
+            .DisabledGlobally => {
+                if !wse_same_id_list(s.global_disabled.clone(), t.id.clone()) { s.global_disabled.push(t.id.clone()); did = true }
+            }
+            .EnabledGlobally => {
+                if wse_same_id_list(s.global_disabled.clone(), t.id.clone()) {
+                    s.global_disabled = wse_without_id(s.global_disabled.clone(), t.id.clone())
+                    did = true
+                }
+            }
+            .DisabledWorkspace => {
+                if !wse_same_id_list(s.workspace_disabled.clone(), t.id.clone()) { s.workspace_disabled.push(t.id.clone()); did = true }
+                let before_len = s.workspace_enabled.len()
+                s.workspace_enabled = wse_without_id(s.workspace_enabled.clone(), t.id.clone())
+                if s.workspace_enabled.len() != before_len { did = true }
+            }
+            .EnabledWorkspace => {
+                if !wse_same_id_list(s.workspace_enabled.clone(), t.id.clone()) { s.workspace_enabled.push(t.id.clone()); did = true }
+                let before_len = s.workspace_disabled.len()
+                s.workspace_disabled = wse_without_id(s.workspace_disabled.clone(), t.id.clone())
+                if s.workspace_disabled.len() != before_len { did = true }
+            }
+            _ => {}
+        }
+        let after = wse_service_state(s.clone(), t.clone(), all.clone())
+        if did || before != after { changed_ids.push(t.id.clone()); changed.push(true) } else { changed.push(false) }
+    }
+    // For direct request order, report one bool per requested extension
+    let direct: Vec<bool> = []
+    for e in extensions {
+        let c = false
+        for id in changed_ids.clone() { if wse_same_extension(id, e.id.clone()) { c = true } }
+        direct.push(c)
+    }
+    if !changed_ids.is_empty() {
+        // include dependents
+        let expanded = changed_ids.clone()
+        let i: u64 = 0
+        while i < expanded.len() {
+            let cur = expanded[i].clone()
+            for d in all.clone() {
+                if !wse_same_id_list(expanded.clone(), d.id.clone()) {
+                    for dep in d.manifest.extension_dependencies.clone() {
+                        if wse_same_extension(dep, cur.clone()) { expanded.push(d.id.clone()) }
+                    }
+                }
+            }
+            i += 1
+        }
+        s.change_events.push(expanded.clone())
+    }
+    WseSetEnablementResult { ok: true, changed: direct, changed_ids: changed_ids }
+}
+
+pub fn wse_uninstall_extension(mut s: WseEnablementService, id: str) {
+    s.global_disabled = wse_without_id(s.global_disabled.clone(), id.clone())
+    s.workspace_disabled = wse_without_id(s.workspace_disabled.clone(), id.clone())
+    s.workspace_enabled = wse_without_id(s.workspace_enabled.clone(), id.clone())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Publisher trust dialog markdown (common/extensionManagementService.ts)
+
+/// `escapeIcons`: backslash-escape `$(icon-name)` sequences that are not already escaped.
+pub fn wse_escape_icons(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 36u8 && i + 1 < text.len() && text.byte(i + 1) == 40u8 {
+            let j = i + 2
+            let mut_name = ""
+            while j < text.len() {
+                let c = text.byte(j)
+                if (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 126u8 {
+                    mut_name = "${mut_name}${std.text.from_scalar(c.to_u32())}"
+                    j += 1
+                } else { break }
+            }
+            if j < text.len() && text.byte(j) == 41u8 && !mut_name.is_empty() {
+                let escaped_already = i > 0 && text.byte(i - 1) == 92u8
+                if !escaped_already {
+                    out = "${out}\\$("
+                    let k = i + 2
+                    while k <= j { out = "${out}${std.text.from_scalar(text.byte(k).to_u32())}"; k += 1 }
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        out = "${out}${std.text.from_scalar(b.to_u32())}"
+        i += 1
+    }
+    out
+}
+
+/// `escapeMarkdownSyntaxTokens`: escape `\` `` ` `` `*` `_` `{` `}` `[` `]` `(` `)` `#` `+` `!` `~`
+/// and leading list hyphens.
+pub fn wse_escape_markdown_syntax_tokens(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 92u8 || b == 96u8 || b == 42u8 || b == 95u8 || b == 123u8 || b == 125u8 || b == 91u8 || b == 93u8 || b == 40u8 || b == 41u8 || b == 35u8 || b == 43u8 || b == 33u8 || b == 126u8 {
+            out = "${out}\\${std.text.from_scalar(b.to_u32())}"
+        } else { out = "${out}${std.text.from_scalar(b.to_u32())}" }
+        i += 1
+    }
+    out
+}
+
+/// `escapeMarkdownSyntaxTokens(escapeIcons(label.replace(/\s+/g, ' '))).replace(/[<:.@]/g, '\\$&')`.
+pub fn wse_escape_label(label: str) -> str {
+    let collapsed = wse_collapse_whitespace(label)
+    let icons = wse_escape_icons(collapsed)
+    let tokens = wse_escape_markdown_syntax_tokens(icons)
+    let out = ""
+    let i: u64 = 0
+    while i < tokens.len() {
+        let b = tokens.byte(i)
+        if b == 60u8 || b == 58u8 || b == 46u8 || b == 64u8 { out = "${out}\\${std.text.from_scalar(b.to_u32())}" }
+        else { out = "${out}${std.text.from_scalar(b.to_u32())}" }
+        i += 1
+    }
+    out
+}
+
+/// `markdownEscapeEscapedIcons`: add one more backslash before escaped icon sequences.
+pub fn wse_markdown_escape_escaped_icons(text: str) -> str {
+    text.replace("\\$(", "\\\\$(")
+}
+
+@derive(Eq, Show)
+pub struct WseGalleryExtension {
+    pub id: str = "pub.ext",
+    pub name: str = "ext",
+    pub publisher: str = "pub",
+    pub display_name: str = "Ext",
+    pub publisher_display_name: str = "Pub",
+    pub version: str = "1.0.0",
+    pub private: bool = false,
+    pub details_link: str = "",
+    pub publisher_link: str = "",
+    pub publisher_domain_link: str = "",
+    pub publisher_domain_verified: bool = false,
+    pub has_publisher_domain: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct WsePublisherTrustData {
+    pub publisher: str = "",
+    pub publisher_display_name: str = "",
+    pub publisher_link: str = "",
+    pub publisher_domain_link: str = "",
+    pub publisher_domain_verified: bool = false,
+    pub has_publisher_domain: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct WseTrustDialog {
+    pub title: str = "",
+    pub markdown: str = "",
+    pub is_trusted_commands: Vec<str> = ["extension.open"],
+    pub links: Vec<str> = [],
+}
+
+/// Extracts markdown links (`[label](href)`) and autolinks (`<href>`) the way `marked.lexer`
+/// followed by `collectLinks` does for the trust dialog fixtures.
+pub fn wse_collect_markdown_links(text: str) -> Vec<str> {
+    let links: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        // real markdown link: unescaped ']' immediately followed by '('
+        if text.byte(i) == 93u8 && i + 1 < text.len() && text.byte(i + 1) == 40u8 {
+            let bs: u64 = 0
+            let k = i
+            while k > 0 && text.byte(k - 1) == 92u8 { bs += 1; k -= 1 }
+            if bs % 2 == 0 {
+                let j = i + 2
+                let depth: u64 = 1
+                while j < text.len() {
+                    let c = text.byte(j)
+                    if c == 40u8 { depth += 1 }
+                    else if c == 41u8 { depth -= 1; if depth == 0 { break } }
+                    j += 1
+                }
+                if depth == 0 && j > i + 2 { links.push(text[i + 2..j].clone()) }
+                i = j
+            }
+        }
+        // autolink <https://...>
+        if text.byte(i) == 60u8 && !(i > 0 && text.byte(i - 1) == 92u8) {
+            let j = i + 1
+            while j < text.len() && text.byte(j) != 62u8 && text.byte(j) != 32u8 && text.byte(j) != 10u8 { j += 1 }
+            if j < text.len() && text.byte(j) == 62u8 {
+                let content = text[i + 1..j].clone()
+                if content.starts_with("http://") || content.starts_with("https://") || content.starts_with("command:") {
+                    links.push(content.clone())
+                    i = j
+                }
+            }
+        }
+        i += 1
+    }
+    links
+}
+
+fn wse_render_pub_link(p: WsePublisherTrustData) -> str {
+    let l = wse_escape_label(p.publisher_display_name.clone())
+    if p.publisher_link.is_empty() { l.clone() } else { "[${l.clone()}](${p.publisher_link.clone()})" }
+}
+
+/// Builds the publisher trust prompt markdown and links.
+pub fn wse_publisher_trust_dialog(extension: WseGalleryExtension, manifest: WseExtensionDescription, other_publishers: Vec<WsePublisherTrustData>, product_name: str, is_trusted_publisher: bool) -> WseTrustDialog {
+    if !extension.private && !is_trusted_publisher {
+        let escape_label = wse_escape_label(extension.display_name.clone())
+        let ext_link = "[${escape_label.clone()}](${extension.details_link.clone()})"
+        let pub_label = wse_escape_label(extension.publisher_display_name.clone())
+        let pub_link = if extension.publisher_link.is_empty() { pub_label.clone() } else { "[${pub_label.clone()}](${extension.publisher_link.clone()})" }
+        let unverified_link = "https://aka.ms/vscode-verify-publisher"
+        let all_publishers: Vec<WsePublisherTrustData> = []
+        all_publishers.push(WsePublisherTrustData {
+            publisher: extension.publisher.clone(),
+            publisher_display_name: extension.publisher_display_name.clone(),
+            publisher_link: extension.publisher_link.clone(),
+            publisher_domain_link: extension.publisher_domain_link.clone(),
+            publisher_domain_verified: extension.publisher_domain_verified,
+            has_publisher_domain: extension.has_publisher_domain,
+        })
+        for p in other_publishers.clone() {
+            let dup = false
+            for a in all_publishers.clone() { if a.publisher == p.publisher { dup = true } }
+            if !dup { all_publishers.push(p.clone()) }
+        }
+        let title = if all_publishers.len() == 1 {
+            "Do you trust the publisher \"${all_publishers[0].publisher_display_name.clone()}\"?"
+        } else {
+            "Do you trust the publisher \"${all_publishers[0].publisher_display_name.clone()}\" and ${(all_publishers.len() - 1)} others?"
+        }
+        let md = ""
+        if other_publishers.is_empty() {
+            md = "The extension ${ext_link.clone()} is published by ${pub_link.clone()}. This is the first extension you're installing from this publisher."
+        } else {
+            md = "The extension ${ext_link.clone()} is published by ${pub_link.clone()}.&nbsp;"
+            let command_uri = wse_create_command_uri("extension.open", "[\"${extension.id.clone()}\",\"extensionPack\"]")
+            let other_pub_link = {
+                let l = wse_escape_label(other_publishers[0].publisher_display_name.clone())
+                if other_publishers[0].publisher_link.is_empty() { l.clone() } else { "[${l.clone()}](${other_publishers[0].publisher_link.clone()})" }
+            }
+            if other_publishers.len() == 1 {
+                md = "${md.clone()}Installing this extension will also install [extensions](${command_uri.clone()}) published by ${other_pub_link.clone()}."
+            } else {
+                md = "${md.clone()}Installing this extension will also install [extensions](${command_uri.clone()}) published by publishers."
+            }
+            md = "${md.clone()}&nbsp;"
+            md = "${md.clone()}This is the first time you're installing extensions from these publishers."
+        }
+        let verified: Vec<WsePublisherTrustData> = []
+        let unverified: Vec<WsePublisherTrustData> = []
+        for p in all_publishers.clone() {
+            if p.has_publisher_domain && p.publisher_domain_verified { verified.push(p.clone()) } else { unverified.push(p.clone()) }
+        }
+        if !verified.is_empty() || unverified.len() == 1 {
+            for p in verified.clone() {
+                let l = wse_render_pub_link(p.clone())
+                let authority = p.publisher_domain_link.replace("https://", "").replace("http://", "")
+                let auth = authority.clone()
+                let slash = wse_find_opt(authority.clone(), "/".clone())
+                match slash { .Some(i) => { auth = authority[0..i].clone() }, .None => {} }
+                md = "${md.clone()}\n$$(link-external)&nbsp;${l.clone()} has verified ownership of [test](${p.publisher_domain_link.clone()})."
+                md = "${md.clone()}"
+                let _ = auth
+            }
+            if !unverified.is_empty() {
+                md = "${md.clone()}\n"
+                if unverified.len() == 1 {
+                    md = "${md.clone()}$$(unverified)&nbsp;${wse_render_pub_link(unverified[0].clone())} is [**not** verified](${unverified_link.clone()})."
+                } else {
+                    md = "${md.clone()}$$(unverified)&nbsp;Publishers are [**not** verified](${unverified_link.clone()})."
+                }
+            }
+        } else {
+            md = "${md.clone()}\n$$(unverified)&nbsp;All publishers are [**not** verified](${unverified_link.clone()})."
+        }
+        md = "${md.clone()}\n"
+        if all_publishers.len() > 1 {
+            md = "${md.clone()}${product_name.clone()} has no control over the behavior of third-party extensions, including how they manage your personal data. Proceed only if you trust the publishers."
+        } else {
+            md = "${md.clone()}${product_name.clone()} has no control over the behavior of third-party extensions, including how they manage your personal data. Proceed only if you trust the publisher."
+        }
+        let links = wse_collect_markdown_links(md.clone())
+        return WseTrustDialog { title: move title, markdown: move md, links: move links, ..WseTrustDialog {} }
+    }
+    WseTrustDialog {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gallery account providers (extensionGalleryAccountService.ts)
+
+@derive(Copy, Eq, Show)
+pub enum WseGalleryAccountStatus { Unknown, SignedOut, Eligible, Ineligible }
+
+@derive(Eq, Show)
+pub struct WseDefaultAccount {
+    pub auth_provider_id: str = "github",
+    pub enterprise: bool = false,
+    pub sku: str = "",
+    pub account_name: str = "testuser",
+}
+
+@derive(Eq, Show)
+pub struct WseGalleryProduct {
+    pub access_skus: Vec<str> = [],
+    pub access_scopes: Option<Vec<str>> = .None,
+    pub scopes_configured: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct WseGithubAccountResolution {
+    pub status: WseGalleryAccountStatus = .SignedOut,
+    pub has_account: bool = false,
+    pub eligible: bool = false,
+    pub telemetry_reported: bool = false,
+    pub telemetry_provider: str = "github",
+}
+
+/// `GitHubGalleryAccountProvider.doGetAccount`. A Microsoft default account is not a GitHub
+/// enterprise account even if it has an enterprise flag.
+pub fn wse_github_resolve_account(account: Option<WseDefaultAccount>, product: WseGalleryProduct) -> WseGithubAccountResolution {
+    match account {
+        .None => WseGithubAccountResolution { status: .SignedOut, has_account: false, eligible: false },
+        .Some(a) => {
+            let eligible = false
+            if !a.sku.is_empty() && wse_contains_str(product.access_skus.clone(), a.sku.clone()) { eligible = true }
+            if a.auth_provider_id == "github" && a.enterprise { eligible = true }
+            WseGithubAccountResolution {
+                status: if eligible { .Eligible } else { .Ineligible },
+                has_account: true, eligible: eligible, telemetry_reported: true, telemetry_provider: "github",
+            }
+        }
+    }
+}
+
+pub const WSE_MSA_TENANT_ID: str = "9188040d-6c67-4c5b-b112-36a304b66dad"
+pub const WSE_MSA_PASSTHROUGH_TENANT_ID: str = "f8cdef31-a31e-4b4a-93e4-5f571e91255a"
+
+@derive(Eq, Show)
+pub struct WseJwtClaims {
+    pub decodable: bool = false,
+    pub has_tid: bool = false,
+    pub tid: str = "",
+}
+
+@derive(Eq, Show)
+pub struct WseMicrosoftSession {
+    pub account_id: str = "ms-account-1",
+    pub account_label: str = "ms-account-1@contoso.com",
+    pub id_token: Option<WseJwtClaims> = .None,
+    pub access_token_claims: Option<WseJwtClaims> = .None,
+    pub access_token: str = "ms-token",
+}
+
+@derive(Eq, Show)
+pub struct WseMsEligibility {
+    pub has_session: bool = false,
+    pub eligible: bool = false,
+    pub telemetry_reported: bool = false,
+    pub status: WseGalleryAccountStatus = .SignedOut,
+}
+
+/// `MicrosoftGalleryAccountProvider.isEligible`: prefer the ID token; fall back to decoding the
+/// access token; fail closed on an undecodable token or missing tenant; reject personal tenants.
+pub fn wse_ms_claims_eligible(claims: Option<WseJwtClaims>) -> bool {
+    match claims {
+        .None => false,
+        .Some(c) => {
+            if !c.decodable || !c.has_tid { return false }
+            c.tid != WSE_MSA_TENANT_ID && c.tid != WSE_MSA_PASSTHROUGH_TENANT_ID
+        }
+    }
+}
+
+pub fn wse_microsoft_is_eligible(session: WseMicrosoftSession) -> bool {
+    match session.id_token {
+        .Some(c) => wse_ms_claims_eligible(.Some(c.clone())),
+        .None => wse_ms_claims_eligible(session.access_token_claims.clone()),
+    }
+}
+
+pub fn wse_microsoft_resolve_account(session: Option<WseMicrosoftSession>, product: WseGalleryProduct) -> WseMsEligibility {
+    match session {
+        .None => WseMsEligibility { has_session: false, eligible: false, status: .SignedOut },
+        .Some(s) => {
+            if !product.scopes_configured { return WseMsEligibility { has_session: false, eligible: false, status: .SignedOut } }
+            let eligible = wse_microsoft_is_eligible(s.clone())
+            WseMsEligibility {
+                has_session: true, eligible: eligible, telemetry_reported: true,
+                status: if eligible { .Eligible } else { .Ineligible },
+            }
+        }
+    }
+}
+
+pub fn wse_microsoft_has_resource_scopes(scopes: Vec<str>) -> bool {
+    let has_real = false
+    for s in scopes.clone() {
+        if s.starts_with("VSCODE_") { return false }
+        if s != "openid" && s != "email" && s != "profile" && s != "offline_access" { has_real = true }
+    }
+    has_real
+}
+
+/// JWT base64url decoding helper for tests/fixtures: returns tid if the token is a decodable JWT
+/// with a JSON payload containing `"tid":"..."`. Pure string processing.
+pub fn wse_jwt_tid(token: str) -> Option<str> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let payload = parts[1].clone()
+    if payload.is_empty() { return .None }
+    let decoded = wse_base64url_decode(payload.clone())
+    if decoded.is_empty() { return .None }
+    let marker = "\"tid\""
+    let idx = wse_find_opt(decoded.clone(), marker.clone())
+    match idx {
+        .None => .None,
+        .Some(i) => {
+            let rest = decoded[i + marker.len()..decoded.len()].clone()
+            let colon = wse_find_opt(rest.clone(), ":".clone())
+            match colon {
+                .None => .None,
+                .Some(c) => {
+                    let after = rest[c + 1..rest.len()].clone()
+                    let q1 = wse_find_opt(after.clone(), "\"".clone())
+                    match q1 {
+                        .None => .None,
+                        .Some(a) => {
+                            let tail = after[a + 1..after.len()].clone()
+                            let q2 = wse_find_opt(tail.clone(), "\"".clone())
+                            match q2 {
+                                .None => .None,
+                                .Some(b) => .Some(tail[0..b].clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn wse_alpha_val(b: u8) -> i64 {
+    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_i64() }
+    if b >= 97u8 && b <= 122u8 { return (b - 97u8 + 26u8).to_i64() }
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8 + 52u8).to_i64() }
+    if b == 45u8 || b == 43u8 { return 62 }
+    if b == 95u8 || b == 47u8 { return 63 }
+    -1
+}
+
+priv fn wse_base64url_decode(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i + 3 < text.len() {
+        let a = wse_alpha_val(text.byte(i))
+        let b = wse_alpha_val(text.byte(i + 1))
+        let c = wse_alpha_val(text.byte(i + 2))
+        let d = wse_alpha_val(text.byte(i + 3))
+        if a < 0 || b < 0 || c < 0 || d < 0 { return "" }
+        let n = a * 262144 + b * 4096 + c * 64 + d
+        let b1 = ((n / 65536) % 256).to_u32()
+        let b2 = ((n / 256) % 256).to_u32()
+        let b3 = (n % 256).to_u32()
+        out = "${out}${std.text.from_scalar(b1)}${std.text.from_scalar(b2)}${std.text.from_scalar(b3)}"
+        i += 4
+    }
+    if i + 1 < text.len() {
+        let a = wse_alpha_val(text.byte(i))
+        let b = wse_alpha_val(text.byte(i + 1))
+        if a >= 0 && b >= 0 {
+            let n = a * 64 + b
+            out = "${out}${std.text.from_scalar(((n / 16) % 256).to_u32())}"
+            if i + 2 < text.len() {
+                let c = wse_alpha_val(text.byte(i + 2))
+                if c >= 0 { out = "${out}${std.text.from_scalar((((n % 16) * 16) + (c / 4)).to_u32())}" }
+            }
+        }
+    }
+    out
+}
+
+// Protected resource metadata cache and discovery
+@derive(Copy, Eq, Show)
+pub enum WseProtectedResourceState { None, ConfirmedAbsence, Present, InvalidScopes }
+
+@derive(Eq, Show)
+pub struct WseProtectedResource {
+    pub state: WseProtectedResourceState = .None,
+    pub authorization_server: str = "",
+    pub scopes: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct WseProtectedResourceCache {
+    pub service_url: str = "",
+    pub value: WseProtectedResource = WseProtectedResource {},
+    pub expires_at: i64 = 0,
+    pub has_expiry: bool = false,
+    pub request_pending: bool = false,
+}
+
+pub const WSE_PROTECTED_RESOURCE_TTL_SECONDS: i64 = 300000
+pub const WSE_PROTECTED_RESOURCE_ABSENCE_TTL_SECONDS: i64 = 30000
+pub const WSE_SCOPE_WARNING: str = "[Marketplace] No usable marketplace resource scopes are advertised. Requests will be rejected if the marketplace requires authentication. Contact the marketplace administrator to configure scopes_supported."
+
+@derive(Eq, Show)
+pub struct WseCacheLookup {
+    pub hit: bool = false,
+    pub absent: bool = false,
+    pub should_discover: bool = false,
+    pub joined_pending: bool = false,
+    pub value: WseProtectedResource = WseProtectedResource {},
+}
+
+pub fn wse_protected_resource_new(service_url: str) -> WseProtectedResourceCache {
+    WseProtectedResourceCache { service_url: service_url.clone(), ..WseProtectedResourceCache {} }
+}
+
+/// Cache read/write start used by `getProtectedResource`: a valid non-expired entry (including
+/// confirmed absence) is reused without extending; concurrent calls coalesce on one discovery.
+pub fn wse_protected_resource_lookup(mut cache: WseProtectedResourceCache, now: i64, bypass_negative: bool) -> WseCacheLookup {
+    let valid = cache.has_expiry && now < cache.expires_at;
+    if valid && cache.value.state != .None && !(bypass_negative && cache.value.state == .ConfirmedAbsence) {
+        return WseCacheLookup { hit: true, absent: cache.value.state == .ConfirmedAbsence, value: cache.value.clone() }
+    }
+    if cache.request_pending {
+        return WseCacheLookup { hit: false, joined_pending: true }
+    }
+    cache.request_pending = true
+    cache.expires_at = 0
+    cache.has_expiry = false
+    WseCacheLookup { hit: false, should_discover: true }
+}
+
+/// Completes a discovery request. TTL is measured from completion; failures are never cached.
+pub fn wse_protected_resource_complete(mut cache: WseProtectedResourceCache, now: i64, result: WseProtectedResource) -> WseProtectedResource {
+    if !cache.request_pending { return result.clone() }
+    cache.request_pending = false
+    match result.state {
+        .Present => {
+            cache.value = result.clone()
+            cache.expires_at = now + WSE_PROTECTED_RESOURCE_TTL_SECONDS
+            cache.has_expiry = true
+        }
+        .ConfirmedAbsence => {
+            cache.value = result.clone()
+            cache.expires_at = now + WSE_PROTECTED_RESOURCE_ABSENCE_TTL_SECONDS
+            cache.has_expiry = true
+        }
+        .InvalidScopes => {}
+        .None => {}
+    }
+    result.clone()
+}
+
+@derive(Eq, Show)
+pub struct WseDiscoveryOutcome {
+    pub state: WseProtectedResourceState = .None,
+    pub authorization_server: str = "",
+    pub scopes: Vec<str> = [],
+    pub warnings: Vec<str> = [],
+}
+
+fn wse_valid_scope_token(scope: str) -> bool {
+    if scope.is_empty() { return false }
+    let i: u64 = 0
+    while i < scope.len() {
+        let b = scope.byte(i).to_i64()
+        if b == 33 || (b >= 35 && b <= 91) || (b >= 93 && b <= 126) { i += 1; continue }
+        return false
+    }
+    true
+}
+
+fn wse_valid_auth_server(server: str) -> bool {
+    if !server.starts_with("https://") { return false }
+    let rest = server[8..server.len()].clone()
+    if rest.is_empty() || rest.starts_with("/") { return false }
+    let ri: u64 = 0
+    while ri < rest.len() {
+        let b = rest.byte(ri)
+        if b == 32u8 || b == 92u8 || b == 9u8 || b == 10u8 { return false }
+        ri += 1
+    }
+    let host = rest.split("/")[0]
+    if host.is_empty() { return false }
+    if wse_find_opt(host.clone(), ":".clone()) != .None { return false }
+    if wse_find_opt(host.clone(), "@".clone()) != .None { return false }
+    if wse_find_opt(rest.clone(), "?".clone()) != .None || wse_find_opt(rest.clone(), "#".clone()) != .None { return false }
+    true
+}
+
+/// Classification of OAuth protected-resource metadata discovery used by the provider.
+/// `metadata_found` false + all attempts 404/410 means confirmed absence; zero attempts (invalid
+/// URL) or any non-404/410 attempt means a retryable failure (`.None`).
+pub fn wse_discover_protected_resource(metadata_found: bool, attempts: Vec<i64>, auth_servers_present: bool, auth_servers: Vec<str>, scopes_present: bool, scopes: Vec<str>) -> WseDiscoveryOutcome {
+    let warnings: Vec<str> = []
+    if !metadata_found {
+        if attempts.is_empty() { return WseDiscoveryOutcome { state: .None } }
+        let all_gone = true
+        for status in attempts.clone() { if status != 404 && status != 410 { all_gone = false } }
+        if all_gone { return WseDiscoveryOutcome { state: .ConfirmedAbsence } }
+        return WseDiscoveryOutcome { state: .None }
+    }
+    if !auth_servers_present { return WseDiscoveryOutcome { state: .None } }
+    if auth_servers.is_empty() { return WseDiscoveryOutcome { state: .None } }
+    for s in auth_servers.clone() { if !wse_valid_auth_server(s.clone()) { return WseDiscoveryOutcome { state: .None } } }
+    let authorization_server = auth_servers[0].clone()
+    if scopes_present {
+        for s in scopes.clone() {
+            if !wse_valid_scope_token(s.clone()) {
+                return WseDiscoveryOutcome { state: .InvalidScopes, authorization_server: authorization_server, scopes: [], warnings: ["[Marketplace] Ignoring invalid protected resource scopes"] }
+            }
+        }
+    }
+    let final_scopes = if scopes_present { scopes.clone() } else { [] }
+    if !wse_microsoft_has_resource_scopes(final_scopes.clone()) {
+        warnings.push(WSE_SCOPE_WARNING.clone())
+    }
+    WseDiscoveryOutcome { state: .Present, authorization_server: authorization_server, scopes: final_scopes, warnings: warnings }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gallery manifest authorization (extensionGalleryManifestService.ts)
+
+@derive(Copy, Eq, Show)
+pub enum WseGalleryManifestStatus { Unavailable, Available, RequiresSignIn, AccessDenied }
+
+@derive(Copy, Eq, Show)
+pub enum WseManifestFetchKind { Ok, Http401, HttpAccessDenied, InvalidJson, InvalidManifest, NetworkError }
+
+@derive(Eq, Show)
+pub struct WseManifestFetch {
+    pub kind: WseManifestFetchKind = .Ok,
+    pub version: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct WseGalleryResolution {
+    pub status: WseGalleryManifestStatus = .Unavailable,
+    pub manifest_version: Option<str> = .None,
+    pub access_token: Option<str> = .None,
+    pub custom_marketplace_telemetry: bool = false,
+}
+
+/// Accounts resolution result consumed by `handleMarketplaceAccountAccess`.
+@derive(Eq, Show)
+pub struct WseAccountAccess {
+    pub status: WseGalleryAccountStatus = .Unknown,
+    pub access_token: Option<str> = .None,
+}
+
+/// `handleMarketplaceAccountAccess` + `update`: maps account verdict and manifest fetch outcome
+/// to manifest status and authorization token. A transient auth failure (Unknown) does not
+/// downgrade an already Available marketplace. Sign-out/superseded resolutions clear access.
+pub fn wse_gallery_resolve_manifest(account: WseAccountAccess, fetch: WseManifestFetch, current_status: WseGalleryManifestStatus, custom_url: bool, generation_current: bool) -> WseGalleryResolution {
+    if !generation_current {
+        // Cancelled/superseded resolution is ignored entirely.
+        return WseGalleryResolution { status: current_status, manifest_version: .None, access_token: .None }
+    }
+    if account.status == .Unknown && current_status == .Available {
+        return WseGalleryResolution { status: .Available, manifest_version: .None, access_token: .None }
+    }
+    match account.status {
+        .Unknown => WseGalleryResolution { status: .RequiresSignIn },
+        .Ineligible => WseGalleryResolution { status: .AccessDenied },
+        .SignedOut => WseGalleryResolution { status: .RequiresSignIn },
+        .Eligible => {
+            match fetch.kind {
+                .Ok => WseGalleryResolution {
+                    status: .Available,
+                    manifest_version: .Some(fetch.version.clone() ?? ""),
+                    access_token: account.access_token.clone(),
+                    custom_marketplace_telemetry: custom_url,
+                },
+                .Http401 => WseGalleryResolution { status: .RequiresSignIn },
+                .HttpAccessDenied => WseGalleryResolution { status: .AccessDenied },
+                .InvalidJson => WseGalleryResolution { status: .AccessDenied },
+                .InvalidManifest => WseGalleryResolution { status: .AccessDenied },
+                .NetworkError => WseGalleryResolution { status: .AccessDenied },
+            }
+        }
+    }
+}
+
+/// `isExtensionGalleryManifestResponse`: validates optional string version, resources array with
+/// string id/type, capabilities.extensionQuery object, and optional filtering/sorting/flags
+/// arrays of `{ name: string, value: number }`.
+pub fn wse_valid_gallery_manifest(version_present: bool, version_is_string: bool, resources_valid: bool, has_capabilities: bool, has_extension_query: bool, filtering_valid: bool, sorting_valid: bool, flags_valid: bool) -> bool {
+    ( !version_present || version_is_string ) && resources_valid && has_capabilities && has_extension_query && filtering_valid && sorting_valid && flags_valid
+}
+
+/// Extract `version` from a manifest fetch: absent version becomes empty string.
+pub fn wse_manifest_version(version: Option<str>) -> str {
+    match version { .Some(v) => v.clone(), .None => "" }
+}

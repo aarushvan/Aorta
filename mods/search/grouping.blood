@@ -1,0 +1,425 @@
+/// Result Grouping for search: Code OSS v1.100.0's search result presentation
+/// (`src/vs/workbench/contrib/search/browser/searchModel.ts` / `searchResultsView.ts`),
+/// ported to workspace-relative paths.
+///
+/// The search view can show one flat list of matches, one group per file, one group per
+/// immediate parent folder, or one group per file extension, and each list can be ordered by
+/// path, match count or first matching line. On top of that the results can be shown as a
+/// folder tree; with `compact` set, single-child directory chains that hold no direct files
+/// collapse into one row (`a/b/c`), the search-tree equivalent of
+/// `explorer.compactFolders`.
+///
+/// Everything here works on indices into the caller's `[FileHits]` (or `[Group]` order): a
+/// `GroupBucket.files` entry is an index into that slice, and a `FolderNode.files` entry is
+/// the same. Nothing is reordered or copied except the plain data described by these structs.
+/// `rel` is always the `/`-separated path relative to the searched folder (`a/b/c.ts`).
+namespace aorta.search
+
+/// How the search results are grouped.
+@derive(Copy, Eq)
+pub enum GroupMode {
+    /// One bucket, `key == ""`, `label == "All"`, holding every file.
+    Flat
+    /// One bucket per file (key and label are the file's `rel`).
+    ByFile
+    /// One bucket per immediate parent folder (key and label are the folder's `rel`;
+    /// `""` for files at the top level).
+    ByFolder
+    /// One bucket per extension, lowercased. Files without an extension share the bucket
+    /// with `key == ""` and `label == "(no ext)"`.
+    ByExtension
+}
+
+/// How buckets and the files inside them are ordered. Every order is deterministic:
+/// `CountDesc`, `CountAsc` and `FirstLine` break ties by `rel` (or bucket key) ascending.
+@derive(Copy, Eq)
+pub enum GroupSort {
+    /// `rel` ascending (bucket key ascending).
+    PathAsc
+    /// `rel` descending (bucket key descending).
+    PathDesc
+    /// More hits first; ties by `rel` ascending.
+    CountDesc
+    /// Fewer hits first; ties by `rel` ascending.
+    CountAsc
+    /// Smallest first matching line first; ties by `rel` ascending. A file or bucket with
+    /// no hits sorts last.
+    FirstLine
+}
+
+/// One result group. `files` holds indices into the caller's `[FileHits]` (or `[Group]` in
+/// the panel's path-sorted order), in the requested [[GroupSort]] order.
+pub struct GroupBucket {
+    key: str
+    label: str
+    files: Vec<u64>
+    hit_count: u64
+    open: bool = true
+    /// Smallest first matching line among this bucket's files, cached for `FirstLine` sorting.
+    priv first_line: u64 = 18_446_744_073_709_551_615u64
+}
+
+/// One row of the folder tree rooted at node 0 (`name == ""`, `rel == ""`, `depth == 0`).
+/// `children` holds indices of child `FolderNode`s in this same vector; `files` holds indices
+/// into the caller's `[FileHits]`, ordered by `rel` ascending. `hit_count` is the number of
+/// hits in this folder and all of its descendants.
+pub struct FolderNode {
+    name: str
+    rel: str
+    depth: u64
+    children: Vec<u64>
+    files: Vec<u64>
+    hit_count: u64
+    open: bool = true
+}
+
+/// Totals over a set of buckets.
+@derive(Copy, Eq)
+pub struct GroupSummary {
+    buckets: u64
+    files: u64
+    hits: u64
+}
+
+/// The lowercase extension of `rel` without its dot, or `""` when there is none.
+///
+/// Follows Node's `path.extname` rules as Code OSS uses them: only the last path segment
+/// counts, a basename that is just a dotfile (`.gitignore`) has no extension, a hidden file
+/// with another dot (`.env.local`) has extension `"local"`, a trailing dot (`a.`) has none,
+/// and uppercase extensions are lowercased (`A.TS` -> `"ts"`).
+pub fn group_extension_of(rel: str) -> str {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < rel.len() {
+        if rel.byte(i) == 47u8 { start = i + 1 }
+        i += 1
+    }
+    let base = rel[start..rel.len()]
+    if base.is_empty() { return "" }
+    let dot = base.len()
+    let j = base.len()
+    while j > 0 {
+        j -= 1
+        if base.byte(j) == 46u8 { dot = j; break }
+    }
+    if dot == base.len() { return "" }
+    // A single leading dot names a dotfile, not an extension.
+    if dot == 0 { return "" }
+    if dot + 1 == base.len() { return "" }
+    std.text.lower(base[dot + 1..base.len()])
+}
+
+/// The immediate parent folder of `rel` without leading or trailing `/`, or `""` for a file
+/// at the top level (`"a.ts"` -> `""`, `"src/a.ts"` -> `"src"`, `"src/deep/a.ts"` ->
+/// `"src/deep"`).
+pub fn group_folder_of(rel: str) -> str {
+    let end = rel.len()
+    while end > 0 && rel.byte(end - 1) == 47u8 { end -= 1 }
+    let i = end
+    while i > 0 {
+        if rel.byte(i - 1) == 47u8 {
+            let cut = i - 1
+            while cut > 0 && rel.byte(cut - 1) == 47u8 { cut -= 1 }
+            return rel[0..cut].clone()
+        }
+        i -= 1
+    }
+    ""
+}
+
+/// The first (smallest) line number among a file's hits, or the largest `u64` when the file
+/// has no hits (so hit-less files sort last under [[GroupSort.FirstLine]]).
+priv fn group_file_first_line(f: FileHits) -> u64 {
+    if f.hits.len() == 0 { return 18_446_744_073_709_551_615u64 }
+    let best = f.hits[0].line
+    for h in f.hits {
+        if h.line < best { best = h.line }
+    }
+    best
+}
+
+/// The smallest first line among the files in a bucket, or the largest `u64` for an empty or
+/// hit-less bucket.
+priv fn group_bucket_first_line(files: [FileHits], b: GroupBucket) -> u64 {
+    let best = 18_446_744_073_709_551_615u64
+    for ix in b.files {
+        if ix < files.len() {
+            let line = group_file_first_line(files[ix])
+            if line < best { best = line }
+        }
+    }
+    best
+}
+
+/// Order two file indices under `sort`; ties (for count and first line) go to `rel` ascending.
+/// `first_lines[i]` is the cached first matching line of `files[i]`.
+priv fn group_file_order(files: [FileHits], first_lines: [u64], a: u64, b: u64, sort: GroupSort) -> Ordering {
+    match sort {
+        .PathAsc => files[a].rel.cmp(files[b].rel)
+        .PathDesc => files[b].rel.cmp(files[a].rel)
+        .CountDesc => {
+            let c = files[b].hits.len().cmp(files[a].hits.len())
+            if c is .Equal { files[a].rel.cmp(files[b].rel) } else { c }
+        }
+        .CountAsc => {
+            let c = files[a].hits.len().cmp(files[b].hits.len())
+            if c is .Equal { files[a].rel.cmp(files[b].rel) } else { c }
+        }
+        .FirstLine => {
+            let c = first_lines[a].cmp(first_lines[b])
+            if c is .Equal { files[a].rel.cmp(files[b].rel) } else { c }
+        }
+    }
+}
+
+/// Order two buckets under `sort`; ties go to bucket key ascending.
+priv fn group_bucket_order(a: GroupBucket, b: GroupBucket, sort: GroupSort) -> Ordering {
+    match sort {
+        .PathAsc => a.key.cmp(b.key)
+        .PathDesc => b.key.cmp(a.key)
+        .CountDesc => {
+            let c = b.hit_count.cmp(a.hit_count)
+            if c is .Equal { a.key.cmp(b.key) } else { c }
+        }
+        .CountAsc => {
+            let c = a.hit_count.cmp(b.hit_count)
+            if c is .Equal { a.key.cmp(b.key) } else { c }
+        }
+        .FirstLine => {
+            let c = a.first_line.cmp(b.first_line)
+            if c is .Equal { a.key.cmp(b.key) } else { c }
+        }
+    }
+}
+
+/// Group `files` according to `mode` and order both the buckets and the file indices inside
+/// each bucket according to `sort`.
+///
+/// - `.Flat`: always exactly one bucket, `key: ""`, `label: "All"`, even when `files` is empty.
+/// - `.ByFile`: one bucket per file, `key` and `label` are the file's `rel`.
+/// - `.ByFolder`: one bucket per immediate parent folder, `key == label == group_folder_of(rel)`.
+/// - `.ByExtension`: one bucket per lowercase extension, `key` is the extension, `label` is the
+///   extension or `"(no ext)"` when `key == ""`.
+///
+/// `hit_count` sums the hits of every file in the bucket. Bucket order follows `sort` as well:
+/// path orders compare keys, count orders compare `hit_count`, first-line orders compare the
+/// smallest hit line in the bucket (`u64` max, so last, when it has no hits); ties break by key
+/// ascending. Files inside each bucket are sorted by `sort` with ties broken by `rel` ascending.
+pub fn group_results(files: [FileHits], mode: GroupMode, sort: GroupSort) -> Vec<GroupBucket> {
+    let buckets: Vec<GroupBucket> = []
+    // First matching line of every file, computed once instead of on every sort comparison.
+    let first_lines: Vec<u64> = Vec.with_capacity<u64>(files.len())
+    for i in 0..files.len() { first_lines.push(group_file_first_line(files[i])) }
+    if mode is .Flat {
+        let idx: Vec<u64> = Vec.with_capacity<u64>(files.len())
+        for i in 0..files.len() { idx.push(i) }
+        idx.sort_by(|a: u64, b: u64| -> Ordering { group_file_order(files, first_lines.view_of(), a, b, sort) })
+        let hits: u64 = 0
+        let first_line: u64 = 18_446_744_073_709_551_615u64
+        for i in idx {
+            hits += files[i].hits.len()
+            if first_lines[i] < first_line { first_line = first_lines[i] }
+        }
+        buckets.push(GroupBucket { key: "", label: "All", files: move idx, hit_count: hits, open: true, first_line: first_line })
+        return buckets
+    }
+    let slots: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..files.len() {
+        let key = if mode is .ByFile {
+            files[i].rel.clone()
+        } else if mode is .ByFolder {
+            group_folder_of(files[i].rel)
+        } else {
+            group_extension_of(files[i].rel)
+        }
+        let label = if mode is .ByExtension && key.is_empty() { "(no ext)" } else { key.clone() }
+        let n = files[i].hits.len()
+        if slots.lookup(key) is .Some(at) {
+            buckets[at].files.push(i)
+            buckets[at].hit_count += n
+            if first_lines[i] < buckets[at].first_line { buckets[at].first_line = first_lines[i] }
+        } else {
+            let at = buckets.len()
+            buckets.push(GroupBucket {
+                key: key.clone(), label: move label, files: [i], hit_count: n, open: true
+                first_line: first_lines[i]
+            })
+            slots.insert(move key, at)
+        }
+    }
+    for b in 0..buckets.len() {
+        buckets[b].files.sort_by(|a: u64, c: u64| -> Ordering { group_file_order(files, first_lines.view_of(), a, c, sort) })
+    }
+    buckets.sort_by(|a: GroupBucket, b: GroupBucket| -> Ordering { group_bucket_order(a, b, sort) })
+    buckets
+}
+
+/// Sort one folder's `children` by `name` ascending (stable, deterministic).
+priv fn group_sort_children(mut nodes: Vec<FolderNode>, parent: u64) {
+    if nodes[parent].children.len() <= 1u64 { return }
+    let sorted: Vec<u64> = nodes[parent].children.clone()
+    sorted.sort_by(|a: u64, b: u64| -> Ordering { nodes[a].name.cmp(nodes[b].name) })
+    nodes[parent].children = move sorted
+}
+
+/// Sort one folder's `files` by `rel` ascending (stable, deterministic).
+priv fn group_sort_node_files(mut nodes: Vec<FolderNode>, files: [FileHits], at: u64) {
+    if nodes[at].files.len() <= 1u64 { return }
+    let sorted: Vec<u64> = nodes[at].files.clone()
+    sorted.sort_by(|a: u64, b: u64| -> Ordering { files[a].rel.cmp(files[b].rel) })
+    nodes[at].files = move sorted
+}
+
+/// Build the folder tree of `files`. Node 0 is the root: `name == ""`, `rel == ""`,
+/// `depth == 0`, `open == true`; it exists even when `files` is empty. Every other node is a
+/// directory that holds at least one file somewhere below it.
+///
+/// - Every node's `hit_count` includes its own files and all descendant folders' hits.
+/// - `children` are ordered by `name` ascending and `files` by `rel` ascending.
+/// - `depth` is the node's level in the returned tree (root 0, its children 1, ...).
+/// - Nodes are returned in level order: root, its children sorted by `name`, their children
+///   sorted by `name`, and so on. Every child index is larger than its parent's index.
+/// - With `compact == false` every directory segment is its own node (`a`, `a/b`, `a/b/c`).
+/// - With `compact == true` a directory that has no direct files and exactly one child
+///   collapses with that child repeatedly, so `a/b/c` becomes one node named `"a/b/c"` with
+///   `rel == "a/b/c"`. A directory with direct files, or with two or more children, is never
+///   collapsed; a collapsed chain starts at the parent that is left and runs down to the first
+///   node that has files or branches. Only reachable nodes are returned, and depths are
+///   measured in the compacted tree.
+pub fn group_build_tree(files: [FileHits], compact: bool) -> Vec<FolderNode> {
+    let nodes: Vec<FolderNode> = []
+    nodes.push(FolderNode { name: "", rel: "", depth: 0, children: [], files: [], hit_count: 0, open: true })
+    let at: Map<str, u64> = Map.new<str, u64>()
+    at.insert("".clone(), 0)
+    for i in 0..files.len() {
+        let folder = group_folder_of(files[i].rel)
+        let hits = files[i].hits.len()
+        let cur: u64 = 0
+        nodes[0].hit_count += hits
+        if !folder.is_empty() {
+            let parts = folder.split("/")
+            let prefix = ""
+            for part in parts {
+                if !prefix.is_empty() { prefix.push("/") }
+                prefix.push(part.clone())
+                let existing = at.lookup(prefix)
+                let next: u64 = if existing is .Some(x) {
+                    x
+                } else {
+                    let parent_depth = nodes[cur].depth
+                    let ix = nodes.len()
+                    nodes.push(FolderNode {
+                        name: part.clone(), rel: prefix.clone(), depth: parent_depth + 1
+                        children: [], files: [], hit_count: 0, open: true
+                    })
+                    nodes[cur].children.push(ix)
+                    at.insert(prefix.clone(), ix)
+                    ix
+                }
+                cur = next
+                nodes[cur].hit_count += hits
+            }
+        }
+        nodes[cur].files.push(i)
+    }
+    for n in 0..nodes.len() {
+        group_sort_children(mut nodes, n)
+        group_sort_node_files(mut nodes, files, n)
+    }
+
+    // Walk the full tree from the root, emitting only reachable nodes in level order (a parent
+    // before its children, siblings in sorted order) and applying chain compaction on the way.
+    // `origin` maps a new index to its full-tree node.
+    let out: Vec<FolderNode> = [FolderNode {
+        name: nodes[0].name.clone(), rel: "", depth: 0, children: [], files: nodes[0].files.clone()
+        hit_count: nodes[0].hit_count, open: nodes[0].open
+    }]
+    let origin: Vec<u64> = [0]
+    let scan: u64 = 0
+    while scan < out.len() {
+        let old = origin[scan]
+        let k: u64 = 0
+        while k < nodes[old].children.len() {
+            let c0 = nodes[old].children[k]
+            let c = c0
+            let name = nodes[c].name.clone()
+            if compact {
+                while nodes[c].files.len() == 0 && nodes[c].children.len() == 1 {
+                    let only = nodes[c].children[0]
+                    name.push("/")
+                    name.push(nodes[only].name.clone())
+                    c = only
+                }
+            }
+            let ix = out.len()
+            out.push(FolderNode {
+                name: move name, rel: nodes[c].rel.clone(), depth: 0, children: []
+                files: nodes[c].files.clone(), hit_count: nodes[c].hit_count, open: nodes[c].open
+            })
+            origin.push(c)
+            out[scan].children.push(ix)
+            k += 1
+        }
+        scan += 1
+    }
+    // Children always follow their parent in `out`, so one forward pass sets every depth.
+    for i in 0..out.len() {
+        let d = out[i].depth
+        for k in 0..out[i].children.len() {
+            let child = out[i].children[k]
+            out[child].depth = d + 1
+        }
+    }
+    out
+}
+
+/// Set `open` on every bucket, as Expand All / Collapse All do for groups.
+pub fn group_set_all_open(mut buckets: Vec<GroupBucket>, open: bool) {
+    for i in 0..buckets.len() { buckets[i].open = open }
+}
+
+/// Set `open` on every node of a tree from [[group_build_tree]], as Expand All / Collapse All
+/// do for the folder tree. The root's flag is set too.
+pub fn group_set_nodes_open(mut nodes: Vec<FolderNode>, open: bool) {
+    for i in 0..nodes.len() { nodes[i].open = open }
+}
+
+/// Keep the buckets that match `query`, case-insensitively: a bucket matches when `query` is a
+/// substring of its `key`, its `label`, or any of its files' `rel`. An empty query keeps every
+/// bucket. Returned buckets are clones (order, `open`, `files` and `hit_count` unchanged), and
+/// file indices outside `files` are ignored rather than trapping.
+pub fn group_filter_buckets(files: [FileHits], buckets: [GroupBucket], query: str) -> Vec<GroupBucket> {
+    let q = std.text.lower(query)
+    let out: Vec<GroupBucket> = Vec.with_capacity<GroupBucket>(buckets.len())
+    for b in buckets {
+        let named = !q.is_empty() && (std.text.lower(b.key).contains(q) || std.text.lower(b.label).contains(q))
+        let matched = if q.is_empty() {
+            true
+        } else if named {
+            true
+        } else {
+            let found = false
+            for ix in b.files {
+                if ix < files.len() && std.text.lower(files[ix].rel).contains(q) {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+        if matched { out.push(b.clone()) }
+    }
+    out
+}
+
+/// Totals across `buckets`: how many buckets, how many file entries they hold, and the sum of
+/// their `hit_count`s.
+pub fn group_summary(buckets: [GroupBucket]) -> GroupSummary {
+    let files: u64 = 0
+    let hits: u64 = 0
+    for b in buckets {
+        files += b.files.len()
+        hits += b.hit_count
+    }
+    GroupSummary { buckets: buckets.len(), files, hits }
+}

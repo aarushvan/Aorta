@@ -1,0 +1,1070 @@
+/// LSP / VS Code snippet parsing, expansion and live sessions.
+///
+/// Supported syntax: `$1`, `${1}`, `${1:default}`, `${1|a,b|}`, `$0`, mirrors (`$1`
+/// used again after or before its definition), escapes (`\$`, `\}`, `\\`, and
+/// `\,` / `\|` inside choices) and placeholder defaults nested inside other
+/// placeholders. Unknown `$name` variables are kept as literal text.
+namespace aorta.complete
+
+/// Half-open byte range in the expanded snippet text (or in the document for a
+/// [[SnippetSession]]).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// One navigable tab stop of an [[Expansion]].
+///
+/// `start..end` spans the definition occurrence in the expanded text. `mirrors`
+/// holds every other occurrence of the same tab stop number in source order.
+/// `choices` is non-empty for `${n|a,b|}` stops; `choice` is the selected index.
+pub struct TabStop {
+    pub number: u64
+    pub start: u64
+    pub end: u64
+    pub mirrors: Vec<Span> = []
+    pub choices: Vec<str> = []
+    pub choice: u64 = 0
+}
+
+/// Result of [[expand]]: the text to insert and its tab stops visited in
+/// ascending tab stop number order, with `$0` last. When the snippet has no
+/// `$0`, an implicit zero-width `$0` stop at the end of the text is appended.
+pub struct Expansion {
+    pub text: str
+    pub stops: Vec<TabStop>
+}
+
+priv enum Piece {
+    Text { text: str }
+    Stop { number: u64 }
+    Placeholder { number: u64, body: Vec<Piece> }
+    Choice { number: u64, options: Vec<str> }
+}
+
+priv struct Parser {
+    src: str
+    at: u64 = 0
+}
+
+/// End of the UTF-8 scalar starting at `i` (clamped to `s.len()`).
+priv fn scalar_end(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i >= n { return n }
+    let j = i + 1u64
+    while j < n && !s.is_char_boundary(j) { j += 1u64 }
+    j
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// Parses a run of digits at `Parser.at` with a saturating cap so a pathological
+/// snippet cannot overflow. Returns `.None` when no digit is present.
+priv fn parse_number(mut p: Parser) -> Option<u64> {
+    let n = p.src.len()
+    if p.at >= n || !is_digit(p.src.byte(p.at)) { return .None }
+    let value = 0u64
+    while p.at < n && is_digit(p.src.byte(p.at)) {
+        let d = (p.src.byte(p.at) - 48u8).to_u64()
+        if value <= 1_000_000_000u64 {
+            value = value * 10u64 + d
+            if value > 1_000_000_000u64 { value = 1_000_000_000u64 }
+        }
+        p.at += 1u64
+    }
+    .Some(value)
+}
+
+/// Parses `${n|a,b|}` after the opening `|`. Consumes the closing `|}` when present.
+priv fn parse_choice_options(mut p: Parser) -> Vec<str> {
+    let n = p.src.len()
+    let options: Vec<str> = []
+    let cur = ""
+    while p.at < n {
+        let b = p.src.byte(p.at)
+        if b == 92u8 && p.at + 1u64 < n {
+            let e = scalar_end(p.src, p.at + 1u64)
+            cur.push(p.src[p.at + 1u64..e])
+            p.at = e
+        } else if b == 44u8 {
+            options.push(cur)
+            cur = ""
+            p.at += 1u64
+        } else if b == 124u8 && p.at + 1u64 < n && p.src.byte(p.at + 1u64) == 125u8 {
+            options.push(cur)
+            p.at += 2u64
+            return options
+        } else {
+            let e = scalar_end(p.src, p.at)
+            cur.push(p.src[p.at..e])
+            p.at = e
+        }
+    }
+    options.push(cur)
+    options
+}
+
+/// Parses pieces until the end of input, or before an unescaped `}` when
+/// `in_placeholder` is true.
+priv fn parse_seq(mut p: Parser, in_placeholder: bool) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let text = ""
+    let n = p.src.len()
+    while p.at < n {
+        let b = p.src.byte(p.at)
+        if b == 125u8 && in_placeholder { break }
+        if b == 92u8 {
+            if p.at + 1u64 < n {
+                let nb = p.src.byte(p.at + 1u64)
+                if nb == 36u8 || nb == 125u8 || nb == 92u8 {
+                    // Only `\$`, `\}` and `\\` collapse; other backslashes stay literal.
+                    let e = scalar_end(p.src, p.at + 1u64)
+                    text.push(p.src[p.at + 1u64..e])
+                    p.at = e
+                } else {
+                    text.push("\\")
+                    p.at += 1u64
+                }
+            } else {
+                text.push("\\")
+                p.at += 1u64
+            }
+        } else if b == 36u8 {
+            let dollar = p.at
+            p.at += 1u64
+            if p.at < n && is_digit(p.src.byte(p.at)) {
+                if parse_number(mut p) is .Some(number) {
+                    if !text.is_empty() {
+                        out.push(Piece.Text { text: text.clone() })
+                        text.clear()
+                    }
+                    out.push(Piece.Stop { number })
+                }
+            } else if p.at < n && p.src.byte(p.at) == 123u8 {
+                // `${...`: only a numeric head is a tab stop, placeholder or choice.
+                let head = p.at + 1u64
+                let probe = Parser { src: p.src.clone(), at: head }
+                if parse_number(mut probe) is .Some(number) {
+                    if probe.at < n {
+                        let k = p.src.byte(probe.at)
+                        if k == 125u8 {
+                            p.at = probe.at + 1u64
+                            if !text.is_empty() {
+                                out.push(Piece.Text { text: text.clone() })
+                                text.clear()
+                            }
+                            out.push(Piece.Stop { number })
+                        } else if k == 58u8 {
+                            p.at = probe.at + 1u64
+                            let body = parse_seq(mut p, true)
+                            if p.at < n && p.src.byte(p.at) == 125u8 { p.at += 1u64 }
+                            if !text.is_empty() {
+                                out.push(Piece.Text { text: text.clone() })
+                                text.clear()
+                            }
+                            out.push(Piece.Placeholder { number, body })
+                        } else if k == 124u8 {
+                            p.at = probe.at + 1u64
+                            let options = parse_choice_options(mut p)
+                            let valid = number > 0u64
+                            if valid {
+                                let oi = 0u64
+                                while oi < options.len() {
+                                    if options[oi].is_empty() { valid = false }
+                                    oi += 1u64
+                                }
+                            }
+                            if valid {
+                                if !text.is_empty() {
+                                    out.push(Piece.Text { text: text.clone() })
+                                    text.clear()
+                                }
+                                out.push(Piece.Choice { number, options })
+                            } else {
+                                // Choice stop 0 or an empty option is not snippet syntax:
+                                // keep `$` literal and re-parse `${n|...|}` as plain text.
+                                p.at = dollar + 1u64
+                                text.push("$")
+                            }
+                        } else {
+                            // Not snippet syntax (for example a variable): keep `$` literal.
+                            p.at = dollar + 1u64
+                            text.push("$")
+                        }
+                    } else {
+                        p.at = dollar + 1u64
+                        text.push("$")
+                    }
+                } else {
+                    p.at = dollar + 1u64
+                    text.push("$")
+                }
+            } else {
+                text.push("$")
+            }
+        } else {
+            let start = p.at
+            while p.at < n {
+                let c = p.src.byte(p.at)
+                if c == 92u8 || c == 36u8 || (in_placeholder && c == 125u8) { break }
+                p.at += 1u64
+            }
+            text.push(p.src[start..p.at])
+        }
+    }
+    if !text.is_empty() { out.push(Piece.Text { text }) }
+    out
+}
+
+/// One unique tab stop number's definition found by the pre-pass.
+priv struct Def {
+    number: u64
+    contentful: bool
+    body: Vec<Piece> = []
+    options: Vec<str> = []
+    is_choice: bool = false
+}
+
+/// Finds the index of `number` in `defs`, or `.None`.
+priv fn def_index(defs: Vec<Def>, number: u64) -> Option<u64> {
+    let i = 0u64
+    while i < defs.len() {
+        if defs[i].number == number { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Records tab stop definitions in source order. The first contentful
+/// occurrence (placeholder or choice) defines a number; without one, the first
+/// zero-width occurrence does.
+priv fn collect_defs(pieces: Vec<Piece>, mut defs: Vec<Def>) {
+    for piece in pieces {
+        match piece {
+            Piece.Text { text: _ } => {}
+            Piece.Stop { number } => {
+                if def_index(defs, number) is .None {
+                    defs.push(Def { number, contentful: false })
+                }
+            }
+            Piece.Placeholder { number, body } => {
+                match def_index(defs, number) {
+                    .None => defs.push(Def { number, contentful: true, body: body.clone() })
+                    .Some(ix) => {
+                        if !defs[ix].contentful {
+                            defs[ix].contentful = true
+                            defs[ix].body = body.clone()
+                        }
+                    }
+                }
+                collect_defs(body, mut defs)
+            }
+            Piece.Choice { number, options } => {
+                match def_index(defs, number) {
+                    .None => defs.push(Def {
+                        number, contentful: true, options: options.clone(), is_choice: true
+                    })
+                    .Some(ix) => {
+                        if !defs[ix].contentful {
+                            defs[ix].contentful = true
+                            defs[ix].options = options.clone()
+                            defs[ix].is_choice = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv struct PendingMirror {
+    number: u64
+    span: Span
+}
+
+priv struct Builder {
+    out: str
+    defs: Vec<Def>
+    stops: Vec<TabStop>
+    emitted: Vec<u64>
+    resolving: Vec<u64>
+    /// Mirrors seen before their definition's stop was emitted; attached in source order when it is.
+    pending: Vec<PendingMirror> = []
+}
+
+priv fn Builder.attach_pending(mut b: Builder, slot: u64) {
+    let number = b.stops[slot].number
+    let i = 0u64
+    while i < b.pending.len() {
+        if b.pending[i].number == number {
+            let sp = b.pending[i].span
+            let _ = b.pending.remove(i) ?? PendingMirror { number: 0u64, span: Span { start: 0u64, end: 0u64 } }
+            b.stops[slot].mirrors.push(sp)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn Builder.is_emitted(b: Builder, number: u64) -> bool {
+    let i = 0u64
+    while i < b.emitted.len() {
+        if b.emitted[i] == number { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn Builder.is_resolving(b: Builder, number: u64) -> bool {
+    let i = 0u64
+    while i < b.resolving.len() {
+        if b.resolving[i] == number { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn Builder.stop_slot(b: Builder, number: u64) -> Option<u64> {
+    let i = 0u64
+    while i < b.stops.len() {
+        if b.stops[i].number == number { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn emit_mirror(mut b: Builder, number: u64) {
+    if b.is_resolving(number) { return }
+    let .Some(di) = def_index(b.defs, number) else { return }
+    let start = b.out.len()
+    if b.defs[di].contentful {
+        if b.defs[di].is_choice {
+            let options = b.defs[di].options.clone()
+            if !options.is_empty() { b.out.push(options[0]) }
+        } else {
+            b.resolving.push(number)
+            let body = b.defs[di].body.clone()
+            emit_pieces(mut b, body)
+            let _ = b.resolving.pop() ?? 0u64
+        }
+    }
+    let end = b.out.len()
+    let slot = b.stop_slot(number)
+    if slot is .Some(si) {
+        b.stops[si].mirrors.push(Span { start, end })
+    } else {
+        b.pending.push(PendingMirror { number, span: Span { start, end } })
+    }
+}
+
+priv fn emit_stop(mut b: Builder, number: u64) {
+    let .Some(di) = def_index(b.defs, number) else { return }
+    if b.defs[di].contentful {
+        // A zero-width occurrence of a contentful placeholder is a mirror.
+        emit_mirror(mut b, number)
+        return
+    }
+    if b.is_emitted(number) {
+        let at = b.out.len()
+        if b.stop_slot(number) is .Some(si) {
+            b.stops[si].mirrors.push(Span { start: at, end: at })
+        }
+        return
+    }
+    b.emitted.push(number)
+    let at = b.out.len()
+    b.stops.push(TabStop { number, start: at, end: at })
+    let slot = b.stops.len() - 1u64
+    b.attach_pending(slot)
+}
+
+priv fn emit_placeholder(mut b: Builder, number: u64, body: Vec<Piece>) {
+    if b.is_emitted(number) {
+        emit_mirror(mut b, number)
+        return
+    }
+    b.emitted.push(number)
+    let start = b.out.len()
+    b.resolving.push(number)
+    emit_pieces(mut b, body)
+    let _ = b.resolving.pop() ?? 0u64
+    let end = b.out.len()
+    b.stops.push(TabStop { number, start, end })
+    let slot = b.stops.len() - 1u64
+    b.attach_pending(slot)
+}
+
+priv fn emit_choice(mut b: Builder, number: u64, options: Vec<str>) {
+    if b.is_emitted(number) {
+        emit_mirror(mut b, number)
+        return
+    }
+    b.emitted.push(number)
+    let start = b.out.len()
+    if !options.is_empty() { b.out.push(options[0]) }
+    let end = b.out.len()
+    b.stops.push(TabStop {
+        number, start, end, choices: options.clone(), choice: 0
+    })
+    let slot = b.stops.len() - 1u64
+    b.attach_pending(slot)
+}
+
+priv fn emit_pieces(mut b: Builder, pieces: Vec<Piece>) {
+    for piece in pieces {
+        match move piece {
+            Piece.Text { text } => b.out.push(text)
+            Piece.Stop { number } => emit_stop(mut b, number)
+            Piece.Placeholder { number, body } => emit_placeholder(mut b, number, body)
+            Piece.Choice { number, options } => emit_choice(mut b, number, options)
+        }
+    }
+}
+
+/// Tab stop visit order: ascending number, with `$0` always last.
+priv fn stop_key(number: u64) -> u64 {
+    if number == 0u64 { std.u64.MAX } else { number }
+}
+
+/// Expands `snippet`. Returns the plain text (defaults and first choices filled
+/// in, mirrors repeated) and its tab stops in visit order.
+pub fn expand(snippet: str) -> Expansion {
+    let p = Parser { src: snippet.clone() }
+    let pieces = parse_seq(mut p, false)
+    let defs: Vec<Def> = []
+    collect_defs(pieces.clone(), mut defs)
+    let b = Builder { out: "", defs, stops: [], emitted: [], resolving: [], pending: [] }
+    emit_pieces(mut b, pieces)
+    let stops = move b.stops
+    let has_exit = false
+    let i = 0u64
+    while i < stops.len() {
+        if stops[i].number == 0u64 { has_exit = true }
+        i += 1u64
+    }
+    if !has_exit {
+        let end = b.out.len()
+        stops.push(TabStop { number: 0u64, start: end, end })
+    }
+    let sorted = stops
+    sorted.sort_by { a: TabStop, c: TabStop =>
+        let ka = stop_key(a.number)
+        let kc = stop_key(c.number)
+        if ka < kc { .Less } else if ka > kc { .Greater } else { .Equal }
+    }
+    Expansion { text: move b.out, stops: move sorted }
+}
+
+/// Convenience: the expanded text alone.
+pub fn expand_text(snippet: str) -> str {
+    let ex = expand(snippet)
+    ex.text
+}
+
+/// Expands a snippet inside an editor context. File variables ([[FileVars]]),
+/// time variables ([[TimeVars]]) and `$TM_SELECTED_TEXT` are substituted
+/// first, then the result goes through [[expand]] so tab stops, choices and
+/// mirrors keep their byte spans. The selected text is escaped before
+/// insertion, so a selection containing `$1` or `}` is inserted literally and
+/// never parsed as snippet syntax. `indent` supplies line indentation, tab
+/// size and EOL for re-indenting multiline selections and fallbacks. Tab
+/// expansion and leading-whitespace adjustment of the final text are not
+/// applied here because they change byte lengths; use
+/// [[adjust_leading_whitespace]] on plain text when no live stops are needed.
+pub fn expand_in_context(snippet: str, file: FileVars, time: TimeVars, selected: str, indent: IndentOptions) -> Expansion {
+    // Selection first: expand_file_vars treats `${TM_SELECTED_TEXT:fallback}` as an
+    // unknown file variable and would collapse it to its default too early.
+    let safe_selected = escape_snippet_text(selected)
+    let with_selection = resolve_selected_text_var(snippet, safe_selected, indent)
+    let with_file = expand_file_vars(with_selection, file)
+    let with_time = expand_time_vars(with_file, time)
+    expand(with_time)
+}
+
+// ---- Live session ----
+
+/// Remaps one span across an edit that replaced `[at, at + removed)` with
+/// `inserted` bytes. Overlapping spans grow, shrink or move with the edit.
+pub fn remap_span(span: Span, at: u64, removed: u64, inserted: u64) -> Span {
+    let s = span.start.to_i64()
+    let e = span.end.to_i64()
+    let a = at.to_i64()
+    let b = a + removed.to_i64()
+    let ins = inserted.to_i64()
+    if s == e {
+        let p = if b <= s {
+            s - removed.to_i64() + ins
+        } else if a > e {
+            s
+        } else {
+            a + ins
+        }
+        let q: i64 = if p < 0i64 { 0i64 } else { p }
+        return Span { start: q.to_u64(), end: q.to_u64() }
+    }
+    if b <= s && a < s {
+        let shift = ins - removed.to_i64()
+        let ns = s + shift
+        let ne = e + shift
+        let ns2: i64 = if ns < 0i64 { 0i64 } else { ns }
+        let ne2: i64 = if ne < ns2 { ns2 } else { ne }
+        return Span { start: ns2.to_u64(), end: ne2.to_u64() }
+    }
+    if a >= e { return span }
+    let ns = if a < s { a } else { s }
+    let ne = if b > e { a + ins } else { e - removed.to_i64() + ins }
+    let ne2: i64 = if ne < ns { ns } else { ne }
+    Span { start: ns.to_u64(), end: ne2.to_u64() }
+}
+
+/// Snippet mode over an inserted [[Expansion]]: tracks every tab stop and
+/// mirror through later document edits and moves the active stop on Tab
+/// ([[SnippetSession.next]]) or Shift+Tab ([[SnippetSession.prev]]).
+///
+/// The app owns the document: on each edit it calls [[SnippetSession.on_edit]]
+/// with the replaced range and inserted length, and selects
+/// [[SnippetSession.current]] after starting, advancing or retreating.
+pub struct SnippetSession {
+    stops: Vec<TabStop> = []
+    active: u64 = 0
+    open: bool = false
+}
+
+/// Starts a session over `ex` inserted at document byte offset `at`. All stop
+/// offsets are shifted by `at`; the first stop becomes active.
+pub fn SnippetSession.start(move ex: Expansion, at: u64) -> SnippetSession {
+    let stops = move ex.stops
+    let n = stops.len()
+    for i in 0..n {
+        stops[i].start += at
+        stops[i].end += at
+        let m = stops[i].mirrors.len()
+        for j in 0..m {
+            stops[i].mirrors[j].start += at
+            stops[i].mirrors[j].end += at
+        }
+    }
+    SnippetSession { stops: move stops, active: 0u64, open: n > 0u64 }
+}
+
+/// Whether snippet mode is still active.
+pub fn SnippetSession.is_open(s: SnippetSession) -> bool { s.open }
+
+/// Number of tab stops, including the final `$0`.
+pub fn SnippetSession.len(s: SnippetSession) -> u64 { s.stops.len() }
+
+/// Index of the active stop in visit order.
+pub fn SnippetSession.index(s: SnippetSession) -> u64 { s.active }
+
+/// The active stop's span in document byte offsets, or `.None` once finished.
+pub fn SnippetSession.current(s: SnippetSession) -> Option<Span> {
+    if !s.open || s.active >= s.stops.len() { return .None }
+    .Some(Span { start: s.stops[s.active].start, end: s.stops[s.active].end })
+}
+
+/// A copy of the active stop (number, span, mirrors, choices).
+pub fn SnippetSession.active_stop(s: SnippetSession) -> Option<TabStop> {
+    if !s.open || s.active >= s.stops.len() { return .None }
+    .Some(s.stops[s.active].clone())
+}
+
+/// Moves to the next stop. Returns `false` and closes the session when the
+/// active stop was the last one (`$0`).
+pub fn SnippetSession.next(mut s: SnippetSession) -> bool {
+    if !s.open { return false }
+    if s.active + 1u64 < s.stops.len() {
+        s.active += 1u64
+        return true
+    }
+    s.open = false
+    false
+}
+
+/// Moves to the previous stop. Returns `false` at the first stop or when closed.
+pub fn SnippetSession.prev(mut s: SnippetSession) -> bool {
+    if !s.open || s.active == 0u64 { return false }
+    s.active -= 1u64
+    true
+}
+
+/// Leaves snippet mode; `current` becomes `.None`.
+pub fn SnippetSession.finish(mut s: SnippetSession) {
+    s.open = false
+}
+
+/// Reports a document edit: `removed` bytes at `at` were replaced by `inserted`
+/// bytes. Every stop and mirror is remapped; nested stops move with their parent.
+pub fn SnippetSession.on_edit(mut s: SnippetSession, at: u64, removed: u64, inserted: u64) {
+    if !s.open { return }
+    let n = s.stops.len()
+    for i in 0..n {
+        let span = Span { start: s.stops[i].start, end: s.stops[i].end }
+        let next = remap_span(span, at, removed, inserted)
+        s.stops[i].start = next.start
+        s.stops[i].end = next.end
+        let m = s.stops[i].mirrors.len()
+        for j in 0..m {
+            let ms = s.stops[i].mirrors[j]
+            s.stops[i].mirrors[j] = remap_span(ms, at, removed, inserted)
+        }
+    }
+}
+
+/// Selects another option of a choice stop, returning the replacement range
+/// for the stop's current text. The caller applies the edit and reports it
+/// through [[SnippetSession.on_edit]] so the stop and its mirrors stay in sync.
+pub fn SnippetSession.choose(mut s: SnippetSession, index: u64) -> Option<(Span, str)> {
+    if !s.open || s.active >= s.stops.len() { return .None }
+    let choices = s.stops[s.active].choices.clone()
+    if choices.is_empty() || index >= choices.len() { return .None }
+    s.stops[s.active].choice = index
+    let span = Span { start: s.stops[s.active].start, end: s.stops[s.active].end }
+    .Some((span, choices[index].clone()))
+}
+
+/// Propagates `replacement` for tab stop `number` to its definition and every
+/// mirror in `text` (the whole document) through [[apply_mirror_sync]], and
+/// stores the remapped stops back in the session. Returns the updated document
+/// text and stops, or `.None` when the session is closed or no stop has
+/// `number`. The caller keeps the returned `text` as the new document text.
+pub fn SnippetSession.replace_stop(mut s: SnippetSession, text: str, number: u64, replacement: str) -> Option<MirrorUpdate> {
+    if !s.open { return .None }
+    let found = false
+    let i = 0u64
+    while i < s.stops.len() {
+        if s.stops[i].number == number { found = true }
+        i += 1u64
+    }
+    if !found { return .None }
+    let up = apply_mirror_sync(text, s.stops.clone(), number, replacement)
+    s.stops = up.stops.clone()
+    .Some(up)
+}
+
+/// Keeps the active stop's mirrors in sync with its current text in `text`
+/// (the whole document): when the definition and mirrors disagree, rewrites
+/// every mirror through [[SnippetSession.replace_stop]] for the definition's
+/// text and returns the updated document text and stops. Returns `.None` when
+/// nothing needs rewriting (session closed, active stop is `$0`, has no
+/// mirrors, spans are stale, or every occurrence already matches).
+pub fn SnippetSession.sync_mirrors(mut s: SnippetSession, text: str) -> Option<MirrorUpdate> {
+    if !s.open || s.active >= s.stops.len() { return .None }
+    let stop = s.stops[s.active].clone()
+    if stop.number == 0u64 || stop.mirrors.is_empty() { return .None }
+    let n = text.len()
+    if stop.start > stop.end || stop.end > n { return .None }
+    if !text.is_char_boundary(stop.start) || !text.is_char_boundary(stop.end) { return .None }
+    if mirrors_equal(text.clone(), stop.clone()) { return .None }
+    let replacement = text[stop.start..stop.end].clone()
+    s.replace_stop(text, stop.number, replacement)
+}
+
+/// Drops stops strictly nested inside the active stop through
+/// [[prune_descendants_on_replace]] (for example after the outer placeholder
+/// was typed over). Keeps the active stop, `$0`, siblings and ancestors; the
+/// active index follows the active stop. Returns how many stops were removed.
+pub fn SnippetSession.prune_descendants(mut s: SnippetSession) -> u64 {
+    if !s.open || s.active >= s.stops.len() { return 0u64 }
+    let number = s.stops[s.active].number
+    if number == 0u64 { return 0u64 }
+    let before = s.stops.len()
+    let kept = prune_descendants_on_replace(s.stops.clone(), number)
+    let after = kept.len()
+    s.stops = move kept
+    let at = 0u64
+    let i = 0u64
+    while i < after {
+        if s.stops[i].number == number { at = i }
+        i += 1u64
+    }
+    s.active = at
+    before - after
+}
+
+// ---- Tests ----
+
+test "expand: plain tab stops, defaults and exit stop visit in number order" {
+    let d = "$"
+    let ex = expand("for (${d}{2:item} of ${d}{1:items}) {\n\t$0\n}")
+    assert ex.text == "for (item of items) {\n\t\n}"
+    assert ex.stops.len() == 3u64
+    assert ex.stops[0].number == 1u64 && ex.stops[0].start == 13u64 && ex.stops[0].end == 18u64
+    assert ex.stops[1].number == 2u64 && ex.stops[1].start == 5u64 && ex.stops[1].end == 9u64
+    assert ex.stops[2].number == 0u64 && ex.stops[2].start == 23u64 && ex.stops[2].end == 23u64
+    assert ex.text[ex.stops[0].start..ex.stops[0].end] == "items"
+    assert ex.text[ex.stops[1].start..ex.stops[1].end] == "item"
+}
+
+test "expand: empty stops, braced and implicit exit stop" {
+    let d = "$"
+    let ex = expand("let $1 = ${d}{2};")
+    assert ex.text == "let  = ;"
+    assert ex.stops.len() == 3u64
+    assert ex.stops[0].number == 1u64 && ex.stops[0].start == 4u64 && ex.stops[0].end == 4u64
+    assert ex.stops[1].number == 2u64 && ex.stops[1].start == 7u64 && ex.stops[1].end == 7u64
+    assert ex.stops[2].number == 0u64 && ex.stops[2].start == 8u64 && ex.stops[2].end == 8u64
+}
+
+test "expand: choices pick the first option and record all options" {
+    let d = "$"
+    let ex = expand("${d}{1|public,private,internal|} fn ${d}{2:name}()")
+    assert ex.text == "public fn name()"
+    assert ex.stops[0].number == 1u64 && ex.stops[0].start == 0u64 && ex.stops[0].end == 6u64
+    assert ex.stops[0].choices.len() == 3u64
+    assert ex.stops[0].choices[0] == "public" && ex.stops[0].choices[1] == "private" && ex.stops[0].choices[2] == "internal"
+    assert ex.stops[0].choice == 0u64
+    // A choice with an empty option is rejected and kept as literal text.
+    let empty = expand("${d}{1|a,,c|}")
+    assert empty.text == "${d}{1|a,,c|}"
+    assert empty.stops.len() == 1u64 && empty.stops[0].number == 0u64
+    assert empty.stops[0].start == empty.text.len() && empty.stops[0].end == empty.text.len()
+}
+
+test "expand: choice stop 0 and empty options are rejected as literal text" {
+    let d = "$"
+    let zero = expand("${d}{0|a,b|}")
+    assert zero.text == "${d}{0|a,b|}"
+    assert zero.stops.len() == 1u64 && zero.stops[0].number == 0u64
+    assert zero.stops[0].start == zero.text.len() && zero.stops[0].end == zero.text.len()
+    // A rejected choice does not consume following stops.
+    let after = expand("${d}{0|x,y|} $1!")
+    assert after.text == "${d}{0|x,y|} !"
+    assert after.stops.len() == 2u64
+    assert after.stops[0].number == 1u64 && after.stops[0].start == 10u64 && after.stops[0].end == 10u64
+    assert after.stops[1].number == 0u64 && after.stops[1].start == 11u64 && after.stops[1].end == 11u64
+    // Empty options anywhere make the whole choice literal.
+    let leading = expand("${d}{1|,b|}")
+    assert leading.text == "${d}{1|,b|}"
+    assert leading.stops.len() == 1u64
+    let trailing = expand("${d}{1|a,|}")
+    assert trailing.text == "${d}{1|a,|}"
+    assert trailing.stops.len() == 1u64
+    let single = expand("${d}{1||}")
+    assert single.text == "${d}{1||}"
+    assert single.stops.len() == 1u64
+    // Valid choices next to rejected ones still expand.
+    let mixed = expand("${d}{1|a,b|} ${d}{0|c,d|}")
+    assert mixed.text == "a ${d}{0|c,d|}"
+    assert mixed.stops.len() == 2u64 && mixed.stops[0].number == 1u64 && mixed.stops[0].end == 1u64
+}
+
+test "expand: mirrors repeat the placeholder text in every position" {
+    let d = "$"
+    let ex = expand("${d}{1:name} = $1; // $1 again")
+    assert ex.text == "name = name; // name again"
+    assert ex.stops.len() == 2u64
+    assert ex.stops[0].number == 1u64
+    assert ex.stops[0].start == 0u64 && ex.stops[0].end == 4u64
+    assert ex.stops[0].mirrors.len() == 2u64
+    assert ex.stops[0].mirrors[0].start == 7u64 && ex.stops[0].mirrors[0].end == 11u64
+    assert ex.stops[0].mirrors[1].start == 16u64 && ex.stops[0].mirrors[1].end == 20u64
+    // A mirror before the definition still takes the definition's value.
+    let before = expand("$1 + ${d}{1:left}")
+    assert before.text == "left + left"
+    assert before.stops[0].start == 7u64 && before.stops[0].end == 11u64
+    assert before.stops[0].mirrors[0].start == 0u64 && before.stops[0].mirrors[0].end == 4u64
+    // A mirrored choice repeats the selected option.
+    let choice = expand("${d}{1|a,b|} $1 ${d}{1|a,b|}")
+    assert choice.text == "a a a"
+    assert choice.stops[0].mirrors.len() == 2u64
+    assert choice.stops[0].mirrors[0].start == 2u64 && choice.stops[0].mirrors[0].end == 3u64
+    assert choice.stops[0].mirrors[1].start == 4u64 && choice.stops[0].mirrors[1].end == 5u64
+}
+
+test "expand: escapes keep literal dollars, braces, backslashes and choice punctuation" {
+    let d = "$"
+    let d = "$"
+    let ex = expand("\\$1 \\} \\\\ ${d}{1:a\\,b} ${d}{2|x\\|y,z\\,w|}")
+    // Inside a plain default `\,` is not an escape, so its backslash stays literal.
+    assert ex.text == "$1 } \\ a\\,b x|y"
+    assert ex.stops.len() == 3u64
+    assert ex.stops[0].number == 1u64 && ex.text[ex.stops[0].start..ex.stops[0].end] == "a\\,b"
+    assert ex.stops[1].number == 2u64 && ex.stops[1].choices.len() == 2u64
+    assert ex.stops[1].choices[0] == "x|y" && ex.stops[1].choices[1] == "z,w"
+    let lone = expand("tail\\")
+    assert lone.text == "tail\\"
+    let unknown = expand("${d}TM_FILENAME ${d}{CLIPBOARD:fallback}")
+    assert unknown.text == "${d}TM_FILENAME ${d}{CLIPBOARD:fallback}"
+    assert unknown.stops.len() == 1u64 && unknown.stops[0].number == 0u64
+}
+
+test "expand: backslash before a non-special char is kept literally" {
+    assert expand("\\a").text == "\\a"
+    assert expand("\\,").text == "\\,"
+    assert expand("\\{").text == "\\{"
+    assert expand("\\|").text == "\\|"
+    assert expand("\\é").text == "\\é"
+    assert expand("C:\\temp\\new").text == "C:\\temp\\new"
+    // The three real escapes still collapse; a trailing backslash stays.
+    assert expand("\\$1 \\} \\\\").text == "$1 } \\"
+    assert expand("tail\\\\\\").text == "tail\\\\"
+    let ex = expand("\\\\$1")
+    assert ex.text == "\\" && ex.stops.len() == 2u64 && ex.stops[0].number == 1u64
+}
+
+test "expand: an explicit $0 is never duplicated by an implicit exit stop" {
+    let d = "$"
+    let explicit = expand("a ${d}0 b ${d}1")
+    let zeros = 0u64
+    for st in explicit.stops { if st.number == 0u64 { zeros += 1u64 } }
+    assert zeros == 1u64
+    assert explicit.stops.len() == 2u64
+    assert explicit.stops[0].number == 1u64 && explicit.stops[1].number == 0u64
+    assert explicit.stops[1].start == 2u64 && explicit.stops[1].end == 2u64
+    // A braced or placeholder-shaped $0 also counts as the exit stop.
+    let braced = expand("x ${d}{0} y")
+    assert braced.stops.len() == 1u64 && braced.stops[0].number == 0u64 && braced.stops[0].start == 2u64
+    // Without one, exactly one implicit exit stop sits at the end.
+    let implicit = expand("plain")
+    assert implicit.stops.len() == 1u64 && implicit.stops[0].number == 0u64
+    assert implicit.stops[0].start == 5u64 && implicit.stops[0].end == 5u64
+}
+
+test "expand_in_context: file, time and selection variables feed expand with live stops" {
+    let d = "$"
+    let file = file_vars_from_path("C:\\src\\app.blood", "C:\\src")
+    let time = time_vars_from_unix(1798070400i64, 0i64) // a timestamp in 2026
+    let opts = IndentOptions {}
+    // Windows backslashes in the file path survive expand now that non-special
+    // backslashes stay literal.
+    let ex = expand_in_context("// ${d}TM_FILEPATH | ${d}CURRENT_YEAR | ${d}{1:end}", file.clone(), time.clone(), "", opts.clone())
+    assert ex.text == "// C:\\src\\app.blood | 2026 | end"
+    assert ex.stops.len() == 2u64
+    assert ex.stops[0].number == 1u64 && ex.text[ex.stops[0].start..ex.stops[0].end] == "end"
+    assert ex.stops[1].number == 0u64 && ex.stops[1].start == ex.text.len()
+    let stop_at = 29u64
+    assert ex.stops[0].start == stop_at && ex.stops[0].end == stop_at + 3u64
+
+    // Selection text is inserted literally, even when it looks like snippet syntax.
+    let sel = expand_in_context("x ${d}{TM_SELECTED_TEXT:fallback} ${d}1", file.clone(), time.clone(), "cost ${d}1 \\} end", opts.clone())
+    assert sel.text == "x cost ${d}1 \\} end "
+    assert sel.stops.len() == 2u64
+    assert sel.stops[0].number == 1u64 && sel.stops[0].start == sel.text.len() && sel.stops[0].end == sel.text.len()
+    assert sel.stops[1].number == 0u64
+    // Empty selection uses the fallback.
+    let empty = expand_in_context("a ${d}{TM_SELECTED_TEXT:fallback} b", file.clone(), time.clone(), "", opts.clone())
+    assert empty.text == "a fallback b"
+    // Unknown variables stay literal; an unknown `${NAME:default}` takes its default
+    // (file-variable semantics) and never becomes a tab stop.
+    let unknown = expand_in_context("${d}UNKNOWN ${d}NOT_A_VAR ${d}{OTHER:x}", file, time, "", opts)
+    assert unknown.text == "${d}UNKNOWN ${d}NOT_A_VAR x"
+    assert unknown.stops.len() == 1u64 && unknown.stops[0].number == 0u64
+}
+
+test "expand: nested placeholders nest ranges and keep visit order" {
+    let d = "$"
+    let ex = expand("if (${d}{1:${d}{2:cond} && ${d}{3:other}}) { $0 }")
+    assert ex.text == "if (cond && other) {  }"
+    assert ex.stops.len() == 4u64
+    // Visit order is 1, 2, 3, 0.
+    assert ex.stops[0].number == 1u64 && ex.stops[1].number == 2u64
+    assert ex.stops[2].number == 3u64 && ex.stops[3].number == 0u64
+    // Stop 1 encloses stops 2 and 3.
+    assert ex.stops[0].start == 4u64 && ex.stops[0].end == 17u64
+    assert ex.stops[1].start == 4u64 && ex.stops[1].end == 8u64
+    assert ex.stops[2].start == 12u64 && ex.stops[2].end == 17u64
+    // A mirror of an outer placeholder copies the resolved nested defaults
+    // without duplicating the inner stops.
+    let mirror = expand("${d}{1:a ${d}{2:b} c} $1")
+    assert mirror.text == "a b c a b c"
+    assert mirror.stops.len() == 3u64
+    assert mirror.stops[0].number == 1u64 && mirror.stops[0].end == 5u64
+    assert mirror.stops[1].number == 2u64 && mirror.stops[1].start == 2u64 && mirror.stops[1].end == 3u64
+    assert mirror.stops[0].mirrors[0].start == 6u64 && mirror.stops[0].mirrors[0].end == 11u64
+    // Self-reference through a mirror inside the same placeholder terminates.
+    let selfref = expand("${d}{1:x$1y}")
+    assert selfref.text == "xy"
+    assert selfref.stops[0].start == 0u64 && selfref.stops[0].end == 2u64
+}
+
+test "expand: Unicode defaults and mirrors use byte spans" {
+    let d = "$"
+    let ex = expand("héllo ${d}{1:世界} $1!")
+    assert ex.text == "héllo 世界 世界!"
+    assert ex.stops.len() == 2u64
+    // "héllo " is 7 bytes, "世界" is 6 bytes, then " " and the mirror and "!".
+    assert ex.stops[0].number == 1u64 && ex.stops[0].start == 7u64 && ex.stops[0].end == 13u64
+    assert ex.stops[0].mirrors.len() == 1u64
+    assert ex.stops[0].mirrors[0].start == 14u64 && ex.stops[0].mirrors[0].end == 20u64
+    assert ex.text[ex.stops[0].start..ex.stops[0].end] == "世界"
+    assert ex.text[ex.stops[0].mirrors[0].start..ex.stops[0].mirrors[0].end] == "世界"
+    assert ex.stops[1].number == 0u64 && ex.stops[1].start == 21u64 && ex.stops[1].end == 21u64
+    let s = SnippetSession.start(ex, 100u64)
+    assert s.current() == .Some(Span { start: 107u64, end: 113u64 })
+    assert s.next()
+    assert s.current() == .Some(Span { start: 121u64, end: 121u64 })
+    // Editing inside the Unicode default grows the stop by whole UTF-8 bytes.
+    s.prev()
+    s.on_edit(107u64, 6u64, 3u64)
+    assert s.current() == .Some(Span { start: 107u64, end: 110u64 })
+}
+
+test "expand: malformed and truncated snippets stay safe" {
+    let d = "$"
+    assert expand("").text == ""
+    let ex = expand("")
+    assert ex.stops.len() == 1u64 && ex.stops[0].number == 0u64 && ex.stops[0].start == 0u64
+    assert expand("$").text == "$"
+    assert expand("${d}{").text == "${d}{"
+    assert expand("${d}{1:open default").text == "open default"
+    assert expand("${d}{1|only").text == "only"
+    assert expand("$99999999999999999999999999").stops[0].number == 1_000_000_000u64
+    assert expand("plain { braces } and $ signs").text == "plain { braces } and $ signs"
+}
+
+test "session: Tab and Shift+Tab walk stops, expand selections, and end at the exit stop" {
+    let d = "$"
+    let ex = expand("fn ${d}{1:name}(${d}{2:arg}) { $0 }")
+    let s = SnippetSession.start(ex, 100u64)
+    assert s.is_open() && s.len() == 3u64 && s.index() == 0u64
+    assert s.current() == .Some(Span { start: 103u64, end: 107u64 })
+    assert s.active_stop().unwrap_or(TabStop { number: 99u64, start: 0u64, end: 0u64 }).number == 1u64
+    // User replaces the selected "name" with "add" before pressing Tab.
+    s.on_edit(103u64, 4u64, 3u64)
+    assert s.current() == .Some(Span { start: 103u64, end: 106u64 })
+    assert s.next()
+    assert s.current() == .Some(Span { start: 107u64, end: 110u64 })
+    assert s.next()
+    assert s.current() == .Some(Span { start: 114u64, end: 114u64 })
+    // Typing at the exit stop moves it and does not move earlier stops.
+    s.on_edit(114u64, 0u64, 2u64)
+    assert s.current() == .Some(Span { start: 116u64, end: 116u64 })
+    assert !s.next()
+    assert !s.is_open()
+    assert s.current() == .None
+
+    let ex2 = expand("${d}{1|alpha,beta|} + ${d}{2:two}")
+    let t = SnippetSession.start(ex2, 0u64)
+    assert t.next()
+    assert t.current() == .Some(Span { start: 8u64, end: 11u64 })
+    assert t.prev()
+    assert t.current() == .Some(Span { start: 0u64, end: 5u64 })
+    assert !t.prev()
+    assert t.current() == .Some(Span { start: 0u64, end: 5u64 })
+    t.finish()
+    assert !t.is_open() && t.current() == .None
+}
+
+test "session: edits before, inside and after stops keep every stop and mirror aligned" {
+    let d = "$"
+    let ex = expand("${d}{1:aa} $1 ${d}{2:bb}")
+    let s = SnippetSession.start(ex, 10u64)
+    // 10..12 "aa", mirror 13..15, stop 2 at 16..18.
+    s.on_edit(10u64, 2u64, 5u64) // replace first placeholder with "hello"
+    assert s.current() == .Some(Span { start: 10u64, end: 15u64 })
+    let stop = s.active_stop()
+    if stop is .Some(st) {
+        assert st.mirrors.len() == 1u64
+        assert st.mirrors[0].start == 16u64 && st.mirrors[0].end == 18u64
+    } else { assert false }
+    s.next()
+    assert s.current() == .Some(Span { start: 19u64, end: 21u64 })
+    // Insert five bytes at the very beginning: everything shifts.
+    s.on_edit(0u64, 0u64, 5u64)
+    assert s.current() == .Some(Span { start: 24u64, end: 26u64 })
+    assert s.prev() && s.current() == .Some(Span { start: 15u64, end: 20u64 })
+    // An edit after the whole snippet leaves stops untouched.
+    s.on_edit(40u64, 2u64, 0u64)
+    assert s.current() == .Some(Span { start: 15u64, end: 20u64 })
+    // Once finished, edits are ignored.
+    s.finish()
+    s.on_edit(0u64, 5u64, 0u64)
+    assert s.current() == .None
+}
+
+test "session: choice stops report alternatives and remap their span" {
+    let d = "$"
+    let ex = expand("let x = ${d}{1|true,false|};")
+    let s = SnippetSession.start(ex, 20u64)
+    let st = s.active_stop()
+    if st is .Some(t) {
+        assert t.choices.len() == 2u64
+        assert t.choices[0] == "true"
+        assert t.choices[1].len() == 5u64
+    }
+    let picked = s.choose(1u64)
+    if picked is .Some(pair) {
+        let (span, text) = pair
+        assert span.start == 28u64 && span.end == 32u64 && text.len() == 5u64
+    }
+    assert s.choose(9u64) is .None
+    s.on_edit(28u64, 4u64, 5u64)
+    assert s.current() == .Some(Span { start: 28u64, end: 33u64 })
+}
+
+test "session: sync_mirrors propagates the active stop text to every mirror" {
+    let d = "$"
+    let ex = expand("${d}{1:name} = $1; // $1")
+    assert ex.text == "name = name; // name"
+    let s = SnippetSession.start(ex, 0u64)
+    // Already in sync: nothing to rewrite.
+    assert s.sync_mirrors("name = name; // name") is .None
+    // The user types "id" over the definition "name" (0..4 -> 2 bytes).
+    s.on_edit(0u64, 4u64, 2u64)
+    let edited = "id = name; // name"
+    assert s.current() == .Some(Span { start: 0u64, end: 2u64 })
+    let up = s.sync_mirrors(edited.clone())
+    assert up is .Some(_)
+    if up is .Some(u) {
+        assert u.text == "id = id; // id"
+        let st = s.active_stop()
+        if st is .Some(t) {
+            assert t.number == 1u64 && t.start == 0u64 && t.end == 2u64
+            assert t.mirrors.len() == 2u64
+            assert t.mirrors[0].start == 5u64 && t.mirrors[0].end == 7u64
+            assert t.mirrors[1].start == 12u64 && t.mirrors[1].end == 14u64
+            assert mirrors_equal(u.text.clone(), t.clone())
+        } else { assert false }
+        let exit = u.stops[u.stops.len() - 1u64].clone()
+        assert exit.number == 0u64 && exit.start == 14u64 && exit.end == 14u64
+        // The session's own stops were updated, so a second sync is a no-op.
+        assert s.sync_mirrors(u.text.clone()) is .None
+    }
+    // replace_stop works for any tracked stop and refuses unknown numbers.
+    let ex2 = expand("${d}{1|true,false|} $1")
+    let t = SnippetSession.start(ex2, 0u64)
+    assert t.sync_mirrors("true true") is .None
+    let swapped = t.replace_stop("true true", 1u64, "false")
+    if swapped is .Some(u2) {
+        assert u2.text == "false false"
+        let st2 = t.active_stop()
+        if st2 is .Some(a) {
+            assert a.start == 0u64 && a.end == 5u64
+            assert a.mirrors[0].start == 6u64 && a.mirrors[0].end == 11u64
+        } else { assert false }
+    } else { assert false }
+    assert t.replace_stop("false false", 9u64, "x") is .None
+    t.finish()
+    assert t.replace_stop("false false", 1u64, "x") is .None
+    assert t.sync_mirrors("false false") is .None
+}
+
+test "session: prune_descendants drops nested stops when the active placeholder is replaced" {
+    let d = "$"
+    let ex = expand("${d}{1:${d}{2:inner} tail} ${d}{3:out}")
+    assert ex.text == "inner tail out"
+    assert ex.stops.len() == 4u64
+    let s = SnippetSession.start(ex, 0u64)
+    assert s.active_stop().unwrap_or(TabStop { number: 99u64, start: 0u64, end: 0u64 }).number == 1u64
+    assert s.prune_descendants() == 1u64
+    let st = s.active_stop()
+    if st is .Some(a) { assert a.number == 1u64 && a.start == 0u64 && a.end == 10u64 } else { assert false }
+    assert s.len() == 3u64
+    assert s.next()
+    let nxt = s.active_stop()
+    if nxt is .Some(a) { assert a.number == 3u64 && a.start == 11u64 && a.end == 14u64 } else { assert false }
+    // Pruning again when there are no children removes nothing.
+    assert s.prune_descendants() == 0u64
+    // Closed sessions and $0 refuse to prune.
+    s.finish()
+    assert s.prune_descendants() == 0u64
+    let t = SnippetSession.start(expand("plain"), 0u64)
+    assert t.prune_descendants() == 0u64 && t.len() == 1u64
+    // Deeply nested children are all dropped; the outer stop and $0 survive.
+    let triple = SnippetSession.start(expand("${d}{1:a ${d}{2:b ${d}{3:c}}}"), 0u64)
+    assert triple.prune_descendants() == 2u64
+    assert triple.len() == 2u64
+    assert triple.active_stop().unwrap_or(TabStop { number: 99u64, start: 0u64, end: 0u64 }).number == 1u64
+    assert triple.current() == .Some(Span { start: 0u64, end: 5u64 })
+}

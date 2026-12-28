@@ -1,0 +1,640 @@
+/// File explorer operations for Aorta: create, rename, move, duplicate and recycle.
+///
+/// Every destination is either `parent folder + validated single name` or a unique sibling name
+/// chosen here, so a user-typed name can never contain a separator, a drive, an alternate data
+/// stream, a traversal component or a reserved device name. No operation replaces an unrelated
+/// entry: creates, renames and moves fail with `Exists` when the name is taken, copies use
+/// `CopyFileExW` with `COPY_FILE_FAIL_IF_EXISTS`, and recycles go through the shell's Recycle Bin.
+///
+/// The Win32 calls live behind `FilesShell`; each helper provides that service itself, so the app
+/// only provides `std.sys.Fs` (for example `std.sys.Host`).
+namespace aorta.files;
+
+/// Why an explorer operation was refused or failed. Nothing was changed when one is returned,
+/// except that a failed recursive copy removes the partial copy it made and a failed shell
+/// recycle reports honestly rather than retrying destructively.
+@derive(Eq, Show)
+pub enum FilesError {
+    /// The name was empty.
+    EmptyName,
+    /// Not a usable Windows file name: separator, `:`, `*?<>|"`, control character, trailing
+    /// space or dot, a reserved device name, or longer than 255 UTF-16 units.
+    InvalidName { name: str },
+    /// The path could not be made absolute, or named a location that is not an item path.
+    InvalidPath { path: str },
+    NotFound { path: str },
+    /// Something already has that name. The existing entry was not touched.
+    Exists { path: str },
+    /// The destination folder is not a folder.
+    NotDirectory { path: str },
+    /// Moving a folder to another volume is not supported; files may be moved across volumes.
+    CrossVolume { path: str },
+    /// A folder cannot be moved inside itself.
+    IntoItself { path: str },
+    /// A drive root, UNC share root, Recycle Bin or System Volume Information entry.
+    Protected { path: str },
+    /// Duplicate does not copy symbolic links or special files.
+    Unsupported { path: str },
+    Denied { path: str },
+    Io { path: str, code: i32 },
+}
+
+/// Win32 file-operation interfaces. `lstrcpyW` is used to obtain the stable address of the wide
+/// path buffer that is stored inside the shell operation record.
+pub shareable extern service FilesShell {
+    priv fn sh_file_operation_w(@ptr mut op: [u64]) -> i32 = "SHFileOperationW";
+    priv fn sh_query_recycle_bin_w(@ptr root: [u16], @ptr mut info: [u64]) -> i32 = "SHQueryRecycleBinW";
+    priv fn get_full_path_name_w(@ptr path: [u16], cap: u32, @ptr mut out: [u16], file_part: u64) -> u32 = "GetFullPathNameW";
+    priv fn move_file_ex_w(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
+    priv fn copy_file_ex_w(@ptr from: [u16], @ptr to: [u16], progress: u64, data: u64, cancel: u64, flags: u32) -> i32 = "CopyFileExW";
+    priv fn get_last_error() -> u32 = "GetLastError";
+    priv fn lstrcpy_w(@ptr mut dst: [u16], @ptr src: [u16]) -> u64 = "lstrcpyW";
+}
+
+// Win32 constants.
+priv const MOVEFILE_COPY_ALLOWED: u32 = 0x0000_0002u32;
+priv const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008u32;
+priv const COPY_FILE_FAIL_IF_EXISTS: u32 = 0x0000_0001u32;
+/// FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI: no dialogs, use the Recycle Bin.
+priv const FOF_RECYCLE_FLAGS: u64 = 0x0000_0454u64;
+priv const EXTENDED_PREFIX: str = "\\\\?\\";
+
+priv fn is_sep(b: u8) -> bool { b == 92u8 || b == 47u8 }
+
+priv fn is_windows() -> bool { std.os.target_os() == 2u8 }
+
+/// Whether `path` starts with the UNC share prefix (`\\` or `//`), even in cross-platform input.
+priv fn has_unc_prefix(path: str) -> bool {
+    path.starts_with("\\\\") || path.starts_with("//")
+}
+
+// ---- Names and paths (pure) ----
+
+/// Whether `name` is a safe single Windows file name. Rejects everything that could escape its
+/// parent folder or alias another entry.
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    if name == "." || name == ".." { return false }
+    let units = std.utf16.utf8_to_utf16(name)
+    if units.len() > 255u64 { return false }
+    let n = name.len()
+    let last = name.byte(n - 1u64)
+    if last == 32u8 || last == 46u8 { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b < 32u8 || b == 47u8 || b == 92u8 || b == 58u8 || b == 42u8 || b == 63u8
+            || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8 {
+            return false
+        }
+        i += 1u64
+    }
+    // Reserved DOS device names: base before the first dot, case-insensitive.
+    let dot: u64 = n
+    let j: u64 = 0
+    while j < n {
+        if name.byte(j) == 46u8 { dot = j; break }
+        j += 1u64
+    }
+    let base = std.text.lower(name[0..dot])
+    // Windows ignores trailing spaces before the first dot when matching a device name
+    // (`CON .txt` is still the console device).
+    let bend = base.len()
+    while bend > 0u64 && base.byte(bend - 1u64) == 32u8 { bend -= 1u64 }
+    let head = base[0..bend]
+    if head == "con" || head == "prn" || head == "aux" || head == "nul"
+        || head == "conin$$" || head == "conout$$" { return false }
+    if head.starts_with("com") || head.starts_with("lpt") {
+        if head.len() == 4u64 {
+            let d = head.byte(3)
+            if d >= 49u8 && d <= 57u8 { return false }
+        }
+        // Windows also reserves COM¹, COM², COM³ and LPT¹, LPT², LPT³.
+        if head.len() == 5u64 && head.byte(3) == 0xC2u8 {
+            let d = head.byte(4)
+            if d == 0xB9u8 || d == 0xB2u8 || d == 0xB3u8 { return false }
+        }
+    }
+    true
+}
+
+/// Fails with `EmptyName` or `InvalidName` unless `name` is a safe single name.
+pub fn check_name(name: str) fails { FilesError } {
+    if name.is_empty() { fail FilesError.EmptyName }
+    if !valid_name(name) { fail FilesError.InvalidName { name: name.clone() } }
+}
+
+/// Strips trailing separators while keeping a root's own separator (`C:\`). A UNC share root is
+/// returned without its trailing separator (`\\server\share`).
+pub fn trim_path(path: str) -> str {
+    if path.is_empty() { return "" }
+    if path.len() >= 2u64 && path.byte(1u64) == 58u8 {
+        let end = path.len()
+        while end > 3u64 && is_sep(path.byte(end - 1u64)) { end -= 1u64 }
+        return path[0..end].clone()
+    }
+    if has_unc_prefix(path) {
+        let i: u64 = 2u64
+        let parts: u64 = 0u64
+        while i < path.len() && parts < 2u64 {
+            if is_sep(path.byte(i)) { parts += 1u64 }
+            i += 1u64
+        }
+        // `i` is just past the separator that ends the share name; return the share without it.
+        let floor = if i > 2u64 { i - 1u64 } else { 2u64 }
+        let end = path.len()
+        while end > floor && end > 0u64 && is_sep(path.byte(end - 1u64)) { end -= 1u64 }
+        return path[0..end].clone()
+    }
+    let end = path.len()
+    while end > 1u64 && is_sep(path.byte(end - 1u64)) { end -= 1u64 }
+    path[0..end].clone()
+}
+
+/// The last component of `path` (without trimming folders beyond trailing separators).
+pub fn leaf_name(path: str) -> str {
+    let t = trim_path(path)
+    let i = t.len()
+    while i > 0u64 && !is_sep(t.byte(i - 1u64)) { i -= 1u64 }
+    t[i..t.len()].clone()
+}
+
+/// The folder containing `path`, without its trailing separator except at a root (`C:\`).
+pub fn parent_dir(path: str) -> str {
+    let t = trim_path(path)
+    let i = t.len()
+    while i > 0u64 && !is_sep(t.byte(i - 1u64)) { i -= 1u64 }
+    if i == 0u64 { return "".clone() }
+    // A POSIX root-level item (`/file`) is parented by the root itself.
+    if i == 1u64 && is_sep(t.byte(0u64)) { return t[0..1].clone() }
+    // Keep the separator after a drive root or share prefix, e.g. `C:\` or `\\server\share\`.
+    if i == 3u64 && t.len() >= 2u64 && t.byte(1u64) == 58u8 { return t[0..3].clone() }
+    if has_unc_prefix(t) {
+        let k: u64 = 2u64
+        let parts: u64 = 0u64
+        while k < t.len() && parts < 2u64 {
+            if is_sep(t.byte(k)) { parts += 1u64 }
+            k += 1u64
+        }
+        if i < k { return t[0..k].clone() }
+    }
+    t[0..i - 1u64].clone()
+}
+
+/// Splits a file name into stem and extension. The extension includes its dot; a leading dot
+/// belongs to the stem, so `.gitignore` has no extension.
+pub fn split_name(name: str) -> (str, str) {
+    let dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < name.len() {
+        if name.byte(i) == 46u8 { dot = .Some(i) }
+        i += 1u64
+    }
+    match dot {
+        .Some(at) if at > 0u64 => (name[0..at].clone(), name[at..name.len()].clone()),
+        _ => (name.clone(), ""),
+    }
+}
+
+/// `n`-th duplicate candidate name: `stem - Copy.ext`, then `stem - Copy (2).ext`, and so on.
+pub fn copy_name(stem: str, ext: str, n: u64) -> str {
+    if n <= 1u64 { "${stem} - Copy${ext}" } else { "${stem} - Copy (${n})${ext}" }
+}
+
+/// Whether `path` is a drive root, UNC share root or empty.
+pub fn is_root(path: str) -> bool {
+    let t = trim_path(path)
+    if t.is_empty() { return true }
+    if t.len() == 3u64 && t.byte(1u64) == 58u8 && is_sep(t.byte(2u64)) { return true }
+    if t.len() == 1u64 && is_sep(t.byte(0u64)) { return true }
+    if has_unc_prefix(t) {
+        let k: u64 = 2u64
+        let comps: u64 = 0u64
+        let inside = false
+        while k < t.len() {
+            if is_sep(t.byte(k)) {
+                inside = false
+            } else {
+                if !inside { comps += 1u64; inside = true }
+            }
+            k += 1u64
+        }
+        return comps == 2u64
+    }
+    false
+}
+
+priv fn has_protected_component(path: str) -> bool {
+    // Normalize separators and ignore the trailing spaces/dots Windows strips from a component,
+    // so `C:\$Recycle.Bin.\x` and `C:/$Recycle.Bin/x` cannot slip past the protected check.
+    let folded = std.text.lower(path.replace("/", "\\"))
+    let n = folded.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && folded.byte(i) == 92u8 { i += 1u64 }
+        let start = i
+        while i < n && folded.byte(i) != 92u8 { i += 1u64 }
+        let end = i
+        while end > start && (folded.byte(end - 1u64) == 32u8 || folded.byte(end - 1u64) == 46u8) { end -= 1u64 }
+        let comp = folded[start..end]
+        if comp == "$$recycle.bin" || comp == "system volume information" { return true }
+    }
+    false
+}
+
+// ---- Win32 helpers ----
+
+/// Join a relative child using the parent path's convention, falling back to the host for relative parents.
+pub fn join_path(dir: str, name: str) -> str {
+    let parent = trim_path(dir)
+    let win = has_unc_prefix(parent) || (parent.len() >= 2u64 && parent.byte(1u64) == 58u8) || (is_windows() && !parent.starts_with("/"))
+    let d = if win { parent.replace("/", "\\") } else { parent.replace("\\", "/") }
+    let sep = if win { "\\" } else { "/" }
+    let child = if win { name.replace("/", "\\") } else { name.replace("\\", "/") }
+    if d.is_empty() || d.ends_with("\\") || d.ends_with("/") { return std.text.concat(d, child) }
+    std.text.concat(std.text.concat(d, sep), child)
+}
+
+/// Case-insensitive path equality that ignores `/` versus `\` separators.
+pub fn same_path(a: str, b: str) -> bool {
+    std.text.lower(a.replace("/", "\\")) == std.text.lower(b.replace("/", "\\"))
+}
+
+priv fn wide(s: str) -> Vec<u16> {
+    let w = std.utf16.utf8_to_utf16(s)
+    w.push(0u16)
+    w
+}
+
+priv fn extended(abs: str) -> str {
+    if !is_windows() { return abs.clone() }
+    if abs.starts_with(EXTENDED_PREFIX) { return abs.clone() }
+    if abs.starts_with("\\\\") { return std.text.concat("\\\\?\\UNC\\", abs[2..abs.len()].clone()) }
+    std.text.concat(EXTENDED_PREFIX, abs)
+}
+
+priv fn io_error(e: std.sys.IoError, path: str) -> FilesError {
+    match e.kind {
+        .NotFound => FilesError.NotFound { path: path.clone() },
+        .Exists | .IsDir => FilesError.Exists { path: path.clone() },
+        .Denied => FilesError.Denied { path: path.clone() },
+        .NotDir => FilesError.NotDirectory { path: path.clone() },
+        .Invalid => FilesError.InvalidPath { path: path.clone() },
+        .Other { code } => FilesError.Io { path: path.clone(), code: code },
+        _ => FilesError.Io { path: path.clone(), code: 0 },
+    }
+}
+
+priv fn win_error(code: u32, path: str) -> FilesError {
+    match code {
+        2u32 | 3u32 => FilesError.NotFound { path: path.clone() },
+        5u32 => FilesError.Denied { path: path.clone() },
+        80u32 | 183u32 => FilesError.Exists { path: path.clone() },
+        17u32 | 18u32 => FilesError.CrossVolume { path: path.clone() },
+        123u32 => FilesError.InvalidPath { path: path.clone() },
+        _ => FilesError.Io { path: path.clone(), code: code.to_i32() },
+    }
+}
+
+/// Absolute path from `GetFullPathNameW`, which folds `.` and `..` lexically without following
+/// symbolic links or junctions.
+priv fn absolute(path: str) -> str needs { std.sys.Fs, FilesShell } fails { FilesError } {
+    if path.is_empty() || path.contains("\0") { fail FilesError.InvalidPath { path: path.clone() } }
+    if !is_windows() && path.contains("\\") {
+        // Keep the accepted trailing separator shorthand only when it is unambiguous.
+        let end = path.len()
+        while end > 0u64 && path.byte(end - 1u64) == 92u8 { end -= 1u64 }
+        let probe = try std.sys.Fs.stat(path)
+        if path[0..end].contains("\\") || !(probe is .Err(std.sys.IoError { kind: .NotFound, .. })) {
+            fail FilesError.InvalidPath { path: path.clone() }
+        }
+    }
+    let w = wide(path)
+    let buf: Vec<u16> = Vec.filled<u16>(32768u64, 0u16)
+    let n = FilesShell.get_full_path_name_w(w.view_of(), 32768u32, mut buf, 0u64)
+    let keep = w.len() + buf.len()
+    if keep == 0u64 { fail FilesError.InvalidPath { path: path.clone() } }
+    if n == 0u32 || n.to_u64() >= 32768u64 { fail FilesError.InvalidPath { path: path.clone() } }
+    let units = buf.view_of()[0..n.to_u64()]
+    try { std.utf16.utf16_to_utf8_strict(units)? } catch {
+        std.Malformed { .. } => fail FilesError.InvalidPath { path: path.clone() },
+    }
+}
+
+/// Absolute, trailing-separator-trimmed path of an item. Roots are refused.
+priv fn item_path(path: str) -> str needs { std.sys.Fs, FilesShell } fails { FilesError } {
+    // Host resolution can turn a foreign drive or share root into a relative path.
+    if !path.is_empty() && is_root(path) { fail FilesError.Protected { path: path.clone() } }
+    let abs = absolute(path)?
+    let t = trim_path(abs)
+    if is_root(t) { fail FilesError.Protected { path: t } }
+    if t.is_empty() { fail FilesError.InvalidPath { path: path.clone() } }
+    t
+}
+
+priv fn stat_item(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { FilesError } {
+    try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail io_error(e, path),
+    }
+}
+
+priv fn require_dir(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { FilesError } {
+    let info = stat_item(path)?
+    if !(info.kind is .Dir) { fail FilesError.NotDirectory { path: path.clone() } }
+    info
+}
+
+priv fn require_exists(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { FilesError } {
+    stat_item(path)?
+}
+
+priv fn same(a: str, b: str) -> bool {
+    std.text.lower(a.replace("/", "\\")) == std.text.lower(b.replace("/", "\\"))
+}
+
+priv fn id_of(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return .None }
+    st.file_id()
+}
+
+/// The directory entry's stored name, resolving a case/normalization alias spelling to the one
+/// entry actually listed in its parent. Returns `None` for an ambiguous inode with several hard
+/// link names, so distinct hard links are never mistaken for one entry.
+priv fn stored_entry_name(path: str) -> Option<str> needs { std.sys.Fs } {
+    let parent = parent_dir(path)
+    let leaf = leaf_name(path)
+    if parent.is_empty() || leaf.is_empty() { return .None }
+    let entries = try { std.sys.Fs.list(parent)? } catch { _ => return .None }
+    for e in entries {
+        if e.name == leaf { return .Some(e.name.clone()) }
+    }
+    let want = match id_of(path) { .Some(v) => v, .None => return .None }
+    let found: Option<str> = .None
+    let count: u64 = 0u64
+    for e in entries {
+        match id_of(join_path(parent, e.name)) {
+            .Some(v) => if v == want { count += 1u64; found = .Some(e.name.clone()) },
+            .None => ()
+        }
+    }
+    if count == 1u64 { found } else { .None }
+}
+
+/// True when both paths currently name the same directory entry, not merely the same inode (two
+/// hard links share an inode but are distinct entries and must stay no-overwrite collisions).
+/// On normalization-insensitive APFS this recognizes NFC/NFD spellings of one file, and on a
+/// case-insensitive volume it recognizes casing variants, without assuming either mode.
+priv fn same_entry(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    let ida = match id_of(a) { .Some(v) => v, .None => return false }
+    let idb = match id_of(b) { .Some(v) => v, .None => return false }
+    if ida != idb { return false }
+    let pa = parent_dir(a)
+    let pb = parent_dir(b)
+    let pida = match id_of(pa) { .Some(v) => v, .None => return false }
+    let pidb = match id_of(pb) { .Some(v) => v, .None => return false }
+    if pida != pidb { return false }
+    let na = match stored_entry_name(a) { .Some(v) => v, .None => return false }
+    let nb = match stored_entry_name(b) { .Some(v) => v, .None => return false }
+    na == nb
+}
+
+/// True when `inner` is `outer` or lies beneath it (case-insensitive, separator-agnostic).
+priv fn is_within(inner: str, outer: str) -> bool {
+    let a = std.text.lower(trim_path(inner).replace("/", "\\"))
+    let b = std.text.lower(trim_path(outer).replace("/", "\\"))
+    if a == b { return true }
+    if b.is_empty() { return true }
+    let prefix = if b.ends_with("\\") { b } else { std.text.concat(b, "\\") }
+    a.starts_with(prefix)
+}
+
+/// Move without replacing an existing destination. Files may cross volumes; folders may not.
+priv fn move_no_replace(from: str, to: str) -> () needs { FilesShell } fails { FilesError } {
+    let a = wide(extended(from))
+    let b = wide(extended(to))
+    let flags = MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH
+    let ok = FilesShell.move_file_ex_w(a.view_of(), b.view_of(), flags)
+    let code = if ok == 0i32 { FilesShell.get_last_error() } else { 0u32 }
+    // Keep both wide buffers alive until the call has returned.
+    let keep = a.len() + b.len()
+    if keep == 0u64 { fail FilesError.Io { path: to.clone(), code: 0i32 } }
+    if code != 0u32 { fail win_error(code, to) }
+}
+
+/// Copy one regular file, failing with `Exists` instead of replacing the destination.
+priv fn copy_file_exclusive(from: str, to: str) -> () needs { FilesShell } fails { FilesError } {
+    let a = wide(extended(from))
+    let b = wide(extended(to))
+    let ok = FilesShell.copy_file_ex_w(a.view_of(), b.view_of(), 0u64, 0u64, 0u64, COPY_FILE_FAIL_IF_EXISTS)
+    let code = if ok == 0i32 { FilesShell.get_last_error() } else { 0u32 }
+    let keep = a.len() + b.len()
+    if keep == 0u64 { fail FilesError.Io { path: to.clone(), code: 0i32 } }
+    if code != 0u32 { fail win_error(code, to) }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+/// Recursively copies a regular file or folder to a destination that must not exist. Symlinks and
+/// special files are refused, and a partial folder copy is removed on failure.
+priv fn copy_any(from: str, to: str) needs { std.sys.Fs, FilesShell } fails { FilesError } {
+    let info = stat_item(from)?
+    if info.kind is .File {
+        copy_file_exclusive(from, to)?
+        return
+    }
+    if !(info.kind is .Dir) { fail FilesError.Unsupported { path: from.clone() } }
+    try { std.sys.Fs.create_dir_mode(to, 493u32)? } catch { e => fail io_error(e, to) }
+    errdefer remove_tree_quiet(to)
+    let kids = try { std.sys.Fs.list(from)? } catch { e => fail io_error(e, from) }
+    for kid in kids {
+        // A POSIX entry can contain a literal backslash. Our path layer treats it
+        // as a separator, so copying this entry could target a different file.
+        if kid.name.contains("\\") { fail FilesError.InvalidName { name: kid.name.clone() } }
+        let child_from = join_path(from, kid.name)
+        let child_to = join_path(to, kid.name)
+        copy_any(child_from, child_to)?
+    }
+}
+
+/// The first free duplicate name in `dir` for `name`: `stem - Copy.ext`, `stem - Copy (2).ext`, ...
+/// Checks the real filesystem so an existing copy is never overwritten.
+pub fn copy_dest(dir: str, name: str) -> str needs { std.sys.Fs } fails { FilesError } {
+    let (stem, ext) = split_name(name)
+    let n: u64 = 1u64
+    while n <= 10_000u64 {
+        let candidate = join_path(dir, copy_name(stem, ext, n))
+        let taken = try { std.sys.Fs.exists(candidate)? } catch { e => fail io_error(e, candidate) }
+        if !taken { return candidate }
+        n += 1u64
+    }
+    fail FilesError.Exists { path: join_path(dir, copy_name(stem, ext, 10_001u64)) }
+}
+
+// ---- Public operations ----
+
+/// Creates a new empty file `parent\name`. Fails `Exists` when that name is taken (never opens or
+/// truncates an existing file), `NotFound` when `parent` is missing, `NotDirectory` when it is not
+/// a folder, and `EmptyName`/`InvalidName` for an unusable name. Returns the absolute path.
+pub fn create_file(parent: str, name: str) -> str needs { std.sys.Fs, FilesShell } fails { FilesError } {
+    check_name(name)?
+    let dir = trim_path(absolute(parent)?)
+    if !is_root(dir) && dir.is_empty() { fail FilesError.InvalidPath { path: parent.clone() } }
+    let _ = require_dir(dir)?
+    let dest = join_path(dir, name)
+    let fd = try { std.sys.Fs.open(dest, .CreateNew)? } catch { e => fail io_error(e, dest) }
+    std.sys.close_quiet(move fd)
+    dest
+}
+
+/// Creates a new folder `parent\name`. Fails `Exists` when the name is taken. Returns the absolute path.
+pub fn create_dir(parent: str, name: str) -> str needs { std.sys.Fs, FilesShell } fails { FilesError } {
+    check_name(name)?
+    let dir = trim_path(absolute(parent)?)
+    let _ = require_dir(dir)?
+    let dest = join_path(dir, name)
+    try { std.sys.Fs.create_dir_mode(dest, 493u32)? } catch { e => fail io_error(e, dest) }
+    dest
+}
+
+/// Renames an existing item inside its own folder. `new_name` is one validated component, so it
+/// cannot move the item elsewhere. Fails `Exists` when another entry already has that name;
+/// changing only letter case is allowed. Returns the absolute path with the new name.
+pub fn rename(path: str, new_name: str) -> str needs { std.sys.Fs, FilesShell } fails { FilesError } {
+    check_name(new_name)?
+    let from = item_path(path)?
+    let _ = require_exists(from)?
+    let parent = parent_dir(from)
+    if parent.is_empty() { fail FilesError.InvalidPath { path: path.clone() } }
+    let dest = join_path(parent, new_name)
+    if dest == from { return from }
+    if same(dest, from) {
+        // Explicit case-only rename of the same entry; move_no_replace omits MOVEFILE_REPLACE_EXISTING.
+        move_no_replace(from, dest)?
+        return dest
+    }
+    let taken = try { std.sys.Fs.exists(dest)? } catch { e => fail io_error(e, dest) }
+    if taken {
+        // An existing destination that is the very same entry (a Unicode NFC/NFD respelling on
+        // normalization-insensitive APFS, or a casing variant) is a rename of that entry, not a
+        // collision with another file. A genuinely different entry still fails Exists.
+        if !same_entry(from, dest) { fail FilesError.Exists { path: dest } }
+        move_no_replace(from, dest)?
+        return dest
+    }
+    move_no_replace(from, dest)?
+    dest
+}
+
+/// Moves an existing file or folder into the existing folder `dest_dir`, keeping its current name.
+/// The item cannot be moved inside itself, and an existing entry in `dest_dir` with that name is
+/// never overwritten (`Exists`). Moving a folder to another drive fails `CrossVolume`; files are
+/// copied and deleted by Windows. Returns the absolute path in `dest_dir`.
+pub fn move_into(path: str, dest_dir: str) -> str needs { std.sys.Fs, FilesShell } fails { FilesError } {
+    let from = item_path(path)?
+    let _ = require_exists(from)?
+    let dir = trim_path(absolute(dest_dir)?)
+    let _ = require_dir(dir)?
+    let name = leaf_name(from)
+    if !valid_name(name) { fail FilesError.InvalidPath { path: from.clone() } }
+    let dest = join_path(dir, name)
+    if is_within(dir, from) { fail FilesError.IntoItself { path: from.clone() } }
+    if dest == from { return from }
+    let taken = try { std.sys.Fs.exists(dest)? } catch { e => fail io_error(e, dest) }
+    if taken {
+        // Spelling the same parent folder differently (for example NFD versus NFC on APFS) still
+        // lands on the item itself: a no-op that returns its original path.
+        if same_entry(from, dest) { return from }
+        fail FilesError.Exists { path: dest }
+    }
+    move_no_replace(from, dest)?
+    dest
+}
+
+/// Duplicates a file or folder beside itself under the first free `name - Copy` variant. Nothing
+/// existing is overwritten. Symbolic links and special files are refused (`Unsupported`).
+/// Returns the absolute path of the copy.
+pub fn duplicate(path: str) -> str needs { std.sys.Fs, FilesShell } fails { FilesError } {
+    let from = item_path(path)?
+    let info = require_exists(from)?
+    if !(info.kind is .File) && !(info.kind is .Dir) { fail FilesError.Unsupported { path: from.clone() } }
+    let parent = parent_dir(from)
+    if parent.is_empty() { fail FilesError.InvalidPath { path: path.clone() } }
+    let name = leaf_name(from)
+    if !valid_name(name) { fail FilesError.InvalidPath { path: from.clone() } }
+    // `copy_dest` only sees the filesystem at the moment it probes. If another process takes that
+    // slot before `copy_any` creates the destination, the exclusive create/copy fails `Exists`
+    // (never overwriting it); pick the next free slot instead of failing the duplicate.
+    let attempts: u64 = 0u64
+    while attempts < 64u64 {
+        let dest = copy_dest(parent, name)?
+        let outcome: Option<FilesError> = try { copy_any(from, dest)?; .None } catch { e => .Some(e) }
+        match outcome {
+            .None => return dest,
+            .Some(FilesError.Exists { .. }) => { attempts += 1u64 },
+            .Some(e) => fail e,
+        }
+    }
+    fail FilesError.Exists { path: join_path(parent, name) }
+}
+
+/// Sends an existing file, folder or link to the Windows Recycle Bin using the shell's undoable
+/// delete (`FOF_ALLOWUNDO`, silent). Drive roots, UNC roots and Recycle Bin / System Volume
+/// Information entries are refused with `Protected`; missing items fail `NotFound`. Returns
+/// nothing; on failure the item was not deliberately deleted.
+pub fn recycle(path: str) needs { std.sys.Fs, FilesShell } fails { FilesError } {
+    if has_protected_component(path) { fail FilesError.Protected { path: path.clone() } }
+    let abs = item_path(path)?
+    if has_protected_component(abs) { fail FilesError.Protected { path: abs } }
+    let _ = require_exists(abs)?
+    // SHFileOperationW needs a double-NUL-terminated list. `lstrcpyW` returns the stable address
+    // of `from`'s data; `from`, `src` and `op` are kept alive until after the call.
+    let from = wide(abs)
+    from.push(0u16)
+    let src = from.clone()
+    let addr = FilesShell.lstrcpy_w(mut from, src.view_of())
+    let op: Vec<u64> = [0u64, 3u64, addr, 0u64, FOF_RECYCLE_FLAGS, 0u64, 0u64]
+    let rc = FilesShell.sh_file_operation_w(mut op)
+    let aborted = (op[4] >> 32u64) != 0u64
+    let keep = from.len() + src.len() + op.len()
+    if keep == 0u64 { fail FilesError.Io { path: abs, code: 0i32 } }
+    if rc != 0i32 || aborted {
+        // Shell return codes are not Win32 errors; report the raw value when aborting.
+        fail FilesError.Io { path: abs, code: if rc != 0i32 { rc } else { 0i32 } }
+    }
+}
+
+/// Recycle Bin totals for a volume root such as `C:\`: `(item count, bytes)`. `None` when the
+/// shell cannot answer for that root. Used for status and by tests to confirm a recycle landed.
+pub fn recycle_info(root: str) -> Option<(i64, i64)> needs { FilesShell } {
+    let w = wide(root)
+    let info: Vec<u64> = [24u64, 0u64, 0u64]
+    let hr = FilesShell.sh_query_recycle_bin_w(w.view_of(), mut info)
+    let keep = w.len() + info.len()
+    if keep == 0u64 { return .None }
+    if hr != 0i32 { return .None }
+    // SHQUERYRBINFO: cbSize, i64Size (bytes), i64NumItems (item count).
+    .Some((info[2].to_i64(), info[1].to_i64()))
+}
+
+/// Short, user-facing sentence for the status line. The app prefixes the item name if it wants.
+pub fn error_text(error: FilesError) -> str {
+    match error {
+        .EmptyName => "Enter a name.",
+        .InvalidName { .. } => "That name is not allowed on Windows.",
+        .InvalidPath { .. } => "That location cannot be used.",
+        .NotFound { .. } => "It no longer exists.",
+        .Exists { .. } => "Something with that name already exists.",
+        .NotDirectory { .. } => "The destination is not a folder.",
+        .CrossVolume { .. } => "Folders cannot be moved to another drive.",
+        .IntoItself { .. } => "A folder cannot be moved inside itself.",
+        .Protected { .. } => "Windows does not allow that location to be changed.",
+        .Unsupported { .. } => "Links and special files cannot be duplicated.",
+        .Denied { .. } => "Windows denied access.",
+        .Io { .. } => "The disk reported an error.",
+    }
+}

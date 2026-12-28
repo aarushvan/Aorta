@@ -1,0 +1,471 @@
+/// Command service: command execution, will/did events, activation-event ordering and the
+/// `*` activation race, ported from VS Code 1.151.0
+/// src/vs/workbench/services/commands/common/commandService.ts
+/// (`CommandService.executeCommand`, `_activateStar`, `_tryExecuteCommand`).
+///
+/// Blood has no closures, `Promise`, `Emitter` or event loop in its core types, so this port
+/// keeps the same state machine with plain owned data:
+/// - the command registry is owned by the service (`register_command`, `register_full`,
+///   `dispose_command`) and keeps VS Code's newest-registration-wins stack;
+/// - `execute_command` returns immediately when upstream executes synchronously
+///   (`CommandOutcome.Completed`) and otherwise returns a pending request id; `pump()` runs the
+///   queued microtasks, like awaiting the upstream promises;
+/// - activation promises are represented by `ActivationReply`/`ActivationState`; an activation
+///   that never settles is `.Pending`, and the 30 s `*` timeout is represented by
+///   `COMMAND_SERVICE_STAR_TIMEOUT_MS` (no wall clock is used in this deterministic model);
+/// - `onWillExecuteCommand` and `onDidExecuteCommand` are emitted into observable event lists
+///   (`will_execute_events`, `did_execute_events`) around the handler invocation.
+///
+/// Copyright (c) Microsoft Corporation. MIT License. License text: THIRD-PARTY-NOTICES.md.
+namespace aorta.palette
+
+/// `timeout(30000)` in `_activateStar`.
+pub const COMMAND_SERVICE_STAR_TIMEOUT_MS: u64 = 30000
+
+@derive(Eq)
+pub enum CommandValue {
+    None
+    Bool(bool)
+    Num(i64)
+    Str(str)
+}
+
+@derive(Eq)
+pub struct CommandEvent {
+    pub command_id: str
+    pub args: Vec<CommandValue>
+}
+
+/// State of one command execution. Mirrors a settled upstream promise or a rejection.
+@derive(Eq)
+pub enum CommandStatus {
+    Pending
+    Succeeded(CommandValue)
+    Failed(str)
+    Cancelled
+}
+
+/// Result of starting `execute_command`. `Completed` is the synchronous path (upstream
+/// `_tryExecuteCommand` called before its first `await`), `Pending` names a request finished by
+/// `pump()` and read with `status`.
+pub enum CommandOutcome {
+    Completed(CommandStatus)
+    Pending(u64)
+}
+
+/// What an extension service does when `activateByEvent(event)` is awaited.
+pub enum ActivationReply {
+    Resolve
+    Pending
+    Reject(str)
+    /// Register a command with the id itself as handler tag, then resolve.
+    RegisterThenResolve(str)
+    /// Push `before`, register `register_id` with handler tag `handler`, push `after`, resolve.
+    /// Used for the upstream #71471 ordering test (register at t+10, resolve at t+20).
+    RegisterTraceThenResolve {
+        register_id: str
+        handler: str
+        before: str
+        after: str
+    }
+}
+
+/// Deterministic stand-in for `IExtensionService` + `ILogService` behaviour used by
+/// `CommandService`. Mutate these fields before calling `CommandService.with_extension`.
+pub struct ExtensionService {
+    /// `whenInstalledExtensionsRegistered()` never settles.
+    pub installed_pending: bool = false
+    /// Value passed to the constructor's `.then(value => _extensionHostIsReady = value)`.
+    pub installed_value: bool = true
+    /// `activationEventIsDone(event)` result for every event.
+    pub activation_done: bool = false
+    /// Every event passed to `activateByEvent`, in call order.
+    pub events: Vec<str> = []
+    /// Non-empty: every `activateByEvent` rejects with this message.
+    pub reject_message: str = ""
+    /// Reply for `activateByEvent("*")`.
+    pub star_reply: ActivationReply = .Resolve
+    /// Reply for every `activateByEvent("onCommand:...")`.
+    pub on_command_reply: ActivationReply = .Resolve
+}
+
+@derive(Eq)
+pub struct CommandEntry {
+    pub id: str
+    /// Opaque handler tag appended to `trace` when the command runs.
+    pub handler: str
+    pub result: CommandValue
+    /// Non-empty: invoking the handler rejects with this message.
+    pub error: str
+    pub active: bool
+}
+
+/// Promise-settlement state of an activation event.
+pub enum ActivationState {
+    Pending
+    Resolved
+    Rejected(str)
+}
+
+@derive(Copy, Eq)
+enum RequestKind {
+    RegisteredWait
+    UnknownWait
+}
+
+enum Microtask {
+    InstalledReady(bool)
+    Step(u64)
+}
+
+struct CommandRequest {
+    id: str
+    args: Vec<CommandValue>
+    kind: RequestKind
+    activation: ActivationState
+    status: CommandStatus
+    active: bool
+    scheduled: bool
+    registration_notified: bool
+}
+
+pub struct CommandService {
+    priv entries: Vec<CommandEntry> = []
+    priv requests: Vec<CommandRequest> = []
+    priv microtasks: Vec<Microtask> = []
+    priv extension_host_is_ready: bool = false
+    priv star_activation: Option<ActivationState> = .None
+    pub extension: ExtensionService = ExtensionService {}
+    /// Handler tags run by successful command executions, plus test/activation markers.
+    pub trace: Vec<str> = []
+    /// Emitted by `onWillExecuteCommand` immediately before invoking a handler.
+    pub will_execute_events: Vec<CommandEvent> = []
+    /// Emitted by `onDidExecuteCommand` immediately after invoking a handler.
+    pub did_execute_events: Vec<CommandEvent> = []
+    pub disposed: bool = false
+}
+
+pub fn CommandService.new() -> CommandService {
+    CommandService.with_extension(ExtensionService {})
+}
+
+pub fn CommandService.with_extension(move extension: ExtensionService) -> CommandService {
+    let pending = extension.installed_pending
+    let value = extension.installed_value
+    let s = CommandService { extension }
+    if !pending {
+        // this._extensionService.whenInstalledExtensionsRegistered()
+        //     .then(value => this._extensionHostIsReady = value)
+        s.microtasks.push(.InstalledReady(value))
+    }
+    s
+}
+
+/// Registers a handler for `id`, newest registration winning.
+pub fn CommandService.register_command(mut s: CommandService, id: str, handler: str) -> u64 {
+    s.register_full(id, handler, .None, "")
+}
+
+pub fn CommandService.register_full(mut s: CommandService, id: str, handler: str, result: CommandValue, error: str) -> u64 {
+    let token = s.entries.len()
+    s.entries.push(CommandEntry {
+        id: id.clone()
+        handler: handler.clone()
+        result: result.clone()
+        error: error.clone()
+        active: true
+    })
+    // CommandsRegistry.onDidRegisterCommand(id): satisfy the command-registration arm of the
+    // `*` activation race for any waiting unknown-command execution.
+    let count = s.requests.len()
+    for i in 0..count {
+        if !s.requests[i].active || s.requests[i].kind != .UnknownWait || s.requests[i].id != id {
+            continue
+        }
+        if s.requests[i].registration_notified {
+            continue
+        }
+        s.requests[i].registration_notified = true
+        let is_pending = match s.requests[i].status {
+            .Pending => true
+            _ => false
+        }
+        if is_pending && !s.requests[i].scheduled {
+            s.requests[i].scheduled = true
+            s.microtasks.push(.Step(i))
+        }
+    }
+    token
+}
+
+pub fn CommandService.dispose_command(mut s: CommandService, token: u64) {
+    if token >= s.entries.len() {
+        return
+    }
+    s.entries[token].active = false
+}
+
+/// Whether a currently active registration exists for `id`.
+pub fn CommandService.has_command(s: CommandService, id: str) -> bool {
+    match find_entry(s, id) {
+        .Some(_) => true
+        .None => false,
+    }
+}
+
+/// Awaited activation event for `event`, with observable side effects of the fake extension
+/// service. `events` records the call before any registration happens.
+priv fn perform_activation(mut s: CommandService, event: str) -> ActivationState {
+    s.extension.events.push(event.clone())
+    let reply: ActivationReply = if !s.extension.reject_message.is_empty() {
+        .Reject(s.extension.reject_message.clone())
+    } else if event == "*" {
+        s.extension.star_reply.clone()
+    } else if event.starts_with("onCommand:") {
+        s.extension.on_command_reply.clone()
+    } else {
+        .Resolve
+    }
+    match reply {
+        .Resolve => .Resolved
+        .Pending => .Pending
+        .Reject(message) => .Rejected(message)
+        .RegisterThenResolve(id) => {
+            let handler = id.clone()
+            let _ = s.register_command(id, handler)
+            .Resolved
+        }
+        .RegisterTraceThenResolve { register_id, handler, before, after } => {
+            s.trace.push(before)
+            let _ = s.register_command(register_id, handler)
+            s.trace.push(after)
+            .Resolved
+        }
+    }
+}
+
+/// `_activateStar`: wait for `*` activation, cached across executions. The 30 s timeout in
+/// upstream is another raced promise; in this deterministic model the timeout is recorded as a
+/// constant and activation replies are Pending/Resolved/Rejected directly.
+priv fn activate_star(mut s: CommandService) -> ActivationState {
+    let existing = s.star_activation.clone()
+    match existing {
+        .Some(state) => state
+        .None => {
+            let state = perform_activation(mut s, "*")
+            s.star_activation = .Some(state.clone())
+            state
+        }
+    }
+}
+
+pub fn CommandService.execute_command(mut s: CommandService, id: str, args: Vec<CommandValue>) -> CommandOutcome {
+    if s.disposed {
+        return .Completed(.Cancelled)
+    }
+    // this._logService.trace('CommandService#executeCommand', id) is not observable in tests.
+    let activation_event = "onCommand:${id}"
+    let command_is_registered = s.has_command(id)
+
+    if command_is_registered {
+        // if the activation event has already resolved (i.e. subsequent call), execute the
+        // registered command immediately (synchronously before the first await upstream).
+        if s.extension.activation_done {
+            return .Completed(run_command(mut s, id, args))
+        }
+        // if the extension host didn't start yet, execute the registered command immediately
+        // and send an activation event, but do not wait for it.
+        if !s.extension_host_is_ready {
+            let _ = perform_activation(mut s, activation_event)
+            return .Completed(run_command(mut s, id, args))
+        }
+        // wait for a simple activation event (e.g. in case an extension wants to overwrite it)
+        let activation = perform_activation(mut s, activation_event)
+        let req = push_request(mut s, id, args, .RegisteredWait, activation, false)
+        s.requests[req].scheduled = true
+        s.microtasks.push(.Step(req))
+        return .Pending(req)
+    }
+
+    // the command is not registered: send a simple activation event as well as a `*`
+    // activation raced against registration and against 30 s.
+    let req = push_request(mut s, id, args, .UnknownWait, .Pending, true)
+    let activation = perform_activation(mut s, activation_event)
+    let _ = activate_star(mut s)
+    s.requests[req].activation = activation
+    s.microtasks.push(.Step(req))
+    .Pending(req)
+}
+priv fn push_request(mut s: CommandService, id: str, args: Vec<CommandValue>, kind: RequestKind, activation: ActivationState, scheduled: bool) -> u64 {
+    let index = s.requests.len()
+    s.requests.push(CommandRequest {
+        id: id.clone()
+        args: args.clone()
+        kind: kind.clone()
+        activation: activation.clone()
+        status: .Pending
+        active: true
+        scheduled
+        registration_notified: false
+    })
+    index
+}
+
+priv fn process_request(mut s: CommandService, req: u64) {
+    let is_pending = match s.requests[req].status {
+        .Pending => true
+        _ => false
+    }
+    if !is_pending {
+        return
+    }
+    let kind = s.requests[req].kind
+    let id = s.requests[req].id.clone()
+    let args = s.requests[req].args.clone()
+    if kind == .RegisteredWait {
+        let activation = s.requests[req].activation.clone()
+        match activation {
+            .Resolved => {
+                let status = run_command(mut s, id, args)
+                s.requests[req].status = status
+                s.requests[req].active = false
+            }
+            .Rejected(message) => {
+                s.requests[req].status = .Failed(message)
+                s.requests[req].active = false
+            }
+            .Pending => {
+                // Activation never settles until its promise resolves; no requeue.
+            }
+        }
+        return
+    }
+
+    // Unknown command: await Promise.all([activateByEvent(onCommand), race(*, registration)]).
+    let activation = s.requests[req].activation.clone()
+    let registration_notified = s.requests[req].registration_notified
+    let star: ActivationState = match s.star_activation.clone() {
+        .Some(state) => state
+        .None => .Pending,
+    }
+    let race: ActivationState = if registration_notified { .Resolved } else { star }
+
+    let activation_error: Option<str> = match activation.clone() {
+        .Rejected(message) => .Some(message)
+        _ => .None,
+    }
+    match activation_error {
+        .Some(message) => {
+            s.requests[req].status = .Failed(message)
+            s.requests[req].active = false
+            return
+        }
+        .None => {}
+    }
+    match race.clone() {
+        .Rejected(message) => {
+            s.requests[req].status = .Failed(message)
+            s.requests[req].active = false
+            return
+        }
+        _ => {}
+    }
+
+    let activation_done = match activation {
+        .Resolved => true
+        _ => false,
+    }
+    let race_done = match race {
+        .Resolved => true
+        _ => false,
+    }
+    if activation_done && race_done {
+        let status = run_command(mut s, id, args)
+        s.requests[req].status = status
+        s.requests[req].active = false
+    }
+    // Otherwise at least one side is Pending; keep the request pending. A later
+    // register_command() sets registration_notified and reschedules the step.
+}
+
+priv fn find_entry(s: CommandService, id: str) -> Option<u64> {
+    let i = s.entries.len()
+    while i > 0u64 {
+        i -= 1
+        if s.entries[i].active && s.entries[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `_tryExecuteCommand`: fire willExecute, invoke the handler, fire didExecute; unknown ids
+/// reject with `command '${id}' not found`.
+priv fn run_command(mut s: CommandService, id: str, args: Vec<CommandValue>) -> CommandStatus {
+    let found = find_entry(s, id)
+    match found {
+        .None => .Failed("command '${id}' not found")
+        .Some(index) => {
+            let handler = s.entries[index].handler.clone()
+            let result = s.entries[index].result.clone()
+            let error = s.entries[index].error.clone()
+            s.will_execute_events.push(CommandEvent { command_id: id.clone(), args: args.clone() })
+            if !error.is_empty() {
+                return .Failed(error)
+            }
+            // Handler invocation side effect: the opaque handler tag lands in the trace.
+            s.trace.push(handler)
+            s.did_execute_events.push(CommandEvent { command_id: id.clone(), args: args.clone() })
+            .Succeeded(result)
+        }
+    }
+}
+
+/// Runs queued microtasks until the queue is empty. Requests still waiting on a Pending
+/// activation remain Pending; a later `register_command` can resume them.
+pub fn CommandService.pump(mut s: CommandService) {
+    let guard = 0u64
+    while !s.microtasks.is_empty() && guard < 100000u64 {
+        let task = s.microtasks.remove(0) ?? break
+        guard += 1
+        match task {
+            .InstalledReady(value) => s.extension_host_is_ready = value
+            .Step(req) => {
+                s.requests[req].scheduled = false
+                process_request(mut s, req)
+            }
+        }
+    }
+}
+
+pub fn CommandService.status(s: CommandService, request: u64) -> CommandStatus {
+    if request >= s.requests.len() {
+        return .Cancelled
+    }
+    s.requests[request].status.clone()
+}
+
+/// Resolves the pending `whenInstalledExtensionsRegistered()` promise (upstream `resolveFunc!`)
+/// and queues its `.then` callback.
+pub fn CommandService.resolve_installed(mut s: CommandService, value: bool) {
+    if s.extension.installed_pending {
+        s.extension.installed_pending = false
+        s.microtasks.push(.InstalledReady(value))
+    }
+}
+
+pub fn CommandService.dispose(mut s: CommandService) {
+    s.disposed = true
+    s.star_activation = .None
+    for i in 0..s.requests.len() {
+        let is_pending = match s.requests[i].status {
+            .Pending => true
+            _ => false
+        }
+        if is_pending {
+            s.requests[i].status = .Cancelled
+            s.requests[i].active = false
+        }
+    }
+    s.microtasks = []
+}

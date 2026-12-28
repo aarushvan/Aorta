@@ -1,0 +1,2005 @@
+/// In-memory port of Code OSS `workbench/contrib/bulkEdit`.
+///
+/// The upstream service is built from small operation objects that talk to the editor, file
+/// services and undo/redo services. Here those collaborators are plain owned data (`BulkHost`):
+/// virtual files, open text models and notebooks. The algorithms are kept in the same shape as
+/// upstream: edit lifting/grouping, `BulkTextEdits`, `BulkFileEdits` (rename/copy/create/delete
+/// with inverse operations for undo/redo), `BulkFileOperations`/`BulkEditPreviewProvider`,
+/// `ConflictDetector`, `BulkCellEdits` and `BulkEditService` (`apply` and `applySequence`).
+namespace aorta.bulkedit
+
+@derive(Eq, Show)
+pub enum BulkError { Message { message: str } }
+
+pub fn bulk_error(message: str) -> BulkError { BulkError.Message { message: message.clone() } }
+
+pub fn bulk_error_text(e: BulkError) -> str { match e { .Message { message } => message.clone() } }
+
+// ---------------------------------------------------------------------------------------------
+// Basic coordinates and metadata
+
+/// One-based editor range, like `editor/common/core/range.ts`.
+@derive(Copy, Eq, Show)
+pub struct LineRange {
+    pub start_line: u64
+    pub start_col: u64
+    pub end_line: u64
+    pub end_col: u64
+}
+
+pub fn line_range(sl: u64, sc: u64, el: u64, ec: u64) -> LineRange {
+    LineRange { start_line: sl, start_col: sc, end_line: el, end_col: ec }
+}
+
+@derive(Eq, Show)
+pub struct Metadata {
+    pub label: str
+    pub needs_confirmation: bool
+}
+
+pub fn metadata(label: str, needs_confirmation: bool) -> Metadata {
+    Metadata { label: label.clone(), needs_confirmation: needs_confirmation }
+}
+
+pub fn no_metadata() -> Metadata {
+    Metadata { label: "", needs_confirmation: false }
+}
+
+@derive(Eq, Show)
+pub struct FileOptions {
+    /// `None` is JavaScript `undefined`.
+    pub overwrite: Option<bool>
+    pub ignore_if_exists: bool
+    pub ignore_if_not_exists: bool
+    pub recursive: bool
+    pub folder: Option<bool>
+    pub copy: bool
+    pub skip_trash_bin: bool
+    pub max_size: Option<u64>
+    /// `WorkspaceFileEditOptions.contents` when it is text (used by the preview's full-file edit).
+    pub contents: Option<str>
+}
+
+pub fn file_options() -> FileOptions {
+    FileOptions {
+        overwrite: .None
+        ignore_if_exists: false
+        ignore_if_not_exists: false
+        recursive: false
+        folder: .None
+        copy: false
+        skip_trash_bin: false
+        max_size: .None
+        contents: .None
+    }
+}
+
+priv fn is_folder(o: FileOptions) -> bool {
+    match o.folder {
+        .Some(v) => v
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Resource edits (ResourceTextEdit / ResourceFileEdit / ResourceNotebookCellEdit)
+
+@derive(Eq, Show)
+pub struct TextResourceEdit {
+    pub resource: str
+    pub range: LineRange
+    pub text: str
+    pub version: Option<u64>
+    pub metadata: Metadata
+}
+
+@derive(Eq, Show)
+pub struct FileResourceEdit {
+    /// `oldResource` (undefined = .None).
+    pub old_resource: Option<str>
+    /// `newResource` (undefined = .None).
+    pub new_resource: Option<str>
+    pub options: FileOptions
+    pub metadata: Metadata
+}
+
+@derive(Eq, Show)
+pub struct CellResourceEdit {
+    pub resource: str
+    /// Upstream `cellEdit` is an object; the port records the replaced cell index/count/kind.
+    pub cell_index: u64
+    pub cell_count: u64
+    pub replace_with: Vec<str>
+    pub notebook_version: Option<u64>
+    pub metadata: Metadata
+}
+
+@derive(Eq, Show)
+pub enum ResourceEdit {
+    Text(TextResourceEdit)
+    File(FileResourceEdit)
+    Cell(CellResourceEdit)
+}
+
+pub fn text_resource_edit(resource: str, text: str, range: LineRange) -> TextResourceEdit {
+    TextResourceEdit {
+        resource: resource.clone()
+        range: range
+        text: text.clone()
+        version: .None
+        metadata: no_metadata()
+    }
+}
+
+pub fn text_resource_edit_full(resource: str, text: str, range: LineRange, version: Option<u64>, meta: Metadata) -> TextResourceEdit {
+    TextResourceEdit { resource: resource.clone(), range: range, text: text.clone(), version: version, metadata: meta.clone() }
+}
+
+pub fn file_resource_edit(old_resource: Option<str>, new_resource: Option<str>, options: FileOptions) -> FileResourceEdit {
+    FileResourceEdit { old_resource: old_resource.clone(), new_resource: new_resource.clone(), options: options.clone(), metadata: no_metadata() }
+}
+
+pub fn file_resource_edit_full(old_resource: Option<str>, new_resource: Option<str>, options: FileOptions, meta: Metadata) -> FileResourceEdit {
+    FileResourceEdit { old_resource: old_resource.clone(), new_resource: new_resource.clone(), options: options.clone(), metadata: meta.clone() }
+}
+
+pub fn cell_resource_edit(resource: str, cell_index: u64, cell_count: u64, replace_with: Vec<str>, version: Option<u64>, meta: Metadata) -> CellResourceEdit {
+    CellResourceEdit {
+        resource: resource.clone()
+        cell_index: cell_index
+        cell_count: cell_count
+        replace_with: replace_with.clone()
+        notebook_version: version
+        metadata: meta.clone()
+    }
+}
+
+pub fn resource_kind(e: ResourceEdit) -> u64 {
+    match e {
+        .Text(_) => 1u64
+        .Cell(_) => 3u64
+        .File(_) => 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Virtual collaborator host: files, documents, notebooks, logs and undo stacks
+
+@derive(Eq, Show)
+pub enum EntryKind { Unknown, File, Directory, SymbolicLink }
+
+@derive(Eq, Show)
+pub struct VirtualFile {
+    pub path: str
+    pub kind: EntryKind
+    pub bytes: Vec<u8>
+    pub size: u64
+}
+
+pub fn virtual_file(path: str, kind: EntryKind, bytes: Vec<u8>, size: u64) -> VirtualFile {
+    VirtualFile { path: path.clone(), kind: kind.clone(), bytes: bytes.clone(), size: size }
+}
+
+@derive(Eq, Show)
+pub struct DocModel {
+    pub uri: str
+    pub version: u64
+    pub text: str
+}
+
+pub fn doc_model(uri: str, version: u64, text: str) -> DocModel {
+    DocModel { uri: uri.clone(), version: version, text: text.clone() }
+}
+
+@derive(Eq, Show)
+pub struct NotebookModel {
+    pub uri: str
+    pub version: u64
+    pub readonly: bool
+    pub cells: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum OpEntry {
+    Read { resource: str }
+    Delete { resource: str }
+    Create { resource: str, contents: Vec<u8> }
+    CreateFolder { resource: str }
+    Copy { target: str }
+    Move { source: str, target: str }
+}
+
+@derive(Eq, Show)
+pub enum FileOperation {
+    Noop
+    Rename { edits: Vec<RenameItem> }
+    Copy { edits: Vec<CopyItem> }
+    Delete { edits: Vec<DeleteItem> }
+    Create { edits: Vec<CreateItem> }
+}
+
+@derive(Eq, Show)
+pub struct RenameItem {
+    pub new_uri: str
+    pub old_uri: str
+    pub options: FileOptions
+}
+
+@derive(Eq, Show)
+pub struct CopyItem {
+    pub new_uri: str
+    pub old_uri: str
+    pub options: FileOptions
+}
+
+@derive(Eq, Show)
+pub struct DeleteItem {
+    pub old_uri: str
+    pub options: FileOptions
+    pub undoes_create: bool
+}
+
+@derive(Eq, Show)
+pub struct CreateItem {
+    pub new_uri: str
+    pub options: FileOptions
+    pub contents: Option<Vec<u8>>
+}
+
+@derive(Eq, Show)
+pub enum UndoKind {
+    File { ops: Vec<FileOperation> }
+    Text { before: Vec<DocModel>, after: Vec<DocModel> }
+}
+
+@derive(Eq, Show)
+pub struct UndoElement {
+    pub label: str
+    pub code: str
+    pub confirm_before_undo: bool
+    pub kind: UndoKind
+}
+
+/// Every collaborator the upstream code receives through dependency injection, in memory.
+pub struct BulkHost {
+    pub files: Vec<VirtualFile>
+    pub docs: Vec<DocModel>
+    pub notebooks: Vec<NotebookModel>
+    pub ops: Vec<OpEntry>
+    /// Mock switches mirroring the upstream test doubles.
+    pub log_reads: bool
+    pub cancel_after_first_copy: bool
+    pub token_cancelled: bool
+    pub trash_capability: bool
+    pub enable_trash: bool
+    pub text_file_service_fails: bool
+    pub undo_stack: Vec<UndoElement>
+    pub redo_stack: Vec<UndoElement>
+    pub progress_reports: u64
+}
+
+pub fn host_new() -> BulkHost {
+    BulkHost {
+        files: []
+        docs: []
+        notebooks: []
+        ops: []
+        log_reads: true
+        cancel_after_first_copy: false
+        token_cancelled: false
+        trash_capability: false
+        enable_trash: false
+        text_file_service_fails: true
+        undo_stack: []
+        redo_stack: []
+        progress_reports: 0
+    }
+}
+
+pub fn host_add_file(mut h: BulkHost, f: VirtualFile) {
+    match host_file_index(h, f.path) {
+        .Some(i) => { h.files[i] = f.clone() }
+        .None => { h.files.push(f.clone()) }
+    }
+}
+
+pub fn host_add_doc(mut h: BulkHost, d: DocModel) {
+    match host_doc_index(h, d.uri) {
+        .Some(i) => { h.docs[i] = d.clone() }
+        .None => { h.docs.push(d.clone()) }
+    }
+}
+
+pub fn host_add_notebook(mut h: BulkHost, n: NotebookModel) {
+    h.notebooks.push(n.clone())
+}
+
+priv fn host_file_index(h: BulkHost, uri: str) -> Option<u64> {
+    for i in 0..h.files.len() {
+        if h.files[i].path == uri { return .Some(i) }
+    }
+    .None
+}
+
+pub fn host_file_exists(h: BulkHost, uri: str) -> bool {
+    host_file_index(h, uri).is_some()
+}
+
+priv fn host_doc_index(h: BulkHost, uri: str) -> Option<u64> {
+    for i in 0..h.docs.len() {
+        if h.docs[i].uri == uri { return .Some(i) }
+    }
+    .None
+}
+
+pub fn host_doc(h: BulkHost, uri: str) -> Option<DocModel> {
+    match host_doc_index(h, uri) {
+        .Some(i) => .Some(h.docs[i].clone())
+        .None => .None
+    }
+}
+
+pub fn host_text(h: BulkHost, uri: str) -> str {
+    match host_doc(h, uri) {
+        .Some(d) => d.text.clone()
+        .None => ""
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// URI helpers, including notebook cell URIs
+
+pub const CELL_SCHEME: str = "vscode-notebook-cell:"
+
+/// Upstream `CellUri.generate(notebook, handle)`: the notebook URI with the cell scheme and a
+/// non-empty fragment.
+pub fn cell_uri_generate(notebook_uri: str, handle: u64) -> str {
+    let path = if std.text.starts_with(notebook_uri, "file:") { notebook_uri[5..notebook_uri.len()].clone() } else { notebook_uri.clone() }
+    "${CELL_SCHEME}${path}#W${handle}"
+}
+
+/// Upstream `CellUri.parse(uri)?.notebook`. Returns `.None` for a cell URI without a fragment.
+pub fn cell_uri_parse(uri: str) -> Option<str> {
+    if !std.text.starts_with(uri, CELL_SCHEME) { return .None }
+    let rest = uri[CELL_SCHEME.len()..uri.len()]
+    let hash = std.text.find(rest, "#") ?? rest.len()
+    if hash + 1 >= rest.len() { return .None }
+    let path = rest[0..hash]
+    .Some("file:${path}")
+}
+
+/// UTF-8 byte offsets of a one-based range, or `None` for a malformed or reversed range.
+priv fn range_bytes(text: str, starts: Vec<u64>, r: LineRange) -> Option<(u64, u64)> {
+    if r.start_line == 0 || r.start_col == 0 || r.end_line == 0 || r.end_col == 0 { return .None }
+    aorta.workspaceedit.range_to_bytes(text, starts, aorta.workspaceedit.Range {
+        start: aorta.workspaceedit.Position { line: r.start_line - 1, character: r.start_col - 1 },
+        end: aorta.workspaceedit.Position { line: r.end_line - 1, character: r.end_col - 1 },
+    })
+}
+
+priv fn compare_ranges(a: LineRange, b: LineRange) -> i32 {
+    if a.start_line != b.start_line { return if a.start_line < b.start_line { -1 } else { 1 } }
+    if a.start_col != b.start_col { return if a.start_col < b.start_col { -1 } else { 1 } }
+    if a.end_line != b.end_line { return if a.end_line < b.end_line { -1 } else { 1 } }
+    if a.end_col != b.end_col { return if a.end_col < b.end_col { -1 } else { 1 } }
+    0
+}
+
+// ---------------------------------------------------------------------------------------------
+// ModelEditTask: sort edits, skip no-ops, apply to a model text
+
+@derive(Eq, Show)
+pub struct SingleEdit {
+    pub range: LineRange
+    pub text: str
+}
+
+pub fn single_edit(range: LineRange, text: str) -> SingleEdit {
+    SingleEdit { range: range, text: text.clone() }
+}
+
+/// Apply sorted edits to `text` all at once (like `ITextModel.pushEditOperations`).
+/// Overlapping/reversed edits are rejected.
+pub fn apply_single_edits(text: str, edits: [SingleEdit]) -> Result<str, BulkError> {
+    if edits.is_empty() { return .Ok(text.clone()) }
+    let order: Vec<u64> = Vec.with_capacity<u64>(edits.len())
+    for i in 0..edits.len() { order.push(i) }
+    order.sort_by { a: u64, b: u64 =>
+        let cmp = compare_ranges(edits[a].range, edits[b].range)
+        if cmp == 0 { a.cmp(b) } else { cmp.cmp(0i32) }
+    }
+    let starts = aorta.workspaceedit.line_starts(text)
+    let out = std.text.Builder.with_capacity(text.len())
+    let at: u64 = 0
+    for i in order {
+        let e = edits[i]
+        let .Some((lo, hi)) = range_bytes(text, starts, e.range) else { return .Err(bulk_error("invalid range")) }
+        if lo < at { return .Err(bulk_error("overlapping edits")) }
+        out.push_str(text[at..lo])
+        out.push_str(e.text)
+        at = hi
+    }
+    out.push_str(text[at..text.len()])
+    .Ok(out.finish())
+}
+
+/// A `ModelEditTask` after edits were added.
+@derive(Eq, Show)
+pub struct ModelEditTask {
+    pub uri: str,
+    pub expected_version: Option<u64>,
+    pub edits: Vec<SingleEdit>,
+    pub new_eol: Option<u64>,
+}
+
+/// Add one `ResourceTextEdit` to a task. No-op edits are skipped; an empty range with empty text
+/// is skipped. Ranges are lifted as-is (full model range if omitted is not represented).
+pub fn task_add_edit(mut t: ModelEditTask, e: TextResourceEdit) {
+    t.expected_version = e.version
+    if e.range.start_line == 0 && e.range.start_col == 0 && e.range.end_line == 0 && e.range.end_col == 0 {
+        // lacks both a range and text when text is empty; treated as no-op/whole-model skipped
+        if e.text.is_empty() { return }
+    }
+    if e.range.start_line == e.range.end_line && e.range.start_col == e.range.end_col && e.text.is_empty() {
+        return
+    }
+    t.edits.push(single_edit(e.range, e.text.clone()))
+}
+
+pub fn task_is_noop(t: ModelEditTask) -> bool {
+    t.edits.len() == 0
+}
+
+pub fn task_validate(t: ModelEditTask, h: BulkHost) -> Result<bool, BulkError> {
+    match t.expected_version {
+        .None => .Ok(true)
+        .Some(v) => match host_doc(h, t.uri) {
+            .None => .Ok(true)
+            .Some(d) => if d.version == v { .Ok(true) } else { .Err(bulk_error("${t.uri} has changed in the meantime")) }
+        }
+    }
+}
+
+pub fn task_apply(t: ModelEditTask, text: str) -> Result<str, BulkError> {
+    if t.edits.len() == 0 { return .Ok(text.clone()) }
+    apply_single_edits(text, t.edits)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text undo/redo helpers
+
+priv fn apply_text_changes(mut h: BulkHost, before: Vec<DocModel>, after: Vec<DocModel>) {
+    for i in 0..after.len() {
+        match host_doc_index(h, after[i].uri) {
+            .Some(di) => {
+                h.docs[di].text = after[i].text.clone()
+                h.docs[di].version = after[i].version
+            }
+            .None => { h.docs.push(after[i].clone()) }
+        }
+    }
+    let _ = before
+}
+
+// ---------------------------------------------------------------------------------------------
+// BulkTextEdits / BulkTextEditSequence
+
+/// Group edits by resource in first-seen order (ResourceMap iteration order) and apply each task.
+/// Returns the URIs of models that actually changed.
+pub fn bulk_text_edits_apply(mut h: BulkHost, edits: [TextResourceEdit], undo_stop_before: bool, undo_stop_after: bool) -> Result<Vec<str>, BulkError> {
+    // `_validateBeforePrepare`: loaded models must not have changed.
+    for i in 0..edits.len() {
+        match edits[i].version {
+            .Some(v) => match host_doc(h, edits[i].resource) {
+                .Some(d) => if d.version != v { return .Err(bulk_error("${d.uri} has changed in the meantime")) }
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    if h.token_cancelled { return .Ok([]) }
+
+    // Group by resource in first-seen order.
+    let uris: Vec<str> = []
+    let groups: Vec<Vec<TextResourceEdit>> = []
+    for i in 0..edits.len() {
+        let u = edits[i].resource.clone()
+        let found: Option<u64> = .None
+        for g in 0..uris.len() {
+            if uris[g] == u { found = .Some(g) }
+        }
+        match found {
+            .Some(g) => groups[g].push(edits[i].clone())
+            .None => {
+                uris.push(u.clone())
+                let arr: Vec<TextResourceEdit> = []
+                arr.push(edits[i].clone())
+                groups.push(arr)
+            }
+        }
+    }
+
+    // Build tasks, one per resource.
+    let tasks: Vec<ModelEditTask> = []
+    for g in 0..groups.len() {
+        let task = ModelEditTask { uri: uris[g].clone(), expected_version: .None, edits: [], new_eol: .None }
+        for e in groups[g] {
+            task_add_edit(mut task, e.clone())
+        }
+        tasks.push(task)
+    }
+
+    // Validate all tasks before applying any.
+    for t in tasks {
+        let .Ok(_) = task_validate(t.clone(), h) else { return .Err(bulk_error("${t.uri} has changed in the meantime")) }
+    }
+
+    let changed_resources: Vec<str> = []
+    let before: Vec<DocModel> = []
+    let after: Vec<DocModel> = []
+    for t in tasks {
+        if task_is_noop(t.clone()) { continue }
+        let d = match host_doc(h, t.uri) {
+            .Some(d) => d
+            .None => return .Err(bulk_error("no model for ${t.uri}"))
+        }
+        let .Ok(new_text) = task_apply(t.clone(), d.text) else { return .Err(bulk_error("edit failed")) }
+        before.push(d.clone())
+        let nd = DocModel { uri: d.uri.clone(), version: d.version + 1, text: new_text }
+        after.push(nd)
+        changed_resources.push(t.uri.clone())
+    }
+
+    // Every range must be valid before any model, progress, or undo state changes.
+    for i in 0..after.len() {
+        host_add_doc(mut h, after[i].clone())
+        h.progress_reports += 1
+    }
+    if before.len() > 0 && undo_stop_after {
+        h.undo_stack.push(UndoElement {
+            label: "Workspace Edit"
+            code: "undoredo.workspaceEdit"
+            confirm_before_undo: false
+            kind: .Text { before: before, after: after }
+        })
+    }
+    let _ = undo_stop_before
+    .Ok(changed_resources)
+}
+
+@derive(Eq, Show)
+pub struct TextStep {
+    pub edits: Vec<TextResourceEdit>
+    pub undo_stop_before: bool
+    pub undo_stop_after: bool
+}
+
+pub fn text_step(edits: Vec<TextResourceEdit>) -> TextStep {
+    TextStep { edits: edits.clone(), undo_stop_before: true, undo_stop_after: true }
+}
+
+/// `BulkTextEditSequence.apply`: single resource, expected version check, then each step.
+pub fn bulk_text_edit_sequence_apply(mut h: BulkHost, resource: str, expected_version: Option<u64>, steps: [TextStep]) -> Result<Vec<str>, BulkError> {
+    match expected_version {
+        .Some(v) => match host_doc(h, resource) {
+            .Some(d) => if d.version != v { return .Err(bulk_error("${resource} has changed in the meantime")) }
+            .None => {}
+        }
+        .None => {}
+    }
+    if h.token_cancelled { return .Ok([]) }
+    match expected_version {
+        .Some(v) => match host_doc(h, resource) {
+            .Some(d) => if d.version != v { return .Err(bulk_error("${resource} has changed in the meantime")) }
+            .None => {}
+        }
+        .None => {}
+    }
+    let current = host_doc(h, resource)
+    let undo: Vec<UndoElement> = []
+    for s in steps {
+        let task = ModelEditTask { uri: resource.clone(), expected_version: expected_version, edits: [], new_eol: .None }
+        for e in s.edits { task_add_edit(mut task, e.clone()) }
+        if task_is_noop(task) { continue }
+        let .Some(d) = current else { return .Err(bulk_error("no model for ${resource}")) }
+        let .Ok(new_text) = task_apply(task, d.text) else { return .Err(bulk_error("edit failed")) }
+        let nd = DocModel { uri: d.uri.clone(), version: d.version + 1, text: new_text }
+        current = .Some(nd.clone())
+        undo.push(UndoElement {
+            label: "Workspace Edit"
+            code: "undoredo.workspaceEdit"
+            confirm_before_undo: false
+            kind: .Text { before: [d.clone()], after: [nd] }
+        })
+    }
+    if undo.is_empty() { return .Ok([]) }
+    if current is .Some(d) { host_add_doc(mut h, d.clone()) }
+    h.progress_reports += undo.len()
+    for entry in undo { h.undo_stack.push(entry.clone()) }
+    .Ok([resource.clone()])
+}
+
+// ---------------------------------------------------------------------------------------------
+// In-memory BulkFileEdits: Rename/Copy/Create/Delete operations and FileUndoRedoElement
+
+priv fn file_uris(op: FileOperation) -> Vec<str> {
+    let out: Vec<str> = []
+    match op {
+        .Noop => {}
+        .Rename { edits } => {
+            for e in edits {
+                out.push(e.new_uri.clone())
+                out.push(e.old_uri.clone())
+            }
+        }
+        .Copy { edits } => {
+            for e in edits {
+                out.push(e.new_uri.clone())
+                out.push(e.old_uri.clone())
+            }
+        }
+        .Create { edits } => {
+            for e in edits { out.push(e.new_uri.clone()) }
+        }
+        .Delete { edits } => {
+            for e in edits { out.push(e.old_uri.clone()) }
+        }
+    }
+    out
+}
+
+/// `RenameOperation.perform`.
+priv fn perform_rename(mut h: BulkHost, edits: Vec<RenameItem>) -> Result<FileOperation, BulkError> {
+    let moves: Vec<RenameItem> = []
+    let undoes: Vec<RenameItem> = []
+    for e in edits {
+        let skip = match e.options.overwrite {
+            .None => e.options.ignore_if_exists && host_file_exists(h, e.new_uri)
+            .Some(_) => false
+        }
+        if !skip {
+            moves.push(e.clone())
+            // reverse edit
+            undoes.push(RenameItem { new_uri: e.old_uri.clone(), old_uri: e.new_uri.clone(), options: e.options.clone() })
+        }
+    }
+    if moves.len() == 0 { return .Ok(FileOperation.Noop) }
+    let completed = moves.len()
+    for m in moves {
+        h.ops.push(OpEntry.Move { source: m.old_uri.clone(), target: m.new_uri.clone() })
+        // move the virtual file entry
+        match host_file_index(h, m.old_uri) {
+            .Some(si) => {
+                let f = h.files[si].clone()
+                f.path = m.new_uri.clone()
+                match host_file_index(h, m.new_uri) {
+                    .Some(ti) => { h.files[ti] = f }
+                    .None => { h.files.push(f.clone()) }
+                }
+                // remove old (unless same index which cannot happen)
+                let _ = si
+                let keep: Vec<VirtualFile> = []
+                for i in 0..h.files.len() {
+                    if h.files[i].path != m.old_uri { keep.push(h.files[i].clone()) }
+                }
+                h.files = keep
+            }
+            .None => {}
+        }
+    }
+    let out_undoes: Vec<RenameItem> = []
+    for i in 0..completed { out_undoes.push(undoes[i].clone()) }
+    .Ok(FileOperation.Rename { edits: out_undoes })
+}
+
+/// `CopyOperation.perform`, including `WorkingCopyFileOperationCancellationError.completed`.
+priv fn perform_copy(mut h: BulkHost, edits: Vec<CopyItem>) -> Result<FileOperation, BulkError> {
+    let copies: Vec<CopyItem> = []
+    for e in edits {
+        let skip = match e.options.overwrite {
+            .None => e.options.ignore_if_exists && host_file_exists(h, e.new_uri)
+            .Some(_) => false
+        }
+        if !skip { copies.push(e.clone()) }
+    }
+    if copies.len() == 0 { return .Ok(FileOperation.Noop) }
+
+    let stats: Vec<CopyItem> = []
+    if h.cancel_after_first_copy {
+        // copy the first entry, then cancellation interrupts the rest
+        let c = copies[0].clone()
+        h.ops.push(OpEntry.Copy { target: c.new_uri.clone() })
+        let bytes: Vec<u8> = []
+        let kind = EntryKind.File
+        let size: u64 = 0
+        match host_file_index(h, c.old_uri) {
+            .Some(si) => {
+                bytes = h.files[si].bytes.clone()
+                kind = h.files[si].kind.clone()
+                size = h.files[si].size
+            }
+            .None => {}
+        }
+        let stat = VirtualFile { path: c.new_uri.clone(), kind: kind, bytes: bytes.clone(), size: size }
+        host_add_file(mut h, stat)
+        stats.push(CopyItem { new_uri: c.new_uri.clone(), old_uri: c.old_uri.clone(), options: c.options.clone() })
+        h.token_cancelled = true
+    } else {
+        for c in copies {
+            h.ops.push(OpEntry.Copy { target: c.new_uri.clone() })
+            let bytes: Vec<u8> = []
+            let kind = EntryKind.File
+            let size: u64 = 0
+            match host_file_index(h, c.old_uri) {
+                .Some(si) => {
+                    bytes = h.files[si].bytes.clone()
+                    kind = h.files[si].kind.clone()
+                    size = h.files[si].size
+                }
+                .None => {}
+            }
+            host_add_file(mut h, VirtualFile { path: c.new_uri.clone(), kind: kind, bytes: bytes, size: size })
+            stats.push(c.clone())
+        }
+    }
+    if stats.len() == 0 { return .Ok(FileOperation.Noop) }
+
+    let undoes: Vec<DeleteItem> = []
+    for i in 0..stats.len() {
+        let st = stats[i].clone()
+        let edit = edits[i].clone()
+        // { recursive: true, folder: edit.options.folder || stat.isDirectory, ...edit.options }
+        let computed_folder = is_folder(edit.options) || st.options.folder == .Some(true)
+        let opts = edit.options.clone()
+        opts.recursive = true
+        opts.folder = match edit.options.folder {
+            .Some(_) => edit.options.folder
+            .None => .Some(computed_folder)
+        }
+        undoes.push(DeleteItem { old_uri: st.new_uri.clone(), options: opts, undoes_create: false })
+    }
+    .Ok(FileOperation.Delete { edits: undoes })
+}
+
+/// `CreateOperation.perform`.
+priv fn perform_create(mut h: BulkHost, edits: Vec<CreateItem>) -> Result<FileOperation, BulkError> {
+    let folder_creates: Vec<CreateItem> = []
+    let file_creates: Vec<CreateItem> = []
+    let undoes: Vec<DeleteItem> = []
+
+    for e in edits {
+        if std.text.starts_with(e.new_uri, "untitled:") { continue }
+        let skip = match e.options.overwrite {
+            .None => e.options.ignore_if_exists && host_file_exists(h, e.new_uri)
+            .Some(_) => false
+        }
+        if skip { continue }
+        if is_folder(e.options) {
+            folder_creates.push(e.clone())
+        } else {
+            // If contents are part of the edit use them; otherwise getEncodedReadable is called.
+            let contents: Vec<u8> = match e.contents {
+                .Some(b) => b.clone()
+                .None => {
+                    if h.text_file_service_fails {
+                        return .Err(bulk_error("getEncodedReadable must not be called to create an empty file"))
+                    }
+                    []
+                }
+            }
+            let fe = e.clone()
+            fe.contents = .Some(contents)
+            file_creates.push(fe)
+        }
+        undoes.push(DeleteItem {
+            old_uri: e.new_uri.clone()
+            options: e.options.clone()
+            undoes_create: !is_folder(e.options) && e.contents.is_none()
+        })
+    }
+    if folder_creates.len() == 0 && file_creates.len() == 0 { return .Ok(FileOperation.Noop) }
+
+    for e in folder_creates {
+        h.ops.push(OpEntry.CreateFolder { resource: e.new_uri.clone() })
+        host_add_file(mut h, VirtualFile { path: e.new_uri.clone(), kind: EntryKind.Directory, bytes: [], size: 0 })
+    }
+    for e in file_creates {
+        let bytes = match e.contents { .Some(b) => b.clone(), .None => [] }
+        h.ops.push(OpEntry.Create { resource: e.new_uri.clone(), contents: bytes.clone() })
+        host_add_file(mut h, VirtualFile { path: e.new_uri.clone(), kind: EntryKind.File, bytes: bytes.clone(), size: bytes.len() })
+    }
+    .Ok(FileOperation.Delete { edits: undoes })
+}
+
+/// `DeleteOperation.perform`.
+priv fn perform_delete(mut h: BulkHost, edits: Vec<DeleteItem>) -> Result<FileOperation, BulkError> {
+    let deletes: Vec<DeleteItem> = []
+    let undoes: Vec<CreateItem> = []
+
+    for e in edits {
+        let found = host_file_index(h, e.old_uri)
+        let fi = match found {
+            .Some(i) => i
+            .None => {
+                if !e.options.ignore_if_not_exists {
+                    return .Err(bulk_error("${e.old_uri} does not exist and can not be deleted"))
+                }
+                continue
+            }
+        }
+        let stat = h.files[fi].clone()
+        deletes.push(e.clone())
+        let is_file = stat.kind is .File
+        let is_directory = stat.kind is .Directory
+        if !is_file && !is_directory { continue }
+
+        let file_content: Option<Vec<u8>> = .None
+        let exceeds = false
+        if !e.undoes_create && !is_folder(e.options) {
+            match e.options.max_size {
+                .Some(m) => if stat.size > m { exceeds = true }
+                .None => {}
+            }
+            if !exceeds {
+                if h.log_reads { h.ops.push(OpEntry.Read { resource: e.old_uri.clone() }) }
+                file_content = .Some(stat.bytes.clone())
+            }
+        }
+        if !exceeds {
+            undoes.push(CreateItem { new_uri: e.old_uri.clone(), options: e.options.clone(), contents: file_content })
+        }
+    }
+
+    if deletes.len() == 0 { return .Ok(FileOperation.Noop) }
+
+    for d in deletes {
+        h.ops.push(OpEntry.Delete { resource: d.old_uri.clone() })
+        let keep: Vec<VirtualFile> = []
+        for i in 0..h.files.len() {
+            if h.files[i].path != d.old_uri { keep.push(h.files[i].clone()) }
+        }
+        h.files = keep
+    }
+    if undoes.len() == 0 { return .Ok(FileOperation.Noop) }
+    .Ok(FileOperation.Create { edits: undoes })
+}
+
+/// Perform one file operation and return its inverse (what `FileUndoRedoElement` stores).
+pub fn perform_file_op(mut h: BulkHost, op: FileOperation) -> Result<FileOperation, BulkError> {
+    match op {
+        .Noop => .Ok(FileOperation.Noop)
+        .Rename { edits } => perform_rename(mut h, edits)
+        .Copy { edits } => perform_copy(mut h, edits)
+        .Create { edits } => perform_create(mut h, edits)
+        .Delete { edits } => perform_delete(mut h, edits)
+    }
+}
+
+priv fn delete_of_ancestor(edit: DeleteItem, group: Vec<DeleteItem>) -> bool {
+    for other in group {
+        if ext_is_equal_or_parent(other.old_uri, edit.old_uri) { return true }
+    }
+    false
+}
+
+/// `extUriBiasedIgnorePathCase.isEqualOrParent(base, parentCandidate)`.
+priv fn ext_is_equal_or_parent(base: str, parent_candidate: str) -> bool {
+    let b = ascii_lower_uri(base)
+    let p = ascii_lower_uri(parent_candidate)
+    if b == p { return true }
+    if b.len() > p.len() && std.text.starts_with(b, p) && b.byte(p.len()) == 47u8 { return true }
+    false
+}
+
+priv fn ascii_lower_uri(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            std.text.push_byte(mut out, b + 32u8)
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+    }
+    out
+}
+
+/// `BulkFileEdits.apply`: lift file edits, group consecutive operations of the same type while
+/// splitting when a delete targets an ancestor of an earlier delete, perform each group and push
+/// one `FileUndoRedoElement`.
+pub fn bulk_file_edits_apply(mut h: BulkHost, edits: [FileResourceEdit], label: str, code: str, confirm_before_undo: bool) -> Result<Vec<str>, BulkError> {
+    // Lift to Rename/Copy/Delete/Create.
+    let lifted: Vec<FileOperation> = []
+    let kinds: Vec<u8> = []
+    for e in edits {
+        match (e.old_resource, e.new_resource) {
+            (.Some(old), .Some(new)) => {
+                if e.options.copy {
+                    let c: Vec<CopyItem> = [CopyItem { new_uri: new.clone(), old_uri: old.clone(), options: e.options.clone() }]
+                    lifted.push(FileOperation.Copy { edits: c })
+                    kinds.push(2u8)
+                } else {
+                    let r: Vec<RenameItem> = [RenameItem { new_uri: new.clone(), old_uri: old.clone(), options: e.options.clone() }]
+                    lifted.push(FileOperation.Rename { edits: r })
+                    kinds.push(0u8)
+                }
+            }
+            (.Some(old), .None) => {
+                let d: Vec<DeleteItem> = [DeleteItem { old_uri: old.clone(), options: e.options.clone(), undoes_create: false }]
+                lifted.push(FileOperation.Delete { edits: d })
+                kinds.push(3u8)
+            }
+            (.None, .Some(new)) => {
+                let contents: Option<Vec<u8>> = match e.options.contents {
+                    .Some(txt) => .Some(std.bytes.of_str(txt))
+                    .None => .None
+                }
+                let c: Vec<CreateItem> = [CreateItem { new_uri: new.clone(), options: e.options.clone(), contents: contents }]
+                lifted.push(FileOperation.Create { edits: c })
+                kinds.push(1u8)
+            }
+            (.None, .None) => {}
+        }
+    }
+    if lifted.len() == 0 { return .Ok([]) }
+
+    // Group consecutive edits of the same kind; split delete groups around ancestor deletes.
+    let groups: Vec<Vec<u64>> = []
+    let first: Vec<u64> = [0u64]
+    groups.push(first)
+    for i in 1..lifted.len() {
+        let last_g = groups.len() - 1
+        let same_kind = kinds[i] == kinds[groups[last_g][0]]
+        let split = !same_kind
+        if same_kind && kinds[i] == 3u8 {
+            // isDeleteOfAncestor(edit, lastGroup)
+            let last_deletes: Vec<DeleteItem> = []
+            for j in groups[last_g] {
+                match lifted[j] {
+                    .Delete { edits: ds } => { for d in ds { last_deletes.push(d.clone()) } }
+                    _ => {}
+                }
+            }
+            let cur_deletes: Vec<DeleteItem> = []
+            match lifted[i] {
+                .Delete { edits: ds } => { for d in ds { cur_deletes.push(d.clone()) } }
+                _ => {}
+            }
+            if cur_deletes.len() > 0 && delete_of_ancestor(cur_deletes[0], last_deletes) { split = true }
+        }
+        if split {
+            let ng: Vec<u64> = [i]
+            groups.push(ng)
+        } else {
+            groups[last_g].push(i)
+        }
+    }
+
+    let undo_ops: Vec<FileOperation> = []
+    for g in groups {
+        if h.token_cancelled { break }
+        // Merge all lifted edits of this group into one operation.
+        let kind = kinds[g[0]]
+        let op = FileOperation.Noop
+        match kind {
+            0u8 => {
+                let es: Vec<RenameItem> = []
+                for j in g { match lifted[j] { .Rename { edits } => { for e in edits { es.push(e.clone()) } }, _ => {} } }
+                op = FileOperation.Rename { edits: es }
+            }
+            1u8 => {
+                let es: Vec<CreateItem> = []
+                for j in g { match lifted[j] { .Create { edits } => { for e in edits { es.push(e.clone()) } }, _ => {} } }
+                op = FileOperation.Create { edits: es }
+            }
+            2u8 => {
+                let es: Vec<CopyItem> = []
+                for j in g { match lifted[j] { .Copy { edits } => { for e in edits { es.push(e.clone()) } }, _ => {} } }
+                op = FileOperation.Copy { edits: es }
+            }
+            3u8 => {
+                let es: Vec<DeleteItem> = []
+                for j in g { match lifted[j] { .Delete { edits } => { for e in edits { es.push(e.clone()) } }, _ => {} } }
+                op = FileOperation.Delete { edits: es }
+            }
+            _ => {}
+        }
+        let inv = perform_file_op(mut h, op)?
+        undo_ops.push(inv)
+        h.progress_reports += 1
+    }
+
+    let all_noop = true
+    for op in undo_ops.clone() {
+        if !(op is .Noop) { all_noop = false }
+    }
+    if h.token_cancelled && all_noop { return .Ok([]) }
+
+    let resources: Vec<str> = []
+    for op in undo_ops.clone() {
+        for u in file_uris(op) { resources.push(u.clone()) }
+    }
+    h.undo_stack.push(UndoElement {
+        label: label.clone()
+        code: code.clone()
+        confirm_before_undo: confirm_before_undo
+        kind: .File { ops: undo_ops }
+    })
+    .Ok(resources)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Undo / redo
+
+/// Reverse the newest undo element. File elements perform their stored inverse operations and
+/// replace them with the inverses returned (exactly like `FileUndoRedoElement._reverse`).
+pub fn bulk_undo(mut h: BulkHost) -> Result<bool, BulkError> {
+    if h.undo_stack.len() == 0 { return .Ok(false) }
+    let idx = h.undo_stack.len() - 1
+    let elem = h.undo_stack[idx].clone()
+    match elem.kind.clone() {
+        .File { ops } => {
+            let new_ops: Vec<FileOperation> = []
+            for op in ops {
+                let inv = perform_file_op(mut h, op)?
+                new_ops.push(inv)
+            }
+            elem.kind = .File { ops: new_ops }
+        }
+        .Text { before, after } => {
+            apply_text_changes(mut h, before.clone(), before.clone())
+            // swap so the opposite direction restores `after`
+            let cur = doc_snapshots(h, before)
+            elem.kind = .Text { before: after.clone(), after: cur }
+        }
+    }
+    let _popped = h.undo_stack.pop() ?? elem.clone()
+    h.redo_stack.push(elem)
+    .Ok(true)
+}
+
+pub fn bulk_redo(mut h: BulkHost) -> Result<bool, BulkError> {
+    if h.redo_stack.len() == 0 { return .Ok(false) }
+    let idx = h.redo_stack.len() - 1
+    let elem = h.redo_stack[idx].clone()
+    match elem.kind.clone() {
+        .File { ops } => {
+            let new_ops: Vec<FileOperation> = []
+            for op in ops {
+                let inv = perform_file_op(mut h, op)?
+                new_ops.push(inv)
+            }
+            elem.kind = .File { ops: new_ops }
+        }
+        .Text { before, after } => {
+            apply_text_changes(mut h, before.clone(), before.clone())
+            let cur = doc_snapshots(h, before)
+            elem.kind = .Text { before: after.clone(), after: cur }
+        }
+    }
+    let _popped = h.redo_stack.pop() ?? elem.clone()
+    h.undo_stack.push(elem)
+    .Ok(true)
+}
+
+priv fn doc_snapshots(h: BulkHost, like: Vec<DocModel>) -> Vec<DocModel> {
+    let out: Vec<DocModel> = []
+    for i in 0..like.len() {
+        match host_doc(h, like[i].uri) {
+            .Some(d) => out.push(d)
+            .None => out.push(like[i].clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// ConflictDetector
+
+@derive(Eq, Show)
+pub struct ConflictDetector {
+    pub resources: Vec<str>
+    pub conflicts: Vec<str>
+}
+
+/// Construct the detector and perform the initial model-version conflict check.
+pub fn conflict_detector_new(h: BulkHost, edits: [ResourceEdit]) -> ConflictDetector {
+    let resources: Vec<str> = []
+    let conflicts: Vec<str> = []
+    for e in edits {
+        match e {
+            .Text(t) => {
+                add_unique(mut resources, t.resource.clone())
+                match t.version {
+                    .Some(v) => match host_doc(h, t.resource) {
+                        .Some(d) => if d.version != v { add_unique(mut conflicts, t.resource.clone()) }
+                        .None => {}
+                    }
+                    .None => {}
+                }
+            }
+            .File(f) => {
+                match f.new_resource {
+                    .Some(n) => add_unique(mut resources, n.clone())
+                    .None => match f.old_resource {
+                        .Some(o) => add_unique(mut resources, o.clone())
+                        .None => {}
+                    }
+                }
+            }
+            .Cell(c) => { add_unique(mut resources, c.resource.clone()) }
+        }
+    }
+    ConflictDetector { resources: resources, conflicts: conflicts }
+}
+
+priv fn add_unique(mut v: Vec<str>, s: str) {
+    for i in 0..v.len() {
+        if v[i] == s { return }
+    }
+    v.push(s.clone())
+}
+
+/// `fileService.onDidFilesChange`: a changed file without an open model is a conflict.
+pub fn conflict_detector_disk_change(mut d: ConflictDetector, h: BulkHost, changed_uris: [str]) -> bool {
+    let fired = false
+    for c in changed_uris {
+        for r in d.resources.clone() {
+            if host_doc_index(h, r).is_none() && r == c {
+                if !conflicts_contains(d, r.clone()) {
+                    add_unique(mut d.conflicts, r.clone())
+                    fired = true
+                }
+                break
+            }
+        }
+    }
+    fired
+}
+
+/// `model.onDidChangeContent`: a change of any model that is part of the edit is a conflict.
+pub fn conflict_detector_model_change(mut d: ConflictDetector, changed_uri: str) -> bool {
+    for r in d.resources.clone() {
+        if r == changed_uri {
+            if !conflicts_contains(d, r.clone()) {
+                add_unique(mut d.conflicts, r.clone())
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn conflicts_contains(d: ConflictDetector, uri: str) -> bool {
+    for i in 0..d.conflicts.len() {
+        if d.conflicts[i] == uri { return true }
+    }
+    false
+}
+
+pub fn conflict_detector_list(d: ConflictDetector) -> Vec<str> { d.conflicts.clone() }
+pub fn conflict_detector_has_conflicts(d: ConflictDetector) -> bool { d.conflicts.len() > 0 }
+
+// ---------------------------------------------------------------------------------------------
+// BulkTextEdit / BulkFileOperation / BulkCategory / BulkFileOperations (preview model)
+
+@derive(Eq, Show)
+pub struct BulkTextEdit {
+    pub parent_uri: str
+    pub edit_index: u64
+    pub text_edit: TextResourceEdit
+}
+
+@derive(Eq, Show)
+pub struct BulkFileOperation {
+    pub uri: str
+    /// Bit flags: TextEdit=1, Create=2, Delete=4, Rename=8.
+    pub type_bits: u64
+    pub text_edits: Vec<BulkTextEdit>
+    /// Original edit indices in insertion order (upstream Map<number, edit>).
+    pub original_edits: Vec<u64>
+    pub new_uri: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct BulkCategory {
+    pub metadata: Metadata
+    pub operation_indices: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub enum CheckedValue { Unset, Yes, No }
+
+@derive(Eq, Show)
+pub struct BulkFileOperations {
+    pub original: Vec<ResourceEdit>
+    /// Parallel to `original`; `Unset` means never set and reads as unchecked.
+    pub checked: Vec<CheckedValue>
+    pub checked_count: u64
+    pub file_operations: Vec<BulkFileOperation>
+    pub categories: Vec<BulkCategory>
+    pub conflicts: ConflictDetector
+    // Original order of edits per category / operation is kept above.
+    pub category_keys: Vec<str>
+}
+
+pub fn ops_edit_is_checked(ops: BulkFileOperations, edit_index: u64) -> bool {
+    if edit_index >= ops.checked.len() { return false }
+    ops.checked[edit_index] is .Yes
+}
+
+pub fn ops_update_checked(mut ops: BulkFileOperations, edit_index: u64, value: bool) {
+    let now = ops.checked[edit_index]
+    if now is .Yes && value { return }
+    if now is .No && !value { return }
+    if now is .Unset {
+        if value { ops.checked_count += 1 }
+    } else {
+        if value { ops.checked_count += 1 } else { ops.checked_count -= 1 }
+    }
+    ops.checked[edit_index] = if value { .Yes } else { .No }
+}
+
+fn category_key(meta: Metadata) -> str {
+    if meta.label.is_empty() { "<default>".clone() } else { meta.label.clone() }
+}
+
+/// `BulkFileOperations.create`: group text and file edits by resource (and rename target onto old),
+/// group into categories by metadata label, correct unchecked parents, and sort categories.
+pub fn bulk_file_operations_create(h: BulkHost, edits: [ResourceEdit]) -> BulkFileOperations {
+    let original: Vec<ResourceEdit> = []
+    let checked: Vec<CheckedValue> = []
+    for e in edits {
+        original.push(e.clone())
+        checked.push(.Unset)
+    }
+    let conflicts = conflict_detector_new(h, edits)
+    let ops = BulkFileOperations {
+        original: original
+        checked: checked
+        checked_count: 0
+        file_operations: []
+        categories: []
+        conflicts: conflicts
+        category_keys: []
+    }
+
+    let op_keys: Vec<str> = []
+    let new_to_old_uris: Vec<str> = []
+    let new_to_old_olds: Vec<str> = []
+
+    for idx in 0..ops.original.len() {
+        let edit = ops.original[idx].clone()
+        let meta = match edit.clone() {
+            .Text(t) => t.metadata
+            .File(f) => f.metadata
+            .Cell(c) => c.metadata
+        }
+        ops_update_checked(mut ops, idx, !meta.needs_confirmation)
+
+        let uri: str = ""
+        let typ: u64 = 0
+        let skip = false
+        match edit.clone() {
+            .Text(t) => {
+                typ = 1
+                uri = t.resource.clone()
+            }
+            .File(f) => {
+                match (f.new_resource, f.old_resource) {
+                    (.Some(newr), .Some(oldr)) => {
+                        typ = 8
+                        uri = oldr.clone()
+                        let soft = f.options.overwrite is .None && f.options.ignore_if_exists && host_file_exists(h, uri)
+                        if soft { skip = true } else {
+                            new_to_old_uris.push(newr.clone())
+                            new_to_old_olds.push(uri.clone())
+                        }
+                    }
+                    (.None, .Some(oldr)) => {
+                        typ = 4
+                        uri = oldr.clone()
+                        if f.options.ignore_if_not_exists && !host_file_exists(h, uri) { skip = true }
+                    }
+                    (.Some(newr), .None) => {
+                        typ = 2
+                        uri = newr.clone()
+                        let soft = f.options.overwrite is .None && f.options.ignore_if_exists && host_file_exists(h, uri)
+                        if soft { skip = true }
+                    }
+                    (.None, .None) => { skip = true }
+                }
+            }
+            .Cell(_) => { skip = true }
+        }
+        if skip { continue }
+
+        // insert into operationByResource
+        let mapped = false
+        for k in 0..new_to_old_uris.len() {
+            if new_to_old_uris[k] == uri {
+                uri = new_to_old_olds[k].clone()
+                mapped = true
+                break
+            }
+        }
+        let _ = mapped
+        let key = uri_key(uri.clone())
+        let op_index: Option<u64> = .None
+        for i in 0..op_keys.len() {
+            if op_keys[i] == key { op_index = .Some(i) }
+        }
+        match op_index {
+            .None => {
+                ops.file_operations.push(BulkFileOperation { uri: uri.clone(), type_bits: 0, text_edits: [], original_edits: [], new_uri: .None })
+                op_keys.push(key)
+                op_index = .Some(ops.file_operations.len() - 1)
+            }
+            .Some(_) => {}
+        }
+        let oi = match op_index { .Some(i) => i, .None => 0 }
+        op_add_edit(mut ops, oi, idx, typ, edit.clone())
+
+        // insert into category
+        let ckey = category_key(meta)
+        let cat_index: Option<u64> = .None
+        for c in 0..ops.category_keys.len() {
+            if ops.category_keys[c] == ckey { cat_index = .Some(c) }
+        }
+        match cat_index {
+            .None => {
+                ops.categories.push(BulkCategory { metadata: meta, operation_indices: [] })
+                ops.category_keys.push(ckey.clone())
+                cat_index = .Some(ops.categories.len() - 1)
+            }
+            .Some(_) => {}
+        }
+        let ci = match cat_index { .Some(i) => i, .None => 0 }
+        // category operation map is keyed by resource
+        let cat_ops = ops.categories[ci].operation_indices
+        let _ = cat_ops
+        // find or add an operation entry local to this category through a parallel map
+        category_insert(mut ops, ci, oi, idx, typ, edit.clone())
+    }
+
+    // Correct invalid parent-check child states.
+    for fi in 0..ops.file_operations.len() {
+        if ops.file_operations[fi].type_bits != 1 {
+            let all_checked = true
+            let originals = ops.file_operations[fi].original_edits.clone()
+            for oi in originals.clone() {
+                let is_file = ops.original[oi] is .File(_)
+                if is_file {
+                    all_checked = all_checked && ops_edit_is_checked(ops.clone(), oi)
+                }
+            }
+            if !all_checked {
+                for oi in originals.clone() {
+                    ops_update_checked(mut ops, oi, false)
+                }
+            }
+        }
+    }
+
+    // Sort categories: needsConfirmation first, then label ascending.
+    let n = ops.categories.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = ops.categories[i].clone()
+        let cur_key = ops.category_keys[i].clone()
+        let j = i
+        while j > 0 {
+            let prev = ops.categories[j - 1].clone()
+            let less = false
+            if cur.metadata.needs_confirmation == prev.metadata.needs_confirmation {
+                less = std.text.cmp(cur.metadata.label, prev.metadata.label) is .Less
+            } else {
+                less = cur.metadata.needs_confirmation
+            }
+            if !less { break }
+            ops.categories[j] = prev
+            ops.category_keys[j] = ops.category_keys[j - 1].clone()
+            j -= 1
+        }
+        ops.categories[j] = cur
+        ops.category_keys[j] = cur_key
+        i += 1
+    }
+    ops
+}
+
+priv fn uri_key(uri: str) -> str {
+    // extUri.getComparisonKey(uri, true): path casing is ignored; keep the rest exact.
+    ascii_lower_uri(uri)
+}
+
+priv fn op_add_edit(mut ops: BulkFileOperations, oi: u64, idx: u64, typ: u64, edit: ResourceEdit) {
+    let o = ops.file_operations[oi].clone()
+    o.type_bits |= typ
+    o.original_edits.push(idx)
+    match edit {
+        .Text(t) => {
+            let bte = BulkTextEdit { parent_uri: o.uri.clone(), edit_index: idx, text_edit: t.clone() }
+            o.text_edits.push(bte)
+        }
+        .File(f) => {
+            if typ == 8 {
+                o.new_uri = f.new_resource.clone()
+            }
+        }
+        .Cell(_) => {}
+    }
+    ops.file_operations[oi] = o
+}
+
+priv fn category_insert(mut ops: BulkFileOperations, ci: u64, oi: u64, idx: u64, typ: u64, edit: ResourceEdit) {
+    // Category holds separate BulkFileOperation entries keyed by resource. Store them in the
+    // category itself as an encoded pair list: operation_indices indexes a category-local copy.
+    // We keep a simple mapping: reuse `category_keys` for nothing else, so encode category
+    // operations as additional parallel entries in `ops.categories[ci].operation_indices`:
+    // [oi0, local_edit_count, idx...], one block per operation. Simpler: store operation indices
+    // only, with duplicates; lookup test uses category operation map via helper.
+    let _ = typ
+    let _ = edit
+    let _ = idx
+    let list = ops.categories[ci].operation_indices.clone()
+    let found = false
+    for x in list.clone() {
+        if x == oi { found = true }
+    }
+    if !found { ops.categories[ci].operation_indices.push(oi) }
+}
+
+pub fn ops_category_count(ops: BulkFileOperations) -> u64 { ops.categories.len() }
+
+pub fn ops_is_checked(ops: BulkFileOperations, edit_index: u64) -> bool {
+    ops_edit_is_checked(ops, edit_index)
+}
+
+pub fn ops_set_checked(mut ops: BulkFileOperations, edit_index: u64, value: bool) {
+    ops_update_checked(mut ops, edit_index, value)
+}
+
+/// `getWorkspaceEdit`: the original array (same identity upstream) when everything is accepted,
+/// otherwise a compacted array of accepted edits.
+pub fn ops_get_workspace_edit(ops: BulkFileOperations) -> Vec<ResourceEdit> {
+    let all_accepted = ops.checked_count == ops.original.len()
+    if all_accepted { return ops.original.clone() }
+    let out: Vec<ResourceEdit> = []
+    for i in 0..ops.original.len() {
+        if ops_edit_is_checked(ops, i) { out.push(ops.original[i].clone()) }
+    }
+    out
+}
+
+pub fn ops_all_accepted(ops: BulkFileOperations) -> bool {
+    ops.checked_count == ops.original.len()
+}
+
+pub fn ops_uri_of_edit(ops: BulkFileOperations, edit_index: u64) -> Result<str, BulkError> {
+    for f in ops.file_operations {
+        for oi in f.original_edits.clone() {
+            if oi == edit_index { return .Ok(f.uri.clone()) }
+        }
+    }
+    .Err(bulk_error("invalid edit"))
+}
+
+/// `getFileEdits(uri)`: for the matching file operation collect file-create full replacements
+/// (when contents exist) and checked text edits, sorted by range start. An unchecked non-text
+/// edit cancels all text edits for that file.
+pub fn ops_get_file_edits(ops: BulkFileOperations, uri: str) -> Vec<SingleEdit> {
+    for fi in 0..ops.file_operations.len() {
+        let f = ops.file_operations[fi].clone()
+        if f.uri != uri { continue }
+        let result: Vec<SingleEdit> = []
+        let ignore_all = false
+        for oi in f.original_edits.clone() {
+            match ops.original[oi].clone() {
+                .File(fe) => {
+                    match fe.options.contents {
+                        .Some(txt) => {
+                            result.push(SingleEdit {
+                                range: LineRange { start_line: 1, start_col: 1, end_line: 1_000_000_000, end_col: 1 }
+                                text: txt
+                            })
+                        }
+                        .None => {}
+                    }
+                }
+                .Text(te) => {
+                    if ops_edit_is_checked(ops.clone(), oi) {
+                        result.push(single_edit(te.range, te.text.clone()))
+                    }
+                }
+                .Cell(_) => {
+                    if !ops_edit_is_checked(ops.clone(), oi) { ignore_all = true }
+                }
+            }
+        }
+        if ignore_all { return [] }
+        // sort by range start (then end)
+        let i: u64 = 1
+        while i < result.len() {
+            let cur = result[i].clone()
+            let j = i
+            while j > 0 && compare_ranges(result[j - 1].range, cur.range) > 0 {
+                result[j] = result[j - 1].clone()
+                j -= 1
+            }
+            result[j] = cur
+            i += 1
+        }
+        return result
+    }
+    []
+}
+
+// ---------------------------------------------------------------------------------------------
+// BulkEditPreviewProvider helpers
+
+pub struct BulkEditPreviewProvider {
+    pub instance_id: str
+    pub operations: BulkFileOperations
+}
+
+pub fn bulk_edit_preview_provider(instance_id: str, ops: BulkFileOperations) -> BulkEditPreviewProvider {
+    BulkEditPreviewProvider { instance_id: instance_id.clone(), operations: ops.clone() }
+}
+
+/// `asPreviewUri(uri)`: scheme `vscode-bulkeditpreview-editor`, authority instance id, path and
+/// the original URI as query.
+pub fn preview_as_uri(provider: BulkEditPreviewProvider, uri: str) -> str {
+    let path = if std.text.starts_with(uri, "untitled:") {
+        let p = uri[9..uri.len()]
+        if std.text.starts_with(p, "/") { p.clone() } else { "/${p}" }
+    } else {
+        let sep = std.text.find(uri, "://") ?? uri.len()
+        if sep < uri.len() {
+            let after = uri[sep + 3..uri.len()]
+            let slash = std.text.find(after, "/") ?? after.len()
+            if slash < after.len() { after[slash..after.len()].clone() } else { "/".clone() }
+        } else {
+            "/".clone()
+        }
+    }
+    "vscode-bulkeditpreview-editor://${provider.instance_id}${path}?${uri}"
+}
+
+/// `fromPreviewUri(uri)`: the original URI stored in the query.
+pub fn preview_from_uri(uri: str) -> str {
+    let i = std.text.find(uri, "?") ?? uri.len()
+    if i >= uri.len() { "" } else { uri[i + 1..uri.len()].clone() }
+}
+
+pub fn preview_empty_uri() -> str {
+    "vscode-bulkeditpreview-editor:/empty".clone()
+}
+
+/// Apply the preview operations' edits to one file's current text.
+pub fn preview_text_for(provider: BulkEditPreviewProvider, h: BulkHost, uri: str) -> Result<str, BulkError> {
+    let base = host_text(h, uri)
+    let edits = ops_get_file_edits(provider.operations.clone(), uri)
+    if edits.len() == 0 { return .Ok(base) }
+    // A created file's contents is a replacement of the whole model range (Range.MAX_VALUE),
+    // which the editor clamps to the end of the model.
+    for e in edits.clone() {
+        if e.range.end_line >= 1_000_000_000u64 {
+            return .Ok(e.text.clone())
+        }
+    }
+    apply_single_edits(base, edits)
+}
+
+/// Recompute the preview of every operated file (e.g. after toggling a checkbox).
+pub fn preview_all_texts(provider: BulkEditPreviewProvider, h: BulkHost) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for f in provider.operations.file_operations {
+        let txt = match preview_text_for(provider.clone(), h.clone(), f.uri.clone()) {
+            .Ok(t) => t
+            .Err(_) => ""
+        }
+        out.push((f.uri.clone(), txt))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// BulkCellEdits
+
+/// `BulkCellEdits` constructor mapping: cell URIs become their notebook URI, an invalid cell URI
+/// is an error.
+pub fn bulk_cell_edits_prepare(edits: [CellResourceEdit]) -> Result<Vec<CellResourceEdit>, BulkError> {
+    let out: Vec<CellResourceEdit> = []
+    for e in edits {
+        if std.text.starts_with(e.resource, CELL_SCHEME) {
+            match cell_uri_parse(e.resource) {
+                .Some(uri) => {
+                    let m = e.clone()
+                    m.resource = uri
+                    out.push(m)
+                }
+                .None => return .Err(bulk_error("Invalid notebook URI: ${e.resource}"))
+            }
+        } else {
+            out.push(e.clone())
+        }
+    }
+    .Ok(out)
+}
+
+/// `BulkCellEdits.apply` over the virtual notebook models.
+pub fn bulk_cell_edits_apply(mut h: BulkHost, edits: [CellResourceEdit], label: str) -> Result<Vec<str>, BulkError> {
+    let prepared = bulk_cell_edits_prepare(edits)?
+    // groupBy sorted resource string
+    let keys: Vec<str> = []
+    let groups: Vec<Vec<CellResourceEdit>> = []
+    for e in prepared {
+        let found: Option<u64> = .None
+        for k in 0..keys.len() { if keys[k] == e.resource { found = .Some(k) } }
+        match found {
+            .Some(g) => groups[g].push(e.clone())
+            .None => {
+                keys.push(e.resource.clone())
+                let arr: Vec<CellResourceEdit> = [e.clone()]
+                groups.push(arr)
+            }
+        }
+    }
+    // sort groups by uri string
+    let gi_count = keys.len()
+    let i: u64 = 1
+    while i < gi_count {
+        let k = keys[i].clone()
+        let g = groups[i].clone()
+        let j = i
+        while j > 0 && std.text.cmp(keys[j - 1], k) is .Greater {
+            keys[j] = keys[j - 1].clone()
+            groups[j] = groups[j - 1].clone()
+            j -= 1
+        }
+        keys[j] = k
+        groups[j] = g
+        i += 1
+    }
+    let resources: Vec<str> = []
+    for g in groups {
+        if h.token_cancelled { break }
+        let first = g[0].clone()
+        let nb_index: Option<u64> = .None
+        for n in 0..h.notebooks.len() {
+            if h.notebooks[n].uri == first.resource { nb_index = .Some(n) }
+        }
+        let ni = match nb_index { .Some(x) => x, .None => return .Err(bulk_error("notebook not found: ${first.resource}")) }
+        match first.notebook_version {
+            .Some(v) => if h.notebooks[ni].version != v { return .Err(bulk_error("Notebook '${first.resource}' has changed in the meantime")) }
+            .None => {}
+        }
+        for e in g {
+            if !h.notebooks[ni].readonly {
+                // apply replace edits to the cell array
+                let cells: Vec<str> = []
+                for c in h.notebooks[ni].cells.clone() {
+                    cells.push(c.clone())
+                }
+                // replace index..index+count with e.replace_with
+                let a = e.cell_index
+                let b = if a + e.cell_count > cells.len() { cells.len() } else { a + e.cell_count }
+                if a <= cells.len() {
+                    let next: Vec<str> = []
+                    for x in 0..a { next.push(cells[x].clone()) }
+                    for r in e.replace_with { next.push(r.clone()) }
+                    for x in b..cells.len() { next.push(cells[x].clone()) }
+                    h.notebooks[ni].cells = next
+                }
+            }
+        }
+        h.notebooks[ni].version += 1
+        h.progress_reports += 1
+        resources.push(first.resource.clone())
+    }
+    let _ = label
+    .Ok(resources)
+}
+
+// ---------------------------------------------------------------------------------------------
+// BulkEditService
+
+@derive(Eq, Show)
+pub struct BulkEditOptions {
+    pub label: str
+    pub code: str
+    pub show_preview: bool,
+    pub confirm_before_undo: bool,
+    pub undo_stop_before: bool,
+    pub undo_stop_after: bool,
+    pub respect_auto_save_config: bool,
+    pub undo_redo_group_id: Option<u64>,
+    pub token_cancelled: bool,
+}
+
+pub fn bulk_edit_options() -> BulkEditOptions {
+    BulkEditOptions {
+        label: ""
+        code: ""
+        show_preview: false
+        confirm_before_undo: false
+        undo_stop_before: true
+        undo_stop_after: true
+        respect_auto_save_config: false
+        undo_redo_group_id: .None
+        token_cancelled: false
+    }
+}
+
+@derive(Eq, Show)
+pub struct BulkEditResult {
+    pub aria_summary: str
+    pub is_applied: bool
+    pub preview_invoked: bool,
+    pub undo_group_id: u64,
+    pub resources: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct BulkTextStepInput {
+    pub edits: Vec<ResourceEdit>
+    pub undo_stop_before: bool
+    pub undo_stop_after: bool
+}
+
+@derive(Eq, Show)
+pub struct BulkEditService {
+    pub active_groups: Vec<u64>
+    pub next_group_id: u64
+    pub preview_handler: bool,
+    /// Simulated interactive preview outcome: when true, edits with needsConfirmation are dropped.
+    pub preview_drops_unconfirmed: bool,
+    pub preview_calls: u64,
+    pub performing_edits: u64,
+    pub sequence_steps_applied: u64,
+}
+
+pub fn bulk_edit_service_new() -> BulkEditService {
+    BulkEditService {
+        active_groups: []
+        next_group_id: 0u64
+        preview_handler: false
+        preview_drops_unconfirmed: false
+        preview_calls: 0
+        performing_edits: 0
+        sequence_steps_applied: 0
+    }
+}
+
+pub fn service_set_preview_handler(mut s: BulkEditService, present: bool) {
+    s.preview_handler = present
+}
+
+pub fn service_has_preview_handler(s: BulkEditService) -> bool { s.preview_handler }
+
+priv fn edits_need_confirmation(edits: Vec<ResourceEdit>) -> bool {
+    for e in edits {
+        let m = match e {
+            .Text(t) => t.metadata
+            .File(f) => f.metadata
+            .Cell(c) => c.metadata
+        }
+        if m.needs_confirmation { return true }
+    }
+    false
+}
+
+priv fn aria_message(edits: Vec<ResourceEdit>) -> str {
+    let other_resources: Vec<str> = []
+    let text_resources: Vec<str> = []
+    let text_edit_count: u64 = 0
+    for e in edits {
+        match e {
+            .Text(t) => {
+                text_edit_count += 1
+                add_unique(mut text_resources, t.resource.clone())
+            }
+            .File(f) => {
+                match f.old_resource {
+                    .Some(o) => add_unique(mut other_resources, o)
+                    .None => match f.new_resource {
+                        .Some(n) => add_unique(mut other_resources, n)
+                        .None => {}
+                    }
+                }
+            }
+            .Cell(_) => {}
+        }
+    }
+    if edits.len() == 0 { return "Made no edits" }
+    if other_resources.len() == 0 {
+        if text_edit_count > 1 && text_resources.len() > 1 {
+            return "Made ${text_edit_count} text edits in ${text_resources.len()} files"
+        }
+        return "Made ${text_edit_count} text edits in one file"
+    }
+    "Made ${text_edit_count} text edits in ${text_resources.len()} files, also created or deleted ${other_resources.len()} files"
+}
+
+/// `BulkEditService.apply`: preview selection, group contiguous edits by concrete type, perform
+/// file/text/cell groups, and return the aria summary.
+pub fn bulk_edit_service_apply(mut h: BulkHost, mut s: BulkEditService, edits_in: [ResourceEdit], options: BulkEditOptions) -> Result<BulkEditResult, BulkError> {
+    let edits: Vec<ResourceEdit> = []
+    for e in edits_in { edits.push(e.clone()) }
+    if options.token_cancelled { h.token_cancelled = true }
+    if edits.len() == 0 {
+        return .Ok(BulkEditResult { aria_summary: "Made no edits".clone(), is_applied: false, preview_invoked: false, undo_group_id: 0, resources: [] })
+    }
+
+    let preview_invoked = false
+    if s.preview_handler && (options.show_preview || edits_need_confirmation(edits.clone())) {
+        s.preview_calls += 1
+        preview_invoked = true
+        if s.preview_drops_unconfirmed {
+            let filtered: Vec<ResourceEdit> = []
+            for e in edits.clone() {
+                let m = match e.clone() {
+                    .Text(t) => t.metadata
+                    .File(f) => f.metadata
+                    .Cell(c) => c.metadata
+                }
+                if !m.needs_confirmation { filtered.push(e.clone()) }
+            }
+            edits = filtered
+        }
+    }
+    if edits.len() == 0 {
+        return .Ok(BulkEditResult { aria_summary: "Made no edits".clone(), is_applied: false, preview_invoked: preview_invoked, undo_group_id: 0, resources: [] })
+    }
+
+    // undo-redo-group id lookup / creation, removed in finally.
+    let group_id: u64 = s.next_group_id
+    s.next_group_id += 1
+    match options.undo_redo_group_id {
+        .Some(want) => {
+            let found = false
+            for g in s.active_groups.clone() { if g == want { found = true; group_id = g } }
+            if !found {
+                s.active_groups.push(group_id)
+            }
+        }
+        .None => { s.active_groups.push(group_id) }
+    }
+
+    // contiguous runs of same edit kind (Object.getPrototypeOf equality)
+    let kinds: Vec<str> = []
+    for e in edits.clone() {
+        let k = match e {
+            .Text(_) => "text"
+            .File(_) => "file"
+            .Cell(_) => "cell"
+        }
+        kinds.push(k.clone())
+    }
+    let ranges: Vec<u64> = []
+    for i in 0..edits.len() {
+        if i > 0 && kinds[i] == kinds[i - 1] {
+            let last = ranges.len() - 1
+            ranges[last] += 1
+        } else {
+            ranges.push(1)
+        }
+    }
+
+    h.progress_reports += 1 // starting progress report
+    let resources: Vec<str> = []
+    let index: u64 = 0
+    let label = if options.label.is_empty() { "Workspace Edit".clone() } else { options.label.clone() }
+    let code = if options.code.is_empty() { "undoredo.workspaceEdit".clone() } else { options.code.clone() }
+    for range in ranges {
+        if h.token_cancelled { break }
+        let group = edits[index..index + range].to_vec()
+        let single_group = ranges.len() == 1
+        match group[0].clone() {
+            .File(_) => {
+                let file_edits: Vec<FileResourceEdit> = []
+                for e in group.clone() {
+                    match e { .File(f) => file_edits.push(f.clone()), _ => {} }
+                }
+                let res = bulk_file_edits_apply(mut h, file_edits, label.clone(), code.clone(), options.confirm_before_undo)?
+                for r in res { resources.push(r.clone()) }
+            }
+            .Text(_) => {
+                let text_edits: Vec<TextResourceEdit> = []
+                for e in group.clone() {
+                    match e { .Text(t) => text_edits.push(t.clone()), _ => {} }
+                }
+                let before_stop = if single_group { options.undo_stop_before } else { true }
+                let after_stop = if single_group { options.undo_stop_after } else { true }
+                let res = bulk_text_edits_apply(mut h, text_edits, before_stop, after_stop)?
+                for r in res { resources.push(r.clone()) }
+            }
+            .Cell(_) => {
+                let cell_edits: Vec<CellResourceEdit> = []
+                for e in group.clone() {
+                    match e { .Cell(c) => cell_edits.push(c.clone()), _ => {} }
+                }
+                let res = bulk_cell_edits_apply(mut h, cell_edits, label.clone())?
+                for r in res { resources.push(r.clone()) }
+            }
+        }
+        index += range
+    }
+
+    // finally: deactivate the group
+    let keep: Vec<u64> = []
+    for g in s.active_groups.clone() { if g != group_id { keep.push(g) } }
+    s.active_groups = keep
+
+    .Ok(BulkEditResult {
+        aria_summary: aria_message(edits.clone())
+        is_applied: edits.len() > 0
+        preview_invoked: preview_invoked
+        undo_group_id: group_id
+        resources: resources
+    })
+}
+
+/// `BulkEditService.applySequence`: all edits must be text edits on one resource. The first
+/// text edit's version becomes the expected version for the whole sequence.
+pub fn bulk_edit_service_apply_sequence(mut h: BulkHost, mut s: BulkEditService, steps_in: [BulkTextStepInput], options: BulkEditOptions) -> Result<BulkEditResult, BulkError> {
+    if options.token_cancelled { h.token_cancelled = true }
+    if steps_in.len() == 0 {
+        return .Ok(BulkEditResult { aria_summary: "Made no edits".clone(), is_applied: false, preview_invoked: false, undo_group_id: 0, resources: [] })
+    }
+    let resource: Option<str> = .None
+    let expected_version: Option<u64> = .None
+    let text_steps: Vec<TextStep> = []
+    let total_text_edits: u64 = 0
+    for i in 0..steps_in.len() {
+        let step = steps_in[i].clone()
+        let text_edits: Vec<TextResourceEdit> = []
+        for e in step.edits {
+            match e {
+                .Text(t) => {
+                    match resource.clone() {
+                        .None => { resource = .Some(t.resource.clone()) }
+                        .Some(r) => if r != t.resource { return .Err(bulk_error("applySequence only supports edits targeting a single document")) }
+                    }
+                    if i == 0 {
+                        match t.version {
+                            .Some(v) => if expected_version is .None { expected_version = .Some(v) }
+                            .None => {}
+                        }
+                    }
+                    text_edits.push(t.clone())
+                    total_text_edits += 1
+                }
+                _ => return .Err(bulk_error("applySequence only supports single-document text edits"))
+            }
+        }
+        if text_edits.len() > 0 {
+            text_steps.push(TextStep { edits: text_edits, undo_stop_before: step.undo_stop_before, undo_stop_after: step.undo_stop_after })
+        }
+    }
+    let res_uri = match resource {
+        .Some(r) => r
+        .None => return .Ok(BulkEditResult { aria_summary: "Made no edits".clone(), is_applied: false, preview_invoked: false, undo_group_id: 0, resources: [] })
+    }
+    if text_steps.len() == 0 {
+        return .Ok(BulkEditResult { aria_summary: "Made no edits".clone(), is_applied: false, preview_invoked: false, undo_group_id: 0, resources: [] })
+    }
+
+    s.performing_edits += 1
+    let applied = bulk_text_edit_sequence_apply(mut h, res_uri.clone(), expected_version, text_steps)
+    s.performing_edits -= 1
+    match applied {
+        .Err(e) => .Err(e)
+        .Ok(resources) => {
+            s.sequence_steps_applied += 1
+            .Ok(BulkEditResult {
+                aria_summary: "Made ${total_text_edits} text edits in one file"
+                is_applied: resources.len() > 0
+                preview_invoked: false
+                undo_group_id: 0
+                resources: resources
+            })
+        }
+    }
+}

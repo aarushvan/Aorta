@@ -1,0 +1,2779 @@
+/// Ported from VS Code 1.151.0 extensions/ipynb:
+///   src/serializers.ts, src/deserializers.ts, src/common.ts, src/constants.ts,
+///   src/helper.ts (deepClone/objectEquals/generateUuid), src/notebookSerializer.ts,
+///   src/notebookAttachmentCleaner.ts, src/notebookImagePaste.ts (attachment building),
+///   src/notebookModelStoreSync.ts (pure metadata synchronization rules).
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// Pure headless Blood port: `.ipynb` nbformat v4 cell/output/metadata parsing and
+/// serialization, markdown/code/raw conversion, attachment handling, newline and indentation
+/// preservation, structural diff and webview-backup helpers. No windows, clipboard, filesystem
+/// or globals are touched. Arbitrary JSON metadata is carried as owned `std.json.Value`.
+namespace aorta.findbox
+
+// ---------------------------------------------------------------------------------------------
+// Constants (constants.ts)
+
+pub const DEFAULT_NBFORMAT_MAJOR: i64 = 4
+pub const DEFAULT_NBFORMAT_MINOR: i64 = 5
+pub const ATTACHMENT_CLEANUP_COMMAND_ID: str = "ipynb.cleanInvalidImageAttachment"
+pub const JUPYTER_NOTEBOOK_MARKDOWN_NOTEBOOK_TYPE: str = "jupyter-notebook"
+pub const JUPYTER_NOTEBOOK_MARKDOWN_LANGUAGE: str = "markdown"
+pub const NOTEBOOK_CELL_KIND_MARKUP: u64 = 1
+pub const NOTEBOOK_CELL_KIND_CODE: u64 = 2
+pub const CELL_OUTPUT_MIME_ERROR: str = "application/vnd.code.notebook.error"
+pub const CELL_OUTPUT_MIME_STDERR: str = "application/vnd.code.notebook.stderr"
+pub const CELL_OUTPUT_MIME_STDOUT: str = "application/vnd.code.notebook.stdout"
+pub const DIAGNOSTIC_CODE_MISSING_ATTACHMENT: str = "notebook.missing-attachment"
+pub const PREFERRED_LANGUAGE_PYTHON: str = "python"
+pub const PREFERRED_LANGUAGE_CSHARP: str = "csharp"
+pub const PREFERRED_LANGUAGE_RAW: str = "raw"
+pub const PREFERRED_LANGUAGE_MARKDOWN: str = "markdown"
+
+/// `textMimeTypes` from constants.ts.
+pub fn text_mime_types() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("text/plain")
+    out.push("text/markdown")
+    out.push("text/latex")
+    out.push(CELL_OUTPUT_MIME_STDERR.clone())
+    out.push(CELL_OUTPUT_MIME_STDOUT.clone())
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors and pure data model
+
+@derive(Eq, Show)
+pub struct IpynbError {
+    pub why: str = ""
+}
+
+/// `NotebookCellKind` (Markup = 1, Code = 2). Raw Jupyter cells are Code cells with
+/// language id `raw`, exactly like upstream `createNotebookCellDataFromRawCell`.
+@derive(Copy, Eq, Show)
+pub enum NotebookCellKind {
+    Markup
+    Code
+}
+
+pub fn NotebookCellKind.value(k: NotebookCellKind) -> u64 {
+    match k {
+        .Markup => NOTEBOOK_CELL_KIND_MARKUP
+        .Code => NOTEBOOK_CELL_KIND_CODE
+    }
+}
+
+/// `CellOutputMetadata` from common.ts.
+@derive(Eq)
+pub struct CellOutputMetadata {
+    pub output_type: str = ""
+    pub metadata: Option<std.json.Value> = .None
+    pub transient: Option<std.json.Value> = .None
+    pub execution_count: Option<i64> = .None
+    pub original_error: Option<std.json.Value> = .None
+}
+
+/// A `NotebookCellOutputItem`. `text` is the decoded text for textual MIME types, the base64
+/// text for binary image MIME types, or canonical JSON text for JSON items. `json` is `.Some`
+/// only for items produced by `NotebookCellOutputItem.json` (this preserves falsy JSON values
+/// such as `0`, `false` and `null` across a round trip).
+@derive(Eq)
+pub struct CellOutputItem {
+    pub mime: str = ""
+    pub text: str = ""
+    pub json: Option<std.json.Value> = .None
+}
+
+pub fn CellOutputItem.text(mime: str, text: str) -> CellOutputItem {
+    CellOutputItem { mime: mime.clone(), text: text.clone(), json: .None }
+}
+
+pub fn CellOutputItem.json(mime: str, value: std.json.Value) -> CellOutputItem {
+    let encoded = std.json.Value.encode(value.clone())
+    CellOutputItem { mime: mime.clone(), text: encoded, json: .Some(value.clone()) }
+}
+
+/// A `NotebookCellOutput`.
+@derive(Eq)
+pub struct NotebookCellOutput {
+    pub items: Vec<CellOutputItem> = []
+    pub metadata: CellOutputMetadata = CellOutputMetadata {}
+}
+
+/// `CellMetadata` from common.ts. `execution_count_present` distinguishes a code cell's
+/// explicit `execution_count: null` from a non-code cell that has no execution count field.
+@derive(Eq)
+pub struct CellMetadata {
+    pub id: Option<str> = .None
+    pub attachments: Option<std.json.Value> = .None
+    pub metadata: Option<std.json.Value> = .None
+    pub execution_count: Option<i64> = .None
+    pub execution_count_present: bool = false
+}
+
+/// `NotebookCellData` (headless subset: value is the cell source, outputs and metadata are owned).
+@derive(Eq)
+pub struct NotebookCellData {
+    pub kind: NotebookCellKind = .Code
+    pub value: str = ""
+    pub language_id: str = ""
+    pub outputs: Vec<NotebookCellOutput> = []
+    pub metadata: CellMetadata = CellMetadata {}
+    pub has_execution_summary: bool = false
+    pub execution_order: Option<u64> = .None
+}
+
+/// `NotebookData` (headless). `metadata` holds the top-level notebook fields (nbformat,
+/// nbformat_minor, metadata, ...); `indent_amount` mirrors VS Code's `data.metadata.indentAmount`
+/// and is `.None` when the caller did not read it from an existing file.
+@derive(Eq)
+pub struct NotebookData {
+    pub cells: Vec<NotebookCellData> = []
+    pub metadata: std.json.Value = std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    pub indent_amount: Option<str> = .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON helpers over std.json.Value
+
+fn j_empty_object() -> std.json.Value {
+    std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+fn j_str(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+fn j_num_text(text: str) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: text.clone() } }
+}
+
+fn j_i64(n: i64) -> std.json.Value { j_num_text("${n}") }
+
+fn j_bool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+
+fn j_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for it in items { b.push(it.clone()) }
+    std.json.Value.List { items: b }
+}
+
+fn j_list_str(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for it in items { out.push(j_str(it)) }
+    j_list(out)
+}
+
+fn j_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                if keys.get(i) == key { return .Some(values.get(i).clone()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn j_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+fn j_as_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            let r: Option<i64> = try { Option.Some(std.text.parse_i64(value.text)?) } catch { _ => Option.None }
+            r
+        }
+        _ => .None
+    }
+}
+
+fn j_is_number(v: std.json.Value) -> bool {
+    match v {
+        .Number { .. } => true
+        _ => false
+    }
+}
+
+fn j_is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => true
+        _ => false
+    }
+}
+
+fn j_is_list(v: std.json.Value) -> bool {
+    match v {
+        .List { .. } => true
+        _ => false
+    }
+}
+
+/// JavaScript truthiness for JSON values.
+fn j_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false
+        .Bool { value } => value
+        .Number { .. } => {
+            let n = j_as_i64(v)
+            match n {
+                .Some(i) => i != 0
+                .None => true
+            }
+        }
+        .Str { value } => !value.is_empty()
+        .List { .. } => true
+        .Object { .. } => true
+    }
+}
+
+fn j_get(v: std.json.Value, key: str) -> Option<std.json.Value> { j_field(v, key) }
+
+fn j_get_str(v: std.json.Value, key: str) -> Option<str> {
+    match j_field(v, key) {
+        .Some(x) => j_as_str(x)
+        .None => .None
+    }
+}
+
+fn j_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match j_field(v, key) {
+        .Some(x) => match x {
+            .Bool { value } => .Some(value),
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// Owned object copy of `v` with `key` set to `value`; existing keys keep their position.
+fn obj_set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let done = false
+            for i in 0..n {
+                let k = keys.get(i).clone()
+                if k == key {
+                    o.push(k, value.clone())
+                    done = true
+                } else {
+                    o.push(k, values.get(i).clone())
+                }
+            }
+            if !done { o.push(key, value.clone()) }
+        }
+        _ => o.push(key, value.clone())
+    }
+    o.finish()
+}
+
+/// Owned object copy of `v` with `key` removed.
+fn obj_delete(v: std.json.Value, key: str) -> std.json.Value {
+    let o = std.json.object()
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                let k = keys.get(i).clone()
+                if k != key { o.push(k, values.get(i).clone()) }
+            }
+        }
+        _ => ()
+    }
+    o.finish()
+}
+
+fn parse_json_text(text: str) -> Option<std.json.Value> {
+    let r: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    r
+}
+
+fn json_compact(v: std.json.Value) -> str { std.json.Value.encode(v) }
+
+// ---------------------------------------------------------------------------------------------
+// Serializer primitives: alphabetically sorted objects, JSON.stringify-compatible output
+
+pub fn compare_strings(a: str, b: str) -> i64 {
+    let an = a.len()
+    let bn = b.len()
+    let n = if an < bn { an } else { bn }
+    for i in 0..n {
+        let ac = a.byte(i)
+        let bc = b.byte(i)
+        if ac != bc { return if ac < bc { -1 } else { 1 } }
+    }
+    if an == bn { 0 } else if an < bn { -1 } else { 1 }
+}
+
+fn sort_key_values(mut keys: Vec<str>, mut values: Vec<std.json.Value>) {
+    let n = keys.len()
+    if n < 2 { return }
+    for i in 1..n {
+        let j = i
+        while j > 0 && compare_strings(keys[j - 1], keys[j]) > 0 {
+            let tk = keys[j - 1].clone()
+            keys[j - 1] = keys[j].clone()
+            keys[j] = tk
+            let tv = values[j - 1].clone()
+            values[j - 1] = values[j].clone()
+            values[j] = tv
+            j -= 1
+        }
+    }
+}
+
+/// `sortObjectPropertiesRecursively` from serializers.ts. Arrays map recursively; non-empty
+/// objects get keys sorted alphabetically and recursed; primitives, null and empty objects
+/// are returned unchanged.
+pub fn sort_object_properties_recursively(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(sort_object_properties_recursively(items.get(i).clone())) }
+            j_list(out)
+        }
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            if n == 0 { return j_empty_object() }
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            for i in 0..n {
+                ks.push(keys.get(i).clone())
+                vs.push(sort_object_properties_recursively(values.get(i).clone()))
+            }
+            sort_key_values(mut ks, mut vs)
+            let b = std.json.object()
+            for i in 0..ks.len() { b.push(ks[i].clone(), vs[i].clone()) }
+            b.finish()
+        }
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Number { value } => .Number { value: value.clone() }
+        .Str { value } => .Str { value: value.clone() }
+    }
+}
+
+fn hex4(code: u8) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    out.push(digits[(code >> 4u8).to_u64()..((code >> 4u8).to_u64() + 1)])
+    out.push(digits[(code & 15u8).to_u64()..((code & 15u8).to_u64() + 1)])
+    out
+}
+
+/// JS `JSON.stringify` string quoting: control characters, quote and backslash are escaped;
+/// non-ASCII UTF-8 text is copied verbatim.
+pub fn quote_json_string(s: str) -> str {
+    let out = "\""
+    let n = s.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        let esc = ""
+        if c == 34u8 { esc = "\\\"" }
+        else if c == 92u8 { esc = "\\\\" }
+        else if c == 8u8 { esc = "\\b" }
+        else if c == 12u8 { esc = "\\f" }
+        else if c == 10u8 { esc = "\\n" }
+        else if c == 13u8 { esc = "\\r" }
+        else if c == 9u8 { esc = "\\t" }
+        else if c < 32u8 { esc = "\\u00${hex4(c)}" }
+        if !esc.is_empty() {
+            if i > start { out.push(s[start..i]) }
+            out.push(esc)
+            start = i + 1
+        }
+        i += 1
+    }
+    if n > start { out.push(s[start..n]) }
+    out.push("\"")
+    out
+}
+
+priv fn push_indent(mut out: str, indent: str, depth: u64) {
+    if indent.is_empty() { return }
+    for _ in 0..depth { out.push(indent) }
+}
+
+priv fn write_json_format(v: std.json.Value, indent: str, depth: u64, mut out: str) {
+    match v {
+        .Null => out.push("null")
+        .Bool { value } => out.push(if value { "true" } else { "false" })
+        .Number { value } => out.push(value.text)
+        .Str { value } => out.push(quote_json_string(value))
+        .List { items } => {
+            let n = items.len()
+            if n == 0 { out.push("[]"); return }
+            if indent.is_empty() {
+                out.push("[")
+                for i in 0..n {
+                    if i > 0 { out.push(",") }
+                    write_json_format(items.get(i).clone(), indent, depth + 1, mut out)
+                }
+                out.push("]")
+                return
+            }
+            out.push("[\n")
+            for i in 0..n {
+                if i > 0 { out.push(",\n") }
+                push_indent(mut out, indent, depth + 1)
+                write_json_format(items.get(i).clone(), indent, depth + 1, mut out)
+            }
+            out.push("\n")
+            push_indent(mut out, indent, depth)
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            if n == 0 { out.push("{}"); return }
+            if indent.is_empty() {
+                out.push("{")
+                for i in 0..n {
+                    if i > 0 { out.push(",") }
+                    out.push(quote_json_string(keys.get(i).clone()))
+                    out.push(":")
+                    write_json_format(values.get(i).clone(), indent, depth + 1, mut out)
+                }
+                out.push("}")
+                return
+            }
+            out.push("{\n")
+            for i in 0..n {
+                if i > 0 { out.push(",\n") }
+                push_indent(mut out, indent, depth + 1)
+                out.push(quote_json_string(keys.get(i).clone()))
+                out.push(": ")
+                write_json_format(values.get(i).clone(), indent, depth + 1, mut out)
+            }
+            out.push("\n")
+            push_indent(mut out, indent, depth)
+            out.push("}")
+        }
+    }
+}
+
+/// `JSON.stringify(value, undefined, indent)` (no trailing newline).
+pub fn stringify_json(v: std.json.Value, indent: str) -> str {
+    let out = ""
+    write_json_format(v, indent, 0, mut out)
+    out
+}
+
+/// `serializeNotebookToJSON(notebookContent, indentAmount)` including the trailing newline.
+pub fn serialize_notebook_to_json(notebook_content: std.json.Value, indent_amount: str) -> str {
+    let sorted = sort_object_properties_recursively(notebook_content)
+    let out = stringify_json(sorted, indent_amount)
+    out.push("\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// String / newline helpers
+
+/// `source.replace(/\r\n/g, '\n')`.
+pub fn normalize_crlf(source: str) -> str {
+    let out = ""
+    let n = source.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < n {
+        if source.byte(i) == 13u8 && i + 1 < n && source.byte(i + 1) == 10u8 {
+            if i > start { out.push(source[start..i]) }
+            out.push("\n")
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if n > start { out.push(source[start..n]) }
+    out
+}
+
+/// `splitMultilineString(source)` for a plain string.
+pub fn split_multiline_string(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if source.is_empty() { return out }
+    let n = source.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || source.byte(i) == 10u8 {
+            let line = source[start..i].clone()
+            if i < n { line.push("\n") }
+            if !line.is_empty() { out.push(line) }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// `splitMultilineString` over a JSON `MultilineString` (array of strings or a string).
+pub fn split_multiline_value(source: std.json.Value) -> Vec<str> {
+    match source {
+        .List { items } => {
+            let out: Vec<str> = []
+            for ii in 0..items.len() {
+                let it = items.get(ii).clone()
+                match it {
+                    .Str { value } => out.push(value.clone())
+                    _ => out.push(json_compact(it.clone()))
+                }
+            }
+            out
+        }
+        .Str { value } => split_multiline_string(value),
+        .Null => Vec.new<str>(),
+        _ => split_multiline_string(json_compact(source))
+    }
+}
+
+/// `splitCellSourceIntoMultilineString(source)`.
+pub fn split_cell_source_into_multiline_string(source: str) -> Vec<str> {
+    split_multiline_string(normalize_crlf(source))
+}
+
+/// `concatMultilineString(str)` for a JSON `MultilineString`.
+pub fn concat_multiline_string(source: std.json.Value) -> str {
+    match source {
+        .List { items } => {
+            let out = ""
+            let n = items.len()
+            for i in 0..n {
+                let s = match items.get(i).clone() {
+                    .Str { value } => value,
+                    other => json_compact(other)
+                }
+                out.push(s.clone())
+                if i + 1 < n && !s.ends_with("\n") { out.push("\n") }
+            }
+            out
+        }
+        .Str { value } => value.clone(),
+        .Null => "".clone(),
+        other => json_compact(other)
+    }
+}
+
+/// `concatMultilineCellSource(source)` - concat then normalize CRLF to LF.
+pub fn concat_multiline_cell_source(source: std.json.Value) -> str {
+    normalize_crlf(concat_multiline_string(source))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Preferred language / kernel translation (deserializers.ts)
+
+fn ascii_lower_str(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let start: u64 = 0
+    for i in 0..n {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            if i > start { out.push(s[start..i]) }
+            let lower = c + 32u8
+            // Lowercase ASCII is valid UTF-8 as a one-byte string.
+            let alphabet = "abcdefghijklmnopqrstuvwxyz"
+            out.push(alphabet[(lower - 97u8).to_u64()..((lower - 97u8).to_u64() + 1)])
+            start = i + 1
+        }
+    }
+    if n > start { out.push(s[start..n]) }
+    out
+}
+
+/// `translateKernelLanguageToMonaco(language)`.
+pub fn translate_kernel_language_to_monaco(language: str) -> str {
+    let lang = ascii_lower_str(language)
+    if lang.len() == 2 && lang.ends_with("#") {
+        return "${lang[0..1]}sharp"
+    }
+    if lang == "c#" { return "csharp" }
+    if lang == "f#" { return "fsharp" }
+    if lang == "q#" { return "qsharp" }
+    if lang == "c++11" || lang == "c++12" || lang == "c++14" { return "c++" }
+    lang
+}
+
+/// `getPreferredLanguage(metadata)`. Upstream's default is always `python` whether or not the
+/// Python extension is installed; the dotnet branch also yields `python`. Flags are kept for
+/// signature fidelity.
+pub fn get_preferred_language(metadata: std.json.Value, python_installed: bool, dotnet_installed: bool) -> str {
+    let jupyter_language: Option<str> = .None
+    match j_field(metadata, "language_info") {
+        .Some(li) => match j_get_str(li, "name") {
+            .Some(n) => if !n.is_empty() { jupyter_language = .Some(n) }
+            .None => ()
+        }
+        .None => ()
+    }
+    if jupyter_language is .None {
+        match j_field(metadata, "kernelspec") {
+            .Some(ks) => match j_get_str(ks, "language") {
+                .Some(n) => if !n.is_empty() { jupyter_language = .Some(n) }
+                .None => ()
+            }
+            .None => ()
+        }
+    }
+    let default_language = if python_installed {
+        "python"
+    } else if dotnet_installed {
+        "csharp"
+    } else {
+        "python"
+    }
+    let chosen = match jupyter_language {
+        .Some(l) => l
+        .None => default_language.clone()
+    }
+    translate_kernel_language_to_monaco(chosen)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output conversion: Jupyter output JSON -> NotebookCellOutput (deserializers.ts)
+
+fn is_text_mime(mime: str) -> bool {
+    if mime == "text/plain" || mime == "text/markdown" || mime == "text/latex" { return true }
+    mime == CELL_OUTPUT_MIME_STDERR || mime == CELL_OUTPUT_MIME_STDOUT
+}
+
+fn is_json_mime(mime: str) -> bool {
+    mime == "application/json" || mime.ends_with("+json")
+}
+
+fn make_output_item_text(mime: str, value: str) -> CellOutputItem {
+    CellOutputItem { mime: mime.clone(), text: value.clone(), json: .None }
+}
+
+/// `convertJupyterOutputToBuffer(mime, value)`.
+pub fn convert_jupyter_output_to_buffer(mime: str, value: std.json.Value) -> CellOutputItem {
+    let json_mime = is_json_mime(mime)
+    let is_empty_text = match value {
+        .Str { value: s } => s.is_empty()
+        _ => false
+    }
+    if is_empty_text { return make_output_item_text(mime, "") }
+    let truthy = j_truthy(value.clone())
+    if !truthy && !json_mime && !j_is_object(value.clone()) {
+        return make_output_item_text(mime, "")
+    }
+    if !truthy && !json_mime && j_is_object(value.clone()) {
+        // objects are always truthy, handled above; kept for clarity
+        return make_output_item_text(mime, "")
+    }
+    if !truthy && json_mime {
+        // Falsy JSON values (0, false, null, "") except the empty string handled above.
+        match value {
+            .Str { .. } => return make_output_item_text(mime, ""),
+            _ => return CellOutputItem.json(mime, value.clone())
+        }
+    }
+    let is_text = mime.starts_with("text/") || is_text_mime(mime)
+    if is_text {
+        match value {
+            .List { .. } => return make_output_item_text(mime, concat_multiline_string(value.clone()))
+            .Str { value: s } => return make_output_item_text(mime, s.clone())
+            _ => ()
+        }
+    }
+    if mime.starts_with("image/") && mime != "image/svg+xml" {
+        match value {
+            .Str { value: s } => return make_output_item_text(mime, s.clone()),
+            _ => ()
+        }
+    }
+    match value {
+        .Object { .. } => {
+            // JSON.stringify(value) as text, not a JSON output item.
+            return make_output_item_text(mime, json_compact(value.clone()))
+        }
+        .List { .. } => {
+            if mime == "application/json" || (json_mime && true) {
+                return CellOutputItem.json(mime, value.clone())
+            }
+            return make_output_item_text(mime, concat_multiline_string(value.clone()))
+        }
+        _ => ()
+    }
+    if mime == "application/json" {
+        return CellOutputItem.json(mime, value.clone())
+    }
+    match value {
+        .List { .. } => make_output_item_text(mime, concat_multiline_string(value.clone())),
+        .Str { value: s } => make_output_item_text(mime, s.clone()),
+        .Number { value: n } => make_output_item_text(mime, n.text.clone()),
+        .Bool { value: b } => make_output_item_text(mime, if b { "true" } else { "false" }),
+        _ => make_output_item_text(mime, "")
+    }
+}
+
+fn is_mime_type_match(value: str, compare_with: str) -> bool {
+    let prefix = value.clone()
+    if prefix.ends_with(".*") {
+        let n = prefix.len()
+        prefix = prefix[0..n - 2].clone()
+    }
+    compare_with.starts_with(prefix)
+}
+
+fn order_of_mime_types() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("application/vnd.*")
+    out.push("application/vdom.*")
+    out.push("application/geo+json")
+    out.push("application/x-nteract-model-debug+json")
+    out.push("text/html")
+    out.push("application/javascript")
+    out.push("image/gif")
+    out.push("text/latex")
+    out.push("text/markdown")
+    out.push("image/png")
+    out.push("image/svg+xml")
+    out.push("image/jpeg")
+    out.push("application/json")
+    out.push("text/plain")
+    out
+}
+
+fn is_empty_vendored_mime_type(item: CellOutputItem) -> bool {
+    if item.mime.starts_with("application/vnd.") {
+        return item.text.is_empty()
+    }
+    false
+}
+
+/// `sortOutputItemsBasedOnDisplayOrder(outputItems)` (stable sort by display-order index).
+pub fn sort_output_items_based_on_display_order(output_items: Vec<CellOutputItem>) -> Vec<CellOutputItem> {
+    let order = order_of_mime_types()
+    let n = output_items.len()
+    let indices: Vec<u64> = []
+    for i in 0..n {
+        let item = output_items[i].clone()
+        let best: i64 = -1
+        for j in 0..order.len() {
+            if is_mime_type_match(order[j].clone(), item.mime.clone()) {
+                best = j.to_i64()
+                break
+            }
+        }
+        if is_empty_vendored_mime_type(item) { best = -1 }
+        if best == -1 { best = 100 }
+        indices.push(best.to_u64())
+    }
+    let out: Vec<CellOutputItem> = []
+    let used: Vec<bool> = []
+    for _ in 0..n { used.push(false) }
+    for _ in 0..n {
+        let pick: u64 = 0
+        let first = true
+        for i in 0..n {
+            if used[i] { continue }
+            if first || indices[i] < indices[pick] {
+                pick = i
+                first = false
+            }
+        }
+        used[pick] = true
+        out.push(output_items[pick].clone())
+    }
+    out
+}
+
+fn get_output_metadata(output: std.json.Value) -> CellOutputMetadata {
+    let meta = CellOutputMetadata {}
+    meta.output_type = j_get_str(output.clone(), "output_type") ?? ""
+    if output.clone() is .Object { .. } {
+        if j_field(output.clone(), "transient") is .Some(t) {
+            if j_truthy(t.clone()) { meta.transient = .Some(t.clone()) }
+        }
+    }
+    let ot = meta.output_type.clone()
+    if ot == "display_data" || ot == "execute_result" || ot == "update_display_data" {
+        if j_field(output.clone(), "execution_count") is .Some(ec) {
+            if j_is_number(ec.clone()) { meta.execution_count = j_as_i64(ec.clone()) }
+        }
+        match j_field(output.clone(), "metadata") {
+            .Some(m) => if j_truthy(m.clone()) { meta.metadata = .Some(m.clone()) } else { meta.metadata = .Some(j_empty_object()) }
+            .None => {
+                // JS `undefined` is omitted by JSON serialization of notebook metadata in our port.
+                meta.metadata = .Some(j_empty_object())
+            }
+        }
+    }
+    meta
+}
+
+fn translate_display_data_output(output: std.json.Value) -> NotebookCellOutput {
+    let metadata = get_output_metadata(output.clone())
+    let items: Vec<CellOutputItem> = []
+    if j_field(output.clone(), "data") is .Some(.Object { keys, values }) {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0..n {
+            let mime = keys.get(i).clone()
+            let value = values.get(i).clone()
+            items.push(convert_jupyter_output_to_buffer(mime, value))
+        }
+    }
+    NotebookCellOutput { items: sort_output_items_based_on_display_order(items), metadata }
+}
+
+fn translate_error_output(output_opt: Option<std.json.Value>) -> NotebookCellOutput {
+    let output = match output_opt {
+        .Some(o) => o
+        .None => {
+            let o = std.json.object()
+            o.push("output_type", j_str("error"))
+            o.push("ename", j_str(""))
+            o.push("evalue", j_str(""))
+            o.push("traceback", j_list([]))
+            o.finish()
+        }
+    }
+    let ename = j_get_str(output.clone(), "ename") ?? ""
+    let evalue = j_get_str(output.clone(), "evalue") ?? ""
+    let traceback = match j_field(output.clone(), "traceback") {
+        .Some(.List { items }) => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { let it = items.get(i).clone(); parts.push(match it { .Str { value } => value.clone(), other => json_compact(other) }) }
+            parts
+        }
+        _ => Vec.new<str>()
+    }
+    let stack_parts: Vec<std.json.Value> = []
+    for i in 0..traceback.len() {
+        stack_parts.push(j_str(traceback[i].clone()))
+    }
+    let err_obj = std.json.object()
+    err_obj.push("name", j_str(ename))
+    err_obj.push("message", j_str(evalue))
+    err_obj.push("stack", j_str(join_strings_raw(traceback, "\n")))
+    let err_json = err_obj.finish()
+    let metadata = get_output_metadata(output.clone())
+    metadata.original_error = .Some(output.clone())
+    NotebookCellOutput {
+        items: [make_output_item_text(CELL_OUTPUT_MIME_ERROR.clone(), json_compact(err_json))]
+        metadata
+    }
+}
+
+priv fn join_strings_raw(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(sep.clone()) }
+        out.push(items[i].clone())
+    }
+    out
+}
+
+fn translate_stream_output(output: std.json.Value) -> NotebookCellOutput {
+    let value = concat_multiline_string(j_field(output.clone(), "text") ?? .Null)
+    let name = j_get_str(output.clone(), "name") ?? ""
+    let mime = if name == "stderr" { CELL_OUTPUT_MIME_STDERR.clone() } else { CELL_OUTPUT_MIME_STDOUT.clone() }
+    NotebookCellOutput {
+        items: [make_output_item_text(mime, value)]
+        metadata: get_output_metadata(output)
+    }
+}
+
+/// `jupyterCellOutputToCellOutput(output)`.
+pub fn jupyter_cell_output_to_cell_output(output: std.json.Value) -> NotebookCellOutput {
+    let ot = j_get_str(output.clone(), "output_type") ?? ""
+    if ot == "display_data" { return translate_display_data_output(output) }
+    if ot == "execute_result" { return translate_display_data_output(output) }
+    if ot == "update_display_data" { return translate_display_data_output(output) }
+    if ot == "error" { return translate_error_output(.Some(output.clone())) }
+    if ot == "stream" { return translate_stream_output(output) }
+    translate_display_data_output(output)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deserializer: Jupyter cell JSON -> NotebookCellData / NotebookData
+
+/// JSON.parse(JSON.stringify(x)) clone for owned Value (the input is already owned, clone is the
+/// deep copy semantics upstream relies on).
+fn j_clone(v: std.json.Value) -> std.json.Value { v.clone() }
+
+fn get_notebook_cell_metadata(cell: std.json.Value) -> CellMetadata {
+    let cm = CellMetadata {}
+    let ct = j_get_str(cell.clone(), "cell_type") ?? ""
+    if ct == "code" {
+        cm.execution_count_present = true
+        match j_field(cell.clone(), "execution_count") {
+            .Some(v) => if j_is_number(v.clone()) { cm.execution_count = j_as_i64(v) }
+            .None => ()
+        }
+    }
+    if j_field(cell.clone(), "metadata") is .Some(m) {
+        if j_truthy(m.clone()) { cm.metadata = .Some(j_clone(m)) }
+    }
+    if j_field(cell.clone(), "id") is .Some(.Str { value: id }) {
+        cm.id = .Some(id.clone())
+    }
+    if j_field(cell.clone(), "attachments") is .Some(a) {
+        if j_truthy(a.clone()) { cm.attachments = .Some(j_clone(a)) }
+    }
+    cm
+}
+
+fn create_notebook_cell_data_from_raw_cell(cell: std.json.Value) -> NotebookCellData {
+    NotebookCellData {
+        kind: .Code
+        value: concat_multiline_cell_source(j_field(cell.clone(), "source") ?? .Null)
+        language_id: PREFERRED_LANGUAGE_RAW.clone()
+        outputs: []
+        metadata: get_notebook_cell_metadata(cell)
+        has_execution_summary: false
+        execution_order: .None
+    }
+}
+
+fn create_notebook_cell_data_from_markdown_cell(cell: std.json.Value) -> NotebookCellData {
+    NotebookCellData {
+        kind: .Markup
+        value: concat_multiline_cell_source(j_field(cell.clone(), "source") ?? .Null)
+        language_id: PREFERRED_LANGUAGE_MARKDOWN.clone()
+        outputs: []
+        metadata: get_notebook_cell_metadata(cell)
+        has_execution_summary: false
+        execution_order: .None
+    }
+}
+
+fn create_notebook_cell_data_from_code_cell(cell: std.json.Value, cell_language: str) -> NotebookCellData {
+    let outputs: Vec<NotebookCellOutput> = []
+    if j_field(cell.clone(), "outputs") is .Some(.List { items }) {
+        for i in 0..items.len() { outputs.push(jupyter_cell_output_to_cell_output(items.get(i).clone())) }
+    }
+    let execution_order: Option<u64> = .None
+    match j_field(cell.clone(), "execution_count") {
+        .Some(v) => if j_is_number(v.clone()) {
+            match j_as_i64(v) {
+                .Some(n) => if n > 0 { execution_order = .Some(n.to_u64()) }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    let source = concat_multiline_cell_source(j_field(cell.clone(), "source") ?? .Null)
+    let language_id = cell_language.clone()
+    if j_field(cell.clone(), "metadata") is .Some(meta) {
+        if j_field(meta.clone(), "vscode") is .Some(vsc) {
+            if j_field(vsc, "languageId") is .Some(.Str { value: lang }) {
+                if !lang.is_empty() { language_id = lang.clone() }
+            }
+        }
+    }
+    NotebookCellData {
+        kind: .Code
+        value: source
+        language_id
+        outputs
+        metadata: get_notebook_cell_metadata(cell)
+        has_execution_summary: true
+        execution_order
+    }
+}
+
+fn create_notebook_cell_data_from_jupyter_cell(cell_language: str, cell: std.json.Value) -> Option<NotebookCellData> {
+    let ct = j_get_str(cell.clone(), "cell_type") ?? ""
+    if ct == "raw" { return .Some(create_notebook_cell_data_from_raw_cell(cell)) }
+    if ct == "markdown" { return .Some(create_notebook_cell_data_from_markdown_cell(cell)) }
+    if ct == "code" { return .Some(create_notebook_cell_data_from_code_cell(cell, cell_language)) }
+    .None
+}
+
+/// `jupyterNotebookModelToNotebookData(notebookContent, preferredLanguage)`.
+/// Throws `Notebook content is missing cells` when `cells` is not an array.
+pub fn jupyter_notebook_model_to_notebook_data(
+    notebook_content: std.json.Value,
+    preferred_language: str
+) -> NotebookData fails { IpynbError } {
+    let cells_val = j_field(notebook_content.clone(), "cells")
+    let .Some(.List { items }) = cells_val else {
+        fail IpynbError { why: "Notebook content is missing cells" }
+    }
+    let cells: Vec<NotebookCellData> = []
+    for ii in 0..items.len() {
+        let item = items.get(ii).clone()
+        match create_notebook_cell_data_from_jupyter_cell(preferred_language.clone(), item.clone()) {
+            .Some(cd) => cells.push(cd)
+            .None => ()
+        }
+    }
+    // `{ ...notebookContent, cells: [] }`
+    let metadata = obj_set(notebook_content, "cells", j_list([]))
+    NotebookData { cells, metadata, indent_amount: .None }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serializer: NotebookCellData -> Jupyter cell JSON / notebook JSON (serializers.ts)
+
+fn get_cell_metadata_from_cell(cell: NotebookCellData) -> CellMetadata {
+    let cm = CellMetadata {}
+    if cell.kind is .Code {
+        cm.execution_count_present = true
+        cm.execution_count = cell.metadata.execution_count
+    }
+    cm.metadata = cell.metadata.metadata.clone()
+    cm.id = cell.metadata.id.clone()
+    cm.attachments = cell.metadata.attachments.clone()
+    cm
+}
+
+/// `getCellMetadata({ cell })`.
+pub fn get_cell_metadata(cell: NotebookCellData) -> CellMetadata {
+    get_cell_metadata_from_cell(cell)
+}
+
+/// `getCellMetadata({ metadata })` - copies the metadata bag only.
+pub fn get_cell_metadata_from_options(metadata: CellMetadata) -> CellMetadata {
+    CellMetadata { metadata: metadata.metadata.clone() }
+}
+
+/// `getVSCodeCellLanguageId(metadata)`.
+pub fn get_vscode_cell_language_id(metadata: CellMetadata) -> Option<str> {
+    match metadata.metadata {
+        .Some(meta) => match j_field(meta, "vscode") {
+            .Some(vsc) => match j_field(vsc, "languageId") {
+                .Some(.Str { value }) => .Some(value.clone()),
+                _ => .None
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// `setVSCodeCellLanguageId(metadata, languageId)` mutating `CellMetadata.metadata`.
+pub fn set_vscode_cell_language_id(mut metadata: CellMetadata, language_id: str) {
+    let meta = match metadata.metadata.clone() {
+        .Some(m) => if j_is_object(m.clone()) { m } else { j_empty_object() }
+        .None => j_empty_object()
+    }
+    let vsc = std.json.object()
+    vsc.push("languageId", j_str(language_id))
+    let updated = obj_set(meta, "vscode", vsc.finish())
+    metadata.metadata = .Some(updated)
+}
+
+/// `removeVSCodeCellLanguageId(metadata)`.
+pub fn remove_vscode_cell_language_id(mut metadata: CellMetadata) {
+    match metadata.metadata.clone() {
+        .Some(meta) => {
+            if j_field(meta.clone(), "vscode").is_some() {
+                metadata.metadata = .Some(obj_delete(meta, "vscode"))
+            }
+        }
+        .None => ()
+    }
+}
+
+fn create_code_cell_from_notebook_cell(cell: NotebookCellData, preferred_language: Option<str>) -> std.json.Value {
+    let cell_metadata = get_cell_metadata_from_cell(cell.clone())
+    let meta_base = match cell_metadata.metadata.clone() {
+        .Some(m) => if j_is_object(m.clone()) { m } else { j_empty_object() }
+        .None => j_empty_object()
+    }
+    cell_metadata.metadata = .Some(meta_base)
+    match preferred_language {
+        .Some(pref) => if cell.language_id != pref {
+            
+            cell_metadata.metadata = get_cell_metadata_language_after_set(cell_metadata.clone(), cell.language_id.clone())
+        } else {
+
+            cell_metadata.metadata = get_cell_metadata_language_after_remove(cell_metadata.clone())
+        }
+        .None => {
+            // `cell.languageId !== preferredLanguage` is true when preferredLanguage is undefined.
+            
+            cell_metadata.metadata = get_cell_metadata_language_after_set(cell_metadata.clone(), cell.language_id.clone())
+        }
+    }
+    let metadata_obj = match cell_metadata.metadata.clone() {
+        .Some(m) => m
+        .None => j_empty_object()
+    }
+    let o = std.json.object()
+    o.push("cell_type", j_str("code"))
+    let exec_count = match cell_metadata.execution_count {
+        .Some(n) => j_i64(n)
+        .None => std.json.Value.Null
+    }
+    o.push("execution_count", exec_count)
+    o.push("source", j_list_str(split_cell_source_into_multiline_string(cell.value.clone())))
+    let outputs: Vec<std.json.Value> = []
+    for out in cell.outputs { outputs.push(translate_cell_display_output(out)) }
+    o.push("outputs", j_list(outputs))
+    o.push("metadata", metadata_obj)
+    match cell_metadata.id.clone() {
+        .Some(id) => if !id.is_empty() { o.push("id", j_str(id)) }
+        .None => ()
+    }
+    o.finish()
+}
+
+priv fn get_cell_metadata_language_after_set(cm: CellMetadata, language_id: str) -> Option<std.json.Value> {
+    let c = cm
+    
+    // re-read from the mutated copy via a helper on a mutable local
+    let cm2 = c
+    
+    // The function above doesn't return the mutation, so compute directly here.
+    let meta = match cm.metadata.clone() {
+        .Some(m) => m
+        .None => j_empty_object()
+    }
+    let vsc = std.json.object()
+    vsc.push("languageId", j_str(language_id))
+    .Some(obj_set(meta, "vscode", vsc.finish()))
+}
+
+priv fn get_cell_metadata_language_after_remove(cm: CellMetadata) -> Option<std.json.Value> {
+    match cm.metadata.clone() {
+        .Some(meta) => .Some(obj_delete(meta, "vscode")),
+        .None => .Some(j_empty_object())
+    }
+}
+
+/// `createMarkdownCellFromNotebookCell(cell)`.
+pub fn create_markdown_cell_from_notebook_cell(cell: NotebookCellData) -> std.json.Value {
+    let cell_metadata = get_cell_metadata_from_cell(cell.clone())
+    let metadata_obj = match cell_metadata.metadata.clone() {
+        .Some(m) => m
+        .None => j_empty_object()
+    }
+    let o = std.json.object()
+    o.push("cell_type", j_str("markdown"))
+    o.push("source", j_list_str(split_cell_source_into_multiline_string(cell.value.clone())))
+    o.push("metadata", metadata_obj)
+    match cell_metadata.attachments.clone() {
+        .Some(a) => o.push("attachments", a)
+        .None => ()
+    }
+    match cell_metadata.id.clone() {
+        .Some(id) => if !id.is_empty() { o.push("id", j_str(id)) }
+        .None => ()
+    }
+    o.finish()
+}
+
+/// `createRawCellFromNotebookCell(cell)`.
+pub fn create_raw_cell_from_notebook_cell(cell: NotebookCellData) -> std.json.Value {
+    let cell_metadata = get_cell_metadata_from_cell(cell.clone())
+    let metadata_obj = match cell_metadata.metadata.clone() {
+        .Some(m) => m
+        .None => j_empty_object()
+    }
+    let o = std.json.object()
+    o.push("cell_type", j_str("raw"))
+    o.push("source", j_list_str(split_cell_source_into_multiline_string(cell.value.clone())))
+    o.push("metadata", metadata_obj)
+    match cell_metadata.attachments.clone() {
+        .Some(a) => o.push("attachments", a)
+        .None => ()
+    }
+    match cell_metadata.id.clone() {
+        .Some(id) => if !id.is_empty() { o.push("id", j_str(id)) }
+        .None => ()
+    }
+    o.finish()
+}
+
+/// `createJupyterCellFromNotebookCell(vscCell, preferredLanguage)`.
+pub fn create_jupyter_cell_from_notebook_cell(
+    cell: NotebookCellData,
+    preferred_language: Option<str>
+) -> std.json.Value {
+    if cell.kind is .Markup { return create_markdown_cell_from_notebook_cell(cell) }
+    if cell.language_id == "raw" { return create_raw_cell_from_notebook_cell(cell) }
+    create_code_cell_from_notebook_cell(cell, preferred_language)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serializer output conversion: NotebookCellOutput -> Jupyter output JSON
+
+fn split_value_list(items: Vec<str>) -> std.json.Value {
+    j_list_str(items)
+}
+
+fn translate_cell_error_output(output: NotebookCellOutput) -> std.json.Value {
+    let first_text = if output.items.len() > 0 { output.items[0].text.clone() } else { "".clone() }
+    let parsed: Option<std.json.Value> = if first_text.is_empty() { .None } else { parse_json_text(first_text.clone()) }
+    let value = match parsed {
+        .Some(v) => v
+        .None => j_empty_object()
+    }
+    let name = j_field(value.clone(), "name")
+    let message = j_field(value.clone(), "message")
+    let stack = j_field(value.clone(), "stack")
+    let ename = match name { .Some(.Str { value: s }) => s.clone(), _ => "".clone() }
+    let evalue = match message { .Some(.Str { value: s }) => s.clone(), _ => "".clone() }
+    let traceback: std.json.Value = {
+        let tb: Option<std.json.Value> = .None
+        if output.metadata.original_error.clone() is .Some(orig) {
+            if j_field(orig, "traceback") is .Some(t) {
+                if j_truthy(t.clone()) { tb = .Some(t.clone()) }
+            }
+        }
+        match tb {
+            .Some(t) => t
+            .None => {
+                let stack_str = "".clone()
+                if stack.clone() is .Some(.Str { value: s }) { if !s.is_empty() { stack_str = s.clone() } }
+                if stack_str.is_empty() {
+                    if message.clone() is .Some(.Str { value: s }) { if !s.is_empty() { stack_str = s.clone() } }
+                }
+                split_value_list(split_multiline_string(stack_str))
+            }
+        }
+    }
+    let o = std.json.object()
+    o.push("output_type", j_str("error"))
+    o.push("ename", j_str(ename))
+    o.push("evalue", j_str(evalue))
+    o.push("traceback", traceback)
+    o.finish()
+}
+
+fn data_object_from_items(items: Vec<CellOutputItem>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for item in items {
+        let val = convert_output_item_to_jupyter_output(item.clone())
+        let found = false
+        for i in 0..keys.len() {
+            if keys[i] == item.mime {
+                values[i] = val.clone()
+                found = true
+                break
+            }
+        }
+        if !found {
+            keys.push(item.mime.clone())
+            values.push(val)
+        }
+    }
+    let b = std.json.object()
+    for i in 0..keys.len() { b.push(keys[i].clone(), values[i].clone()) }
+    b.finish()
+}
+
+/// `convertOutputMimeToJupyterOutput(mime, value)` - `item.text` carries the UTF-8 decoded
+/// payload (or base64 for binary images), matching the byte payload upstream receives.
+fn convert_output_item_to_jupyter_output(item: CellOutputItem) -> std.json.Value {
+    let mime = item.mime.clone()
+    if mime == CELL_OUTPUT_MIME_ERROR {
+        if item.json.clone() is .Some(v) { return v }
+        let s = item.text.clone()
+        return match parse_json_text(s) { .Some(v) => v, .None => j_str("") }
+    }
+    if is_text_mime_client(mime.clone()) {
+        return split_value_list(split_multiline_string(item.text.clone()))
+    }
+    if mime.starts_with("image/") && mime != "image/svg+xml" {
+        return j_str(item.text.clone())
+    }
+    if ascii_lower_str(mime.clone()).contains("json") {
+        if item.json.clone() is .Some(v) { return v }
+        if item.text.is_empty() { return j_str("") }
+        return match parse_json_text(item.text.clone()) { .Some(v) => v, .None => j_str("") }
+    }
+    if mime == "image/svg+xml" {
+        return split_value_list(split_multiline_string(item.text.clone()))
+    }
+    j_str(item.text.clone())
+}
+
+priv fn is_text_mime_client(mime: str) -> bool {
+    // string startsWith('text/') || textMimeTypes.includes(mime)
+    if mime.starts_with("text/") { return true }
+    is_text_mime(mime)
+}
+
+fn get_output_stream_type(output: NotebookCellOutput) -> Option<str> {
+    if output.items.len() > 0 {
+        if output.items[0].mime == CELL_OUTPUT_MIME_STDERR { return .Some("stderr".clone()) }
+        return .Some("stdout".clone())
+    }
+    .None
+}
+
+/// `convertStreamOutput(output)`.
+pub fn convert_stream_output(output: NotebookCellOutput) -> std.json.Value {
+    let outputs: Vec<str> = []
+    for item in output.items {
+        if item.mime == CELL_OUTPUT_MIME_STDERR || item.mime == CELL_OUTPUT_MIME_STDOUT {
+            let value = item.text.clone()
+            // Split on '\n' preserving empty entries: JS value.split('\n').
+            let lines: Vec<str> = []
+            let n = value.len()
+            let start: u64 = 0
+            let i: u64 = 0
+            while i <= n {
+                if i == n || value.byte(i) == 10u8 {
+                    lines.push(value[start..i].clone())
+                    start = i + 1
+                }
+                i += 1
+            }
+            let lines_vec = lines
+            if outputs.len() > 0 && lines_vec.len() > 0 && !lines_vec[0].is_empty() {
+                let last = outputs.len() - 1
+                let merged = "${outputs[last]}${lines_vec[0]}"
+                outputs[last] = merged
+                // shift lines left
+                let shifted: Vec<str> = []
+                for j in 1..lines_vec.len() { shifted.push(lines_vec[j].clone()) }
+                lines_vec = shifted
+            }
+            for line in lines_vec { outputs.push(line.clone()) }
+        }
+    }
+    let out_len = outputs.len()
+    if out_len > 0 {
+        for index in 0..(out_len - 1) {
+            outputs[index] = "${outputs[index]}\n"
+        }
+        if outputs[out_len - 1].is_empty() {
+            try { let _ = outputs.pop()? } catch { std.NotFound { .. } => () }
+        }
+    }
+    let stream_type = match get_output_stream_type(output.clone()) {
+        .Some(t) => t
+        .None => "stdout".clone()
+    }
+    let o = std.json.object()
+    o.push("output_type", j_str("stream"))
+    o.push("name", j_str(stream_type))
+    o.push("text", j_list_str(outputs))
+    o.finish()
+}
+
+/// `translateCellDisplayOutput(output)`.
+pub fn translate_cell_display_output(output: NotebookCellOutput) -> std.json.Value {
+    let custom = output.metadata.clone()
+    let output_type = custom.output_type.clone()
+    let result: std.json.Value = .Null
+    let built = true
+    if output_type == "error" {
+        result = translate_cell_error_output(output.clone())
+    } else if output_type == "stream" {
+        result = convert_stream_output(output.clone())
+    } else if output_type == "display_data" {
+        let o = std.json.object()
+        o.push("output_type", j_str("display_data"))
+        o.push("data", data_object_from_items(output.items.clone()))
+        match custom.metadata.clone() {
+            .Some(m) => if j_truthy(m.clone()) { o.push("metadata", m) } else { o.push("metadata", j_empty_object()) }
+            .None => o.push("metadata", j_empty_object())
+        }
+        result = o.finish()
+    } else if output_type == "execute_result" {
+        let o = std.json.object()
+        o.push("output_type", j_str("execute_result"))
+        o.push("data", data_object_from_items(output.items.clone()))
+        match custom.metadata.clone() {
+            .Some(m) => if j_truthy(m.clone()) { o.push("metadata", m) } else { o.push("metadata", j_empty_object()) }
+            .None => o.push("metadata", j_empty_object())
+        }
+        match custom.execution_count {
+            .Some(n) => o.push("execution_count", j_i64(n)),
+            .None => o.push("execution_count", .Null)
+        }
+        result = o.finish()
+    } else if output_type == "update_display_data" {
+        let o = std.json.object()
+        o.push("output_type", j_str("update_display_data"))
+        o.push("data", data_object_from_items(output.items.clone()))
+        match custom.metadata.clone() {
+            .Some(m) => if j_truthy(m.clone()) { o.push("metadata", m) } else { o.push("metadata", j_empty_object()) }
+            .None => o.push("metadata", j_empty_object())
+        }
+        result = o.finish()
+    } else {
+        let is_error = false
+        if output.items.len() == 1 {
+            let all_error = true
+            for it in output.items.clone() {
+                if it.mime != CELL_OUTPUT_MIME_ERROR { all_error = false }
+            }
+            is_error = all_error
+        }
+        let is_stream = true
+        for it in output.items.clone() {
+            if it.mime != CELL_OUTPUT_MIME_STDERR && it.mime != CELL_OUTPUT_MIME_STDOUT { is_stream = false }
+        }
+        if is_error {
+            result = translate_cell_error_output(output.clone())
+        } else {
+            let effective_type = if !output_type.is_empty() {
+                output_type.clone()
+            } else if is_stream { "stream".clone() } else { "display_data".clone() }
+            if effective_type == "stream" {
+                result = convert_stream_output(output.clone())
+            } else {
+                let o = std.json.object()
+                if effective_type == "display_data" {
+                    o.push("output_type", j_str("display_data"))
+                    o.push("data", j_empty_object())
+                    o.push("metadata", j_empty_object())
+                } else {
+                    o.push("output_type", j_str(effective_type.clone()))
+                }
+                let res = o.finish()
+                if custom.metadata.clone() is .Some(m) {
+                    if j_truthy(m.clone()) { res = obj_set(res, "metadata", m.clone()) }
+                }
+                if output.items.len() > 0 {
+                    res = obj_set(res, "data", data_object_from_items(output.items.clone()))
+                }
+                result = res
+            }
+        }
+    }
+    if j_is_object(result.clone()) {
+        if custom.transient.clone() is .Some(t) {
+            if j_truthy(t.clone()) {
+                result = obj_set(result, "transient", t)
+            }
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------------------------
+// pruneCell / fixupOutput
+
+fn allowed_output_keys(output_type: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    if output_type == "stream" {
+        out.push("output_type")
+        out.push("name")
+        out.push("text")
+        .Some(out)
+    } else if output_type == "error" {
+        out.push("output_type")
+        out.push("ename")
+        out.push("evalue")
+        out.push("traceback")
+        .Some(out)
+    } else if output_type == "display_data" {
+        out.push("output_type")
+        out.push("data")
+        out.push("metadata")
+        .Some(out)
+    } else if output_type == "execute_result" {
+        out.push("output_type")
+        out.push("name")
+        out.push("execution_count")
+        out.push("data")
+        out.push("metadata")
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+fn fixup_output(output: std.json.Value) -> std.json.Value {
+    let ot = j_get_str(output.clone(), "output_type") ?? ""
+    let allowed = allowed_output_keys(ot)
+    let .Some(keys_allowed) = allowed else { return output.clone() }
+    let o = std.json.object()
+    match output {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                let k = keys.get(i).clone()
+                if string_in_vec(keys_allowed.clone(), k.clone()) {
+                    o.push(k, values.get(i).clone())
+                }
+            }
+        }
+        _ => ()
+    }
+    o.finish()
+}
+
+priv fn string_in_vec(items: Vec<str>, needle: str) -> bool {
+    for it in items { if it == needle { return true } }
+    false
+}
+
+/// `pruneCell(cell)`: source becomes an array of lines; non-code cells drop outputs and
+/// execution_count; code cell outputs are fixed up to their nbformat allowed keys.
+pub fn prune_cell(cell: std.json.Value) -> std.json.Value {
+    let src = j_field(cell.clone(), "source") ?? .Null
+    let src_list = j_list_str(split_multiline_value(src))
+    let ct = j_get_str(cell.clone(), "cell_type") ?? ""
+    let with_source = obj_set(cell.clone(), "source", src_list)
+    if ct != "code" {
+        let no_outputs = obj_delete(with_source, "outputs")
+        return obj_delete(no_outputs, "execution_count")
+    }
+    // outputs fixed up; absent outputs become []
+    let outputs_val = j_field(with_source.clone(), "outputs")
+    let fixed: std.json.Value = match outputs_val {
+        .Some(.List { items }) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(fixup_output(items.get(i).clone())) }
+            j_list(out)
+        }
+        _ => j_list([])
+    }
+    obj_set(with_source, "outputs", fixed)
+}
+
+/// `getNotebookMetadata(document)`.
+pub fn get_notebook_metadata(data: NotebookData) -> std.json.Value {
+    let existing = if j_is_object(data.metadata.clone()) { data.metadata.clone() } else { j_empty_object() }
+    let cells = match j_field(existing.clone(), "cells") {
+        .Some(c) => if j_truthy(c.clone()) { c } else { j_list([]) }
+        .None => j_list([])
+    }
+    let nbformat = match j_field(existing.clone(), "nbformat") {
+        .Some(n) => if j_truthy(n.clone()) { n } else { j_i64(DEFAULT_NBFORMAT_MAJOR) }
+        .None => j_i64(DEFAULT_NBFORMAT_MAJOR)
+    }
+    let nbformat_minor = match j_field(existing.clone(), "nbformat_minor") {
+        .Some(.Null) => j_i64(DEFAULT_NBFORMAT_MINOR)
+        .Some(n) => n
+        .None => j_i64(DEFAULT_NBFORMAT_MINOR)
+    }
+    let metadata = match j_field(existing.clone(), "metadata") {
+        .Some(m) => if j_truthy(m.clone()) { m } else { j_empty_object() }
+        .None => j_empty_object()
+    }
+    let o = std.json.object()
+    o.push("cells", cells)
+    o.push("nbformat", nbformat)
+    o.push("nbformat_minor", nbformat_minor)
+    o.push("metadata", metadata)
+    o.finish()
+}
+
+/// `serializeNotebookToString(data)`.
+pub fn serialize_notebook_to_string(data: NotebookData) -> str {
+    let content = get_notebook_metadata(data.clone())
+    // preferred language: notebook metadata language_info.name ?? first Code cell languageId
+    let preferred: Option<str> = .None
+    if j_field(content.clone(), "metadata") is .Some(meta) {
+        if j_field(meta, "language_info") is .Some(li) {
+            match j_field(li, "name") {
+                .Some(.Str { value }) => preferred = .Some(value.clone()),
+                _ => ()
+            }
+        }
+    }
+    if preferred is .None {
+        for cell in data.cells.clone() {
+            if cell.kind is .Code {
+                preferred = .Some(cell.language_id.clone())
+                break
+            }
+        }
+    }
+    let jcells: Vec<std.json.Value> = []
+    for cell in data.cells.clone() {
+        let created = create_jupyter_cell_from_notebook_cell(cell, preferred.clone())
+        jcells.push(prune_cell(created))
+    }
+    let content = obj_set(content, "cells", j_list(jcells))
+    let indent = " ".clone()
+    match data.indent_amount.clone() {
+        .Some(i) => indent = i
+        .None => {
+            if j_field(data.metadata.clone(), "indentAmount") is .Some(.Str { value }) {
+                indent = value.clone()
+            }
+        }
+    }
+    serialize_notebook_to_json(content, indent)
+}
+
+/// `serializeNotebook(data)` from NotebookSerializerBase: a disposed serializer writes nothing.
+pub fn serialize_notebook(data: NotebookData, disposed: bool) -> str {
+    if disposed { return "".clone() }
+    serialize_notebook_to_string(data)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Indentation detection (detect-indent compatible subset used on the first 1K characters)
+
+/// `detectIndent(contents).indent`. Returns `""` when no indentation is found.
+pub fn detect_indent(contents: str) -> str {
+    let n = if contents.len() > 1000 { 1000 } else { contents.len() }
+    let sample = contents[0..n].clone()
+    let tab_lines: u64 = 0
+    let space_lines: u64 = 0
+    let space_counts: Vec<u64> = []
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= sample.len() {
+        if i == sample.len() || sample.byte(i) == 10u8 {
+            let end = i
+            if end > line_start && sample.byte(end - 1) == 13u8 { end -= 1 }
+            if end > line_start {
+                let c0 = sample.byte(line_start)
+                if c0 == 32u8 || c0 == 9u8 {
+                    // Only consider lines with non-whitespace content.
+                    let has_content = false
+                    let j = line_start
+                    while j < end {
+                        let b = sample.byte(j)
+                        if b != 32u8 && b != 9u8 && b != 13u8 { has_content = true; break }
+                        j += 1
+                    }
+                    if has_content {
+                        let tabs: u64 = 0
+                        let spaces: u64 = 0
+                        let k = line_start
+                        while k < end {
+                            let b = sample.byte(k)
+                            if b == 9u8 { tabs += 1; k += 1 }
+                            else if b == 32u8 { spaces += 1; k += 1 }
+                            else { break }
+                        }
+                        if tabs > 0 && spaces == 0 {
+                            tab_lines += 1
+                        } else if spaces > 0 && tabs == 0 {
+                            space_lines += 1
+                            space_counts.push(spaces)
+                        }
+                    }
+                }
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+    if tab_lines == 0 && space_lines == 0 { return "".clone() }
+    if tab_lines >= space_lines { return "\t".clone() }
+    // Most frequent indentation width among space-indented lines; ties prefer smaller width.
+    let best_width: u64 = 0
+    let best_count: u64 = 0
+    for w in space_counts.clone() {
+        let count: u64 = 0
+        for x in space_counts.clone() { if x == w { count += 1 } }
+        if count > best_count || (count == best_count && best_width != 0 && w < best_width) {
+            best_count = count
+            best_width = w
+        }
+    }
+    if best_width == 0 { return " ".clone() }
+    let out = ""
+    for _ in 0..best_width { out.push(" ") }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// NotebookSerializerBase: deserializeNotebook / webview backup and FNV helpers
+
+fn has_non_whitespace(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte(i)
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 && c != 11u8 && c != 12u8 { return true }
+    }
+    false
+}
+
+/// FNV-1a 32-bit, lowercase 8-digit hex (`@enonic/fnv-plus` `fast1a32hex`).
+pub fn fnv_1a_32_hex(text: str) -> str {
+    let hash: u64 = 2166136261u64
+    let n = text.len()
+    for i in 0..n {
+        hash = (hash ^ text.byte(i).to_u64()) & 4294967295u64
+        // hash *= 16777619 mod 2^32
+        hash = (hash * 16777619u64) & 4294967295u64
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    for shift in [28u64, 24u64, 20u64, 16u64, 12u64, 8u64, 4u64, 0u64] {
+        let nib = (hash >> shift) & 15u64
+        out.push(digits[nib..nib + 1])
+    }
+    out
+}
+
+/// Replace the first occurrence of `needle` with `replacement` (JS `String.replace` for a
+/// string needle).
+pub fn replace_first(haystack: str, needle: str, replacement: str) -> str {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0 { return haystack.clone() }
+    let i: u64 = 0
+    while i + nn <= hn {
+        let same = true
+        for j in 0..nn {
+            if haystack.byte(i + j) != needle.byte(j) { same = false; break }
+        }
+        if same {
+            return "${haystack[0..i]}${replacement}${haystack[i + nn..hn]}"
+        }
+        i += 1
+    }
+    haystack.clone()
+}
+
+/// `fnv.fast1a32hex(backupId) + '.ipynb'`.
+pub fn backup_file_name(backup_id: str) -> str {
+    "${fnv_1a_32_hex(backup_id)}.ipynb"
+}
+
+/// `globalStorageUri.path.replace('vscode.ipynb', 'ms-toolsai.jupyter')`.
+pub fn jupyter_storage_folder(path: str) -> str {
+    replace_first(path, "vscode.ipynb", "ms-toolsai.jupyter")
+}
+
+/// Resolves the `__webview_backup` indirection of `NotebookSerializerBase.deserializeNotebook`.
+/// `backup_payload` is the text of the backup file, or `.None` when no backup was found.
+/// Returns the parsed notebook JSON and the effective contents text (used for indent detection).
+pub fn resolve_webview_backup(
+    initial_contents: str,
+    json: std.json.Value,
+    backup_payload: Option<str>
+) -> NotebookBackupResolution fails { IpynbError } {
+    let contents = initial_contents.clone()
+    let current = json.clone()
+    if j_field(current.clone(), "__webview_backup") is .Some(bid) {
+        if j_truthy(bid.clone()) {
+            let data_text = match backup_payload {
+                .Some(s) => s
+                .None => "".clone()
+            }
+            if data_text.is_empty() {
+                current = j_empty_object()
+            } else {
+                match parse_json_text(data_text) {
+                    .Some(v) => current = v
+                    .None => fail IpynbError { why: "Invalid backup JSON" }
+                }
+            }
+            if j_field(current.clone(), "contents") is .Some(.Str { value: c }) {
+                contents = c.clone()
+                match parse_json_text(c.clone()) {
+                    .Some(v) => current = v
+                    .None => fail IpynbError { why: "Invalid notebook contents in backup" }
+                }
+            }
+        }
+    }
+    NotebookBackupResolution { json: current.clone(), contents: contents.clone() }
+}
+
+/// Result of resolving `__webview_backup`.
+@derive(Eq)
+pub struct NotebookBackupResolution {
+    pub json: std.json.Value
+    pub contents: str
+}
+
+pub fn deserialize_notebook_text(
+    content: str,
+    backup_payload: Option<str>,
+    python_installed: bool,
+    dotnet_installed: bool
+) -> NotebookData fails { IpynbError } {
+    let contents = content.clone()
+    let json: std.json.Value = if has_non_whitespace(contents.clone()) {
+        match parse_json_text(contents.clone()) {
+            .Some(v) => v
+            .None => fail IpynbError { why: "Invalid notebook JSON" }
+        }
+    } else { j_empty_object() }
+    let effective_contents = contents.clone()
+    if j_field(json.clone(), "__webview_backup") is .Some(bid) {
+        if j_truthy(bid.clone()) {
+            let resolved = resolve_webview_backup(contents.clone(), json.clone(), backup_payload)?
+            json = resolved.json.clone()
+            effective_contents = resolved.contents.clone()
+        }
+    }
+    if j_field(json.clone(), "nbformat") is .Some(nbformat) {
+        if j_is_number(nbformat.clone()) {
+            let major = j_as_i64(nbformat.clone()) ?? 0
+            if major < 4 {
+                fail IpynbError { why: "Only Jupyter notebooks version 4+ are supported" }
+            }
+        }
+    }
+    let indent_amount = if !effective_contents.is_empty() {
+        detect_indent(effective_contents.clone())
+    } else { " ".clone() }
+    let preferred = get_preferred_language(j_field(json.clone(), "metadata") ?? .Null, python_installed, dotnet_installed)
+    // Ensure cells is an array (empty notebooks keep zero cells, matching upstream).
+    let cells_now = j_field(json.clone(), "cells")
+    let cells_ok = match cells_now {
+        .Some(c) => j_truthy(c),
+        .None => false
+    }
+    if !cells_ok {
+        json = obj_set(json, "cells", j_list([]))
+    }
+    // Default language_info when neither kernelspec nor language_info exists.
+    let meta = j_field(json.clone(), "metadata")
+    let has_kernel_info = match meta.clone() {
+        .Some(m) => {
+            let ks = j_field(m.clone(), "kernelspec")
+            let li = j_field(m, "language_info")
+            let kt = match ks { .Some(v) => j_truthy(v), .None => false }
+            let lt = match li { .Some(v) => j_truthy(v), .None => false }
+            kt || lt
+        }
+        .None => false
+    }
+    if !has_kernel_info {
+        let base = match meta {
+            .Some(m) => if j_is_object(m.clone()) { m } else { j_empty_object() }
+            .None => j_empty_object()
+        }
+        let li_obj = match j_field(base.clone(), "language_info") {
+            .Some(existing) => if j_truthy(existing.clone()) { existing } else {
+                let o = std.json.object(); o.push("name", j_str(preferred.clone())); o.finish()
+            }
+            .None => {
+                let o = std.json.object(); o.push("name", j_str(preferred.clone())); o.finish()
+            }
+        }
+        let updated_meta = obj_set(base, "language_info", li_obj)
+        json = obj_set(json, "metadata", updated_meta)
+    }
+    let data = jupyter_notebook_model_to_notebook_data(json, preferred)?
+    data.indent_amount = .Some(indent_amount.clone())
+    data.metadata = obj_set(data.metadata.clone(), "indentAmount", j_str(indent_amount))
+    data
+}
+
+pub fn deserialize_notebook(content: str, backup_payload: Option<str>) -> NotebookData fails { IpynbError } {
+    deserialize_notebook_text(content, backup_payload, true, false)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Notebook model store sync (pure metadata rules from notebookModelStoreSync.ts)
+
+/// `isCellIdRequired(metadata)`.
+pub fn is_cell_id_required(nbformat: i64, nbformat_minor: i64) -> bool {
+    if nbformat >= 5 { return true }
+    if nbformat == 4 && nbformat_minor >= 5 { return true }
+    false
+}
+
+/// `generateUuid().replace(/-/g, '').substring(0, 8)`.
+pub fn cell_id_from_uuid(uuid: str) -> str {
+    let out = ""
+    let n = uuid.len()
+    let i: u64 = 0
+    while i < n && out.len() < 8 {
+        if uuid.byte(i) != 45u8 { out.push(uuid[i..i + 1]) }
+        i += 1
+    }
+    out
+}
+
+/// `generateCellId` candidate uniqueness loop, with an explicit candidate list for determinism.
+pub fn first_unique_cell_id(candidates: Vec<str>, existing_ids: Vec<str>) -> Option<str> {
+    for c in candidates {
+        let id = cell_id_from_uuid(c)
+        let dup = false
+        for ex in existing_ids.clone() { if ex == id { dup = true; break } }
+        if !dup { return .Some(id) }
+    }
+    .None
+}
+
+/// Result of the added-cell sync rule: an optional metadata update for one added cell.
+@derive(Eq)
+pub struct AddedCellSync {
+    pub metadata: Option<CellMetadata> = .None
+}
+
+/// The "ensure metadata / id for added cells" half of `onDidChangeNotebookCells`.
+/// `notebook_metadata` is the top-level notebook JSON (nbformat/nbformat_minor/metadata).
+/// `new_id` is the id to assign when required and absent (already uniqueness-checked).
+pub fn sync_added_cell_metadata(
+    notebook_metadata: std.json.Value,
+    added_metadata: CellMetadata,
+    kind: NotebookCellKind,
+    new_id: Option<str>
+) -> Option<CellMetadata> {
+    let nbformat = j_as_i64(j_field(notebook_metadata.clone(), "nbformat") ?? .Null) ?? 0
+    let minor = j_as_i64(j_field(notebook_metadata.clone(), "nbformat_minor") ?? .Null) ?? 0
+    let id_required = is_cell_id_required(nbformat, minor)
+    let has_metadata_bag = added_metadata.metadata is .Some(_)
+    // Upstream: if cellMetadata.metadata exists, and id is not required -> no update;
+    // if id required and cell already has id -> no update. Cells lacking metadata always update.
+    if has_metadata_bag {
+        if !id_required { return .None }
+        if added_metadata.id is .Some(_) { return .None }
+    }
+    let meta = CellMetadata {}
+    meta.metadata = match added_metadata.metadata.clone() {
+        .Some(m) => .Some(m)
+        .None => .Some(j_empty_object())
+    }
+    if kind is .Code {
+        meta.execution_count_present = true
+        meta.execution_count = added_metadata.execution_count
+    }
+    meta.id = added_metadata.id.clone()
+    if id_required && added_metadata.id is .None {
+        meta.id = new_id.clone()
+    }
+    if added_metadata.attachments is .Some(_) { meta.attachments = added_metadata.attachments.clone() }
+    .Some(meta)
+}
+
+/// `trackAndUpdateCellMetadata` merge semantics for one update:
+/// `{ ...cell.metadata, ...metadata }`, clearing a stale execution_count and removing
+/// attachments when the update has none.
+pub fn merge_cell_metadata_for_update(cell_metadata: CellMetadata, update: CellMetadata) -> CellMetadata {
+    let merged = cell_metadata.clone()
+    if update.id is .Some(_) { merged.id = update.id.clone() }
+    if update.metadata is .Some(_) { merged.metadata = update.metadata.clone() }
+    if update.attachments is .Some(_) { merged.attachments = update.attachments.clone() }
+    if update.execution_count_present {
+        merged.execution_count_present = true
+        merged.execution_count = update.execution_count
+        let update_has_truthy_count = match update.execution_count {
+            .Some(n) => n != 0,
+            .None => false
+        }
+        let merged_old_truthy = match merged.execution_count {
+            .Some(n) => n != 0,
+            .None => false
+        }
+        if !update_has_truthy_count && merged_old_truthy {
+            merged.execution_count = .None
+        }
+    }
+    merged
+}
+
+/// Entry for one cell-change event handled by `onDidChangeNotebookCells`.
+pub struct CellChangeInput {
+    pub kind: NotebookCellKind = .Code
+    pub current_metadata: CellMetadata = CellMetadata {}
+    /// `change.metadata` override when present; replaces reading the cell's current metadata.
+    pub metadata_override: Option<CellMetadata> = .None
+    pub new_language_id: Option<str> = .None
+    pub outputs_changed: bool = false
+    pub outputs_len: u64 = 0
+    pub execution_summary_changed: bool = false
+    pub execution_order: Option<u64> = .None
+    pub success: Option<bool> = .None
+    pub has_timing: bool = false
+}
+
+/// The language / execution-summary half of `onDidChangeNotebookCells`. Returns the metadata
+/// update when one is needed, else `.None`.
+pub fn sync_cell_change_metadata(preferred_language: Option<str>, change: CellChangeInput) -> Option<CellMetadata> {
+    let pref = match preferred_language {
+        .Some(p) => if !p.is_empty() { p } else { return .None }
+        .None => return .None
+    }
+    if !(change.kind is .Code) { return .None }
+    let current = match change.metadata_override.clone() {
+        .Some(m) => get_cell_metadata_from_options(m)
+        .None => change.current_metadata.clone()
+    }
+    let language_in_metadata = get_vscode_cell_language_id(current.clone())
+    let metadata = CellMetadata {}
+    metadata.metadata = match current.metadata.clone() {
+        .Some(m) => .Some(m)
+        .None => .Some(j_empty_object())
+    }
+    metadata.id = current.id.clone()
+    metadata.attachments = current.attachments.clone()
+    metadata.execution_count_present = current.execution_count_present
+    metadata.execution_count = current.execution_count
+    let updated = false
+    let has_execution_change = change.outputs_changed || change.execution_summary_changed
+    let success_bool = match change.success { .Some(s) => true, .None => false }
+    let order_truthy = match change.execution_order { .Some(n) => n != 0, .None => false }
+    let current_count = current.execution_count
+    let current_count_truthy = match current_count { .Some(n) => n != 0, .None => false }
+    if order_truthy && success_bool {
+        let differs = match current_count {
+            .Some(n) => n != (change.execution_order ?? 0).to_i64(),
+            .None => true
+        }
+        if differs {
+            metadata.execution_count_present = true
+            metadata.execution_count = .Some((change.execution_order ?? 0).to_i64())
+            updated = true
+        }
+    } else if has_execution_change && change.metadata_override is .None && current_count_truthy
+        && change.outputs_len == 0 && change.execution_order is .None && change.success is .None && !change.has_timing {
+        metadata.execution_count_present = true
+        metadata.execution_count = .None
+        updated = true
+    }
+    if change.new_language_id.clone() is .Some(lang) {
+        if !lang.is_empty() && lang != pref && language_in_metadata != .Some(lang.clone()) {
+            metadata.metadata = apply_set_language(metadata.metadata.clone(), change.new_language_id.clone())
+            updated = true
+        } else if !lang.is_empty() && lang == pref && language_in_metadata is .Some(_) {
+            metadata.metadata = apply_remove_language(metadata.metadata.clone())
+            updated = true
+        } else if !lang.is_empty() && lang == pref && language_in_metadata == .Some(lang.clone()) {
+            metadata.metadata = apply_remove_language(metadata.metadata.clone())
+            updated = true
+        }
+    }
+    if updated { .Some(metadata) } else { .None }
+}
+
+priv fn apply_set_language(current: Option<std.json.Value>, language_id: Option<str>) -> Option<std.json.Value> {
+    match language_id {
+        .Some(lang) => {
+            let base = match current {
+                .Some(m) => if j_is_object(m.clone()) { m } else { j_empty_object() }
+                .None => j_empty_object()
+            }
+            let vsc = std.json.object()
+            vsc.push("languageId", j_str(lang))
+            .Some(obj_set(base, "vscode", vsc.finish()))
+        }
+        .None => current
+    }
+}
+
+priv fn apply_remove_language(current: Option<std.json.Value>) -> Option<std.json.Value> {
+    match current {
+        .Some(meta) => .Some(obj_delete(meta, "vscode")),
+        .None => .Some(j_empty_object())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attachments (notebookAttachmentCleaner.ts + notebookImagePaste.ts headless)
+
+@derive(Copy, Eq, Show)
+pub struct TextRange {
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+@derive(Eq)
+pub struct AttachmentReference {
+    pub name: str = ""
+    pub ranges: Vec<TextRange> = []
+}
+
+@derive(Eq)
+pub struct AttachmentDiagnostic {
+    pub name: str = ""
+    pub ranges: Vec<TextRange> = []
+}
+
+@derive(Eq)
+pub struct AttachmentEntry {
+    pub filename: str = ""
+    pub data: std.json.Value = .Null
+}
+
+@derive(Eq)
+pub struct AttachmentCellCache {
+    pub cell_fragment: str = ""
+    pub entries: Vec<AttachmentEntry> = []
+}
+
+@derive(Eq)
+pub struct AttachmentNotebookCache {
+    pub notebook_uri: str = ""
+    pub cells: Vec<AttachmentCellCache> = []
+}
+
+/// Pure owned replacement for `AttachmentCleaner`'s Map-of-Maps cache and debounced hooks.
+/// Callers drive it explicitly; no workspace, diagnostics collection or timers.
+@derive(Eq)
+pub struct AttachmentCleaner {
+    pub cache: Vec<AttachmentNotebookCache> = []
+}
+
+pub fn AttachmentCleaner.new() -> AttachmentCleaner { AttachmentCleaner { cache: [] } }
+
+fn attach_find_ref(refs: Vec<AttachmentReference>, name: str) -> Option<u64> {
+    for i in 0..refs.len() {
+        if refs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// `getAttachmentNames(document)`: parses
+/// `/!\[.*?\]\(<?attachment:(?<filename>.*?)>?\)/gm` and returns unique filenames in first
+/// appearance order with all warning ranges (as byte offsets).
+pub fn get_attachment_names(source: str) -> Vec<AttachmentReference> {
+    let refs: Vec<AttachmentReference> = []
+    let n = source.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if source.byte(i) == 33u8 && source.byte(i + 1) == 91u8 { // "!["
+            // find "](" before newline
+            let j = i + 2
+            let found_bracket: Option<u64> = .None
+            while j + 1 < n {
+                let c = source.byte(j)
+                if c == 10u8 || c == 13u8 { break }
+                if c == 93u8 && source.byte(j + 1) == 40u8 { found_bracket = .Some(j); break }
+                j += 1
+            }
+            if found_bracket is .Some(k) {
+                let p = k + 2
+                if p < n && source.byte(p) == 60u8 { p += 1 } // optional '<'
+                let marker = "attachment:"
+                let ok_marker = p + marker.len() <= n
+                if ok_marker {
+                    for m in 0..marker.len() {
+                        if source.byte(p + m) != marker.byte(m) { ok_marker = false; break }
+                    }
+                }
+                if ok_marker {
+                    let fstart = p + marker.len()
+                    let q = fstart
+                    let match_end: Option<u64> = .None
+                    let filename_end: Option<u64> = .None
+                    while q < n {
+                        let c = source.byte(q)
+                        if c == 10u8 || c == 13u8 { break }
+                        if c == 41u8 { // ')'
+                            filename_end = .Some(q)
+                            match_end = .Some(q + 1)
+                            break
+                        }
+                        if c == 62u8 && q + 1 < n && source.byte(q + 1) == 41u8 { // ">)"
+                            filename_end = .Some(q)
+                            match_end = .Some(q + 2)
+                            break
+                        }
+                        q += 1
+                    }
+                    if match_end is .Some(me) {
+                        let fe = filename_end ?? fstart
+                        let filename = source[fstart..fe].clone()
+                        if !filename.is_empty() {
+                            let range = TextRange { start: i, end: me }
+                            match attach_find_ref(refs.clone(), filename.clone()) {
+                                .Some(idx) => refs[idx].ranges.push(range)
+                                .None => {
+                                    let rs: Vec<TextRange> = [range]
+                                    refs.push(AttachmentReference { name: filename, ranges: rs })
+                                }
+                            }
+                        }
+                        i = me
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    refs
+}
+
+fn cache_get(cleaner: AttachmentCleaner, notebook_uri: str, cell_fragment: str, filename: str) -> Option<std.json.Value> {
+    for nb in cleaner.cache.clone() {
+        if nb.notebook_uri == notebook_uri {
+            for cell in nb.cells.clone() {
+                if cell.cell_fragment == cell_fragment {
+                    for e in cell.entries.clone() {
+                        if e.filename == filename { return .Some(e.data.clone()) }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn cache_put(mut cleaner: AttachmentCleaner, notebook_uri: str, cell_fragment: str, filename: str, data: std.json.Value) {
+    for i in 0..cleaner.cache.len() {
+        if cleaner.cache[i].notebook_uri == notebook_uri {
+            for j in 0..cleaner.cache[i].cells.len() {
+                if cleaner.cache[i].cells[j].cell_fragment == cell_fragment {
+                    for k in 0..cleaner.cache[i].cells[j].entries.len() {
+                        if cleaner.cache[i].cells[j].entries[k].filename == filename {
+                            cleaner.cache[i].cells[j].entries[k].data = data.clone()
+                            return
+                        }
+                    }
+                    cleaner.cache[i].cells[j].entries.push(AttachmentEntry { filename: filename.clone(), data: data.clone() })
+                    return
+                }
+            }
+            cleaner.cache[i].cells.push(AttachmentCellCache {
+                cell_fragment: cell_fragment.clone()
+                entries: [AttachmentEntry { filename: filename.clone(), data: data.clone() }]
+            })
+            return
+        }
+    }
+    cleaner.cache.push(AttachmentNotebookCache {
+        notebook_uri: notebook_uri.clone()
+        cells: [AttachmentCellCache { cell_fragment: cell_fragment.clone(), entries: [AttachmentEntry { filename: filename.clone(), data: data.clone() }] }]
+    })
+}
+
+fn cache_take(mut cleaner: AttachmentCleaner, notebook_uri: str, cell_fragment: str, filename: str) -> Option<std.json.Value> {
+    for i in 0..cleaner.cache.len() {
+        if cleaner.cache[i].notebook_uri == notebook_uri {
+            for j in 0..cleaner.cache[i].cells.len() {
+                if cleaner.cache[i].cells[j].cell_fragment == cell_fragment {
+                    let entries = cleaner.cache[i].cells[j].entries.clone()
+                    for k in 0..entries.len() {
+                        if entries[k].filename == filename {
+                            let data = entries[k].data.clone()
+                            let kept: Vec<AttachmentEntry> = []
+                            for e in entries.clone() { if e.filename != filename { kept.push(e.clone()) } }
+                            cleaner.cache[i].cells[j].entries = kept
+                            return .Some(data)
+                        }
+                    }
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Structural `objectEquals` (key order ignored, arrays ordered, primitives must match).
+pub fn object_equals(one: std.json.Value, other: std.json.Value) -> bool {
+    match one {
+        .Null => other is .Null
+        .Bool { value: a } => match other { .Bool { value: b } => a == b, _ => false }
+        .Number { value: a } => match other { .Number { value: b } => a.text == b.text, _ => false }
+        .Str { value: a } => match other { .Str { value: b } => a == b, _ => false }
+        .List { items: a } => match other {
+            .List { items: b } => {
+                if a.len() != b.len() { return false }
+                for i in 0..a.len() {
+                    if !object_equals(a.get(i).clone(), b.get(i).clone()) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        .Object { keys: ak, values: av } => match other {
+            .Object { keys: bk, values: bv } => {
+                let an = if ak.len() < av.len() { ak.len() } else { av.len() }
+                if an != (if bk.len() < bv.len() { bk.len() } else { bv.len() }) { return false }
+                for i in 0..an {
+                    let k = ak.get(i).clone()
+                    let found = false
+                    for j in 0..an {
+                        if bk.get(j) == k {
+                            if !object_equals(av.get(i).clone(), bv.get(j).clone()) { return false }
+                            found = true
+                            break
+                        }
+                    }
+                    if !found { return false }
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+/// Result of one `cleanNotebookAttachments` pass.
+pub struct AttachmentCleanResult {
+    pub edit: Option<CellMetadata> = .None
+    pub diagnostics: Vec<AttachmentDiagnostic> = []
+}
+
+/// Pure `cleanNotebookAttachments(request)`. The caller feeds markdown source and the cell's
+/// current metadata; cache and diagnostics updates happen on `cleaner`.
+pub fn clean_notebook_attachments(
+    mut cleaner: AttachmentCleaner,
+    notebook_uri: str,
+    cell_fragment: str,
+    cell_index: i64,
+    cell_kind: NotebookCellKind,
+    source: str,
+    metadata: CellMetadata,
+    notebook_closed: bool
+) -> AttachmentCleanResult {
+    let diagnostics: Vec<AttachmentDiagnostic> = []
+    if notebook_closed || !(cell_kind is .Markup) {
+        return AttachmentCleanResult { edit: .None, diagnostics }
+    }
+    let refs = get_attachment_names(source)
+    let attachments_in_use: Vec<AttachmentEntry> = []
+    let valid_flags: Vec<bool> = []
+    for _ in 0..refs.len() { valid_flags.push(false) }
+
+    // metadata.attachments object entries
+    let meta_att_keys: Vec<str> = []
+    let meta_att_vals: Vec<std.json.Value> = []
+    if metadata.attachments.clone() is .Some(.Object { keys, values }) {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0..n {
+            meta_att_keys.push(keys.get(i).clone())
+            meta_att_vals.push(values.get(i).clone())
+        }
+    }
+
+    if refs.len() == 0 {
+        // saveAllAttachmentsToCache
+        for i in 0..meta_att_keys.len() {
+
+        }
+        cleaner.cache = reflect_cache_put(cleaner.cache.clone(), notebook_uri.clone(), cell_fragment.clone(), meta_att_keys.clone(), meta_att_vals.clone())
+    }
+
+    if metadata.attachments is .Some(_) {
+        for i in 0..meta_att_keys.len() {
+            let fname = meta_att_keys[i].clone()
+            match attach_find_ref(refs.clone(), fname.clone()) {
+                .Some(idx) => {
+                    valid_flags[idx] = true
+                    attachments_in_use.push(AttachmentEntry { filename: fname, data: meta_att_vals[i].clone() })
+                }
+                .None => {
+                    cleaner.cache = reflect_cache_put(cleaner.cache.clone(), notebook_uri.clone(), cell_fragment.clone(), [fname], [meta_att_vals[i].clone()])
+                }
+            }
+        }
+    }
+
+    for idx in 0..refs.len() {
+        if valid_flags[idx] { continue }
+        let fname = refs[idx].name.clone()
+        match cache_get(cleaner.clone(), notebook_uri.clone(), cell_fragment.clone(), fname.clone()) {
+            .Some(cached) => {
+                // remove from cache (cache_take returns updated view via helper below)
+                cleaner.cache = reflect_cache_take(cleaner.cache.clone(), notebook_uri.clone(), cell_fragment.clone(), fname.clone())
+                attachments_in_use.push(AttachmentEntry { filename: fname, data: cached })
+            }
+            .None => {
+                diagnostics.push(AttachmentDiagnostic { name: fname, ranges: refs[idx].ranges.clone() })
+            }
+        }
+    }
+
+    let in_use_json = entries_to_object(attachments_in_use.clone())
+    let current_json = match metadata.attachments.clone() {
+        .Some(a) => a
+        .None => j_empty_object()
+    }
+    if cell_index > -1 && !object_equals(in_use_json.clone(), current_json) {
+        let update = metadata.clone()
+        if attachments_in_use.len() == 0 {
+            update.attachments = .None
+        } else {
+            update.attachments = .Some(in_use_json)
+        }
+        return AttachmentCleanResult { edit: .Some(update), diagnostics }
+    }
+    AttachmentCleanResult { edit: .None, diagnostics }
+}
+
+priv fn entries_to_object(entries: Vec<AttachmentEntry>) -> std.json.Value {
+    let o = std.json.object()
+    for e in entries { o.push(e.filename.clone(), e.data.clone()) }
+    o.finish()
+}
+
+priv fn reflect_cache_put(
+    cache: Vec<AttachmentNotebookCache>,
+    notebook_uri: str,
+    cell_fragment: str,
+    filenames: Vec<str>,
+    datas: Vec<std.json.Value>
+) -> Vec<AttachmentNotebookCache> {
+    let c = cache.clone()
+    // Use a fresh cleaner holding the cache, then copy back.
+    let cl = AttachmentCleaner { cache: c.clone() }
+    for i in 0..filenames.len() {
+
+        cl.cache = reflect_put_once(cl.cache.clone(), notebook_uri.clone(), cell_fragment.clone(), filenames[i].clone(), datas[i].clone())
+    }
+    cl.cache
+}
+
+priv fn reflect_put_once(
+    cache: Vec<AttachmentNotebookCache>,
+    notebook_uri: str,
+    cell_fragment: str,
+    filename: str,
+    data: std.json.Value
+) -> Vec<AttachmentNotebookCache> {
+    let out = cache.clone()
+    for i in 0..out.len() {
+        if out[i].notebook_uri == notebook_uri {
+            for j in 0..out[i].cells.len() {
+                if out[i].cells[j].cell_fragment == cell_fragment {
+                    for k in 0..out[i].cells[j].entries.len() {
+                        if out[i].cells[j].entries[k].filename == filename {
+                            out[i].cells[j].entries[k].data = data.clone()
+                            return out
+                        }
+                    }
+                    out[i].cells[j].entries.push(AttachmentEntry { filename: filename.clone(), data: data.clone() })
+                    return out
+                }
+            }
+            out[i].cells.push(AttachmentCellCache { cell_fragment: cell_fragment.clone(), entries: [AttachmentEntry { filename: filename.clone(), data: data.clone() }] })
+            return out
+        }
+    }
+    out.push(AttachmentNotebookCache { notebook_uri: notebook_uri.clone(), cells: [AttachmentCellCache { cell_fragment: cell_fragment.clone(), entries: [AttachmentEntry { filename: filename.clone(), data: data.clone() }] }] })
+    out
+}
+
+priv fn reflect_cache_take(
+    cache: Vec<AttachmentNotebookCache>,
+    notebook_uri: str,
+    cell_fragment: str,
+    filename: str
+) -> Vec<AttachmentNotebookCache> {
+    let out = cache.clone()
+    for i in 0..out.len() {
+        if out[i].notebook_uri == notebook_uri {
+            for j in 0..out[i].cells.len() {
+                if out[i].cells[j].cell_fragment == cell_fragment {
+                    let kept: Vec<AttachmentEntry> = []
+                    for e in out[i].cells[j].entries.clone() {
+                        if e.filename != filename { kept.push(e.clone()) }
+                    }
+                    out[i].cells[j].entries = kept
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `analyzeMissingAttachments(document)` for one cell: references in markdown source missing
+/// from cell metadata attachments become diagnostics (only when an attachments field exists).
+pub fn analyze_missing_attachments(metadata: CellMetadata, source: str) -> Vec<AttachmentDiagnostic> {
+    let diagnostics: Vec<AttachmentDiagnostic> = []
+    let .Some(.Object { keys, values }) = metadata.attachments.clone() else { return diagnostics }
+    let refs = get_attachment_names(source)
+    for r in refs {
+        let present = false
+        for i in 0..keys.len() {
+            if keys.get(i) == r.name { present = true; break }
+        }
+        if !present {
+            diagnostics.push(AttachmentDiagnostic { name: r.name.clone(), ranges: r.ranges.clone() })
+        }
+    }
+    diagnostics
+}
+
+/// Drop all cached attachments for a closed notebook (`onDidCloseNotebookDocument`).
+pub fn attachment_cleaner_close_notebook(cleaner: AttachmentCleaner, notebook_uri: str) -> AttachmentCleaner {
+    let kept: Vec<AttachmentNotebookCache> = []
+    for nb in cleaner.cache.clone() {
+        if nb.notebook_uri != notebook_uri { kept.push(nb.clone()) }
+    }
+    AttachmentCleaner { cache: kept }
+}
+
+/// Transfer cache on file rename (`onWillRenameFiles`).
+pub fn attachment_cleaner_rename_notebook(cleaner: AttachmentCleaner, old_uri: str, new_uri: str) -> AttachmentCleaner {
+    let out: Vec<AttachmentNotebookCache> = []
+    for nb in cleaner.cache.clone() {
+        if nb.notebook_uri == old_uri {
+            out.push(AttachmentNotebookCache { notebook_uri: new_uri.clone(), cells: nb.cells.clone() })
+        } else {
+            out.push(nb.clone())
+        }
+    }
+    AttachmentCleaner { cache: out }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Image paste / attachments building (notebookImagePaste.ts)
+
+@derive(Eq)
+pub struct ImageAttachmentData {
+    pub file_name: str = ""
+    pub mime_type: str = ""
+    pub data: Vec<u8> = []
+}
+
+pub struct BuiltAttachment {
+    pub metadata: std.json.Value = .Null
+    pub filenames: Vec<str> = []
+}
+
+fn extension_of(path: str) -> str {
+    // path.extname semantics for common filenames (last '.' after last path separator).
+    let n = path.len()
+    let last_dot: Option<u64> = .None
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let c = path.byte(i)
+        if c == 47u8 || c == 92u8 { return "".clone() }
+        if c == 46u8 { last_dot = .Some(i); break }
+    }
+    match last_dot {
+        .Some(d) => path[d..n].clone(),
+        .None => "".clone()
+    }
+}
+
+fn basename_of(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0
+    for i in 0..n {
+        let c = path.byte(i)
+        if c == 47u8 || c == 92u8 { start = i + 1 }
+    }
+    path[start..n].clone()
+}
+
+/// `getImageMimeType(uri)` / extension-to-MIME map of notebookImagePaste.ts.
+pub fn get_image_mime_type(path: str) -> Option<str> {
+    let ext = ascii_lower_str(extension_of(path))
+    if ext == ".bmp" { return .Some("image/bmp".clone()) }
+    if ext == ".gif" { return .Some("image/gif".clone()) }
+    if ext == ".ico" { return .Some("image/ico".clone()) }
+    if ext == ".jpe" || ext == ".jpeg" || ext == ".jpg" { return .Some("image/jpeg".clone()) }
+    if ext == ".png" { return .Some("image/png".clone()) }
+    if ext == ".tif" || ext == ".tiff" { return .Some("image/tiff".clone()) }
+    if ext == ".webp" { return .Some("image/webp".clone()) }
+    .None
+}
+
+/// `encodeBase64(buffer, padded = true, urlSafe = false)` from notebookImagePaste.ts.
+pub fn encode_base64(data: Vec<u8>, padded: bool, url_safe: bool) -> str {
+    let alphabet = if url_safe {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    } else {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    }
+    let out = ""
+    let n = data.len()
+    let remainder = n % 3
+    let main_end = n - remainder
+    let i: u64 = 0
+    while i < main_end {
+        let a = data[i].to_u32()
+        let b = data[i + 1].to_u32()
+        let c = data[i + 2].to_u32()
+        let i0 = ((a >> 2) & 63u32).to_u64()
+        let i1 = (((a << 4) | (b >> 4)) & 63u32).to_u64()
+        let i2 = (((b << 2) | (c >> 6)) & 63u32).to_u64()
+        let i3 = (c & 63u32).to_u64()
+        out.push(alphabet[i0..i0 + 1])
+        out.push(alphabet[i1..i1 + 1])
+        out.push(alphabet[i2..i2 + 1])
+        out.push(alphabet[i3..i3 + 1])
+        i += 3
+    }
+    if remainder == 1 {
+        let a = data[i].to_u32()
+        let i0 = ((a >> 2) & 63u32).to_u64()
+        let i1 = ((a << 4) & 63u32).to_u64()
+        out.push(alphabet[i0..i0 + 1])
+        out.push(alphabet[i1..i1 + 1])
+        if padded { out.push("==") }
+    } else if remainder == 2 {
+        let a = data[i].to_u32()
+        let b = data[i + 1].to_u32()
+        let i0 = ((a >> 2) & 63u32).to_u64()
+        let i1 = (((a << 4) | (b >> 4)) & 63u32).to_u64()
+        let i2 = ((b << 2) & 63u32).to_u64()
+        out.push(alphabet[i0..i0 + 1])
+        out.push(alphabet[i1..i1 + 1])
+        out.push(alphabet[i2..i2 + 1])
+        if padded { out.push("=") }
+    }
+    out
+}
+
+/// `buildAttachment(cell, attachments)`: returns updated cell metadata JSON and assigned
+/// filenames, or `.None` for an empty attachment list. Reuses a filename when the existing
+/// first MIME/base64 entry matches exactly; otherwise appends `-2`, `-3`, ...
+pub fn build_image_attachments(cell_metadata: std.json.Value, images: Vec<ImageAttachmentData>) -> Option<BuiltAttachment> {
+    if images.len() == 0 { return .None }
+    let metadata = cell_metadata.clone()
+    let attachments: std.json.Value = match j_field(metadata.clone(), "attachments") {
+        .Some(a) => if j_is_object(a.clone()) { a } else { j_empty_object() }
+        .None => j_empty_object()
+    }
+    let filenames: Vec<str> = []
+    for image in images {
+        let b64 = encode_base64(image.data.clone(), true, false)
+        let ext_original = extension_of(image.file_name.clone())
+        let ext = ext_original.clone()
+        let base_name = basename_of(image.file_name.clone())
+        let without_ext = base_name[0..base_name.len() - ext_original.len()].clone()
+        let temp_filename = "${without_ext}${ext}"
+        let append_value: u64 = 2
+        loop {
+            match j_field(attachments.clone(), temp_filename.clone()) {
+                .None => break,
+                .Some(existing) => {
+                    let entries = 0u64
+                    let first_mime: Option<str> = .None
+                    let first_b64: Option<str> = .None
+                    if existing.clone() is .Object { keys, values } {
+                        entries = if keys.len() < values.len() { keys.len() } else { values.len() }
+                        if entries > 0 {
+                            first_mime = .Some(keys.get(0).clone())
+                            match values.get(0).clone() {
+                                .Str { value } => first_b64 = .Some(value.clone()),
+                                _ => ()
+                            }
+                        }
+                    }
+                    if entries == 0 { break }
+                    let same = match (first_mime.clone(), first_b64.clone()) {
+                        (.Some(m), .Some(b)) => m == image.mime_type && b == b64,
+                        _ => false
+                    }
+                    if same { break }
+                    temp_filename = "${without_ext}-${append_value}${ext}"
+                    append_value += 1
+                }
+            }
+        }
+        filenames.push(temp_filename.clone())
+        let mime_obj = std.json.object()
+        mime_obj.push(image.mime_type.clone(), j_str(b64.clone()))
+        attachments = obj_set(attachments, temp_filename, mime_obj.finish())
+    }
+    metadata = obj_set(metadata, "attachments", attachments)
+    .Some(BuiltAttachment { metadata, filenames })
+}
+
+/// Markdown link text inserted by paste: `![name](attachment:name)` or, when the filename has
+/// whitespace, `![name](<attachment:name>)`.
+pub fn attachment_link(filename: str) -> str {
+    let has_space = filename.contains(" ")
+    let i = 0u64
+    while i < filename.len() {
+        let c = filename.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 || c == 11u8 { return "![${filename}](<attachment:${filename}>)" }
+        i += 1
+    }
+    let _ = has_space
+    "![${filename}](attachment:${filename})"
+}
+
+/// `insertText` built from `newAttachment.filenames` (space separated links).
+pub fn attachment_insert_text(filenames: Vec<str>) -> str {
+    let out = ""
+    for i in 0..filenames.len() {
+        if i > 0 { out.push(" ") }
+        out.push(attachment_link(filenames[i].clone()))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Structural notebook diff helpers (headless)
+
+@derive(Eq)
+pub struct NotebookCellDiff {
+    pub added: Vec<u64> = []
+    pub removed: Vec<u64> = []
+    pub changed_old: Vec<u64> = []
+    pub changed_new: Vec<u64> = []
+    pub equal: bool = true
+}
+
+fn cell_canonical(cell: std.json.Value) -> str {
+    stringify_json(sort_object_properties_recursively(cell), "")
+}
+
+/// Compare two notebook JSON values by cells, using canonical (sorted, compact) cell text.
+/// Common prefix/suffix cells are matched by LCS; unmatched old/new cells at the same logical
+/// gap are reported as changed pairs, leftovers as removed/added.
+pub fn diff_notebook_cells(old_notebook: std.json.Value, new_notebook: std.json.Value) -> NotebookCellDiff {
+    let old_cells = match j_field(old_notebook, "cells") { .Some(.List { items }) => items, _ => std.buf.new<std.json.Value>() }
+    let new_cells = match j_field(new_notebook, "cells") { .Some(.List { items }) => items, _ => std.buf.new<std.json.Value>() }
+    let n = old_cells.len()
+    let m = new_cells.len()
+    let old_can: Vec<str> = []
+    let new_can: Vec<str> = []
+    for i in 0..n { old_can.push(cell_canonical(old_cells.get(i).clone())) }
+    for j in 0..m { new_can.push(cell_canonical(new_cells.get(j).clone())) }
+    // LCS table (n+1) x (m+1)
+    let dp: Vec<Vec<u64>> = []
+    for _ in 0..(n + 1) {
+        let row: Vec<u64> = []
+        for _ in 0..(m + 1) { row.push(0) }
+        dp.push(row)
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            if old_can[i] == new_can[j] {
+                dp[i][j] = dp[i + 1][j + 1] + 1
+            } else {
+                let a = dp[i + 1][j]
+                let b = dp[i][j + 1]
+                dp[i][j] = if a >= b { a } else { b }
+            }
+        }
+    }
+    let diff = NotebookCellDiff { equal: n == m && dp[0][0] == n }
+    let oi: u64 = 0
+    let nj: u64 = 0
+    let pend_old: Vec<u64> = []
+    let pend_new: Vec<u64> = []
+    while oi < n && nj < m {
+        if old_can[oi] == new_can[nj] {
+            // pair pending changes/removals/additions
+            let pairs = if pend_old.len() < pend_new.len() { pend_old.len() } else { pend_new.len() }
+            for k in 0..pairs {
+                diff.changed_old.push(pend_old[k])
+                diff.changed_new.push(pend_new[k])
+            }
+            for k in pairs..pend_old.len() { diff.removed.push(pend_old[k]) }
+            for k in pairs..pend_new.len() { diff.added.push(pend_new[k]) }
+            pend_old = []
+            pend_new = []
+            oi += 1
+            nj += 1
+        } else if dp[oi + 1][nj] >= dp[oi][nj + 1] {
+            pend_old.push(oi)
+            oi += 1
+        } else {
+            pend_new.push(nj)
+            nj += 1
+        }
+    }
+    while oi < n { pend_old.push(oi); oi += 1 }
+    while nj < m { pend_new.push(nj); nj += 1 }
+    let pairs = if pend_old.len() < pend_new.len() { pend_old.len() } else { pend_new.len() }
+    for k in 0..pairs {
+        diff.changed_old.push(pend_old[k])
+        diff.changed_new.push(pend_new[k])
+    }
+    for k in pairs..pend_old.len() { diff.removed.push(pend_old[k]) }
+    for k in pairs..pend_new.len() { diff.added.push(pend_new[k]) }
+    diff.equal = diff.added.is_empty() && diff.removed.is_empty() && diff.changed_old.is_empty()
+    diff
+}
+
+/// Canonical equality between two notebook JSON values (key order ignored).
+pub fn notebooks_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    object_equals(sort_object_properties_recursively(a), sort_object_properties_recursively(b))
+}

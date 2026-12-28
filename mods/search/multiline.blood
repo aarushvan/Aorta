@@ -1,0 +1,346 @@
+/// Multiline search: whole-buffer matching whose hits can span lines, with spans and previews.
+/// Mirrors the multiline detection and whole-buffer regex behaviour of Code OSS find in editor.
+namespace aorta.search
+
+priv const MULTILINE_EXCERPT: u64 = 200
+priv const MULTILINE_LEAD: u64 = 40
+
+/// What to look for across the whole of one text. Unlike [[Query]] for file search, the term may
+/// span line endings: literal newlines match both LF and CRLF, and regexes run with `(?m)` (plus
+/// `(?s)` when `dot_all` is set) so `^`/`$` anchor each line and `.`/classes can reach a newline.
+pub struct MultilineQuery {
+    term: str
+    match_case: bool = false
+    word: bool = false
+    regex: bool = false
+    dot_all: bool = false
+    max_hits: u64 = 10_000
+    /// `.Some` asks for a replacement preview. With `regex`, `$1`, `$name` and `$$` expand.
+    replace: Option<str> = .None
+}
+
+/// One-based line and byte-column of the start and exclusive end of a match.
+pub struct MultilineSpan {
+    start_line: u64
+    start_col: u64
+    end_line: u64
+    end_col: u64
+}
+
+/// One match. `lo..hi` are bytes in the searched text; `at..at + len` is the same text inside
+/// `excerpt` (clipped at `len` when the match runs past the excerpt window).
+pub struct MultilineHit {
+    lo: u64
+    hi: u64
+    span: MultilineSpan
+    excerpt: str
+    at: u64
+    len: u64
+    with: str = ""
+}
+
+/// Whether a regex source asks to match across lines: an unescaped `\n`, `\r`, `\s`, `\S`, a
+/// literal newline, or a `(?s)` / `(?is:...)` dot-all flag. Escaped `\\n` is two literal
+/// characters, and character classes such as `[\r\n]` and `[\s\S]` do count.
+pub fn is_multiline_regex_source(pattern: str) -> bool {
+    let n = pattern.len
+    let i: u64 = 0
+    while i < n {
+        let c = pattern.byte(i)
+        if c == 92u8 {
+            if i + 1 < n {
+                let d = pattern.byte(i + 1)
+                if d == 110u8 || d == 114u8 || d == 115u8 || d == 83u8 { return true }
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c == 91u8 {
+            // Inside `[...]`, `\n`, `\r`, `\s`, `\S` and literal newlines still span lines.
+            i += 1
+            if i < n && pattern.byte(i) == 94u8 { i += 1 }
+            if i < n && pattern.byte(i) == 93u8 { i += 1 }
+            while i < n {
+                let b = pattern.byte(i)
+                if b == 92u8 {
+                    if i + 1 < n {
+                        let d = pattern.byte(i + 1)
+                        if d == 110u8 || d == 114u8 || d == 115u8 || d == 83u8 { return true }
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+                if b == 93u8 { i += 1; break }
+                if b == 10u8 || b == 13u8 { return true }
+                i += 1
+            }
+            continue
+        }
+        if c == 10u8 || c == 13u8 { return true }
+        if c == 40u8 && i + 1 < n && pattern.byte(i + 1) == 63u8 {
+            // `(?flags)` / `(?flags:...)`: inspect only a well-formed flag prefix.
+            let k: u64 = i + 2
+            let neg: bool = false
+            let dot_all: bool = false
+            let flags_only: bool = true
+            while k < n {
+                let b = pattern.byte(k)
+                if b == 45u8 { neg = true; k += 1; continue }
+                if b == 115u8 {
+                    if !neg { dot_all = true }
+                    k += 1
+                    continue
+                }
+                if (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) { k += 1; continue }
+                if b == 58u8 || b == 41u8 { break }
+                flags_only = false
+                break
+            }
+            if flags_only && dot_all && k < n && (pattern.byte(k) == 58u8 || pattern.byte(k) == 41u8) {
+                return true
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether a normal file [[Query]] cannot be answered line by line and needs a whole-buffer scan.
+pub fn multiline_needs_full_scan(q: Query) -> bool {
+    if q.term.contains("\n") || q.term.contains("\r") { return true }
+    q.regex && is_multiline_regex_source(q.term)
+}
+
+/// Normalize a literal needle so `\n`, `\r\n` and `\r` all become one canonical `\n` (the matcher
+/// then widens each newline to LF, CRLF or lone CR). A regex source is returned unchanged.
+pub fn multiline_normalize_needle(term: str, is_regex: bool) -> str {
+    if is_regex { return term.clone() }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < term.len() {
+        if term.byte(i) == 13u8 {
+            if i > from { out.push(term[from..i]) }
+            if i + 1 < term.len() && term.byte(i + 1) == 10u8 { i += 2 } else { i += 1 }
+            from = i
+            out.push("\n")
+        } else {
+            i += 1
+        }
+    }
+    if from < term.len() { out.push(term[from..term.len()]) }
+    out
+}
+
+/// One-based line and byte-column of byte offset `at`. CRLF counts as one break.
+priv fn multiline_position(text: str, at: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i < at {
+        let br = std.bytes.find_byte2(text, i, at, 13u8, 10u8)
+        if br == at { break }
+        let next = after_line_break(text, br)
+        if next > at { break }
+        line += 1
+        line_start = next
+        i = next
+    }
+    (line, at - line_start + 1)
+}
+
+/// CRLF-aware, one-based line and byte-column span for `lo..hi` inside `text`.
+pub fn multiline_span(text: str, lo: u64, hi: u64) -> MultilineSpan {
+    let a = text.floor_char_boundary(if lo > text.len { text.len } else { lo })
+    let b = text.floor_char_boundary(if hi > text.len { text.len } else { hi })
+    let (start_line, start_col) = multiline_position(text, a)
+    let (end_line, end_col) = multiline_position(text, b)
+    MultilineSpan { start_line, start_col, end_line, end_col }
+}
+
+/// Regex source for a literal term: metacharacters escaped and each canonical newline widened so
+/// it matches LF, CRLF or lone CR.
+priv fn multiline_literal_source(term: str) -> str {
+    let needle = multiline_normalize_needle(term, false)
+    let out = ""
+    let from: u64 = 0
+    for i in 0..needle.len() {
+        let c = needle.byte(i)
+        if c == 10u8 || c == 13u8 {
+            out.push(needle[from..i])
+            // A canonical newline matches CRLF, a lone CR, or LF, in that order.
+            out.push("(?:\\r\\n|\\r|\\n)")
+            from = i + 1
+        } else if c < 128u8 && "\\.^$|?*+()[]{}".contains(needle[i..i + 1]) {
+            out.push(needle[from..i])
+            out.push("\\")
+            from = i
+        }
+    }
+    out.push(needle[from..needle.len()])
+    out
+}
+
+/// Whole-buffer compile: `(?mR)` keeps `^`/`$` on lines without splitting a CRLF pair, `i` follows
+/// `match_case`, and `s` follows `dot_all`. Literal terms are quoted; regexes are used verbatim.
+priv fn multiline_compile(q: MultilineQuery) -> regex.Matcher fails { regex.Refused } {
+    let body = if q.regex { q.term.clone() } else { multiline_literal_source(q.term) }
+    let p = "(?mR"
+    if !q.match_case { p.push("i") }
+    if q.dot_all { p.push("s") }
+    p.push(")")
+    p.push(body)
+    let m = regex.Matcher.compile(p, regex.CompileOptions { word: q.word })?
+    if q.regex && q.replace is .Some(t) {
+        regex.validate_template(t, m.capture_names(), m.capture_names().len)?
+    }
+    m
+}
+
+/// Advance past one UTF-8 scalar from `at`, so an empty match always makes progress.
+priv fn multiline_after_char(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len && !text.is_char_boundary(i) { i += 1 }
+    i
+}
+
+/// The replacement for a hit: the literal template when the query is literal or has no `$`, and
+/// the expanded template (with captures from the whole buffer) for a regex replacement.
+priv fn multiline_with(q: MultilineQuery, m: regex.Matcher, text: str, lo: u64, hi: u64) -> str {
+    let .Some(t) = q.replace.clone() else { return "" }
+    if !q.regex || !t.contains("$") { return t }
+    let .Some(caps) = m.captures_at(text, lo) else { return text[lo..hi].clone() }
+    try { regex.expand_template(t, text, caps).to_str()? } catch { std.Malformed { .. } => text[lo..hi].clone() }
+}
+
+/// A preview around `lo..hi`: up to 40 bytes before the match on its first line, trimmed of
+/// leading blanks, and through the end of the line holding `hi`, capped at 200 bytes. `at` and
+/// `len` locate the match in that excerpt.
+priv fn multiline_excerpt(text: str, lo: u64, hi: u64) -> (str, u64, u64) {
+    let start = lo
+    while start > 0 && lo - start < MULTILINE_LEAD && text.byte(start - 1) != 10u8 && text.byte(start - 1) != 13u8 { start -= 1 }
+    start = text.floor_char_boundary(start)
+    while start < lo && (text.byte(start) == 32u8 || text.byte(start) == 9u8) { start += 1 }
+    let cap = text.floor_char_boundary(if text.len - start > MULTILINE_EXCERPT { start + MULTILINE_EXCERPT } else { text.len })
+    // Only look as far as the cap: a hit on a huge single line must not rescan the whole line.
+    let stop = if hi >= cap {
+        cap
+    } else {
+        std.bytes.find_byte2(text, hi, cap, 13u8, 10u8)
+    }
+    let shown = if hi < stop { hi } else { stop }
+    let len = if shown > lo { shown - lo } else { 0 }
+    (text[start..stop].clone(), lo - start, len)
+}
+
+priv fn multiline_make_hit(
+    q: MultilineQuery,
+    m: regex.Matcher,
+    text: str,
+    lo: u64,
+    hi: u64,
+    span: MultilineSpan,
+) -> MultilineHit {
+    let (excerpt, at, len) = multiline_excerpt(text, lo, hi)
+    MultilineHit {
+        lo, hi, span: span.clone(), excerpt, at, len
+        with: multiline_with(q, m, text, lo, hi)
+    }
+}
+
+/// Every non-overlapping match in `text`, in order, up to `q.max_hits`. Empty matches advance one
+/// scalar and an empty match right at the previous match's end is dropped, as in `regex.find_all`.
+/// An empty term yields no hits. A refused pattern or bad replacement template fails.
+pub fn multiline_find_all(q: MultilineQuery, text: str) -> Vec<MultilineHit> fails { regex.Refused } {
+    let out: Vec<MultilineHit> = []
+    if q.term.len == 0 || q.max_hits == 0 { return out }
+    let m = multiline_compile(q)?
+    let at: u64 = 0
+    let scratch = regex.Scratch.new()
+    let last_end: Option<u64> = .None
+    // Line/column cursor, monotonic with the matches, so computing spans stays linear in `text`.
+    let cursor: u64 = 0
+    let line: u64 = 1
+    let line_start: u64 = 0
+    loop {
+        if out.len() >= q.max_hits { break }
+        if at > text.len { break }
+        let found = m.find_bytes_at_scratch(text, at, mut scratch)
+        let .Some(sp) = found else { break }
+        let lo = sp.lo
+        let hi = sp.hi
+        if lo == hi && last_end is .Some(l) && l == lo {
+            at = multiline_after_char(text, lo)
+            continue
+        }
+        last_end = .Some(hi)
+        while cursor < lo {
+            let br = std.bytes.find_byte2(text, cursor, lo, 13u8, 10u8)
+            if br == lo { cursor = lo; break }
+            let next = after_line_break(text, br)
+            if next > lo { cursor = br; break }
+            line += 1
+            line_start = next
+            cursor = next
+        }
+        let start_line = line
+        let start_col = lo - line_start + 1
+        while cursor < hi {
+            let br = std.bytes.find_byte2(text, cursor, hi, 13u8, 10u8)
+            if br == hi { cursor = hi; break }
+            let next = after_line_break(text, br)
+            if next > hi { cursor = br; break }
+            line += 1
+            line_start = next
+            cursor = next
+        }
+        let span = MultilineSpan {
+            start_line, start_col
+            end_line: line
+            end_col: hi - line_start + 1
+        }
+        out.push(multiline_make_hit(q, m, text, lo, hi, span))
+        at = if hi > lo { hi } else { multiline_after_char(text, hi) }
+    }
+    out
+}
+
+/// The first match at or after byte `from`; with `wrap`, searches from the top again when none is
+/// found below `from`. A `from` past the end wraps only when `wrap` is true.
+pub fn multiline_find_next(q: MultilineQuery, text: str, from: u64, wrap: bool) -> Option<MultilineHit> fails { regex.Refused } {
+    if q.term.len == 0 || q.max_hits == 0 { return .None }
+    let m = multiline_compile(q)?
+    let start = if from > text.len { text.len + 1 } else { from }
+    let found: Option<regex.Span> = .None
+    if start <= text.len { found = m.find_bytes_at(text, start) }
+    if found is .None {
+        if !wrap { return .None }
+        found = m.find_bytes_at(text, 0)
+    }
+    let .Some(sp) = found else { return .None }
+    let span = multiline_span(text, sp.lo, sp.hi)
+    .Some(multiline_make_hit(q, m, text, sp.lo, sp.hi, span))
+}
+
+/// `text` with every match replaced (or removed when `q.replace` is `.None`). With `regex`,
+/// templates expand across the whole buffer, so a group can contain line endings.
+pub fn multiline_replace_all(q: MultilineQuery, text: str) -> str fails { regex.Refused } {
+    let hits = multiline_find_all(q, text)?
+    let out = ""
+    let at: u64 = 0
+    for h in hits {
+        if h.lo < at || h.hi < h.lo || h.hi > text.len { continue }
+        if !text.is_char_boundary(h.lo) || !text.is_char_boundary(h.hi) { continue }
+        out.push(text[at..h.lo])
+        out.push(h.with)
+        at = h.hi
+    }
+    out.push(text[at..text.len()])
+    out
+}

@@ -1,0 +1,890 @@
+/// Soft wrap layout for the Aorta editor.
+///
+/// A logical line is split into one or more visual rows at display-cell boundaries. Wrapping never
+/// splits an extended grapheme cluster, so combining marks, emoji sequences and CRLF stay whole.
+/// Widths are display cells: printable ASCII is one cell, wide Unicode clusters take their
+/// grapheme width, and a tab advances to the next multiple of `tab_cols` measured from the left
+/// edge of the visual row (so a continuation row's hanging indent moves its tab stops too).
+///
+/// Offsets are UTF-8 byte offsets into the document text, clamped to its length and snapped left
+/// to a grapheme boundary. A cursor column is a display column from the left edge of the editor:
+/// the first row of a logical line starts at column 0 and each continuation row starts at
+/// `hanging`. Everything is plain owned data (`std.Storable`); no handles or processes exist.
+namespace aorta.wrap
+
+/// Default wrap width in display cells.
+pub const DEFAULT_WIDTH: u64 = 80
+/// Default tab stop width in display cells.
+pub const DEFAULT_TAB_COLS: u64 = 4
+
+/// Wrap settings for one view. Values are normalised when a layout is built.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// Maximum display column of a row's content. 0 is treated as 1.
+    pub width: u64 = DEFAULT_WIDTH
+    /// Tab stop interval in display cells. 0 is treated as 1.
+    pub tab_cols: u64 = DEFAULT_TAB_COLS
+    /// Display columns continuation rows are indented. Clamped to `width - 1` so a row always
+    /// has at least one column of content space.
+    pub hanging: u64 = 0
+    /// Break at spaces and tabs when possible instead of in the middle of a word.
+    pub word_wrap: bool = true
+    /// False keeps one visual row per logical line (no soft wrapping).
+    pub enabled: bool = true
+}
+
+/// One visual row: a half-open byte range `[start, end)` of one logical line, without its line
+/// terminator. `x` is the display column where its content begins (0 on a first row, `hanging`
+/// on a continuation row) and `cols` is the content width in display cells. The occupied display
+/// range is `[x, x + cols)`.
+@derive(Copy, Eq, Show)
+pub struct VisualRow {
+    /// Zero-based logical line of the document.
+    pub line: u64
+    /// True for the first visual row of its logical line.
+    pub first: bool
+    pub start: u64
+    pub end: u64
+    pub x: u64
+    pub cols: u64
+}
+
+/// A caret position: visual row index and display column from the editor's left edge.
+@derive(Copy, Eq, Show)
+pub struct VisualPos {
+    pub row: u64
+    pub col: u64
+}
+
+/// Result of moving one visual row up or down. `goal` is the remembered display column; pass it
+/// back unchanged on the next vertical move so short rows do not drift the caret.
+@derive(Copy, Eq, Show)
+pub struct Move {
+    pub offset: u64
+    pub row: u64
+    pub col: u64
+    pub goal: u64
+}
+
+/// A built layout. Plain `Vec` of numeric rows, so it can live in `ui.app.Runner.next`'s `S`.
+pub struct Layout {
+    priv cfg: Config
+    priv rows: Vec<VisualRow>
+    priv text_len: u64
+}
+
+priv fn normalise(cfg: Config) -> Config {
+    let width = if cfg.width == 0 { 1 } else { cfg.width }
+    let tab = if cfg.tab_cols == 0 { 1 } else { cfg.tab_cols }
+    let hang = if cfg.hanging >= width { width - 1 } else { cfg.hanging }
+    Config {
+        width: width,
+        tab_cols: tab,
+        hanging: hang,
+        word_wrap: cfg.word_wrap,
+        enabled: cfg.enabled,
+    }
+}
+
+/// Most cell count a non-tab cluster takes (at least one).
+priv fn cluster_cols(cluster: str) -> u64 {
+    let w = std.text.grapheme_width(cluster)
+    if w == 0 { 1 } else { w }
+}
+
+/// Cells the cluster at `x` occupies; tabs advance to the next stop from the row's left edge.
+priv fn cell_cols(cluster: str, x: u64, tab_cols: u64) -> u64 {
+    if cluster.byte(0) == 9u8 { return tab_cols - x % tab_cols }
+    cluster_cols(cluster)
+}
+
+/// True for the only two break opportunities word wrap uses.
+priv fn is_space(cluster: str) -> bool {
+    let b = cluster.byte(0)
+    b == 32u8 || b == 9u8
+}
+
+/// Display column after laying out `text[from..to]` starting at `start_x`.
+priv fn measure(text: str, from: u64, to: u64, start_x: u64, tab_cols: u64) -> u64 {
+    let x = start_x
+    let i = from
+    while i < to {
+        let b = text.byte(i)
+        if b < 128u8 && (i + 1 >= to || text.byte(i + 1) < 128u8) {
+            if b == 9u8 {
+                x += tab_cols - x % tab_cols
+            } else {
+                x += 1
+            }
+            i += 1
+        } else {
+            let next = std.text.next_grapheme(text, i)
+            x += cell_cols(text[i..next], x, tab_cols)
+            i = next
+        }
+    }
+    x
+}
+
+/// Split one logical line into visual rows and append them.
+priv fn append_wrapped(text: str, mut rows: Vec<VisualRow>, line: u64, ls: u64, le: u64, cfg: Config) {
+    if ls >= le {
+        rows.push(VisualRow { line: line, first: true, start: ls, end: le, x: 0, cols: 0 })
+        return
+    }
+    // Long runs of single-cell bytes can emit one row per cut.
+    if le - ls >= 128 && std.bytes.is_ascii(text[ls..le]) {
+        let blank = if cfg.word_wrap { std.bytes.find_byte2(text, ls, le, 9u8, 32u8) } else { std.bytes.find_byte(text, ls, le, 9u8) }
+        if blank == le {
+            let at = ls
+            let x: u64 = 0
+            while at < le {
+                let take = std.num.min(le - at, cfg.width - x)
+                rows.push(VisualRow { line, first: at == ls, start: at, end: at + take, x, cols: take })
+                at += take
+                x = cfg.hanging
+            }
+            return
+        }
+    }
+    let row_start = ls
+    let row_x = 0u64
+    let first = true
+    let i = ls
+    let x = row_x
+    let has_break = false
+    let break_at = ls
+    let break_x = row_x
+    while i < le {
+        let b = text.byte(i)
+        let simple = b < 128u8 && (i + 1 >= le || text.byte(i + 1) < 128u8)
+        let next = if simple { i + 1 } else { std.text.next_grapheme(text, i) }
+        let w = if simple {
+            if b == 9u8 { cfg.tab_cols - x % cfg.tab_cols } else { 1 }
+        } else {
+            cell_cols(text[i..next], x, cfg.tab_cols)
+        }
+        let blank = b == 32u8 || b == 9u8
+        // A word-wrapped row may keep one whitespace cluster at most one cell past the width as a
+        // trailing break point, so the next word begins cleanly on the continuation row instead of
+        // splitting. Tabs that would jump further past the edge wrap to the next row.
+        let trailing_blank = cfg.word_wrap && !has_break && blank && (x + w <= cfg.width || x + w - cfg.width <= 1)
+        if x + w > cfg.width && i > row_start && !trailing_blank {
+            let cut = if cfg.word_wrap && has_break && break_at > row_start && break_at <= i {
+                break_at
+            } else {
+                i
+            }
+            let cols = if cut == break_at && has_break { break_x - row_x } else { x - row_x }
+            rows.push(VisualRow { line: line, first: first, start: row_start, end: cut, x: row_x, cols: cols })
+            row_start = cut
+            first = false
+            row_x = cfg.hanging
+            i = cut
+            x = row_x
+            has_break = false
+            break_at = cut
+            break_x = row_x
+        } else {
+            x += w
+            i = next
+            if blank {
+                has_break = true
+                break_at = i
+                break_x = x
+            }
+        }
+    }
+    rows.push(VisualRow { line: line, first: first, start: row_start, end: le, x: row_x, cols: x - row_x })
+}
+
+/// Build the visual rows of `text` under `cfg` in a single pass without allocating a LineIndex.
+pub fn Layout.new(text: str, cfg: Config) -> Layout {
+    let c = normalise(cfg)
+    let n = text.len()
+    let rows: Vec<VisualRow> = if c.enabled {
+        let est = n / 128u64 + 1u64
+        Vec.with_capacity<VisualRow>(if est > 4096u64 { 4096u64 } else { est })
+    } else {
+        []
+    }
+    let line = 0u64
+    let ls = 0u64
+    loop {
+        let end = std.bytes.find_byte2(text, ls, n, 13u8, 10u8)
+        if c.enabled {
+            append_wrapped(text, mut rows, line, ls, end, c)
+        } else {
+            let cols = measure(text, ls, end, 0, c.tab_cols)
+            rows.push(VisualRow { line, first: true, start: ls, end, x: 0, cols })
+        }
+        if end == n { break }
+        ls = end + 1
+        if text.byte(end) == 13u8 && ls < n && text.byte(ls) == 10u8 { ls += 1 }
+        line += 1
+    }
+    Layout { cfg: c, rows: rows, text_len: n }
+}
+
+/// Reflow the edited logical lines, retaining the grapheme measurements of all other lines.
+/// Verify both unchanged regions before trusting the editor's last-edit hint.
+pub fn Layout.reflow_line(mut layout: Layout, old: str, text: str, line: u64, start: u64, end: u64) -> bool {
+    if !layout.cfg.enabled || layout.text_len != old.len() || start > end || end > text.len() || start > old.len() { return false }
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) { return false }
+    let first = owning_row(layout, start)
+    let head = layout.rows[first]
+    if head.line != line || !head.first || head.start != start { return false }
+    if old.len() - start < text.len() - end { return false }
+    let prev_end = old.len() - (text.len() - end)
+    let after = owning_row(layout, prev_end) + 1u64
+    let last = layout.rows[after - 1u64]
+    if last.end != prev_end { return false }
+    if old[0..start] != text[0..start] || old[prev_end..old.len()] != text[end..text.len()] { return false }
+    // Refuse edits that form or split a CRLF pair right on either seam; full rebuild stays exact.
+    if start > 0u64 && start < text.len() && text.byte(start - 1u64) == 13u8 && text.byte(start) == 10u8 { return false }
+    if end > 0u64 && end < text.len() && text.byte(end - 1u64) == 13u8 && text.byte(end) == 10u8 { return false }
+    let replacement: Vec<VisualRow> = []
+    let next_line = line
+    let from = start
+    let i = start
+    while i < end {
+        let c = text.byte(i)
+        if c == 10u8 || c == 13u8 {
+            append_wrapped(text, mut replacement, next_line, from, i, layout.cfg)
+            if c == 13u8 && i + 1u64 < end && text.byte(i + 1u64) == 10u8 { i += 1u64 }
+            next_line += 1u64
+            from = i + 1u64
+        }
+        i += 1u64
+    }
+    append_wrapped(text, mut replacement, next_line, from, end, layout.cfg)
+    let tail = layout.rows.len() - after
+    let dest = first + replacement.len()
+    if dest != after {
+        while layout.rows.len() < dest + tail { layout.rows.push(head) }
+        if tail > 0 { layout.rows.copy_within(dest, after, tail) }
+        layout.rows.truncate(dest + tail)
+    }
+    for i in 0..replacement.len() { layout.rows[first + i] = replacement[i] }
+    if end != prev_end || last.line != next_line {
+        for i in dest..layout.rows.len() {
+            layout.rows[i].line = layout.rows[i].line - last.line + next_line
+            layout.rows[i].start = layout.rows[i].start - prev_end + end
+            layout.rows[i].end = layout.rows[i].end - prev_end + end
+        }
+    }
+    layout.text_len = text.len()
+    true
+}
+
+test "single-line wrap reflow preserves CRLF, tabs, Unicode and following row offsets" {
+    let cfg = Config { width: 5u64 }
+    let old = "top\r\nabc\r\ntail\n"
+    let next = "top\r\n\tlong caf\u{e9} line\r\ntail\n"
+    let layout = Layout.new(old, cfg)
+    let stop = next.len() - 7u64
+    assert layout.reflow_line(old, next, 1u64, 5u64, stop)
+    assert layout.rows() == Layout.new(next, cfg).rows()
+    assert layout.reflow_line(next, old, 1u64, 5u64, 8u64)
+    assert layout.rows() == Layout.new(old, cfg).rows()
+    let pasted = "top\r\nfoo\r\nbar\nabc\r\ntail\n"
+    assert layout.reflow_line(old, pasted, 1u64, 5u64, pasted.len() - 7u64)
+    assert layout.rows() == Layout.new(pasted, cfg).rows()
+    assert layout.reflow_line(pasted, old, 1u64, 5u64, 8u64)
+    assert layout.rows() == Layout.new(old, cfg).rows()
+    assert !layout.reflow_line(old, "TOP\r\nabc\r\ntail\n", 1u64, 5u64, 8u64)
+}
+
+/// The normalised configuration the layout was built with.
+pub fn Layout.config(layout: Layout) -> Config { layout.cfg }
+
+/// Number of visual rows (always at least one).
+pub fn Layout.len(layout: Layout) -> u64 { layout.rows.len() }
+
+/// The document length the layout was built for.
+pub fn Layout.text_len(layout: Layout) -> u64 { layout.text_len }
+
+/// One visual row by index.
+pub fn Layout.get(layout: Layout, row: u64) -> Option<VisualRow> {
+    layout.rows.get_cloned(row)
+}
+
+/// A copy of every visual row, top to bottom.
+pub fn Layout.rows(layout: Layout) -> Vec<VisualRow> {
+    let out: Vec<VisualRow> = Vec.with_capacity(layout.rows.len())
+    let i = 0u64
+    while i < layout.rows.len() {
+        out.push(layout.rows[i])
+        i += 1
+    }
+    out
+}
+
+/// Largest extended grapheme boundary at or before `at`, clamped to the text length.
+pub fn snap(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if at >= n { return n }
+    if at == 0 { return 0 }
+    let before = text.byte(at - 1)
+    let here = text.byte(at)
+    if before < 128u8 && here < 128u8 {
+        return if before == 13u8 && here == 10u8 { at - 1 } else { at }
+    }
+    // Walk back to the start of the cluster touching the offset instead of rescanning the
+    // whole prefix from byte 0 on every caret/hit-test call.
+    let p = at
+    while p > 0 && !text.is_char_boundary(p) { p -= 1 }
+    if p == 0 { return 0 }
+    let start = std.text.prev_grapheme(text, p)
+    let next = std.text.next_grapheme(text, start)
+    while next < p {
+        start = next
+        next = std.text.next_grapheme(text, start)
+    }
+    if next == p { p } else { start }
+}
+
+/// Index of the row that owns boundary `at`: the last row whose `start <= at`. At a soft wrap
+/// boundary that is the later row, and for bytes between a line end and the next line start it is
+/// the earlier row (the caret stays at the logical line's end).
+priv fn owning_row(layout: Layout, at: u64) -> u64 {
+    let lo = 0u64
+    let hi = layout.rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if layout.rows[mid].start <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { 0 } else { lo - 1 }
+}
+
+/// Canonical visual position of a logical caret offset.
+///
+/// The offset is clamped and snapped left to a grapheme boundary. At a soft wrap boundary the
+/// caret maps to the start of the later row (at that row's `x`, including hanging indent); at a
+/// logical line end it maps to the end of the line's last visual row. Use [[Layout.visual_pos_on_row]]
+/// to get the end-of-row position on the earlier row for an End key.
+pub fn Layout.visual_pos(layout: Layout, text: str, offset: u64) -> VisualPos {
+    let at = snap(text, offset)
+    let row_index = owning_row(layout, at)
+    let row = layout.rows[row_index]
+    let stop = if at < row.start { row.start } else if at > row.end { row.end } else { at }
+    let col = measure(text, row.start, stop, row.x, layout.cfg.tab_cols)
+    VisualPos { row: row_index, col: col }
+}
+
+/// Visual row index of a logical caret offset; canonical, like [[Layout.visual_pos]].
+pub fn Layout.row_of(layout: Layout, text: str, offset: u64) -> u64 {
+    let at = snap(text, offset)
+    owning_row(layout, at)
+}
+
+/// Visual position of `offset` when it lies on `row` (including the row's end).
+///
+/// Returns `.None` when the row does not exist or the snapped offset is outside its
+/// `[start, end]` range. On a wrapped row, `offset == end` gives the position just past the last
+/// cell of that row instead of the next row's start.
+pub fn Layout.visual_pos_on_row(layout: Layout, text: str, offset: u64, row: u64) -> Option<VisualPos> {
+    let .Some(r) = layout.rows.get_cloned(row) else { return .None }
+    let at = snap(text, offset)
+    if at < r.start || at > r.end { return .None }
+    let col = measure(text, r.start, at, r.x, layout.cfg.tab_cols)
+    .Some(VisualPos { row: row, col: col })
+}
+
+/// Byte offset nearest to display column `col` on visual row `row`.
+///
+/// Columns in the hanging indent or before the first cell clamp to `start`; columns at or past
+/// the last cell clamp to `end`. A column inside a wide, tab or multi-cell cluster picks its
+/// nearer boundary, with an exact midpoint picking the later boundary. Returns `.None` only for
+/// a row index past the layout.
+pub fn Layout.logical_at(layout: Layout, text: str, row: u64, col: u64) -> Option<u64> {
+    let .Some(r) = layout.rows.get_cloned(row) else { return .None }
+    if col <= r.x { return .Some(r.start) }
+    if col >= r.x + r.cols { return .Some(r.end) }
+    let i = r.start
+    let x = r.x
+    while i < r.end {
+        let b = text.byte(i)
+        let simple = b < 128u8 && (i + 1 >= r.end || text.byte(i + 1) < 128u8)
+        let next = if simple { i + 1 } else { std.text.next_grapheme(text, i) }
+        let w = if simple {
+            if b == 9u8 { layout.cfg.tab_cols - x % layout.cfg.tab_cols } else { 1 }
+        } else {
+            cell_cols(text[i..next], x, layout.cfg.tab_cols)
+        }
+        if col < x + w {
+            if w > 1 && (col - x) * 2 >= w { return .Some(next) }
+            return .Some(i)
+        }
+        x += w
+        i = next
+    }
+    .Some(r.end)
+}
+
+/// Alias for [[Layout.visual_pos]]: logical byte offset to visual row and display column.
+pub fn Layout.offset_to_visual(layout: Layout, text: str, offset: u64) -> VisualPos {
+    layout.visual_pos(text, offset)
+}
+
+/// Alias for [[Layout.logical_at]]: visual row and display column to logical byte offset.
+pub fn Layout.visual_to_offset(layout: Layout, text: str, pos: VisualPos) -> Option<u64> {
+    layout.logical_at(text, pos.row, pos.col)
+}
+
+/// Byte offset where visual row `row` starts (its first cell), or `.None` past the layout.
+pub fn Layout.row_start(layout: Layout, row: u64) -> Option<u64> {
+    let .Some(r) = layout.rows.get_cloned(row) else { return .None }
+    .Some(r.start)
+}
+
+/// Byte offset where visual row `row` ends, or `.None` past the layout.
+pub fn Layout.row_end(layout: Layout, row: u64) -> Option<u64> {
+    let .Some(r) = layout.rows.get_cloned(row) else { return .None }
+    .Some(r.end)
+}
+
+/// First visual row index of logical line `line`, or `.None` past the document.
+pub fn Layout.line_first_row(layout: Layout, line: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = layout.rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if layout.rows[mid].line < line { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < layout.rows.len() && layout.rows[lo].line == line { .Some(lo) } else { .None }
+}
+
+/// Last visual row index of logical line `line`, or `.None` past the document.
+pub fn Layout.line_last_row(layout: Layout, line: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = layout.rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if layout.rows[mid].line <= line { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 && layout.rows[lo - 1].line == line { .Some(lo - 1) } else { .None }
+}
+
+/// Byte offset where logical line `line` starts, or `.None` past the document.
+pub fn Layout.line_start(layout: Layout, line: u64) -> Option<u64> {
+    let .Some(row) = layout.line_first_row(line) else { return .None }
+    .Some(layout.rows[row].start)
+}
+
+/// Byte offset where logical line `line` ends (before its terminator), or `.None`.
+pub fn Layout.line_end(layout: Layout, line: u64) -> Option<u64> {
+    let .Some(row) = layout.line_last_row(line) else { return .None }
+    .Some(layout.rows[row].end)
+}
+
+/// Home on the visual row containing `offset`: start of that visual row.
+pub fn Layout.move_home(layout: Layout, text: str, offset: u64) -> u64 {
+    let pos = layout.visual_pos(text, offset)
+    layout.rows[pos.row].start
+}
+
+/// End on the visual row containing `offset`: end of that visual row, before any soft break.
+pub fn Layout.move_end(layout: Layout, text: str, offset: u64) -> u64 {
+    let pos = layout.visual_pos(text, offset)
+    layout.rows[pos.row].end
+}
+
+/// Logical line home: start of the whole logical line containing `offset`.
+pub fn Layout.move_line_home(layout: Layout, text: str, offset: u64) -> u64 {
+    let pos = layout.visual_pos(text, offset)
+    layout.rows[layout.line_first_row(layout.rows[pos.row].line) ?? pos.row].start
+}
+
+/// Logical line end: end of the whole logical line containing `offset`.
+pub fn Layout.move_line_end(layout: Layout, text: str, offset: u64) -> u64 {
+    let pos = layout.visual_pos(text, offset)
+    layout.rows[layout.line_last_row(layout.rows[pos.row].line) ?? pos.row].end
+}
+
+priv fn move_to_row(layout: Layout, text: str, row: u64, goal: u64) -> Move {
+    let target = if row >= layout.rows.len() { layout.rows.len() - 1 } else { row }
+    let offset = layout.logical_at(text, target, goal) ?? 0
+    let at = layout.visual_pos_on_row(text, offset, target) ?? VisualPos { row: target, col: goal }
+    Move { offset: offset, row: target, col: at.col, goal: goal }
+}
+
+/// Move `delta` visual rows (negative up, positive down) at display column `goal`.
+///
+/// Pass `.None` to start from the current caret column; pass `.Some(previous.goal)` on the next
+/// press so that crossing short rows does not lose the column. Stops at the first and last rows
+/// and clamps the caret to the target row's content (or its hanging start before the first cell).
+pub fn Layout.move_vertical(layout: Layout, text: str, offset: u64, delta: i64, goal: Option<u64>) -> Move {
+    let cur = layout.visual_pos(text, offset)
+    let g = goal ?? cur.col
+    let current = cur.row.to_i64()
+    let wanted = current + delta
+    let row = if wanted < 0 { 0u64 } else if wanted >= layout.rows.len().to_i64() {
+        layout.rows.len() - 1
+    } else {
+        wanted.to_u64()
+    }
+    move_to_row(layout, text, row, g)
+}
+
+/// Move one visual row up; see [[Layout.move_vertical]].
+pub fn Layout.move_up(layout: Layout, text: str, offset: u64, goal: Option<u64>) -> Move {
+    layout.move_vertical(text, offset, -1, goal)
+}
+
+/// Move one visual row down; see [[Layout.move_vertical]].
+pub fn Layout.move_down(layout: Layout, text: str, offset: u64, goal: Option<u64>) -> Move {
+    layout.move_vertical(text, offset, 1, goal)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+
+test "wrap splits a long line at the width with half-open ranges" {
+    let cfg = Config { width: 4, word_wrap: false }
+    let text = "abcdefghij"
+    let l = Layout.new(text, cfg)
+    assert l.len() == 3
+    assert l.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 4, x: 0, cols: 4 })
+    assert l.get(1) == .Some(VisualRow { line: 0, first: false, start: 4, end: 8, x: 0, cols: 4 })
+    assert l.get(2) == .Some(VisualRow { line: 0, first: false, start: 8, end: 10, x: 0, cols: 2 })
+    assert l.get(3) == .None
+    assert l.visual_pos(text, 0) == VisualPos { row: 0, col: 0 }
+    assert l.visual_pos(text, 3) == VisualPos { row: 0, col: 3 }
+    // At a soft break the canonical caret belongs to the next row.
+    assert l.visual_pos(text, 4) == VisualPos { row: 1, col: 0 }
+    assert l.visual_pos(text, 10) == VisualPos { row: 2, col: 2 }
+    assert l.visual_pos(text, 99) == VisualPos { row: 2, col: 2 }
+    assert l.logical_at(text, 0, 4) == .Some(4)
+    assert l.logical_at(text, 1, 0) == .Some(4)
+    assert l.logical_at(text, 2, 9) == .Some(10)
+}
+
+test "wrap keeps empty lines and strips LF CRLF and lone CR terminators" {
+    let text = "ab\r\n\r\ncd\nef\rgh\n"
+    let l = Layout.new(text, Config { width: 10 })
+    let rows = l.rows()
+    assert rows.len() == 6
+    assert rows[0] == VisualRow { line: 0, first: true, start: 0, end: 2, x: 0, cols: 2 }
+    assert rows[1] == VisualRow { line: 1, first: true, start: 4, end: 4, x: 0, cols: 0 }
+    assert rows[2] == VisualRow { line: 2, first: true, start: 6, end: 8, x: 0, cols: 2 }
+    assert rows[3] == VisualRow { line: 3, first: true, start: 9, end: 11, x: 0, cols: 2 }
+    assert rows[4] == VisualRow { line: 4, first: true, start: 12, end: 14, x: 0, cols: 2 }
+    assert rows[5] == VisualRow { line: 5, first: true, start: 15, end: 15, x: 0, cols: 0 }
+    // Offsets inside CRLF snap left to the line end and stay on that last row.
+    assert l.visual_pos(text, 3) == VisualPos { row: 0, col: 2 }
+    assert l.visual_pos(text, 4) == VisualPos { row: 1, col: 0 }
+    assert l.visual_pos(text, 5) == VisualPos { row: 1, col: 0 }
+    // A trailing terminator leaves an empty final visual row.
+    assert l.visual_pos(text, text.len()) == VisualPos { row: 5, col: 0 }
+    assert l.line_start(1) == .Some(4)
+    assert l.line_end(0) == .Some(2)
+    assert l.line_first_row(1) == .Some(1)
+    assert l.line_last_row(5) == .Some(5)
+}
+
+test "wrap disabled keeps one row per logical line even past the width" {
+    let text = "abcdefgh\nij\n"
+    let l = Layout.new(text, Config { width: 3, enabled: false })
+    assert l.len() == 3
+    assert l.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 8, x: 0, cols: 8 })
+    assert l.get(1) == .Some(VisualRow { line: 1, first: true, start: 9, end: 11, x: 0, cols: 2 })
+    assert l.visual_pos(text, 8) == VisualPos { row: 0, col: 8 }
+    assert l.logical_at(text, 0, 6) == .Some(6)
+}
+
+test "word wrap breaks after whitespace and falls back to hard breaks inside a long word" {
+    let text = "hello world"
+    let l = Layout.new(text, Config { width: 6, word_wrap: true })
+    assert l.len() == 2
+    assert l.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 6, x: 0, cols: 6 })
+    assert l.get(1) == .Some(VisualRow { line: 0, first: false, start: 6, end: 11, x: 0, cols: 5 })
+    assert l.visual_pos(text, 6) == VisualPos { row: 1, col: 0 }
+    assert l.visual_pos_on_row(text, 6, 0) == .Some(VisualPos { row: 0, col: 6 })
+    assert text[(l.get(0) ?? VisualRow { line: 0, first: true, start: 0, end: 0, x: 0, cols: 0 }).start..(l.get(0) ?? VisualRow { line: 0, first: true, start: 0, end: 0, x: 0, cols: 0 }).end] == "hello "
+
+    let hard = Layout.new("abcdefgh", Config { width: 4, word_wrap: true })
+    assert hard.len() == 2
+    assert hard.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 4, x: 0, cols: 4 })
+    assert hard.get(1) == .Some(VisualRow { line: 0, first: false, start: 4, end: 8, x: 0, cols: 4 })
+
+    let unwrapped_words = Layout.new("hello world", Config { width: 6, word_wrap: false })
+    assert unwrapped_words.len() == 2
+    assert unwrapped_words.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 6, x: 0, cols: 6 })
+    assert unwrapped_words.get(1) == .Some(VisualRow { line: 0, first: false, start: 6, end: 11, x: 0, cols: 5 })
+
+    // When the space itself would overflow, word wrap keeps it on the earlier row as a trailing
+    // break point rather than starting the next row with whitespace and splitting the word.
+    let trailing = Layout.new("hello world", Config { width: 5, word_wrap: true })
+    assert trailing.len() == 2
+    assert trailing.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 6, x: 0, cols: 6 })
+    assert trailing.get(1) == .Some(VisualRow { line: 0, first: false, start: 6, end: 11, x: 0, cols: 5 })
+}
+
+test "word wrap breaks at a later single space and keeps multiple words in order" {
+    let wide = Layout.new("one two three four", Config { width: 10 })
+    assert wide.len() == 2
+    assert wide.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 8, x: 0, cols: 8 })
+    assert wide.get(1) == .Some(VisualRow { line: 0, first: false, start: 8, end: 18, x: 0, cols: 10 })
+    // At width 9 the second logical chunk wraps once more.
+    let l = Layout.new("one two three four", Config { width: 9 })
+    assert l.len() == 3
+    assert l.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 8, x: 0, cols: 8 })
+    assert l.get(1) == .Some(VisualRow { line: 0, first: false, start: 8, end: 14, x: 0, cols: 6 })
+    assert l.get(2) == .Some(VisualRow { line: 0, first: false, start: 14, end: 18, x: 0, cols: 4 })
+    // The same text with a hanging indent keeps six content cells on the hung row.
+    let m = Layout.new("one two three four", Config { width: 9, hanging: 3 })
+    assert m.len() == 3
+    assert m.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 8, x: 0, cols: 8 })
+    assert m.get(1) == .Some(VisualRow { line: 0, first: false, start: 8, end: 14, x: 3, cols: 6 })
+    assert m.get(2) == .Some(VisualRow { line: 0, first: false, start: 14, end: 18, x: 3, cols: 4 })
+}
+
+test "hanging indent offsets continuation rows and reduces their content width" {
+    let text = "abcdefghijkl"
+    let l = Layout.new(text, Config { width: 8, hanging: 2, word_wrap: false })
+    assert l.len() == 2
+    assert l.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 8, x: 0, cols: 8 })
+    assert l.get(1) == .Some(VisualRow { line: 0, first: false, start: 8, end: 12, x: 2, cols: 4 })
+    assert l.visual_pos(text, 8) == VisualPos { row: 1, col: 2 }
+    assert l.visual_pos(text, 10) == VisualPos { row: 1, col: 4 }
+    assert l.logical_at(text, 1, 2) == .Some(8)
+    assert l.logical_at(text, 1, 3) == .Some(9)
+    assert l.logical_at(text, 1, 4) == .Some(10)
+    assert l.logical_at(text, 1, 6) == .Some(12)
+
+    // Hanging larger than the width leaves one column and never loops.
+    let tight = Layout.new("abcd", Config { width: 3, hanging: 99, word_wrap: false })
+    assert tight.config().hanging == 2
+    assert tight.len() == 2
+    assert tight.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 3, x: 0, cols: 3 })
+    assert tight.get(1) == .Some(VisualRow { line: 0, first: false, start: 3, end: 4, x: 2, cols: 1 })
+}
+
+test "tabs advance to tab stops and continuation rows measure from the hung left edge" {
+    let text = "a\tb"
+    let l = Layout.new(text, Config { width: 10, tab_cols: 4 })
+    assert l.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 3, x: 0, cols: 5 })
+    // Boundaries: before 'a' 0, before tab 1, after tab 4, end 5.
+    assert l.visual_pos(text, 0) == VisualPos { row: 0, col: 0 }
+    assert l.visual_pos(text, 1) == VisualPos { row: 0, col: 1 }
+    assert l.visual_pos(text, 2) == VisualPos { row: 0, col: 4 }
+    assert l.visual_pos(text, 3) == VisualPos { row: 0, col: 5 }
+    assert l.logical_at(text, 0, 2) == .Some(1)
+    assert l.logical_at(text, 0, 3) == .Some(2)
+    assert l.logical_at(text, 0, 1) == .Some(1)
+
+    // A tab at the start of a row takes a full stop.
+    let lead = Layout.new("\tx", Config { width: 10, tab_cols: 4 })
+    assert (lead.get(0) ?? VisualRow { line: 0, first: true, start: 0, end: 0, x: 0, cols: 0 }).cols == 5
+    assert lead.visual_pos("\tx", 1) == VisualPos { row: 0, col: 4 }
+
+    // On a hung row the tab stop is absolute: x=2, next stop is 4, so the tab takes 2 cells.
+    let hung_text = "abcdef\tz"
+    let hung = Layout.new(hung_text, Config { width: 7, hanging: 2, tab_cols: 4, word_wrap: false })
+    assert hung.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 6, x: 0, cols: 6 })
+    // The tab begins the hung row at x=2, reaches the x=4 stop (two cells), then z takes one.
+    assert hung.get(1) == .Some(VisualRow { line: 0, first: false, start: 6, end: 8, x: 2, cols: 3 })
+    assert hung.visual_pos(hung_text, 6) == VisualPos { row: 1, col: 2 }
+    assert hung.visual_pos(hung_text, 7) == VisualPos { row: 1, col: 4 }
+    assert hung.visual_pos(hung_text, 8) == VisualPos { row: 1, col: 5 }
+
+    // Zero tab size is normalised to one cell.
+    let zero = Layout.new("\tx", Config { width: 10, tab_cols: 0 })
+    assert zero.config().tab_cols == 1
+    assert (zero.get(0) ?? VisualRow { line: 0, first: true, start: 0, end: 0, x: 0, cols: 0 }).cols == 2
+}
+
+test "word wrap does not let a trailing tab exceed width by more than one cell" {
+    // At width 5 and tab_cols 4, a tab at x=5 advances to 8 (3 cells over width), so it wraps.
+    let text = "abcde\tf"
+    let l = Layout.new(text, Config { width: 5, tab_cols: 4, word_wrap: true })
+    assert l.len() == 2
+    assert l.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 5, x: 0, cols: 5 })
+    assert l.get(1) == .Some(VisualRow { line: 0, first: false, start: 5, end: 7, x: 0, cols: 5 })
+
+    // A trailing tab that exceeds width by only 1 cell (x=7 -> 8 at width 7) stays on the row.
+    let one_over = Layout.new("abcdefg\th", Config { width: 7, tab_cols: 4, word_wrap: true })
+    assert one_over.len() == 2
+    assert one_over.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 8, x: 0, cols: 8 })
+    assert one_over.get(1) == .Some(VisualRow { line: 0, first: false, start: 8, end: 9, x: 0, cols: 1 })
+}
+
+test "combining marks stay with their base and never split across rows" {
+    let text = "e\u{0301}e\u{0301}e\u{0301}"
+    // Every base + combining mark is one one-cell grapheme.
+    let l = Layout.new(text, Config { width: 2, word_wrap: false })
+    assert l.len() == 2
+    let r0 = l.get(0) ?? VisualRow { line: 0, first: true, start: 0, end: 0, x: 0, cols: 0 }
+    let r1 = l.get(1) ?? VisualRow { line: 1, first: true, start: 0, end: 0, x: 0, cols: 0 }
+    assert r0.start == 0 && text[r0.start..r0.end] == "e\u{0301}e\u{0301}"
+    assert r0.cols == 2
+    assert r1.first == false && text[r1.start..r1.end] == "e\u{0301}" && r1.cols == 1
+    // An offset inside the second cluster snaps left to its start.
+    assert l.visual_pos(text, 4) == VisualPos { row: 0, col: 1 }
+    assert l.visual_pos(text, 5) == VisualPos { row: 0, col: 1 }
+    // Byte 6 is the soft break before the third cluster, so the canonical caret is on row 1.
+    assert l.visual_pos(text, 6) == VisualPos { row: 1, col: 0 }
+    assert l.visual_pos(text, 7) == VisualPos { row: 1, col: 0 }
+    assert l.visual_pos(text, 9) == VisualPos { row: 1, col: 1 }
+    assert l.logical_at(text, 0, 1) == .Some(3)
+}
+
+test "wide CJK and emoji clusters wrap without splitting and oversized clusters still progress" {
+    let cjk = "\u{4e2d}\u{6587}a"
+    let l = Layout.new(cjk, Config { width: 2, word_wrap: false })
+    assert l.len() == 3
+    assert l.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 3, x: 0, cols: 2 })
+    assert l.get(1) == .Some(VisualRow { line: 0, first: false, start: 3, end: 6, x: 0, cols: 2 })
+    assert l.get(2) == .Some(VisualRow { line: 0, first: false, start: 6, end: 7, x: 0, cols: 1 })
+    assert l.visual_pos(cjk, 3) == VisualPos { row: 1, col: 0 }
+    assert l.visual_pos(cjk, 6) == VisualPos { row: 2, col: 0 }
+    assert l.logical_at(cjk, 0, 0) == .Some(0)
+    assert l.logical_at(cjk, 0, 1) == .Some(3)
+    assert l.logical_at(cjk, 1, 1) == .Some(6)
+
+    let emoji = "\u{1f600}\u{1f680}"
+    let e = Layout.new(emoji, Config { width: 2, word_wrap: false })
+    assert e.len() == 2
+    assert e.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 4, x: 0, cols: 2 })
+    assert e.get(1) == .Some(VisualRow { line: 0, first: false, start: 4, end: 8, x: 0, cols: 2 })
+    assert e.visual_pos(emoji, 4) == VisualPos { row: 1, col: 0 }
+    assert e.logical_at(emoji, 0, 2) == .Some(4)
+
+    // A two-cell cluster in a one-cell layout gets its own oversize row, never an infinite loop.
+    let narrow = Layout.new("\u{4e2d}\u{6587}", Config { width: 1, word_wrap: false })
+    assert narrow.len() == 2
+    assert narrow.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 3, x: 0, cols: 2 })
+    assert narrow.get(1) == .Some(VisualRow { line: 0, first: false, start: 3, end: 6, x: 0, cols: 2 })
+
+    // An emoji ZWJ family is one cluster and is never split.
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}x"
+    let f = Layout.new(family, Config { width: 2, word_wrap: false })
+    assert f.len() == 2
+    let fr = f.get(0) ?? VisualRow { line: 0, first: true, start: 0, end: 0, x: 0, cols: 0 }
+    assert fr.start == 0 && fr.end == family.len() - 1 && fr.cols == 2
+    assert (f.get(1) ?? VisualRow { line: 0, first: true, start: 0, end: 0, x: 0, cols: 0 }).start == family.len() - 1 && (f.get(1) ?? VisualRow { line: 0, first: true, start: 0, end: 0, x: 0, cols: 0 }).cols == 1
+}
+
+test "cursor mapping and hit testing round trip at every grapheme boundary" {
+    let text = "ab\tc\u{4e2d}\u{1f600}e\u{0301}z"
+    let l = Layout.new(text, Config { width: 5, hanging: 1, tab_cols: 4, word_wrap: false })
+    let i = 0u64
+    while i < text.len() {
+        let pos = l.visual_pos(text, i)
+        let back = l.logical_at(text, pos.row, pos.col)
+        assert back == .Some(i)
+        let alias = l.visual_to_offset(text, VisualPos { row: pos.row, col: pos.col })
+        assert alias == .Some(i)
+        i = std.text.next_grapheme(text, i)
+    }
+    let end = l.visual_pos(text, text.len())
+    assert l.logical_at(text, end.row, end.col) == .Some(text.len())
+    // Snapping an offset inside a multibyte cluster and past the end never misplaces the caret.
+    assert l.visual_pos(text, 5) == l.visual_pos(text, 4)
+    assert l.visual_pos(text, 10000) == end
+    assert l.logical_at(text, 999, 0) == .None
+    assert l.visual_pos_on_row(text, 1, 99) == .None
+}
+
+test "vertical movement follows visual rows, hanging indent and keeps the goal column" {
+    let text = "abcdefghijkl\nxyz\nabcdefghijkl"
+    let l = Layout.new(text, Config { width: 8, hanging: 2, word_wrap: false })
+    // Rows: 0 line0 first, 1 line0 continuation, 2 line1, 3 line2 first, 4 line2 continuation.
+    assert l.len() == 5
+    assert (l.get(2) ?? VisualRow { line: 9, first: true, start: 0, end: 0, x: 0, cols: 0 }).line == 1 && (l.get(3) ?? VisualRow { line: 9, first: true, start: 0, end: 0, x: 0, cols: 0 }).line == 2
+    // Start on the first row at column 3, move down through hanging rows and back up.
+    let start = l.visual_pos(text, 3)
+    assert start == VisualPos { row: 0, col: 3 }
+    let d1 = l.move_down(text, assert_offset(l, text, start), .None)
+    assert d1.row == 1 && d1.col == 3 && d1.goal == 3
+    assert d1.offset == 9
+    let d2 = l.move_down(text, d1.offset, .Some(d1.goal))
+    assert d2.row == 2 && d2.col == 3 && d2.goal == 3
+    let d3 = l.move_down(text, d2.offset, .Some(d2.goal))
+    assert d3.row == 3 && d3.col == 3 && d3.goal == 3
+    let d4 = l.move_down(text, d3.offset, .Some(d3.goal))
+    assert d4.row == 4 && d4.col == 3 && d4.goal == 3
+    let stay = l.move_down(text, d4.offset, .Some(d4.goal))
+    assert stay.row == 4 && stay.offset == d4.offset && stay.goal == 3
+    // Moving up from row 4 through the short middle row restores column 3 on row 0.
+    let u1 = l.move_up(text, d4.offset, .Some(d4.goal))
+    assert u1.row == 3 && u1.col == 3
+    let u2 = l.move_up(text, u1.offset, .Some(u1.goal))
+    assert u2.row == 2 && u2.goal == 3
+    let u3 = l.move_up(text, u2.offset, .Some(u2.goal))
+    assert u3.row == 1 && u3.col == 3
+    let u4 = l.move_up(text, u3.offset, .Some(u3.goal))
+    assert u4.row == 0 && u4.col == 3 && u4.offset == 3
+    let top = l.move_up(text, u4.offset, .Some(u4.goal))
+    assert top.row == 0 && top.offset == 3
+
+    // A goal past a short row's end clamps there but is remembered.
+    let wide = l.move_vertical(text, 3, 2, .Some(7))
+    assert wide.row == 2 && wide.goal == 7
+    assert wide.offset == (l.logical_at(text, 2, 7) ?? 0)
+    assert wide.offset == (l.row_end(2) ?? 0)
+    let next = l.move_vertical(text, wide.offset, 1, .Some(wide.goal))
+    assert next.row == 3 && next.col == 7 && next.goal == 7
+
+    // Goal column in the hanging indent resolves to the row start.
+    let into_hang = l.move_up(text, l.row_end(4) ?? 0, .Some(1))
+    assert into_hang.row == 3 && into_hang.col == 1
+    let hang_row = l.move_down(text, 17, .Some(1))
+    assert hang_row.row == 4 && hang_row.offset == (l.row_start(4) ?? 0)
+    assert hang_row.col == 2 && hang_row.goal == 1
+}
+
+/// Helper for the vertical movement test: canonical offset of a visual position.
+priv fn assert_offset(layout: Layout, text: str, pos: VisualPos) -> u64 {
+    layout.logical_at(text, pos.row, pos.col) ?? 0
+}
+
+test "home end and logical line navigation use visual and logical rows" {
+    let text = "abcdefghijkl\nxy"
+    let l = Layout.new(text, Config { width: 8, hanging: 2, word_wrap: false })
+    // On the continuation row: Home goes to its own start, End to its own end.
+    assert l.visual_pos(text, 10) == VisualPos { row: 1, col: 4 }
+    assert l.move_home(text, 10) == 8
+    assert l.move_end(text, 10) == 12
+    // Logical line navigation spans the soft break.
+    assert l.move_line_home(text, 10) == 0
+    assert l.move_line_end(text, 10) == 12
+    // On the first row End stops before the continuation, not at the logical line end.
+    assert l.move_end(text, 3) == 8
+    assert l.move_line_end(text, 3) == 12
+    // The second logical line is a single row.
+    let p = l.visual_pos(text, 14)
+    assert p.row == 2 && p.col == 1
+    assert l.move_home(text, 14) == 13
+    assert l.move_end(text, 14) == 15
+    assert l.row_start(1) == .Some(8)
+    assert l.row_end(1) == .Some(12)
+}
+
+test "layout state is plain storable data and survives a copy" {
+    needs_storable<Layout>()
+    needs_storable<VisualRow>()
+    needs_storable<Config>()
+    let l = Layout.new("abc", Config {})
+    let copy = l.clone()
+    assert copy.len() == l.len()
+    assert copy.config() == Config {}
+    assert copy.text_len() == 3
+}
+
+priv fn needs_storable<T: std.Storable>() {}
+
+
+test "minified ASCII rows keep hanging indent and exact full-row seams" {
+    let text = ""
+    for _ in 0..256 { text.push("x") }
+    text.push("\r\n")
+    let l = Layout.new(text, Config { width: 8, hanging: 3 })
+    assert l.len() == 52
+    assert l.get(0) == .Some(VisualRow { line: 0, first: true, start: 0, end: 8, x: 0, cols: 8 })
+    assert l.get(1) == .Some(VisualRow { line: 0, first: false, start: 8, end: 13, x: 3, cols: 5 })
+    assert l.get(50) == .Some(VisualRow { line: 0, first: false, start: 253, end: 256, x: 3, cols: 3 })
+    assert l.get(51) == .Some(VisualRow { line: 1, first: true, start: 258, end: 258, x: 0, cols: 0 })
+    assert snap(text, 257) == 256
+}

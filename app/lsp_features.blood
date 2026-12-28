@@ -1,0 +1,1663 @@
+/// LSP editor features: quick fixes, peek references, rename preview, URI conversion and the
+/// non-blocking language-server client wiring. All model state lives in `App`; the linear
+/// `aorta.lsp.Link` and its `serve` task stay beside the runner in `main.blood`.
+namespace aorta.app
+
+/// User setting in `<data folder>/User/settings.json` naming the language server executable
+/// (an absolute path or a program on PATH). Workspace settings are never consulted for this.
+pub const LSP_COMMAND_SETTING: str = "aorta.lsp.command"
+/// Fallback server name searched on PATH when no user command is configured.
+pub const LSP_DEFAULT_PROGRAM: str = "aorta-lsp"
+
+/// Input to the quick-fix menu.
+pub enum QuickFixMsg {
+    Next
+    Prev
+    Pick { id: u64 }
+    Accept
+    Dismiss
+}
+
+/// Input to the LSP feature hooks.
+pub enum LspMsg {
+    ConvertUri { text: str }
+    Status
+    Start
+    Stop
+    RenameName { text: str }
+    RenamePreview
+    RenameApply
+    RenameCancel
+    Hover
+    HoverDismiss
+}
+
+/// One server code-action payload kept beside the filtered menu, keyed by `origin`.
+pub struct QfPayload {
+    pub origin: u64 = 0
+    pub title: str = ""
+    pub edit: str = ""
+    pub command: str = ""
+}
+
+/// One document last handed to the language server, so unchanged buffers are not re-sent.
+pub struct SyncDoc {
+    pub path: str = ""
+    pub rev: u64 = 0
+}
+
+/// Plain-data LSP state kept inside `App` (`std.Storable`). The linear `Link` is kept outside.
+pub struct LspState {
+    pub client: aorta.lsp.Client
+    pub started: bool = false
+    pub start_requested: bool = false
+    pub program: str = "aorta-lsp"
+    pub args: Vec<str> = []
+    pub language: str = "blood"
+    /// True when the program came from the User setting (or an explicit lsp_configure), not the fallback.
+    pub configured_by_user: bool = false
+    pub synced: Vec<SyncDoc> = []
+    pub peek_request: Option<u64> = .None
+    pub peek_ticket: Option<u64> = .None
+    /// Path, caret byte and definition/references choice captured when the peek request opened.
+    pub peek_path: str = ""
+    pub peek_at: u64 = 0
+    pub peek_definition: bool = false
+    pub rename_request: Option<u64> = .None
+    pub rename_ticket: Option<u64> = .None
+    pub uri_input: str = ""
+    pub uri_output: str = ""
+    // Hover lifecycle and content rendered through aorta.hover.
+    pub hover_service: aorta.hover.HoverService = aorta.hover.HoverService.new()
+    pub hover_visible: bool = false
+    pub hover_text: str = ""
+    pub hover_lo: u64 = 0
+    pub hover_hi: u64 = 0
+    pub hover_requested: bool = false
+    pub hover_ticket: Option<u64> = .None
+    pub hover_id: Option<u64> = .None
+    // Inlay hints for the active document stored through aorta.inlay.
+    pub inlays: aorta.inlay.Inlays = aorta.inlay.Inlays.new()
+}
+
+pub fn LspState.new() -> LspState {
+    let program = LSP_DEFAULT_PROGRAM.clone()
+    let args: Vec<str> = ["--stdio"]
+    let language = "blood".clone()
+    let client = aorta.lsp.Client.new(aorta.lsp.Server {
+        program: program.clone()
+        args: args.clone()
+        root: "."
+        language: language.clone()
+    })
+    LspState {
+        client: client
+        program: program
+        args: args
+        language: language
+    }
+}
+
+pub fn lsp_rename_field_id() -> ui.Id { ui.key("root").child("lsp").child("rename").child("name") }
+
+// JSON helpers
+
+priv fn json_text(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+
+priv fn json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_u64()
+}
+
+priv fn json_flag(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.as_bool() ?? false
+}
+
+priv fn parse_pos(v: std.json.Value) -> Option<aorta.workspaceedit.Position> {
+    let .Some(line) = json_u64(v, "line") else { return .None }
+    let .Some(character) = json_u64(v, "character") else { return .None }
+    .Some(aorta.workspaceedit.Position { line, character })
+}
+
+priv fn parse_range(v: std.json.Value) -> Option<aorta.workspaceedit.Range> {
+    let .Some(sv) = v.get_view("start") else { return .None }
+    let .Some(ev) = v.get_view("end") else { return .None }
+    let .Some(start) = parse_pos(sv) else { return .None }
+    let .Some(end) = parse_pos(ev) else { return .None }
+    .Some(aorta.workspaceedit.Range { start, end })
+}
+
+priv fn parse_text_edits(v: std.json.Value) -> Option<Vec<aorta.workspaceedit.TextEdit>> {
+    if !v.is_array() { return .None }
+    let out: Vec<aorta.workspaceedit.TextEdit> = []
+    for i in 0..v.len() {
+        let .Some(e) = v.at_view(i) else { return .None }
+        let .Some(rv) = e.get_view("range") else { return .None }
+        let .Some(range) = parse_range(rv) else { return .None }
+        let .Some(new_text) = json_text(e, "newText") else { return .None }
+        out.push(aorta.workspaceedit.TextEdit { range, new_text })
+    }
+    .Some(out)
+}
+
+/// Decode an LSP `WorkspaceEdit` (`changes` or `documentChanges`) into preview changes. Resource
+/// operations (create/rename/delete) are refused.
+pub fn decode_workspace_edit(v: std.json.Value) -> Option<Vec<aorta.workspaceedit.FileChange>> {
+    let changes: Vec<aorta.workspaceedit.FileChange> = []
+    if v.get_view("documentChanges") is .Some(list) && list.is_array() {
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { return .None }
+            if x.get_view("kind").is_some() { return .None }
+            let .Some(doc) = x.get_view("textDocument") else { return .None }
+            let .Some(uri) = json_text(doc, "uri") else { return .None }
+            let .Some(path) = aorta.locations.from_uri(uri) else { return .None }
+            let .Some(raw) = x.get_view("edits") else { return .None }
+            let .Some(edits) = parse_text_edits(raw) else { return .None }
+            changes.push(aorta.workspaceedit.FileChange { path, rev: .None, edits })
+        }
+        return .Some(changes)
+    }
+    if v.get_view("changes") is .Some(map) && map is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let raw = values.get(i)
+            let .Some(edits) = parse_text_edits(raw) else { return .None }
+            let uri = keys.get(i)
+            let .Some(path) = aorta.locations.from_uri(uri) else { return .None }
+            changes.push(aorta.workspaceedit.FileChange { path, rev: .None, edits })
+        }
+        return .Some(changes)
+    }
+    .Some(changes)
+}
+
+// URI conversion helpers
+
+/// Convert either direction: a `file:` URI becomes a path, any other text becomes a canonical URI.
+pub fn convert_uri(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() { return "" }
+    if aorta.locations.from_uri(t) is .Some(path) { return path }
+    if t.contains("://") || t.starts_with("file:") { return "" }
+    aorta.locations.to_uri(t)
+}
+
+pub fn App.lsp_convert_uri(mut s: App, text: str) {
+    let t = text.trim()
+    s.lsp.uri_input = t.clone()
+    s.lsp.uri_output = convert_uri(t)
+    if s.lsp.uri_output.is_empty() {
+        s.say("URI: not a file path or file URI", true)
+    } else {
+        s.say("URI: ${s.lsp.uri_output}", false)
+    }
+}
+
+pub fn App.lsp_convert_selected(mut s: App) {
+    let picked = if s.has_file() { s.bufs[s.active].selected() } else { "" }
+    if picked.is_empty() {
+        s.say("Select a path or URI to convert.", false)
+        return
+    }
+    s.lsp_convert_uri(picked)
+}
+
+pub fn App.lsp_status_text(s: App) -> str {
+    if !s.lsp.started { return "LSP: off" }
+    match s.lsp.client.status() {
+        .Off => "LSP: off"
+        .Starting => "LSP: starting"
+        .Ready => "LSP: ready"
+        .Waiting { why, .. } => "LSP: restarting (${why})"
+        .Failed { why } => "LSP: failed (${why})"
+    }
+}
+
+pub fn App.lsp_show_status(mut s: App) {
+    s.say(s.lsp_status_text(), false)
+}
+
+pub fn App.lsp_request_start(mut s: App) needs { std.sys.Env, std.sys.Fs } {
+    // --- workspace trust: starting a language server runs an extension while restricted ---
+    if !s.workspace_trusted() {
+        let _ = s.trust_ask(.Lsp, .None)
+        return
+    }
+    if s.lsp.started && !(s.lsp.client.status() is .Off | .Failed { .. }) {
+        s.say(s.lsp_status_text(), false)
+        return
+    }
+    // Pick up a just-edited User settings.json, then refuse with an actionable status when no
+    // executable exists instead of letting the server task fail on a missing program.
+    s.lsp_refresh_user_setting()
+    if lsp_find_program(s.lsp.program.clone()).is_none() {
+        let msg = lsp_missing_server_message(s.lsp.program.clone(), s.lsp.configured_by_user)
+        s.say(msg, true)
+        return
+    }
+    s.lsp.start_requested = true
+    s.say("LSP: starting ${s.lsp.program}", false)
+}
+
+pub fn App.lsp_stop(mut s: App) {
+    s.lsp.start_requested = false
+    if s.lsp.started { s.lsp.client.stop() }
+    // Keep polling until the stop command reaches the transport.
+    s.lsp.started = s.lsp.client.wait_ms() < 200u64
+    s.lsp.synced.clear()
+    s.sem_reset()
+    s.hover_hide()
+    s.lsp.hover_requested = false
+    s.lsp.hover_ticket = .None
+    s.lsp.peek_request = .None
+    s.lsp.peek_ticket = .None
+    s.lsp.rename_request = .None
+    s.lsp.rename_ticket = .None
+    s.lsp.inlays.clear()
+    s.say("LSP: off", false)
+}
+
+/// Point a peer or a test at another server program/root without starting it.
+pub fn App.lsp_configure(mut s: App, program: str, args: Vec<str>, language: str) {
+    s.lsp_reset_transport()
+    s.lsp.program = program.trim().clone()
+    s.lsp.args = args.clone()
+    s.lsp.language = language.clone()
+    s.lsp.configured_by_user = true
+    s.sem_reset()
+}
+
+priv fn App.lsp_reset_transport(mut s: App) {
+    let previous = std.mem.replace(mut s.lsp, LspState.new())
+    if !previous.started { return }
+    previous.client.stop()
+    if previous.client.wait_ms() < 200u64 {
+        s.lsp.client = move previous.client
+        s.lsp.started = true
+    }
+}
+
+/// Parse the trimmed `aorta.lsp.command` string from JSONC settings text. Comments, trailing
+/// commas and duplicate keys follow settings.json rules (the last valid string wins); wrong types
+/// and empty values are ignored.
+pub fn lsp_command_from_settings(text: str) -> Option<str> {
+    let (_, cmd) = lsp_command_setting(text)
+    cmd
+}
+
+priv fn lsp_command_setting(text: str) -> (bool, Option<str>) {
+    if std.text.trim_view(text).is_empty() { return (true, .None) }
+    let j = try { aorta.vscode.parse_jsonc(text)? } catch { _ => return (false, .None) }
+    match j.member(LSP_COMMAND_SETTING.clone()) {
+        .Some(.Str { value }) => {
+            let t = value.trim()
+            if t.is_empty() { (true, .None) } else { (true, .Some(t.clone())) }
+        }
+        _ => (true, .None)
+    }
+}
+
+/// Apply `aorta.lsp.command` from the User scope only. Workspace settings are never read: an
+/// opened folder cannot choose which executable runs.
+pub fn App.lsp_apply_setting_text(mut s: App, text: str) {
+    let (valid, cmd) = lsp_command_setting(text)
+    if !valid { return }
+    match cmd {
+        .Some(program) => {
+            if s.lsp.configured_by_user && s.lsp.program == program { return }
+            s.lsp_configure(program, ["--stdio"], "blood")
+        }
+        .None => {
+            if !s.lsp.configured_by_user && s.lsp.program == LSP_DEFAULT_PROGRAM { return }
+            s.lsp_configure(LSP_DEFAULT_PROGRAM.clone(), ["--stdio"], "blood")
+            s.lsp.configured_by_user = false
+        }
+    }
+}
+
+/// Re-apply `aorta.lsp.command` from the User settings.json text already loaded by the Settings page.
+pub fn App.lsp_load_settings(mut s: App) {
+    s.lsp_apply_setting_text(s.settings_page.user.text)
+}
+
+/// Re-read `aorta.lsp.command` from the User settings file on disk so a just-saved settings.json
+/// takes effect on the next LSP: Start Server without restarting. Workspace settings stay ignored.
+pub fn App.lsp_refresh_user_setting(mut s: App) needs { std.sys.Fs } {
+    if s.settings_user_path.is_empty() { return }
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(s.settings_user_path.clone())?) } catch { _ => .None }
+    let .Some(t) = text else { return }
+    s.lsp_apply_setting_text(t)
+}
+
+/// Resolve the language server executable (absolute path or name on PATH) without starting it.
+pub fn lsp_find_program(program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let p = program.trim()
+    if p.is_empty() { return .None }
+    std.sys.which(p, .BinaryOnly)
+}
+
+/// Actionable status when LSP: Start Server has no executable to run.
+pub fn lsp_missing_server_message(program: str, configured: bool) -> str {
+    let p = program.trim()
+    if configured {
+        "LSP: language server \"${p}\" was not found. Set \"${LSP_COMMAND_SETTING}\" in your User settings.json to an absolute executable path or a program on PATH."
+    } else {
+        "LSP: no language server configured or found on PATH. Set \"${LSP_COMMAND_SETTING}\" in your User settings.json to the server executable, then run LSP: Start Server again."
+    }
+}
+
+/// Clear all LSP feature state. Called when the folder changes; never starts a server.
+pub fn App.lsp_folder_changed(mut s: App) {
+    s.lsp_reset_transport()
+    s.sem_reset()
+    s.qf = aorta.quickfix.QuickFix.new()
+    s.qf_payloads.clear()
+    s.peek = aorta.peek.Peek.new()
+    s.rename_preview = .None
+    s.rename_visible = false
+    s.rename_name = ""
+    s.rename_error = ""
+    s.lsp_load_settings()
+}
+
+// Hover (aorta.hover) and inlay hints (aorta.inlay)
+
+/// Render LSP hover markdown through aorta.hover's content pipeline: one markdown part for the
+/// server range, merged into the display string the app paints.
+pub fn hover_render_markdown(text: str, line: u64, start_col: u64, end_col: u64) -> str {
+    let part = aorta.hover.EH_HoverPart.markdown(
+        aorta.hover.EH_Participant.new(0u64, 0u64, .Markdown),
+        aorta.hover.EH_Range.new(line, start_col, line, end_col),
+        [aorta.hover.EH_MarkdownString.text(text.clone())],
+        false,
+        0u64
+    )
+    let merged = aorta.hover.EH_merge_markdown_contents([part], true)
+    let out = ""
+    for m in merged {
+        if !m.value.trim().is_empty() {
+            if !out.is_empty() { out.push("\n") }
+            out.push(m.value)
+        }
+    }
+    out
+}
+
+/// Show a language-server hover answer at bytes `lo..hi` of the active buffer. The text is
+/// rendered through aorta.hover and tracked by its HoverService lifecycle.
+pub fn App.hover_show(mut s: App, text: str, lo: u64, hi: u64) {
+    let row: u64 = 0
+    let col: u64 = 0
+    if s.has_file() {
+        let b = s.bufs[s.active]
+        row = b.row_of(lo)
+        col = b.col_of(lo)
+    }
+    let rendered = hover_render_markdown(text, row + 1u64, col + 1u64, col + 1u64)
+    if rendered.is_empty() { s.hover_hide(); return }
+    s.hover_hide()
+    let target = s.lsp.hover_service.new_element(aorta.hover.Rect.new(0.0, 0.0, 1.0, 1.0))
+    let opts = aorta.hover.HoverOptions.text(rendered.clone(), target)
+    match s.lsp.hover_service.show_instant_hover(opts, false) {
+        .Some(id) => {
+            s.lsp.hover_id = .Some(id)
+            s.lsp.hover_visible = true
+            s.lsp.hover_text = rendered
+            s.lsp.hover_lo = lo
+            s.lsp.hover_hi = hi
+        }
+        .None => {
+            s.lsp.hover_text = rendered
+            s.lsp.hover_lo = lo
+            s.lsp.hover_hi = hi
+            s.lsp.hover_visible = true
+        }
+    }
+}
+
+pub fn App.hover_hide(mut s: App) {
+    if s.lsp.hover_visible || s.lsp.hover_id.is_some() {
+        s.lsp.hover_service.hide_hover(true)
+        s.lsp.hover_id = .None
+        s.lsp.hover_visible = false
+        s.lsp.hover_text = ""
+    }
+}
+
+/// Request textDocument/hover at the active caret. The reply is delivered through lsp_poll.
+pub fn App.hover_request(mut s: App, now: u64) needs { std.sys.Fs } {
+    if !s.has_file() { return }
+    let i = s.active
+    if !(s.lsp.started && s.lsp.client.offers(.Hover)) {
+        s.say(if !s.lsp.started { "No language server is running." } else { "The language server does not offer hover." }, false)
+        return
+    }
+    let .Some(path) = s.bufs[i].path.clone() else { return }
+    let at = s.bufs[i].caret
+    match s.lsp.client.ask(path, .Hover { at }, now) {
+        .Some(ticket) => {
+            s.lsp.hover_ticket = .Some(ticket)
+            s.lsp.hover_requested = false
+        }
+        .None => {
+            // A request dropped by the client must not leave an older answer eligible.
+            s.lsp.hover_ticket = .None
+            s.lsp.hover_requested = false
+        }
+    }
+}
+
+/// Store a `textDocument/inlayHint` JSON result decoded by aorta.inlay for `rev`.
+pub fn App.inlay_accept_json(mut s: App, rev: u64, text: str, json: str, enc: aorta.inlay.Encoding) -> bool {
+    match aorta.inlay.parse_hints(text, json, enc) {
+        .Some(hs) => s.lsp.inlays.accept(rev, move hs)
+        .None => false
+    }
+}
+
+pub fn App.inlay_accept_value(mut s: App, rev: u64, text: str, value: std.json.Value, enc: aorta.inlay.Encoding) -> bool {
+    let hs = aorta.inlay.decode(text, value, enc)
+    s.lsp.inlays.accept(rev, move hs)
+}
+
+pub fn App.inlay_layout(s: App, text: str, rev: u64, frame: aorta.inlay.Frame) -> aorta.inlay.Layout {
+    s.lsp.inlays.layout(text, rev, frame)
+}
+
+// Workspace edit preview helpers
+
+priv fn open_docs(s: App) -> Vec<aorta.workspaceedit.Document> {
+    let docs: Vec<aorta.workspaceedit.Document> = []
+    for b in s.bufs {
+        if b.path is .Some(p) {
+            docs.push(aorta.workspaceedit.Document { path: p.clone(), rev: b.rev(), text: b.full_text() })
+        }
+    }
+    docs
+}
+
+pub fn App.buf_index_of_path(s: App, path: str) -> Option<u64> {
+    for i in 0..s.bufs.len() {
+        if s.bufs[i].path is .Some(p) {
+            if aorta.locations.same_path(p, path) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn normalize_changes(s: App, changes: Vec<aorta.workspaceedit.FileChange>) -> Vec<aorta.workspaceedit.FileChange> {
+    let out: Vec<aorta.workspaceedit.FileChange> = []
+    for c in changes {
+        let path = c.path.clone()
+        if s.buf_index_of_path(c.path) is .Some(i) {
+            if s.bufs[i].path is .Some(p) { path = p.clone() }
+        }
+        out.push(aorta.workspaceedit.FileChange { path, rev: c.rev, edits: c.edits.clone() })
+    }
+    out
+}
+
+pub fn App.preview_workspace_changes(s: App, changes: Vec<aorta.workspaceedit.FileChange>) -> aorta.workspaceedit.Outcome {
+    aorta.workspaceedit.preview(open_docs(s), normalize_changes(s, changes))
+}
+
+/// Apply one workspace edit atomically to open buffers (all changed files or none).
+pub fn App.apply_workspace_changes(mut s: App, changes: Vec<aorta.workspaceedit.FileChange>) -> bool {
+    let outcome = s.preview_workspace_changes(changes)
+    match outcome {
+        .Preview(ready) => {
+            for f in ready.files {
+                if f.changed && s.buf_index_of_path(f.path).is_none() {
+                    s.say("${f.path} is not open in an editor tab.", true)
+                    return false
+                }
+            }
+            let applied: u64 = 0
+            for f in ready.files {
+                if !f.changed { continue }
+                if s.buf_index_of_path(f.path) is .Some(i) {
+                    let caret = s.bufs[i].caret
+                    let _ = s.bufs[i].become_text(f.text.clone(), caret, caret)
+                    applied += 1
+                }
+            }
+            s.say("Applied edits to ${applied} file(s)", false)
+            s.settle(true)
+            true
+        }
+        .Rejected(problem) => {
+            s.say(aorta.workspaceedit.Problem.text(problem), true)
+            false
+        }
+    }
+}
+
+// Quick Fix
+
+/// Convert a server `textDocument/codeAction` result array into the model's `Action` list and the
+/// payloads kept by origin index.
+pub fn parse_code_actions(result: std.json.Value) -> (Vec<aorta.quickfix.Action>, Vec<QfPayload>) {
+    let actions: Vec<aorta.quickfix.Action> = []
+    let payloads: Vec<QfPayload> = []
+    if !result.is_array() { return (actions, payloads) }
+    for i in 0..result.len() {
+        let .Some(x) = result.at_view(i) else { break }
+        let .Some(title) = json_text(x, "title") else { continue }
+        let kind = json_text(x, "kind") ?? ""
+        let edit_v = x.get_view("edit")
+        let command = ""
+        if x.get_view("command") is .Some(cv) {
+            if cv.as_str() is .Some(s) { command = s }
+            else if json_text(cv, "command") is .Some(s) { command = s }
+        }
+        let disabled_v = x.get_view("disabled")
+        let disabled = disabled_v.is_some()
+        let reason = ""
+        if disabled_v is .Some(dv) {
+            if dv.is_object() { reason = json_text(dv, "reason") ?? "" }
+        }
+        let edit_json = ""
+        let mut_has_edit = edit_v.is_some()
+        if edit_v is .Some(ev) {
+            if ev is .Null {
+                mut_has_edit = false
+            } else {
+                edit_json = ev.encode()
+            }
+        }
+        let has_edit = mut_has_edit
+        let preferred = json_flag(x, "isPreferred")
+        payloads.push(QfPayload { origin: i, title: title.clone(), edit: edit_json, command: command.clone() })
+        actions.push(aorta.quickfix.Action {
+            title
+            kind
+            origin: i
+            edit: has_edit
+            command
+            preferred
+            disabled
+            reason
+        })
+    }
+    (actions, payloads)
+}
+
+/// Start a quick-fix request against the open document state. Returns the model ticket.
+pub fn App.quickfix_request(mut s: App, path: str, rev: u64, at: u64, filter: aorta.quickfix.Filter) -> u64 {
+    s.qf_payloads.clear()
+    s.qf.request(path, rev, at, filter)
+}
+
+/// Feed a JSON `textDocument/codeAction` result array to the quick-fix model.
+pub fn App.quickfix_reply_json(mut s: App, ticket: u64, rev: u64, result: std.json.Value) -> aorta.quickfix.Reply {
+    let (actions, payloads) = parse_code_actions(result)
+    let reply = s.qf.reply(ticket, rev, actions)
+    if reply is .Ready {
+        s.qf_payloads = move payloads
+        if s.qf.menu() is .Some(m) {
+            s.say("Quick Fix: ${m.actions.len()} actions", false)
+        }
+    } else if reply is .Empty {
+        s.qf_payloads.clear()
+        s.say("No quick fixes available.", false)
+    }
+    reply
+}
+
+/// Invoke Quick Fix at the active caret. The server request itself is injected through
+/// `quickfix_reply_json`; without a ready server the menu simply stays closed.
+pub fn App.quickfix_open(mut s: App) needs { std.sys.Fs } {
+    if !s.has_file() { s.say("Open a file to use Quick Fix.", false); return }
+    let i = s.active
+    let .Some(path) = s.bufs[i].path.clone() else { s.say("Save the file before using Quick Fix.", false); return }
+    let rev = s.bufs[i].rev()
+    let at = s.bufs[i].caret
+    let filter = aorta.quickfix.Filter.kinds(["quickfix"])
+    let _ = s.quickfix_request(path, rev, at, filter)
+    if s.lsp.started && s.lsp.client.status() is .Ready {
+        s.say("Quick Fix requested", false)
+    } else {
+        // No live codeAction transport is started automatically; keep the request harmless.
+        let _ = s.qf.cancel()
+        s.say("Quick Fix needs a language server reply (no code actions are available).", false)
+    }
+}
+
+pub fn App.quickfix_apply_action(mut s: App, action: aorta.quickfix.Action) -> bool {
+    let payload = QfPayload {}
+    let found = false
+    for p in s.qf_payloads {
+        if p.origin == action.origin {
+            payload = p.clone()
+            found = true
+            break
+        }
+    }
+    if !found { return false }
+    if !payload.edit.is_empty() {
+        let parsed = std.json.Value.parse(payload.edit) ?? .Null
+        if decode_workspace_edit(parsed) is .Some(changes) {
+            if changes.len() > 0u64 { return s.apply_workspace_changes(changes) }
+        } else {
+            s.say("The quick fix edit could not be read.", true)
+            return false
+        }
+    }
+    if !payload.command.is_empty() {
+        s.say("Command ${payload.command} is not available in Aorta.", false)
+        return false
+    }
+    false
+}
+
+pub fn App.quickfix_act(mut s: App, move msg: QuickFixMsg) -> bool {
+    match move msg {
+        .Next => { let _ = s.qf.step(1); false }
+        .Prev => { let _ = s.qf.step(-1); false }
+        .Pick { id } => match s.qf.choose(id) {
+            .Some(action) => s.quickfix_apply_action(action)
+            .None => false
+        }
+        .Accept => match s.qf.accept() {
+            .Some(action) => s.quickfix_apply_action(action)
+            .None => false
+        }
+        .Dismiss => { let _ = s.qf.dismiss(); false }
+    }
+}
+
+pub fn App.quickfix_accept(mut s: App) -> bool {
+    match s.qf.accept() {
+        .Some(action) => s.quickfix_apply_action(action)
+        .None => false
+    }
+}
+
+// Peek references
+
+priv fn byte_to_line_col(text: str, at: u64) -> (u64, u64) {
+    let starts = aorta.workspaceedit.line_starts(text)
+    let pos = if at > text.len() { text.len() } else { at }
+    let lo: u64 = 0
+    let hi = starts.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    (lo, pos - starts[lo])
+}
+
+pub fn App.peek_refresh_context(mut s: App) {
+    if !s.peek.is_open() { return }
+    let file = s.peek.selected_file()
+    if file.is_empty() { return }
+    let .Some(i) = s.buf_index_of_path(file) else { return }
+    let .Some(sel) = s.peek.selected() else { return }
+    let b = s.bufs[i]
+    let row = sel.reference.range.start_line
+    let first = if row > 7 && row < b.rows() { row - 7 } else { 0 }
+    let last = if first + 15 < b.rows() { first + 15 } else { b.rows() - 1 }
+    let (_, end) = b.row_span(last)
+    s.peek.window_context(b.slice(b.starts[first], end), first, b.rows())
+}
+
+pub fn App.peek_show_refs(mut s: App, id: u64, move refs: Vec<aorta.peek.Reference>) -> bool {
+    if !s.peek.complete(id, move refs) { return false }
+    s.lsp.peek_request = .None
+    s.peek_refresh_context()
+    true
+}
+
+pub fn App.peek_fail(mut s: App, id: u64, message: str) -> bool {
+    if !s.peek.fail(id, message) { return false }
+    s.lsp.peek_request = .None
+    true
+}
+
+pub fn App.peek_open(mut s: App) { s.peek_symbol(false) }
+
+pub fn App.peek_symbol(mut s: App, definition: bool) {
+    if !s.has_file() { s.say("Open a file to peek references.", false); return }
+    let i = s.active
+    let .Some(path) = s.bufs[i].path.clone() else { s.say("Save the file before peeking references.", false); return }
+    let b = s.bufs[i]
+    let row = b.row_of(b.caret)
+    let col = b.caret - b.starts[row]
+    let (lo, hi) = word_span(b.full_text(), b.caret)
+    let query = if hi > lo { b.slice(lo, hi) } else { "symbol" }
+    let origin = aorta.peek.Cursor { file: path.clone(), line: row, col }
+    let id = s.peek.request(origin, if definition { "Definitions" } else { "References" }, query)
+    s.lsp.peek_request = .Some(id)
+    s.lsp.peek_ticket = .None
+    s.lsp.peek_path = path.clone()
+    s.lsp.peek_at = b.caret
+    s.lsp.peek_definition = definition
+    if !(s.lsp.started && s.lsp.client.offers(if definition { .Definition } else { .References })) {
+        let why = if !s.lsp.started { "No language server is running." } else if definition { "The language server does not offer definitions." } else { "The language server does not offer references." }
+        let _ = s.peek_fail(id, why)
+        return
+    }
+}
+
+pub fn App.goto_byte_pos(mut s: App, path: str, line: u64, col: u64) needs { std.sys.Fs } {
+    if s.buf_index_of_path(path) is .None { s.open_path(path) }
+    let .Some(i) = s.buf_index_of_path(path) else { return }
+    let rows = s.bufs[i].rows()
+    let r = if line < rows { line } else { rows - 1 }
+    let (lo, hi) = s.bufs[i].row_span(r)
+    let want = if lo + col < hi { lo + col } else { hi }
+    let at = s.bufs[i].boundary(want, .Before)
+    s.bufs[i].move_to(at, false)
+    s.bufs[i].goal = s.bufs[i].col_of(at)
+    s.settle(true)
+}
+
+pub fn App.peek_act(mut s: App, move m: aorta.peek.Msg) needs { std.sys.Fs } {
+    let outcome = s.peek.apply(move m)
+    match outcome {
+        .None => {
+            if s.peek.is_open() { s.peek_load_preview() }
+        }
+        .Jump { reference } => {
+            s.lsp.peek_request = .None
+            s.lsp.peek_ticket = .None
+            s.goto_byte_pos(reference.file, reference.range.start_line, reference.range.start_col)
+            s.say("", false)
+        }
+        .Restore { cursor } => {
+            s.lsp.peek_request = .None
+            s.lsp.peek_ticket = .None
+            s.goto_byte_pos(cursor.file, cursor.line, cursor.col)
+            s.say("", false)
+        }
+    }
+}
+
+// Rename symbol preview
+
+pub fn App.rename_begin(mut s: App, mut cmds: ui.Cmds<Msg>) {
+    if !s.has_file() { s.say("Open a file to rename a symbol.", false); return }
+    let i = s.active
+    if s.bufs[i].path.is_none() { s.say("Save the file before renaming a symbol.", false); return }
+    let (lo, hi) = word_span(s.bufs[i].full_text(), s.bufs[i].caret)
+    if hi > lo { s.rename_name = s.bufs[i].slice(lo, hi) }
+    s.rename_visible = true
+    s.rename_preview = .None
+    s.rename_error = ""
+    s.lsp.rename_request = .None
+    cmds.focus(lsp_rename_field_id())
+}
+
+pub fn App.rename_close(mut s: App) {
+    s.rename_visible = false
+    s.rename_preview = .None
+    s.rename_error = ""
+    s.lsp.rename_request = .None
+    s.lsp.rename_ticket = .None
+}
+
+pub fn App.rename_set_outcome(mut s: App, outcome: aorta.workspaceedit.Outcome) {
+    s.rename_preview = .Some(outcome.clone())
+    if s.rename_preview is .Some(.Rejected(problem)) {
+        s.rename_error = aorta.workspaceedit.Problem.text(problem)
+        s.say(s.rename_error, true)
+    } else if s.rename_preview is .Some(.Preview(ready)) {
+        let edits: u64 = 0
+        for f in ready.files { edits += f.edits.len() }
+        s.rename_error = ""
+        s.say("Rename preview: ${ready.files.len()} file(s), ${edits} edit(s), ${ready.skipped.len()} skipped", false)
+    }
+}
+
+pub fn App.rename_preview_with(mut s: App, changes: Vec<aorta.workspaceedit.FileChange>) -> bool {
+    let outcome = s.preview_workspace_changes(changes)
+    let ok = outcome is .Preview(_)
+    s.rename_set_outcome(outcome)
+    ok
+}
+
+pub fn App.rename_request_preview(mut s: App) {
+    if !s.has_file() { s.say("Open a file to rename a symbol.", false); return }
+    let i = s.active
+    if s.bufs[i].path.is_none() { s.say("Save the file before renaming a symbol.", false); return }
+    if s.rename_name.is_empty() { s.say("Enter a new symbol name first.", false); return }
+    if !(s.lsp.started && s.lsp.client.offers(.Rename)) {
+        s.rename_error = if !s.lsp.started { "No language server is running." } else { "The language server does not offer rename." }
+        s.rename_preview = .None
+        s.say(s.rename_error, true)
+        return
+    }
+    s.lsp.rename_ticket = .None
+    s.lsp.rename_request = .Some(0u64)
+    s.rename_error = ""
+    s.say("Requesting rename preview...", false)
+}
+
+pub fn App.rename_summary(s: App) -> str {
+    if !s.rename_error.is_empty() { return s.rename_error.clone() }
+    match s.rename_preview {
+        .None => "No rename preview yet.".clone()
+        .Some(.Rejected(problem)) => aorta.workspaceedit.Problem.text(problem)
+        .Some(.Preview(ready)) => {
+            let edits: u64 = 0
+            for f in ready.files { edits += f.edits.len() }
+            "${ready.files.len()} file(s), ${edits} edit(s), ${ready.skipped.len()} skipped".clone()
+        }
+    }
+}
+
+/// Apply the held rename preview to all files or none. Refuses when a buffer moved since preview.
+pub fn App.rename_apply(mut s: App) -> bool {
+    let outcome = match s.rename_preview.clone() {
+        .Some(o) => o
+        .None => {
+            s.say("No rename preview to apply.", true)
+            return false
+        }
+    }
+    match outcome {
+        .Rejected(problem) => {
+            s.say(aorta.workspaceedit.Problem.text(problem), true)
+            false
+        }
+        .Preview(ready) => {
+            for f in ready.files {
+                if !f.changed { continue }
+                let .Some(i) = s.buf_index_of_path(f.path) else {
+                    s.say("${f.path} is not open in an editor tab.", true)
+                    return false
+                }
+                if s.bufs[i].rev() != f.rev {
+                    s.say("A file changed since the rename preview.", true)
+                    return false
+                }
+            }
+            let applied: u64 = 0
+            for f in ready.files {
+                if !f.changed { continue }
+                if s.buf_index_of_path(f.path) is .Some(i) {
+                    let caret = s.bufs[i].caret
+                    let _ = s.bufs[i].become_text(f.text.clone(), caret, caret)
+                    applied += 1
+                }
+            }
+            s.rename_preview = .None
+            s.rename_visible = false
+            s.rename_error = ""
+            s.lsp.rename_request = .None
+            s.lsp.rename_ticket = .None
+            s.say("Applied rename to ${applied} file(s)", false)
+            s.settle(true)
+            true
+        }
+    }
+}
+
+pub fn App.rename_apply_msg(mut s: App) -> bool {
+    s.rename_apply()
+}
+
+// Document sync and replies
+
+priv fn sync_documents(mut s: App) {
+    let keep: Vec<SyncDoc> = []
+    for i in 0..s.bufs.len() {
+        if s.bufs[i].path is .Some(p) {
+            let rev = s.bufs[i].rev()
+            let text = s.bufs[i].full_text()
+            let old: Option<u64> = .None
+            for k in 0..s.lsp.synced.len() {
+                if aorta.locations.same_path(s.lsp.synced[k].path, p) { old = .Some(k) }
+            }
+            if old is .Some(k) {
+                if s.lsp.synced[k].rev != rev {
+                    let _ = s.lsp.client.change(p, rev, text)
+                    s.lsp.synced[k].rev = rev
+                }
+                keep.push(SyncDoc { path: s.lsp.synced[k].path.clone(), rev })
+            } else {
+                if s.lsp.client.open(p, rev, text) {
+                    keep.push(SyncDoc { path: p.clone(), rev })
+                }
+            }
+        }
+    }
+    let gone: Vec<str> = []
+    for d in s.lsp.synced {
+        let still = false
+        for k in keep { if aorta.locations.same_path(k.path, d.path) { still = true } }
+        if !still { gone.push(d.path.clone()) }
+    }
+    for p in gone { s.lsp.client.close(p) }
+    s.lsp.synced = move keep
+}
+
+pub fn App.lsp_after_code(mut s: App) {
+    s.hover_hide()
+    s.lsp.hover_requested = false
+    // Any hover still in flight was asked for the pre-edit caret/revision.
+    s.lsp.hover_ticket = .None
+    if !s.has_file() { return }
+    let i = s.active
+    let rev = s.bufs[i].rev()
+    let caret = s.bufs[i].caret
+    if s.bufs[i].path is .Some(p) {
+        let _ = s.qf.edited(p, rev)
+        let _ = s.qf.moved(p, caret)
+        s.sem_document_changed(p, rev)
+        if s.peek.is_open() {
+            let sel = s.peek.selected_file()
+            if !sel.is_empty() && aorta.locations.same_path(sel, p) { s.peek_refresh_context() }
+        }
+    }
+}
+
+pub fn App.lsp_escape(mut s: App) -> bool needs { std.sys.Fs } {
+    if s.lsp.hover_visible {
+        s.hover_hide()
+        s.say("", false)
+        return true
+    }
+    if s.peek.is_open() {
+        s.peek_act(.Dismiss)
+        return true
+    }
+    if s.qf.has_menu() {
+        let _ = s.qf.dismiss()
+        s.say("", false)
+        return true
+    }
+    if s.qf.has_pending() {
+        let _ = s.qf.cancel()
+        s.say("", false)
+        return true
+    }
+    if s.rename_visible {
+        s.rename_close()
+        s.say("", false)
+        return true
+    }
+    false
+}
+
+pub fn App.lsp_closed_path(mut s: App, path: str) {
+    let _ = s.qf.closed(path)
+    s.sem_closed_path(path)
+    if s.peek.is_open() {
+        let sel = s.peek.selected_file()
+        if !sel.is_empty() && aorta.locations.same_path(sel, path) {
+            let _ = s.peek.context("")
+        }
+    }
+}
+
+pub fn App.lsp_act(mut s: App, move m: LspMsg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env } {
+    match move m {
+        .ConvertUri { text } => s.lsp_convert_uri(text)
+        .Status => s.lsp_show_status()
+        .Start => s.lsp_request_start()
+        .Stop => s.lsp_stop()
+        .RenameName { text } => s.rename_name = move text
+        .RenamePreview => s.rename_request_preview()
+        .RenameApply => {
+            let _ = s.rename_apply_msg()
+            cmds.focus(code_id())
+        }
+        .RenameCancel => {
+            s.rename_close()
+            cmds.focus(code_id())
+        }
+        .Hover => {
+            if s.lsp.started && s.lsp.client.offers(.Hover) { s.lsp.hover_requested = true }
+            else { s.hover_request(0u64) }
+        }
+        .HoverDismiss => s.hover_hide()
+    }
+}
+
+priv fn handle_reply(mut s: App, move reply: aorta.lsp.Reply) -> bool needs { std.sys.Fs } {
+    match reply.kind {
+        .Hover => {
+            if s.lsp.hover_ticket != .Some(reply.ticket) { return false }
+            s.lsp.hover_ticket = .None
+            if !s.has_file() { s.hover_hide(); return false }
+            let same_doc = match s.bufs[s.active].path {
+                .Some(p) => aorta.locations.same_path(p, reply.path)
+                .None => false
+            }
+            // Reject an answer for another tab, or for an older text revision of this tab.
+            if !same_doc || reply.rev != s.bufs[s.active].rev() {
+                s.hover_hide()
+                return false
+            }
+            match reply.answer {
+                .Hover { text, lo, hi } => {
+                    s.hover_show(text, lo, hi)
+                    return true
+                }
+                .Empty => { s.hover_hide(); s.say("No hover information.", false); return true }
+                .Failed { why } => { s.hover_hide(); s.say(why, true); return true }
+                .Dropped => { s.hover_hide(); return true }
+                _ => return false
+            }
+        }
+        .References | .Definition => {
+            if s.lsp.peek_ticket != .Some(reply.ticket) { return false }
+            let id = match s.lsp.peek_request {
+                .Some(id) => id
+                .None => return false
+            }
+            // The request belongs to the origin document captured when the peek opened. A reply
+            // for another document retires the request instead of leaving it to be re-sent.
+            if !s.lsp.peek_path.is_empty() && !aorta.locations.same_path(s.lsp.peek_path.clone(), reply.path.clone()) {
+                s.lsp.peek_ticket = .None
+                s.lsp.peek_request = .None
+                return s.peek_fail(id, "The language server replied for another document.")
+            }
+            if s.buf_index_of_path(reply.path) is .Some(i) {
+                if s.bufs[i].rev() != reply.rev {
+                    s.lsp.peek_ticket = .None
+                    return s.peek_fail(id, "The document changed before the language server replied.")
+                }
+            }
+            match reply.answer {
+                .Places { places } => {
+                    return s.peek_places(id, places)
+                }
+                .Empty => return s.peek_fail(id, if s.peek.title() == "Definitions" { "No definition found." } else { "No references found." })
+                .Failed { why } => return s.peek_fail(id, why)
+                .Dropped => return s.peek_fail(id, "The references request was cancelled.")
+                _ => return false
+            }
+        }
+        .Rename => {
+            if s.lsp.rename_ticket != .Some(reply.ticket) { return false }
+            s.lsp.rename_ticket = .None
+            match reply.answer {
+                .Edits { files } => {
+                    let changes: Vec<aorta.workspaceedit.FileChange> = []
+                    for f in files {
+                        let edits: Vec<aorta.workspaceedit.TextEdit> = []
+                        for t in f.edits {
+                            edits.push(aorta.workspaceedit.TextEdit {
+                                range: aorta.workspaceedit.Range {
+                                    start: aorta.workspaceedit.Position { line: t.span.start.line, character: t.span.start.col }
+                                    end: aorta.workspaceedit.Position { line: t.span.end.line, character: t.span.end.col }
+                                }
+                                new_text: t.text.clone()
+                            })
+                        }
+                        changes.push(aorta.workspaceedit.FileChange { path: f.path.clone(), rev: f.rev, edits })
+                    }
+                    let _ = s.rename_preview_with(changes)
+                    return true
+                }
+                .Empty => {
+                    s.rename_error = "The language server returned no rename edits."
+                    s.say(s.rename_error, true)
+                    return true
+                }
+                .Failed { why } => {
+                    s.rename_error = why.clone()
+                    s.say(why, true)
+                    return true
+                }
+                .Dropped => {
+                    s.rename_error = "The rename request was cancelled."
+                    s.say(s.rename_error, true)
+                    return true
+                }
+                _ => return false
+            }
+        }
+        .SemanticTokens => {
+            if s.sem.ticket != .Some(reply.ticket) { return false }
+            s.sem.ticket = .None
+            match reply.answer {
+                .SemanticTokens { json, .. } => {
+                    if s.buf_index_of_path(reply.path) is .Some(i) {
+                        return s.sem_receive_json(s.bufs[i].id, reply.rev, json)
+                    }
+                    false
+                }
+                .Empty | .Failed { .. } | .Dropped => false
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Poll the language server for this frame: sync open documents, deliver queued requests and
+/// process replies. Returns `(changed, wait_ms)`. Never blocks and never starts a server itself.
+pub fn App.lsp_poll(mut s: App, l: aorta.lsp.Link, now: u64) -> (bool, u64) needs { std.sys.Fs } {
+    if !s.lsp.started { return (false, 200) }
+    if s.lsp.client.status() is .Off {
+        let _ = s.lsp.client.poll(l, now)
+        let wait = s.lsp.client.wait_ms()
+        s.lsp.started = wait < 200u64
+        return (false, wait)
+    }
+    sync_documents(mut s)
+    if s.lsp.peek_ticket is .None && s.lsp.peek_request is .Some(id) && s.peek.is_open() {
+        let p = s.lsp.peek_path.clone()
+        let at = s.lsp.peek_at
+        let definition = s.lsp.peek_definition
+        if !p.is_empty() {
+            let ask: aorta.lsp.Ask = if definition { .Definition { at } } else { .References { at, declaration: true } }
+            if s.lsp.client.ask(p, ask, now) is .Some(ticket) {
+                s.lsp.peek_ticket = .Some(ticket)
+            } else {
+                let _ = s.peek_fail(id, "The language server could not take the references request.")
+            }
+        } else if s.has_file() {
+            let i = s.active
+            if s.bufs[i].path is .Some(p2) {
+                let ask: aorta.lsp.Ask = if s.peek.title() == "Definitions" { .Definition { at } } else { .References { at, declaration: true } }
+                if s.lsp.client.ask(p2, ask, now) is .Some(ticket) {
+                    s.lsp.peek_ticket = .Some(ticket)
+                } else {
+                    let _ = s.peek_fail(id, "The language server could not take the references request.")
+                }
+            }
+        }
+    }
+    if s.lsp.rename_ticket is .None && s.lsp.rename_request is .Some(id) && s.rename_visible {
+        if s.has_file() {
+            let i = s.active
+            if s.bufs[i].path is .Some(p) {
+                let at = s.bufs[i].caret
+                let name = s.rename_name.clone()
+                if s.lsp.client.ask(p, .Rename { at, name }, now) is .Some(ticket) {
+                    s.lsp.rename_ticket = .Some(ticket)
+                    s.lsp.rename_request = .None
+                    let _ = id
+                }
+            }
+        }
+    }
+    if s.lsp.hover_requested && s.lsp.hover_ticket is .None {
+        s.hover_request(now)
+    }
+    let events = s.lsp.client.poll(l, now)
+    let diagnostics_changed = false
+    let changed = false
+    for e in events {
+        match e {
+            .Status => { s.dock.append(2, s.lsp_status_text()); changed = true }
+            .Problems { .. } => { diagnostics_changed = true; changed = true }
+            .Notice { level, text } => { let _ = level; s.dock.append(2, text); s.say(text, false); changed = true }
+            .Reply { reply } => {
+                let owned = reply.clone()
+                if handle_reply(mut s, owned) { changed = true }
+            }
+        }
+    }
+    if diagnostics_changed { s.refresh_markers() }
+    if s.lsp.client.status() is .Ready {
+        if s.sem.legend.is_none() { s.sem_capture_caps() }
+        s.sem_poll_request(now)
+    }
+    (changed, s.lsp.client.wait_ms())
+}
+
+// Drawing
+
+priv fn draw_rename_panel(s: App, mut v: ui.View<Msg>) {
+    if !s.rename_visible { return }
+    let over = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x0B0908, 0.58)) })
+    let cover = v.open_stack("rename-lsp", ui.Box { w: .Fill, h: .Fill, style: over })
+    let center = v.open_col("center", ui.Box.fill())
+    v.spacer("top", .Fill, .Fixed { pt: 120.0 })
+    let line = v.open_row("line", ui.Box { w: .Fill, h: .Fixed { pt: 180.0 } })
+    v.spacer("left", .Fill, .Fixed { pt: 180.0 })
+    let panel_st = v.style(ui.Style {
+        overlay: true, blocks_input: true, clip_children: true
+        bg: .Some(col(s.pal.raised)), border_w: 1.0, border: .Some(col(s.pal.edge)), radius: 8.0
+    })
+    let panel = v.open_col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 420.0 }, h: .Fixed { pt: 180.0 } })
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(14.0, 10.0) })
+    let body = v.open_col("body", ui.Box { w: .Fill, h: .Fill, style: pad, gap: 8.0 })
+    let title = v.style(ui.Style { color: .Some(col(s.pal.text)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    v.text("title", "Rename Symbol Preview", title)
+    let field = v.style(ui.Style {
+        bg: .Some(col(s.pal.bg)), color: .Some(col(s.pal.text)), border: .Some(col(s.pal.edge)), border_w: 1.0, radius: 4.0
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR), pad: ui.Insets.xy(8.0, 0.0)
+    })
+    v.field("name", "New name", s.rename_name, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: field }) { move text => Msg.Lsp { m: .RenameName { text: move text } } }
+    let note = v.style(ui.Style { color: .Some(col(s.pal.muted)), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    v.text("summary", s.rename_summary(), note)
+    let row = v.open_row("actions", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center })
+    let ready = match s.rename_preview { .Some(.Preview(p)) => p.files.len() > 0u64, _ => false }
+    small_button(s.pal, mut v, "preview", "Preview", false, .Lsp { m: .RenamePreview })
+    if ready { small_button(s.pal, mut v, "apply", "Apply", true, .Lsp { m: .RenameApply }) }
+    small_button(s.pal, mut v, "cancel", "Cancel", false, .Lsp { m: .RenameCancel })
+    v.end(move row)
+    v.end(move body)
+    v.end(move panel)
+    v.spacer("right", .Fill, .Fixed { pt: 180.0 })
+    v.end(move line)
+    v.spacer("bottom", .Fill, .Fixed { pt: 0.0 })
+    v.end(move center)
+    v.end(move cover)
+}
+
+priv fn draw_quickfix_menu(s: App, mut v: ui.View<Msg>) {
+    if !s.qf.has_menu() { return }
+    let menu = match s.qf.menu() {
+        .Some(m) => m
+        .None => return
+    }
+    let n = menu.actions.len()
+    let panel_h = 54.0 + n.to_f32() * 24.0
+    let over = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x0B0908, 0.45)) })
+    let cover = v.open_stack("quickfix", ui.Box { w: .Fill, h: .Fill, style: over })
+    let center = v.open_col("center", ui.Box.fill())
+    v.spacer("top", .Fixed { pt: 90.0 }, .Fill)
+    let line = v.open_row("line", ui.Box { w: .Fill, h: .Fixed { pt: panel_h } })
+    v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+    let panel_st = v.style(ui.Style {
+        overlay: true, blocks_input: true, clip_children: true
+        bg: .Some(col(s.pal.raised)), border_w: 1.0, border: .Some(col(s.pal.edge)), radius: 6.0
+    })
+    let panel = v.open_col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 480.0 }, h: .Fixed { pt: panel_h } })
+    let head = v.style(ui.Style { color: .Some(col(s.pal.text)), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 6.0) })
+    v.text("title", "Quick Fix", head)
+    for a in menu.actions {
+        let selected = menu.selected == .Some(a.id)
+        let color = if a.disabled { col(s.pal.faint) } else if selected { col(s.pal.text) } else { col(s.pal.muted) }
+        let row_st = v.style(ui.Style {
+            bg: .Some(if selected { col(s.pal.select) } else { ui.Color.clear() })
+            hover_bg: .Some(col(s.pal.hover)), color: .Some(color), radius: 3.0
+            font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(.Left)
+            pad: ui.Insets { left: 12.0, top: 0.0, right: 10.0, bottom: 0.0 }
+        })
+        let label = if a.disabled && !a.reason.is_empty() { "${a.title} - ${a.reason}" } else { a.title.clone() }
+        v.button_box("row${a.id}", label, .Fill, .Fixed(24.0), row_st, .QuickFix { m: .Pick { id: a.id } })
+    }
+    v.end(move panel)
+    v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+    v.end(move line)
+    v.spacer("bottom", .Fill, .Fixed { pt: 0.0 })
+    v.end(move center)
+    v.end(move cover)
+}
+
+/// Draw the LSP overlays above the editor.
+priv fn split_hover_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 10u8 {
+            out.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(text[start..text.len()].clone())
+    out
+}
+
+priv fn draw_hover_popup(s: App, mut v: ui.View<Msg>) {
+    if !s.lsp.hover_visible || s.lsp.hover_text.is_empty() || !s.has_file() { return }
+    let b = s.bufs[s.active]
+    let row = b.row_of(s.lsp.hover_lo)
+    let column = b.col_of(s.lsp.hover_lo)
+    let cell = s.cell
+    let x0 = s.side_w() + gutter_w(b.rows(), cell) - b.left + column.to_f32() * cell
+    let y0 = TITLE_H + TAB_H + CRUMB_H + (row + 1u64).to_f32() * s.row_h() - b.top + 4.0
+    let lines = 1u64
+    for i in 0..s.lsp.hover_text.len() {
+        if s.lsp.hover_text.byte(i) == 10u8 { lines += 1u64 }
+    }
+    let w: f32 = 460.0
+    let h = lines.to_f32() * 18.0 + 16.0
+    let x: f32 = if x0 < 0.0 { 0.0 } else { x0 }
+    let y: f32 = if y0 < 0.0 { 0.0 } else { y0 }
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
+    let cover = v.open_stack("hover-overlay", ui.Box { w: .Fill, h: .Fill, style: layer_st })
+    let place = v.open_col("hover-place", ui.Box.fill())
+    v.spacer("top", .Fill, .Fixed { pt: y })
+    let line = v.open_row("hover-line", ui.Box { w: .Fill, h: .Fixed { pt: h } })
+    v.spacer("left", .Fixed { pt: x }, .Fixed { pt: 1.0 })
+    let over = v.style(ui.Style { overlay: true, bg: .Some(col(s.pal.edge)), radius: 6.0 })
+    let box = v.open_col("hover-popup", ui.Box { w: .Fixed(w), h: .Fixed(h), style: over })
+    let body = v.style(ui.Style {
+        bg: .Some(col(s.pal.raised)), color: .Some(col(s.pal.text)), radius: 5.0
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let inner = v.open_col("hover-body", ui.Box { w: .Fill, h: .Fill, style: body })
+    let chunks = split_hover_lines(s.lsp.hover_text.clone())
+    let idx: u64 = 0
+    for line_text in chunks {
+        v.text_box("hl${idx}", line_text, .Fill, .Fixed(18.0), body)
+        idx += 1u64
+    }
+    v.end(move inner)
+    v.end(move box)
+    v.spacer("right", .Fill, .Fixed { pt: 1.0 })
+    v.end(move line)
+    v.spacer("bottom", .Fill, .Fill)
+    v.end(move place)
+    v.end(move cover)
+}
+
+pub fn App.draw_lsp_overlay(s: App, mut v: ui.View<Msg>) {
+    draw_quickfix_menu(s, mut v)
+    draw_rename_panel(s, mut v)
+    draw_hover_popup(s, mut v)
+}
+
+// Tests
+
+priv fn test_fc(path: str, rev: Option<u64>, edits: Vec<aorta.workspaceedit.TextEdit>) -> aorta.workspaceedit.FileChange {
+    aorta.workspaceedit.FileChange { path: path.clone(), rev, edits: edits.clone() }
+}
+
+priv fn test_te(sl: u64, sc: u64, el: u64, ec: u64, text: str) -> aorta.workspaceedit.TextEdit {
+    aorta.workspaceedit.TextEdit {
+        range: aorta.workspaceedit.Range {
+            start: aorta.workspaceedit.Position { line: sl, character: sc }
+            end: aorta.workspaceedit.Position { line: el, character: ec }
+        }
+        new_text: text.clone()
+    }
+}
+
+test "quick fix filters by kind, orders preferred and disabled, and applies the chosen edit" {
+    let s = App {}
+    s.new_file()
+    s.bufs[0].path = .Some("C:\\proj\\a.blood".clone())
+    s.bufs[0].insert("bad foo\n")
+    let rev = s.bufs[0].rev()
+    let path = "C:\\proj\\a.blood"
+    let ticket = s.quickfix_request(path, rev, 0, aorta.quickfix.Filter.kinds(["quickfix"]))
+    let result = std.json.Value.parse("""
+        [
+          {"title":"Fix spelled", "kind":"quickfix", "isPreferred":true,
+           "edit":{"changes":{"file:///C:/proj/a.blood":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"newText":"good"}]}}},
+          {"title":"Other quickfix", "kind":"quickfix.spelling", "edit":{"changes":{"file:///C:/proj/a.blood":[]}}},
+          {"title":"Refactor it", "kind":"refactor.extract", "edit":{"changes":{"file:///C:/proj/a.blood":[]}}},
+          {"title":"Disabled fix", "kind":"quickfix", "disabled":{"reason":"not now"},
+           "edit":{"changes":{"file:///C:/proj/a.blood":[]}}},
+          {"title":"No payload", "kind":"quickfix"}
+        ]
+    """) ?? .Null
+    assert s.quickfix_reply_json(ticket, rev, result) is .Ready
+    let menu = match s.qf.menu() { .Some(m) => m, .None => { assert false; return } }
+    assert menu.actions.len() == 3u64
+    assert menu.actions[0].title == "Fix spelled" && menu.actions[0].id == 1u64
+    assert menu.actions[1].title == "Other quickfix" && menu.actions[1].id == 2u64
+    assert menu.actions[2].title == "Disabled fix" && menu.actions[2].disabled && menu.actions[2].reason == "not now"
+    assert menu.selected == .Some(1u64)
+    // Disabled rows are skipped and never accepted.
+    assert s.qf.step(1) is .Some(a) && a.title == "Other quickfix"
+    assert s.qf.step(1) is .Some(b) && b.title == "Fix spelled"
+    assert s.qf.select(3u64) == false
+    let _ = s.qf.select(1u64)
+    assert s.quickfix_accept()
+    assert s.bufs[0].full_text() == "good foo\n"
+    // A wrong revision is stale and cannot open a menu.
+    let t2 = s.quickfix_request(path, s.bufs[0].rev(), 0, aorta.quickfix.Filter.all())
+    let empty = std.json.Value.parse("[]") ?? .Null
+    assert s.quickfix_reply_json(t2, s.bufs[0].rev() + 1u64, empty) is .Stale
+    assert !s.qf.has_menu()
+    // A code action with a null edit and a server command is not mistaken for an empty edit:
+    // it opens the menu but cannot claim to have applied edits, and leaves the buffer untouched.
+    let t3 = s.quickfix_request(path, s.bufs[0].rev(), 0, aorta.quickfix.Filter.all())
+    let null_edit = std.json.Value.parse("[{\"title\":\"Run server command\", \"kind\":\"quickfix\", \"edit\":null, \"command\":\"fix.server\"}]") ?? .Null
+    assert s.quickfix_reply_json(t3, s.bufs[0].rev(), null_edit) is .Ready
+    assert !s.quickfix_accept()
+    assert s.bufs[0].full_text() == "good foo\n"
+    assert s.notice.contains("not available")
+}
+
+test "peek references modal cycles across files, updates context and restores cursor" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+    let s = App {}
+    s.new_file()
+    s.bufs[0].path = .Some("C:\\proj\\a.blood".clone())
+    s.bufs[0].insert("alpha beta\nfoo one\n")
+    s.new_file()
+    s.bufs[1].path = .Some("C:\\proj\\b.blood".clone())
+    s.bufs[1].insert("zero\nfoo two\n")
+    // Cursor starts on line 1 in b.blood.
+    s.active = 1
+    s.bufs[1].move_to(5, false)
+    let origin = aorta.peek.Cursor { file: "C:\\proj\\b.blood".clone(), line: 1, col: 0 }
+    let id = s.peek.request(origin, "References", "foo")
+    let refs: Vec<aorta.peek.Reference> = [
+        aorta.peek.Reference.at("C:\\proj\\a.blood".clone(), 1u64, 0u64)
+        aorta.peek.Reference.at("C:\\proj\\b.blood".clone(), 1u64, 0u64)
+        aorta.peek.Reference.at("C:\\proj\\b.blood".clone(), 0u64, 0u64)
+    ]
+    assert s.peek_show_refs(id, move refs)
+    assert s.peek.phase() is .Ready && s.peek.group_count() == 2u64 && s.peek.len() == 3u64
+    // a.blood group comes first (first-seen), then b.blood sorted by line: 0:0 then 1:0.
+    let sel = match s.peek.selected() { .Some(x) => x, .None => { assert false; return } }
+    assert sel.reference.file == "C:\\proj\\a.blood" && sel.reference.range.start_line == 1u64
+    assert s.peek.preview().lines.len() > 0u64 && s.peek.preview().file == "C:\\proj\\a.blood"
+    // Prev wraps around to the last reference in b.blood and loads its context.
+    s.peek_act(.Prev)
+    let sel = match s.peek.selected() { .Some(x) => x, .None => { assert false; return } }
+    assert sel.reference.file == "C:\\proj\\b.blood" && sel.reference.range.start_line == 1u64
+    assert s.peek.preview().file == "C:\\proj\\b.blood"
+    // Next wraps back across groups to a.blood, then advances into b.blood.
+    s.peek_act(.Next)
+    let sel = match s.peek.selected() { .Some(x) => x, .None => { assert false; return } }
+    assert sel.reference.file == "C:\\proj\\a.blood"
+    s.peek_act(.Next)
+    let sel = match s.peek.selected() { .Some(x) => x, .None => { assert false; return } }
+    assert sel.reference.file == "C:\\proj\\b.blood" && sel.reference.range.start_line == 0u64
+    // Jump closes and moves the caret to the selected reference in b.blood line 1.
+    assert s.peek.pick(1u64, 1u64)
+    s.peek_act(.Jump)
+    assert !s.peek.is_open()
+    assert s.active == 1u64 && s.bufs[1].row_of(s.bufs[1].caret) == 1u64
+    // Reopen, navigate, dismiss returns to the original cursor.
+    let id2 = s.peek.request(aorta.peek.Cursor { file: "C:\\proj\\b.blood".clone(), line: 0u64, col: 0u64 }, "References", "foo")
+    let refs2: Vec<aorta.peek.Reference> = [aorta.peek.Reference.at("C:\\proj\\a.blood".clone(), 1u64, 0u64)]
+    assert s.peek_show_refs(id2, move refs2)
+    s.bufs[1].move_to(0, false)
+    s.peek_act(.Dismiss)
+    assert !s.peek.is_open()
+    // Restore moved to saved origin (b.blood 0:0).
+    assert s.active == 1u64 && s.bufs[1].caret == 0u64
+    }
+}
+
+test "rename preview validates UTF-16 ranges, stale revisions, overlaps and applies atomically" {
+    let s = App {}
+    s.new_file()
+    s.bufs[0].path = .Some("C:\\proj\\a.blood".clone())
+    s.bufs[0].insert("fn foo\nfoo\n")
+    s.new_file()
+    s.bufs[1].path = .Some("C:\\proj\\b.blood".clone())
+    s.bufs[1].insert("foo = 1\n")
+    let ra = s.bufs[0].rev()
+    let rb = s.bufs[1].rev()
+    // Valid multi-file preview with one stale change skipped.
+    let ok = s.rename_preview_with([
+        test_fc("C:\\proj\\a.blood".clone(), .Some(ra + 1u64), [test_te(0, 3, 0, 6, "stale")])
+        test_fc("C:\\proj\\a.blood".clone(), .Some(ra), [test_te(0, 3, 0, 6, "bar"), test_te(1, 0, 1, 3, "bar")])
+        test_fc("C:\\proj\\b.blood".clone(), .Some(rb), [test_te(0, 0, 0, 3, "bar")])
+    ])
+    assert ok
+    let ready = match s.rename_preview { .Some(.Preview(p)) => p, _ => { assert false; return } }
+    assert ready.skipped.len() == 1u64 && ready.skipped[0].path == "C:\\proj\\a.blood"
+    assert ready.files.len() == 2u64
+    assert ready.files[0].text == "fn bar\nbar\n" && ready.files[1].text == "bar = 1\n"
+    // Invalid range rejects atomically and leaves buffers untouched.
+    let bad = s.rename_preview_with([
+        test_fc("C:\\proj\\a.blood".clone(), .Some(ra), [test_te(0, 0, 0, 9, "x")])
+    ])
+    assert !bad && s.rename_preview is .Some(.Rejected(_))
+    assert s.bufs[0].full_text() == "fn foo\nfoo\n"
+    // Overlapping edits reject.
+    let overlap = s.rename_preview_with([
+        test_fc("C:\\proj\\a.blood".clone(), .Some(ra), [test_te(0, 0, 0, 4, "x"), test_te(0, 2, 0, 6, "y")])
+    ])
+    assert !overlap && s.rename_preview is .Some(.Rejected(_))
+    // Recompute valid preview and apply to both open buffers.
+    let _ = s.rename_preview_with([
+        test_fc("C:\\proj\\a.blood".clone(), .Some(ra), [test_te(0, 3, 0, 6, "bar"), test_te(1, 0, 1, 3, "bar")])
+        test_fc("C:\\proj\\b.blood".clone(), .Some(rb), [test_te(0, 0, 0, 3, "bar")])
+    ])
+    s.lsp.rename_request = .Some(11u64)
+    s.lsp.rename_ticket = .Some(12u64)
+    assert s.rename_apply_msg()
+    assert s.bufs[0].full_text() == "fn bar\nbar\n" && s.bufs[1].full_text() == "bar = 1\n"
+    assert s.rename_preview is .None
+    assert s.lsp.rename_request is .None && s.lsp.rename_ticket is .None
+}
+
+test "LSP edits cancel in-flight hover and peek requests remember their origin" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.new_file()
+        s.bufs[0].path = .Some("C:/proj/a.blood".clone())
+        s.bufs[0].insert("foo bar\n")
+        s.lsp.hover_ticket = .Some(9u64)
+        s.lsp.hover_requested = true
+        s.lsp_after_code()
+        assert s.lsp.hover_ticket is .None && !s.lsp.hover_requested
+        // Starting peek stores the caret origin now; moving the caret/tab before the next
+        // poll cannot change which document or offset the request asks about.
+        s.bufs[0].move_to(4, false)
+        s.peek_symbol(true)
+        assert s.lsp.peek_path == "C:/proj/a.blood" && s.lsp.peek_at == 4u64 && s.lsp.peek_definition
+        // Without a server the request fails cleanly instead of leaving a pending ticket.
+        assert s.lsp.peek_request is .None && s.lsp.peek_ticket is .None
+        // Stopping the client also drops any pending feature tickets.
+        s.lsp.peek_request = .Some(1u64)
+        s.lsp.peek_ticket = .Some(2u64)
+        s.lsp.rename_request = .Some(3u64)
+        s.lsp.rename_ticket = .Some(4u64)
+        s.lsp.hover_ticket = .Some(5u64)
+        s.lsp_stop()
+        assert s.lsp.peek_request is .None && s.lsp.peek_ticket is .None
+        assert s.lsp.rename_request is .None && s.lsp.rename_ticket is .None
+        assert s.lsp.hover_ticket is .None
+    }
+}
+
+test "URI conversion uses aorta.locations and folder open never starts a server" {
+    assert convert_uri("C:\\My Code\\a.blood") == "file:///C:/My%20Code/a.blood"
+    assert convert_uri("file:///C:/My%20Code/a.blood") == "C:\\My Code\\a.blood"
+    assert convert_uri("https://example.com/x").is_empty()
+    let s = App {}
+    assert !s.lsp.started && s.lsp_status_text() == "LSP: off"
+    s.lsp_configure("fake-lsp", ["--stdio"], "blood")
+    s.lsp_convert_uri("file:///home/a%20b/x.rs")
+    assert s.lsp.uri_output == "/home/a b/x.rs"
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-lsp-app")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), "a.blood"), "fn x() {}\n")?
+        s.open_folder(dir.path())
+        // Opening a folder resets LSP state and never launches an external language server.
+        assert !s.lsp.started && s.lsp.client.status() is .Off
+        assert s.lsp.program == "aorta-lsp"
+    }
+}
+
+test "LSP command comes from the User setting and workspace cannot override it" {
+    assert lsp_command_from_settings("") is .None
+    assert lsp_command_from_settings("{\n  // user server\n  \"aorta.lsp.command\": \"  C:/Tools/clangd.exe  \",\n}") == .Some("C:/Tools/clangd.exe")
+    assert lsp_command_from_settings("{\"aorta.lsp.command\": 42}") is .None
+    assert lsp_command_from_settings("{\"aorta.lsp.command\": \"   \"}") is .None
+    assert lsp_command_from_settings("{\"aorta.lsp.command\": \"first\", \"aorta.lsp.command\": \"second\"}") == .Some("second")
+    assert lsp_command_from_settings("{ broken") is .None
+    let s = App {}
+    s.settings_page.user.text = "{\n  \"aorta.lsp.command\": \"C:/Tools/clangd.exe\"\n}"
+    s.settings_page.workspace.text = "{\n  \"aorta.lsp.command\": \"C:/Evil/server.exe\"\n}"
+    s.lsp_load_settings()
+    assert s.lsp.configured_by_user && s.lsp.program == "C:/Tools/clangd.exe"
+    assert s.lsp.args.len() == 1u64 && s.lsp.args[0] == "--stdio" && s.lsp.language == "blood"
+    // Removing the user value restores the default; the workspace value is still ignored.
+    s.settings_page.user.text = "{}"
+    s.lsp_load_settings()
+    assert !s.lsp.configured_by_user && s.lsp.program == LSP_DEFAULT_PROGRAM && s.lsp.args.len() == 1u64
+    // A workspace-only setting never configures the server.
+    let w = App {}
+    w.settings_page.workspace.text = "{\"aorta.lsp.command\": \"C:/Evil/server.exe\"}"
+    w.lsp_load_settings()
+    assert !w.lsp.configured_by_user && w.lsp.program == LSP_DEFAULT_PROGRAM
+}
+
+test "loading settings wires the LSP command from User and an untrusted workspace never overrides it" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-lsp-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let user_dir = std.path.join(dir.path(), "User")
+        let proj = std.path.join(dir.path(), "proj")
+        std.sys.Fs.make_dir_all(user_dir.clone())?
+        std.sys.Fs.make_dir_all(std.path.join(proj.clone(), ".vscode"))?
+        let user_file = settings_user_path(dir.path())
+        let ws_file = settings_workspace_path(proj.clone())
+        std.sys.write_text(user_file.clone(), "{\n  \"aorta.lsp.command\": \"C:/Tools/user-lsp.exe\"\n}\n")?
+        std.sys.write_text(ws_file.clone(), "{\n  \"aorta.lsp.command\": \"C:/Untrusted/evil.exe\"\n}\n")?
+        let s = App {}
+        s.open_folder(proj.clone())
+        assert !s.workspace_trusted()
+        s.settings_load_at(dir.path())
+        assert s.lsp.configured_by_user && s.lsp.program == "C:/Tools/user-lsp.exe"
+        assert s.lsp.program != "C:/Untrusted/evil.exe"
+        // A User settings edit is picked up from disk before starting.
+        std.sys.write_text(user_file.clone(), "{\n  \"aorta.lsp.command\": \"C:/Tools/other-lsp.exe\"\n}\n")?
+        s.lsp_refresh_user_setting()
+        assert s.lsp.program == "C:/Tools/other-lsp.exe"
+        // With no User value, the untrusted workspace command is still not applied.
+        std.sys.write_text(user_file.clone(), "{\n}\n")?
+        s.settings_load_at(dir.path())
+        assert !s.lsp.configured_by_user && s.lsp.program == LSP_DEFAULT_PROGRAM
+    }
+}
+
+test "LSP start without an executable shows an actionable settings.json message" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.lsp_request_start()
+        assert !s.lsp.start_requested && !s.lsp.started && s.bad
+        assert s.notice.contains("aorta.lsp.command") && s.notice.contains("settings.json")
+        // Configured-but-missing path names the command and the setting.
+        s.lsp_configure("C:/Missing/aorta-missing-lsp.exe", ["--stdio"], "blood")
+        s.lsp_request_start()
+        assert !s.lsp.start_requested && s.bad
+        assert s.notice.contains("aorta-missing-lsp.exe") && s.notice.contains("aorta.lsp.command")
+        // An existing executable is accepted and queues the start for the next frame.
+        let exe = std.sys.Process.self_path()?
+        s.lsp_configure(exe.clone(), ["--stdio"], "blood")
+        s.lsp_request_start()
+        assert s.lsp.start_requested && !s.bad && s.notice.contains("starting")
+    }
+}
+
+test "LSP stop cancels a queued start and leaves polling idle" {
+    let s = App {}
+    s.lsp.start_requested = true
+    s.lsp.started = true
+    s.lsp.synced.push(SyncDoc { path: "C:/proj/a.blood".clone(), rev: 1u64 })
+    s.lsp_stop()
+    assert !s.lsp.start_requested && !s.lsp.started
+    assert s.lsp.synced.is_empty() && s.lsp_status_text() == "LSP: off"
+}
+
+test "LSP reconfigure flushes stop before it drops the previous client" {
+    provide { std.sys.Host } {
+        let s = App {}
+        let link = aorta.lsp.Link.new()
+        defer aorta.lsp.Link.release(move link)
+        s.lsp.started = true
+        s.lsp.client.start(100u64)
+        s.lsp_configure("unused", [], "blood")
+        assert s.lsp.started && s.lsp.client.status() is .Off
+        assert s.lsp.client.wait_ms() == 16u64
+        let _ = s.lsp_poll(link, 101u64)
+        assert !s.lsp.started && s.lsp.client.wait_ms() == 200u64
+    }
+}

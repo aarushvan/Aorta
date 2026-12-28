@@ -1,0 +1,610 @@
+/// Ported from VS Code 1.151.0:
+/// - src/vs/editor/contrib/editorState/browser/editorState.ts
+/// - src/vs/editor/contrib/editorState/browser/keybindingCancellation.ts
+/// - src/vs/editor/browser/stableEditorScroll.ts (StableEditorScrollState)
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// Pure, headless Blood port. There are no window, event-loop or observer objects here:
+///
+/// - An editor is supplied as an immutable snapshot (`EditorStateHost` / `ScrollEditor`).
+/// - Editor events are delivered explicitly to the cancellation token sources through
+///   `on_did_change_*` methods; those methods apply the same flag and range checks as
+///   upstream's event listeners.
+/// - Cancellation is value based (`CancellationTokenSource`, `CancellationToken`).
+///   Parent cancellation is observed as a snapshot at construction and can be propagated with
+///   `notify_parent_cancelled`.
+/// - `EditorCancellationRegistry` stands in for the `IEditorCancellationTokens` service
+///   (keybinding cancellation): it tracks active tokens in LIFO order and the
+///   `cancellableOperation` context key.
+namespace aorta.editorcore
+
+/// `CodeEditorStateFlag` (const enum upstream): Value = 1, Selection = 2, Position = 4, Scroll = 8.
+@derive(Copy, Eq, Show)
+pub enum CodeEditorStateFlag {
+    Value,
+    Selection,
+    Position,
+    Scroll,
+}
+
+pub fn CodeEditorStateFlag.to_int(f: CodeEditorStateFlag) -> u64 {
+    match f {
+        .Value => 1,
+        .Selection => 2,
+        .Position => 4,
+        .Scroll => 8,
+    }
+}
+
+/// Bitwise OR of all four flags, as upstream tests compute `allFlags`.
+pub fn code_editor_state_all_flags() -> u64 {
+    CodeEditorStateFlag.Value.to_int()
+        | CodeEditorStateFlag.Selection.to_int()
+        | CodeEditorStateFlag.Position.to_int()
+        | CodeEditorStateFlag.Scroll.to_int()
+}
+
+/// The fields an `ICodeEditor` stub can provide for `EditorState`. `model_uri` being `.Some`
+/// means `getModel()` returns a model; `model_version` mirrors `getVersionId()` and may be
+/// absent (`undefined` upstream). Scroll values are optional for the same reason.
+pub struct EditorStateHost {
+    pub model_uri: Option<str> = .None
+    pub model_version: Option<u64> = .None
+    pub position: Option<Position> = .None
+    pub selection: Option<Range> = .None
+    pub scroll_left: Option<f64> = .None
+    pub scroll_top: Option<f64> = .None
+}
+
+/// The model identity string upstream formats as `'{uri}#{version}'`, with the literal
+/// `undefined` when a stub's `getVersionId()` returns nothing. `.None` means no model.
+pub fn model_version_id(uri: Option<str>, version: Option<u64>) -> Option<str> {
+    match uri {
+        .Some(u) => {
+            let v = match version {
+                .Some(n) => std.text.show(n),
+                .None => "undefined",
+            }
+            .Some("${u}#${v}")
+        }
+        .None => .None,
+    }
+}
+
+/// Port of `EditorState`. Captures only the fields selected by `flags`.
+pub struct EditorState {
+    pub flags: u64
+    priv model_version_id: Option<str>
+    priv position: Option<Position>
+    priv selection: Option<Range>
+    priv scroll_left: Option<f64>
+    priv scroll_top: Option<f64>
+}
+
+pub fn EditorState.new(editor: EditorStateHost, flags: u64) -> EditorState {
+    let value_flag = (flags & CodeEditorStateFlag.Value.to_int()) != 0
+    let position_flag = (flags & CodeEditorStateFlag.Position.to_int()) != 0
+    let selection_flag = (flags & CodeEditorStateFlag.Selection.to_int()) != 0
+    let scroll_flag = (flags & CodeEditorStateFlag.Scroll.to_int()) != 0
+
+    let model_id: Option<str> = if value_flag {
+        model_version_id(editor.model_uri.clone(), editor.model_version)
+    } else {
+        .None
+    }
+    let position: Option<Position> = if position_flag { editor.position } else { .None }
+    let selection: Option<Range> = if selection_flag { editor.selection } else { .None }
+    // Upstream stores -1 for both scroll fields when Scroll is not requested.
+    let scroll_left: Option<f64> = if scroll_flag { editor.scroll_left } else { .Some(-1.0) }
+    let scroll_top: Option<f64> = if scroll_flag { editor.scroll_top } else { .Some(-1.0) }
+
+    EditorState {
+        flags,
+        model_version_id: model_id,
+        position,
+        selection,
+        scroll_left,
+        scroll_top,
+    }
+}
+
+/// Port of `EditorState._equals`: flags are not compared; every captured field is.
+pub fn EditorState.equals(a: EditorState, b: EditorState) -> bool {
+    if a.model_version_id != b.model_version_id {
+        return false
+    }
+    if a.scroll_left != b.scroll_left || a.scroll_top != b.scroll_top {
+        return false
+    }
+    // Compare option presence first, then values, exactly like upstream's null checks.
+    let same_position = match a.position {
+        .Some(p) => match b.position {
+            .Some(q) => p == q,
+            .None => false,
+        },
+        .None => b.position is .None,
+    }
+    if !same_position { return false }
+
+    let same_selection = match a.selection {
+        .Some(r) => match b.selection {
+            .Some(s) => r == s,
+            .None => false,
+        },
+        .None => b.selection is .None,
+    }
+    same_selection
+}
+
+/// Port of `EditorState.validate(editor)`: re-capture with the same flags and compare.
+pub fn EditorState.validate(state: EditorState, editor: EditorStateHost) -> bool {
+    let next = EditorState.new(editor, state.flags)
+    state.equals(next)
+}
+
+/// Upstream `validate(editor, flags)` convenience, returning the captured state.
+pub fn capture_editor_state(editor: EditorStateHost, flags: u64) -> EditorState {
+    EditorState.new(editor, flags)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cancellation tokens (base/common/cancellation.ts subset used by editorState)
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CancellationToken {
+    pub cancelled: bool = false,
+}
+
+pub fn CancellationToken.none() -> CancellationToken {
+    CancellationToken { cancelled: false }
+}
+
+pub fn CancellationToken.cancelled_token() -> CancellationToken {
+    CancellationToken { cancelled: true }
+}
+
+pub fn CancellationToken.is_cancellation_requested(t: CancellationToken) -> bool {
+    t.cancelled
+}
+
+/// Value-semantics port of `CancellationTokenSource`. A parent is observed as a snapshot;
+/// `notify_parent_cancelled` models a late parent cancellation request.
+pub struct CancellationTokenSource {
+    pub cancelled: bool = false
+    pub disposed: bool = false
+    pub parent_cancelled: bool = false
+}
+
+pub fn CancellationTokenSource.new() -> CancellationTokenSource {
+    CancellationTokenSource {}
+}
+
+pub fn CancellationTokenSource.with_parent(parent: CancellationToken) -> CancellationTokenSource {
+    CancellationTokenSource { parent_cancelled: parent.cancelled }
+}
+
+/// Returns true when this call actually transitioned the source to cancelled.
+pub fn CancellationTokenSource.cancel(mut s: CancellationTokenSource) -> bool {
+    if s.cancelled { return false }
+    s.cancelled = true
+    true
+}
+
+pub fn CancellationTokenSource.notify_parent_cancelled(mut s: CancellationTokenSource) -> bool {
+    s.parent_cancelled = true
+    true
+}
+
+pub fn CancellationTokenSource.is_cancelled(s: CancellationTokenSource) -> bool {
+    s.cancelled || s.parent_cancelled
+}
+
+pub fn CancellationTokenSource.token(s: CancellationTokenSource) -> CancellationToken {
+    CancellationToken { cancelled: s.is_cancelled() }
+}
+
+pub fn CancellationTokenSource.dispose(mut s: CancellationTokenSource) {
+    s.disposed = true
+}
+
+// ---------------------------------------------------------------------------------------------
+// keybindingCancellation.ts: IEditorCancellationTokens service + keybinding CTS
+// ---------------------------------------------------------------------------------------------
+
+/// Headless stand-in for the `IEditorCancellationTokens` service. Active tokens are kept in a
+/// LIFO stack; `cancellable_operation` mirrors the `cancellableOperation` context key.
+pub struct EditorCancellationRegistry {
+    priv tokens: Vec<u64> = []
+    priv next_id: u64 = 1
+    pub cancellable_operation: bool = false
+}
+
+pub fn EditorCancellationRegistry.new() -> EditorCancellationRegistry {
+    EditorCancellationRegistry {}
+}
+
+/// `add(editor, cts)`: returns the token id used by `remove`.
+pub fn EditorCancellationRegistry.add(mut r: EditorCancellationRegistry) -> u64 {
+    let id = r.next_id
+    r.next_id += 1
+    r.tokens.push(id)
+    r.cancellable_operation = true
+    id
+}
+
+/// The remove function returned by `add`: removes without cancelling.
+pub fn EditorCancellationRegistry.remove(mut r: EditorCancellationRegistry, id: u64) {
+    let kept: Vec<u64> = []
+    for t in r.tokens {
+        if t != id { kept.push(t) }
+    }
+    r.tokens = kept
+    r.cancellable_operation = r.tokens.len() > 0
+}
+
+/// `cancel(editor)`: pops the most recent token and returns its id for the caller to cancel.
+pub fn EditorCancellationRegistry.cancel(mut r: EditorCancellationRegistry) -> Option<u64> {
+    if r.tokens.len() == 0 { return .None }
+    let id = r.tokens.pop() ?? 0
+    r.cancellable_operation = r.tokens.len() > 0
+    .Some(id)
+}
+
+pub fn EditorCancellationRegistry.len(r: EditorCancellationRegistry) -> u64 {
+    r.tokens.len()
+}
+
+/// Port of `EditorKeybindingCancellationTokenSource`: a CTS registered in the editor's
+/// cancellation-token service for the lifetime of the source.
+pub struct EditorKeybindingCancellationTokenSource {
+    pub source: CancellationTokenSource
+    priv token_id: Option<u64> = .None
+    pub disposed: bool = false
+}
+
+pub fn EditorKeybindingCancellationTokenSource.new(
+    mut registry: EditorCancellationRegistry,
+    parent: CancellationToken,
+) -> EditorKeybindingCancellationTokenSource {
+    let id = registry.add()
+    EditorKeybindingCancellationTokenSource {
+        source: CancellationTokenSource.with_parent(parent),
+        token_id: .Some(id),
+    }
+}
+
+pub fn EditorKeybindingCancellationTokenSource.cancel(mut s: EditorKeybindingCancellationTokenSource) -> bool {
+    s.source.cancel()
+}
+
+pub fn EditorKeybindingCancellationTokenSource.is_cancelled(s: EditorKeybindingCancellationTokenSource) -> bool {
+    s.source.is_cancelled()
+}
+
+pub fn EditorKeybindingCancellationTokenSource.dispose(
+    mut s: EditorKeybindingCancellationTokenSource,
+    mut registry: EditorCancellationRegistry,
+) {
+    if s.disposed { return }
+    match s.token_id {
+        .Some(id) => {
+            registry.remove(id)
+            s.token_id = .None
+        }
+        .None => {}
+    }
+    s.source.dispose()
+    s.disposed = true
+}
+
+/// Port of `EditorStateCancellationTokenSource`. Cancels when the editor changes in any way
+/// selected by `flags`; when `range` is set, position and selection changes fully contained
+/// in it do not cancel.
+pub struct EditorStateCancellationTokenSource {
+    pub flags: u64
+    pub range: Option<Range>
+    priv keybinding: EditorKeybindingCancellationTokenSource
+    pub disposed: bool = false
+}
+
+pub fn EditorStateCancellationTokenSource.new(
+    mut registry: EditorCancellationRegistry,
+    flags: u64,
+    range: Option<Range>,
+    parent: CancellationToken,
+) -> EditorStateCancellationTokenSource {
+    EditorStateCancellationTokenSource {
+        flags,
+        range,
+        keybinding: EditorKeybindingCancellationTokenSource.new(mut registry, parent),
+    }
+}
+
+pub fn EditorStateCancellationTokenSource.cancel(
+    mut s: EditorStateCancellationTokenSource,
+) -> bool {
+    s.keybinding.cancel()
+}
+
+pub fn EditorStateCancellationTokenSource.is_cancelled(
+    s: EditorStateCancellationTokenSource,
+) -> bool {
+    s.keybinding.is_cancelled()
+}
+
+pub fn EditorStateCancellationTokenSource.dispose(
+    mut s: EditorStateCancellationTokenSource,
+    mut registry: EditorCancellationRegistry,
+) {
+    if s.disposed { return }
+    s.keybinding.dispose(mut registry)
+    s.disposed = true
+}
+
+priv fn should_cancel_position(range: Option<Range>, p: Position) -> bool {
+    match range {
+        .Some(r) => !r.contains_position(p),
+        .None => true,
+    }
+}
+
+priv fn should_cancel_selection(range: Option<Range>, selection: Range) -> bool {
+    match range {
+        .Some(r) => !r.contains_range(selection),
+        .None => true,
+    }
+}
+
+/// `editor.onDidChangeCursorPosition` listener.
+pub fn EditorStateCancellationTokenSource.on_did_change_cursor_position(
+    mut s: EditorStateCancellationTokenSource,
+    position: Position,
+) -> bool {
+    if s.disposed { return false }
+    if (s.flags & CodeEditorStateFlag.Position.to_int()) == 0 { return false }
+    if should_cancel_position(s.range, position) {
+        return s.keybinding.cancel()
+    }
+    false
+}
+
+/// `editor.onDidChangeCursorSelection` listener.
+pub fn EditorStateCancellationTokenSource.on_did_change_cursor_selection(
+    mut s: EditorStateCancellationTokenSource,
+    selection: Range,
+) -> bool {
+    if s.disposed { return false }
+    if (s.flags & CodeEditorStateFlag.Selection.to_int()) == 0 { return false }
+    if should_cancel_selection(s.range, selection) {
+        return s.keybinding.cancel()
+    }
+    false
+}
+
+/// `editor.onDidScrollChange` listener.
+pub fn EditorStateCancellationTokenSource.on_did_scroll_change(
+    mut s: EditorStateCancellationTokenSource,
+) -> bool {
+    if s.disposed { return false }
+    if (s.flags & CodeEditorStateFlag.Scroll.to_int()) == 0 { return false }
+    s.keybinding.cancel()
+}
+
+/// `editor.onDidChangeModel` listener.
+pub fn EditorStateCancellationTokenSource.on_did_change_model(
+    mut s: EditorStateCancellationTokenSource,
+) -> bool {
+    if s.disposed { return false }
+    if (s.flags & CodeEditorStateFlag.Value.to_int()) == 0 { return false }
+    s.keybinding.cancel()
+}
+
+/// `editor.onDidChangeModelContent` listener.
+pub fn EditorStateCancellationTokenSource.on_did_change_model_content(
+    mut s: EditorStateCancellationTokenSource,
+) -> bool {
+    if s.disposed { return false }
+    if (s.flags & CodeEditorStateFlag.Value.to_int()) == 0 { return false }
+    s.keybinding.cancel()
+}
+
+/// Port of `TextModelCancellationTokenSource`: cancels when the provided model changes.
+pub struct TextModelCancellationTokenSource {
+    pub source: CancellationTokenSource
+    pub listening: bool = true
+    pub disposed: bool = false
+}
+
+pub fn TextModelCancellationTokenSource.new(
+    parent: CancellationToken,
+) -> TextModelCancellationTokenSource {
+    TextModelCancellationTokenSource { source: CancellationTokenSource.with_parent(parent) }
+}
+
+/// `model.onDidChangeContent` listener.
+pub fn TextModelCancellationTokenSource.on_did_change_content(
+    mut s: TextModelCancellationTokenSource,
+) -> bool {
+    if s.disposed || !s.listening { return false }
+    s.source.cancel()
+}
+
+pub fn TextModelCancellationTokenSource.cancel(
+    mut s: TextModelCancellationTokenSource,
+) -> bool {
+    s.source.cancel()
+}
+
+pub fn TextModelCancellationTokenSource.is_cancelled(s: TextModelCancellationTokenSource) -> bool {
+    s.source.is_cancelled()
+}
+
+pub fn TextModelCancellationTokenSource.dispose(mut s: TextModelCancellationTokenSource) {
+    if s.disposed { return }
+    s.listening = false
+    s.source.dispose()
+    s.disposed = true
+}
+
+// ---------------------------------------------------------------------------------------------
+// stableEditorScroll.ts: StableEditorScrollState
+// ---------------------------------------------------------------------------------------------
+
+/// Headless editor geometry for `StableEditorScrollState`. `line_tops[i]` is
+/// `getTopForLineNumber(i + 1)` / the top returned by `getTopForPosition` for a line; restoring
+/// mutates this value and returns it. `scroll_set_count` records `setScrollTop` calls so tests
+/// can assert the no-op guards.
+pub struct ScrollEditor {
+    pub scroll_top: f64 = 0.0
+    pub content_height: f64 = 0.0
+    pub pending_scroll_animation: bool = false
+    pub visible_ranges: Vec<Range> = []
+    pub position: Option<Position> = .None
+    pub line_tops: Vec<f64> = []
+    pub scroll_set_count: u64 = 0
+    pub last_scroll_type: ScrollType = .Smooth
+}
+
+pub fn ScrollEditor.get_scroll_top(e: ScrollEditor) -> f64 { e.scroll_top }
+pub fn ScrollEditor.get_content_height(e: ScrollEditor) -> f64 { e.content_height }
+pub fn ScrollEditor.has_pending_scroll_animation(e: ScrollEditor) -> bool { e.pending_scroll_animation }
+pub fn ScrollEditor.get_position(e: ScrollEditor) -> Option<Position> { e.position }
+
+pub fn ScrollEditor.get_top_for_line_number(e: ScrollEditor, line: u64) -> f64 {
+    if line == 0 || line > e.line_tops.len() { return 0.0 }
+    e.line_tops[line - 1]
+}
+
+pub fn ScrollEditor.get_top_for_position(e: ScrollEditor, line: u64, col: u64) -> f64 {
+    // Column does not change the headless line-top table.
+    let _ = col
+    e.get_top_for_line_number(line)
+}
+
+pub fn ScrollEditor.set_scroll_top(mut e: ScrollEditor, top: f64, scroll_type: ScrollType) -> bool {
+    e.scroll_top = top
+    e.scroll_set_count += 1
+    e.last_scroll_type = scroll_type
+    true
+}
+
+priv fn visible_start(r: Range) -> Position { pos(r.start_line, r.start_col) }
+
+/// Port of `StableEditorScrollState`.
+pub struct StableEditorScrollState {
+    pub initial_scroll_top: f64
+    pub initial_content_height: f64
+    pub visible_position: Option<Position>
+    pub visible_position_scroll_delta: f64
+    pub cursor_position: Option<Position>
+}
+
+pub fn StableEditorScrollState.new(
+    initial_scroll_top: f64,
+    initial_content_height: f64,
+    visible_position: Option<Position>,
+    visible_position_scroll_delta: f64,
+    cursor_position: Option<Position>,
+) -> StableEditorScrollState {
+    StableEditorScrollState {
+        initial_scroll_top,
+        initial_content_height,
+        visible_position,
+        visible_position_scroll_delta,
+        cursor_position,
+    }
+}
+
+pub fn StableEditorScrollState.capture(editor: ScrollEditor) -> StableEditorScrollState {
+    let scroll_top = editor.get_scroll_top()
+    let content_height = editor.get_content_height()
+    if scroll_top == 0.0 || editor.has_pending_scroll_animation() {
+        // Never mess with the scroll top at the top of the file or with a pending animation.
+        return StableEditorScrollState.new(scroll_top, content_height, .None, 0.0, .None)
+    }
+
+    let visible_position: Option<Position> = .None
+    let visible_position_scroll_delta: f64 = 0.0
+    if editor.visible_ranges.len() > 0 {
+        let first = editor.visible_ranges[0]
+        let vp = visible_start(first)
+        let top = editor.get_top_for_position(vp.line, vp.col)
+        let delta = scroll_top - top
+        return StableEditorScrollState.new(
+            scroll_top,
+            content_height,
+            .Some(vp),
+            delta,
+            editor.position,
+        )
+    }
+    StableEditorScrollState.new(
+        scroll_top,
+        content_height,
+        visible_position,
+        visible_position_scroll_delta,
+        editor.position,
+    )
+}
+
+/// Port of `restore(editor)`. Returns the editor after any `setScrollTop` call.
+pub fn StableEditorScrollState.restore(
+    state: StableEditorScrollState,
+    move editor: ScrollEditor,
+) -> ScrollEditor {
+    if state.initial_content_height == editor.content_height
+        && state.initial_scroll_top == editor.scroll_top
+    {
+        return editor
+    }
+    match state.visible_position {
+        .Some(vp) => {
+            let top = if vp.line >= 1 && vp.line <= editor.line_tops.len() {
+                editor.line_tops[vp.line - 1]
+            } else {
+                0.0
+            }
+            editor.scroll_top = top + state.visible_position_scroll_delta
+            editor.scroll_set_count += 1
+            editor.last_scroll_type = .Smooth
+        }
+        .None => {}
+    }
+    editor
+}
+
+/// Port of `restoreRelativeVerticalPositionOfCursor(editor)`.
+pub fn StableEditorScrollState.restore_relative_vertical_position_of_cursor(
+    state: StableEditorScrollState,
+    move editor: ScrollEditor,
+) -> ScrollEditor {
+    if state.initial_content_height == editor.content_height
+        && state.initial_scroll_top == editor.scroll_top
+    {
+        return editor
+    }
+    match state.cursor_position {
+        .Some(initial) => match editor.position {
+            .Some(cursor) => {
+                let cursor_top = if cursor.line >= 1 && cursor.line <= editor.line_tops.len() {
+                    editor.line_tops[cursor.line - 1]
+                } else {
+                    0.0
+                }
+                let initial_top = if initial.line >= 1 && initial.line <= editor.line_tops.len() {
+                    editor.line_tops[initial.line - 1]
+                } else {
+                    0.0
+                }
+                let offset = cursor_top - initial_top
+                editor.scroll_top = editor.scroll_top + offset
+                editor.scroll_set_count += 1
+                editor.last_scroll_type = .Immediate
+            }
+            .None => {}
+        },
+        .None => {}
+    }
+    editor
+}

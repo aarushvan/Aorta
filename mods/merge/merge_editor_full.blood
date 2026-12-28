@@ -1,0 +1,3213 @@
+/// Complete headless VS Code 1.151.0 `workbench/contrib/mergeEditor` model port.
+///
+/// Covers the remaining `workbench/contrib/mergeEditor/browser/model/*` layer:
+/// - `rangeUtils.ts` -> `MergePosition`, `MergeTextLength`, `MergeRange`, range helpers
+/// - `lineRange.ts` -> `MergeLineRange` (`MergeEditorLineRange`)
+/// - `editing.ts` -> `MergeLineRangeEdit`, `MergeRangeEdit`, `MergeTextEdit`, `MergeLineEdits`
+/// - `mapping.ts` -> `MergeRangeMapping`, `MergeLineRangeMapping`, `MergeDetailedLineRangeMapping`,
+///   `MergeMappingAlignment`, `MergeDocumentRangeMap`, `MergeDocumentLineRangeMap`
+/// - `modifiedBaseRange.ts` -> `MergeInputNumber`, `MergeInputState`, `ModifiedBaseRangeStateKind`,
+///   `ModifiedBaseRangeState`, `ModifiedBaseRange` (smart/dumb combine, `is_conflicting`,
+///   `can_be_combined`, `is_order_relevant`, `is_equal_change`, `get_edit_for_base`)
+/// - `diffComputer.ts` -> pure-Blood line + character LCS diff computer modeled after
+///   VS Code's `LegacyLinesDiffComputer`
+/// - `mergeEditorModel.ts` -> `MergeEditorModelState`, `ModifiedBaseRangeData`,
+///   `MergeEditorModel` (base/input1/input2/result conflict state machine, accept/combine/
+///   smart-combine transitions, conflict & manual-resolution counters, handled state, undo/redo,
+///   range/line mappings, auto-merge reset, conflict-marker export, projections)
+///
+/// Pure owned data (`std.Storable`); no GUI windows, no clipboard, no globals, no IO.
+namespace aorta.merge
+
+// ---------------------------------------------------------------------------------------------
+// Small internal helpers
+
+priv fn mef_push_i64(mut b: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        b.push_byte(45u8)
+        let mag = (0i64 - v).to_u64()
+        b.push_u64(mag)
+    } else {
+        b.push_u64(v.to_u64())
+    }
+}
+
+priv fn mef_i64_min(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn mef_i64_max(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn mef_split_lines_lf(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = text.byte(i)
+        if ch == 13u8 {
+            lines.push(text[start..i].clone())
+            if i + 1u64 < n && text.byte(i + 1u64) == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            start = i
+        } else if ch == 10u8 {
+            lines.push(text[start..i].clone())
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    lines.push(text[start..n].clone())
+    lines
+}
+
+priv fn mef_detect_eol(text: str) -> str {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = text.byte(i)
+        if ch == 13u8 {
+            if i + 1u64 < n && text.byte(i + 1u64) == 10u8 {
+                return "\r\n"
+            }
+            return "\r"
+        } else if ch == 10u8 {
+            return "\n"
+        }
+        i += 1u64
+    }
+    "\n"
+}
+
+priv fn mef_join_lines(lines: Vec<str>, eol: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0u64 {
+            out.push_str(eol)
+        }
+        out.push_str(lines[i])
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mef_str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mef_clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in src {
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn mef_is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn mef_utf8_codepoint_len(first: u8) -> u64 {
+    if first < 128u8 { 1u64 }
+    else if first < 224u8 { 2u64 }
+    else if first < 240u8 { 3u64 }
+    else { 4u64 }
+}
+
+/// Convert a 1-based UTF-16 column on `line` to a UTF-8 byte offset.
+priv fn mef_col_to_byte(line: str, col_1based: i64) -> u64 {
+    if col_1based <= 1i64 { return 0u64 }
+    let target = (col_1based - 1i64).to_u64()
+    let n = line.len()
+    let byte_idx: u64 = 0
+    let col: u64 = 0
+    while byte_idx < n && col < target {
+        let first = line.byte(byte_idx)
+        let width: u64 = if first >= 240u8 { 2u64 } else { 1u64 }
+        // Columns count UTF-16 code units; a column inside a surrogate pair stays before it.
+        if col + width > target { break }
+        byte_idx += mef_utf8_codepoint_len(first)
+        if byte_idx > n { byte_idx = n }
+        col += width
+    }
+    byte_idx
+}
+
+/// Count UTF-16 code units in `line` (VS Code column units; an astral scalar counts as 2).
+priv fn mef_line_char_len(line: str) -> i64 {
+    let n = line.len()
+    let byte_idx: u64 = 0
+    let count: i64 = 0
+    while byte_idx < n {
+        let first = line.byte(byte_idx)
+        byte_idx += mef_utf8_codepoint_len(first)
+        if byte_idx > n { byte_idx = n }
+        count += if first >= 240u8 { 2i64 } else { 1i64 }
+    }
+    count
+}
+
+priv fn mef_first_non_blank_col(line: str) -> i64 {
+    let n = line.len()
+    let i: u64 = 0
+    let col: i64 = 1
+    while i < n {
+        let b = line.byte(i)
+        if !mef_is_ws_byte(b) {
+            return col
+        }
+        i += 1u64
+        col += 1i64
+    }
+    0i64
+}
+
+priv fn mef_last_non_blank_col(line: str) -> i64 {
+    let n = line.len()
+    let i = n
+    while i > 0u64 {
+        let b = line.byte(i - 1u64)
+        if !mef_is_ws_byte(b) {
+            return mef_line_char_len(line[0u64..i]) + 1i64
+        }
+        i -= 1u64
+    }
+    0i64
+}
+
+priv fn mef_trim_line(line: str) -> str {
+    let n = line.len()
+    let s: u64 = 0
+    while s < n && mef_is_ws_byte(line.byte(s)) { s += 1u64 }
+    let e: u64 = n
+    while e > s && mef_is_ws_byte(line.byte(e - 1u64)) { e -= 1u64 }
+    line[s..e].clone()
+}
+
+/// Safe large column sentinel matching VS Code `Constants.MAX_SAFE_SMALL_INTEGER`.
+pub fn merge_max_col() -> i64 { 1073741824i64 }
+
+// ---------------------------------------------------------------------------------------------
+// Position, TextLength, Range, rangeUtils
+// upstream: src/vs/workbench/contrib/mergeEditor/browser/model/rangeUtils.ts
+
+@derive(Copy, Eq, Show)
+pub struct MergePosition {
+    pub line_number: i64
+    pub column: i64
+}
+
+pub fn MergePosition.new(line_number: i64, column: i64) -> MergePosition {
+    MergePosition { line_number: line_number, column: column }
+}
+
+pub fn MergePosition.is_before(a: MergePosition, b: MergePosition) -> bool {
+    if a.line_number < b.line_number { return true }
+    if a.line_number > b.line_number { return false }
+    a.column < b.column
+}
+
+pub fn MergePosition.is_before_or_equal(a: MergePosition, b: MergePosition) -> bool {
+    if a.line_number < b.line_number { return true }
+    if a.line_number > b.line_number { return false }
+    a.column <= b.column
+}
+
+pub fn MergePosition.compare(a: MergePosition, b: MergePosition) -> i64 {
+    if a.line_number != b.line_number {
+        if a.line_number < b.line_number { -1i64 } else { 1i64 }
+    } else if a.column != b.column {
+        if a.column < b.column { -1i64 } else { 1i64 }
+    } else {
+        0i64
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MergeTextLength {
+    pub line_count: i64
+    pub column_count: i64
+}
+
+pub fn MergeTextLength.new(line_count: i64, column_count: i64) -> MergeTextLength {
+    MergeTextLength { line_count: line_count, column_count: column_count }
+}
+
+pub fn MergeTextLength.add(a: MergeTextLength, b: MergeTextLength) -> MergeTextLength {
+    if b.line_count == 0i64 {
+        MergeTextLength { line_count: a.line_count, column_count: a.column_count + b.column_count }
+    } else {
+        MergeTextLength { line_count: a.line_count + b.line_count, column_count: b.column_count }
+    }
+}
+
+pub fn MergeTextLength.to_position(len: MergeTextLength) -> MergePosition {
+    MergePosition { line_number: len.line_count + 1i64, column: len.column_count + 1i64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MergeRange {
+    pub start_line: i64
+    pub start_col: i64
+    pub end_line: i64
+    pub end_col: i64
+}
+
+pub fn MergeRange.new(start_line: i64, start_col: i64, end_line: i64, end_col: i64) -> MergeRange {
+    MergeRange {
+        start_line: start_line
+        start_col: start_col
+        end_line: end_line
+        end_col: end_col
+    }
+}
+
+pub fn MergeRange.from_positions(start: MergePosition, end: MergePosition) -> MergeRange {
+    if MergePosition.is_before(end, start) {
+        MergeRange {
+            start_line: end.line_number
+            start_col: end.column
+            end_line: start.line_number
+            end_col: start.column
+        }
+    } else {
+        MergeRange {
+            start_line: start.line_number
+            start_col: start.column
+            end_line: end.line_number
+            end_col: end.column
+        }
+    }
+}
+
+pub fn MergeRange.from_position(pos: MergePosition) -> MergeRange {
+    MergeRange.from_positions(pos, pos)
+}
+
+pub fn MergeRange.start_pos(r: MergeRange) -> MergePosition {
+    MergePosition { line_number: r.start_line, column: r.start_col }
+}
+
+pub fn MergeRange.end_pos(r: MergeRange) -> MergePosition {
+    MergePosition { line_number: r.end_line, column: r.end_col }
+}
+
+pub fn MergeRange.is_empty(r: MergeRange) -> bool {
+    r.start_line == r.end_line && r.start_col == r.end_col
+}
+
+pub fn MergeRange.plus_range(a: MergeRange, b: MergeRange) -> MergeRange {
+    let s = if MergePosition.is_before(MergeRange.start_pos(a), MergeRange.start_pos(b)) {
+        MergeRange.start_pos(a)
+    } else {
+        MergeRange.start_pos(b)
+    }
+    let e = if MergePosition.is_before(MergeRange.end_pos(a), MergeRange.end_pos(b)) {
+        MergeRange.end_pos(b)
+    } else {
+        MergeRange.end_pos(a)
+    }
+    MergeRange.from_positions(s, e)
+}
+
+pub fn MergeRange.compare_using_starts(a: MergeRange, b: MergeRange) -> i64 {
+    let sc = MergePosition.compare(MergeRange.start_pos(a), MergeRange.start_pos(b))
+    if sc != 0i64 { return sc }
+    MergePosition.compare(MergeRange.end_pos(a), MergeRange.end_pos(b))
+}
+
+pub fn MergeRange.to_str(r: MergeRange) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91u8) // '['
+    mef_push_i64(mut b, r.start_line)
+    b.push_byte(58u8) // ':'
+    mef_push_i64(mut b, r.start_col)
+    b.push_str(", ")
+    mef_push_i64(mut b, r.end_line)
+    b.push_byte(58u8) // ':'
+    mef_push_i64(mut b, r.end_col)
+    b.push_byte(41u8) // ')'
+    b.to_str() ?? ""
+}
+
+pub fn merge_range_contains_position(range: MergeRange, pos: MergePosition) -> bool {
+    if pos.line_number < range.start_line || pos.line_number > range.end_line {
+        return false
+    }
+    if pos.line_number == range.start_line && pos.column < range.start_col {
+        return false
+    }
+    if pos.line_number == range.end_line && pos.column >= range.end_col {
+        return false
+    }
+    true
+}
+
+pub fn merge_length_of_range(range: MergeRange) -> MergeTextLength {
+    if range.start_line == range.end_line {
+        MergeTextLength { line_count: 0i64, column_count: range.end_col - range.start_col }
+    } else {
+        MergeTextLength { line_count: range.end_line - range.start_line, column_count: range.end_col - 1i64 }
+    }
+}
+
+pub fn merge_length_between_positions(p1: MergePosition, p2: MergePosition) -> MergeTextLength {
+    if p1.line_number == p2.line_number {
+        MergeTextLength { line_count: 0i64, column_count: p2.column - p1.column }
+    } else {
+        MergeTextLength { line_count: p2.line_number - p1.line_number, column_count: p2.column - 1i64 }
+    }
+}
+
+pub fn merge_add_length(pos: MergePosition, length: MergeTextLength) -> MergePosition {
+    if length.line_count == 0i64 {
+        MergePosition { line_number: pos.line_number, column: pos.column + length.column_count }
+    } else {
+        MergePosition { line_number: pos.line_number + length.line_count, column: length.column_count + 1i64 }
+    }
+}
+
+pub fn merge_range_is_before_or_touching(range: MergeRange, other: MergeRange) -> bool {
+    range.end_line < other.start_line ||
+        (range.end_line == other.start_line && range.end_col <= other.start_col)
+}
+
+// ---------------------------------------------------------------------------------------------
+// MergeLineRange (VS Code MergeEditorLineRange)
+// upstream: src/vs/workbench/contrib/mergeEditor/browser/model/lineRange.ts
+
+@derive(Copy, Eq, Show)
+pub struct MergeLineRange {
+    pub start_line: i64
+    pub end_exclusive: i64
+}
+
+pub fn MergeLineRange.from_line_numbers(start_line: i64, end_exclusive: i64) -> MergeLineRange {
+    MergeLineRange { start_line: start_line, end_exclusive: end_exclusive }
+}
+
+pub fn MergeLineRange.from_length(start_line: i64, length: i64) -> MergeLineRange {
+    MergeLineRange { start_line: start_line, end_exclusive: start_line + length }
+}
+
+pub fn MergeLineRange.len(r: MergeLineRange) -> i64 {
+    r.end_exclusive - r.start_line
+}
+
+pub fn MergeLineRange.is_empty(r: MergeLineRange) -> bool {
+    r.start_line == r.end_exclusive
+}
+
+pub fn MergeLineRange.contains(r: MergeLineRange, line_number: i64) -> bool {
+    line_number >= r.start_line && line_number < r.end_exclusive
+}
+
+pub fn MergeLineRange.contains_range(r: MergeLineRange, other: MergeLineRange) -> bool {
+    other.start_line >= r.start_line && other.end_exclusive <= r.end_exclusive
+}
+
+pub fn MergeLineRange.intersects_or_touches(a: MergeLineRange, b: MergeLineRange) -> bool {
+    a.start_line <= b.end_exclusive && b.start_line <= a.end_exclusive
+}
+
+pub fn MergeLineRange.join(a: MergeLineRange, b: MergeLineRange) -> MergeLineRange {
+    MergeLineRange {
+        start_line: mef_i64_min(a.start_line, b.start_line)
+        end_exclusive: mef_i64_max(a.end_exclusive, b.end_exclusive)
+    }
+}
+
+pub fn MergeLineRange.is_after(a: MergeLineRange, other: MergeLineRange) -> bool {
+    a.start_line >= other.end_exclusive
+}
+
+pub fn MergeLineRange.is_before(a: MergeLineRange, other: MergeLineRange) -> bool {
+    other.start_line >= a.end_exclusive
+}
+
+pub fn MergeLineRange.delta(r: MergeLineRange, line_delta: i64) -> MergeLineRange {
+    MergeLineRange.from_length(r.start_line + line_delta, MergeLineRange.len(r))
+}
+
+pub fn MergeLineRange.delta_end(r: MergeLineRange, d: i64) -> MergeLineRange {
+    MergeLineRange.from_length(r.start_line, MergeLineRange.len(r) + d)
+}
+
+pub fn MergeLineRange.delta_start(r: MergeLineRange, line_delta: i64) -> MergeLineRange {
+    MergeLineRange.from_length(r.start_line + line_delta, MergeLineRange.len(r) - line_delta)
+}
+
+pub fn MergeLineRange.compare_by_start(a: MergeLineRange, b: MergeLineRange) -> i64 {
+    if a.start_line < b.start_line { -1i64 }
+    else if a.start_line > b.start_line { 1i64 }
+    else { 0i64 }
+}
+
+pub fn MergeLineRange.to_exclusive_range(r: MergeLineRange) -> MergeRange {
+    MergeRange.new(r.start_line, 1i64, r.end_exclusive, 1i64)
+}
+
+pub fn MergeLineRange.to_inclusive_range_or_empty(r: MergeLineRange) -> MergeRange {
+    if MergeLineRange.is_empty(r) {
+        return MergeRange.new(r.start_line, 1i64, r.start_line, 1i64)
+    }
+    MergeRange.new(r.start_line, 1i64, r.end_exclusive - 1i64, merge_max_col())
+}
+
+pub fn MergeLineRange.get_lines(r: MergeLineRange, buf: MergeTextBuffer) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = r.start_line
+    while i < r.end_exclusive {
+        out.push(MergeTextBuffer.get_line_content(buf, i))
+        i += 1i64
+    }
+    out
+}
+
+pub fn MergeLineRange.to_str(r: MergeLineRange) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91u8)
+    mef_push_i64(mut b, r.start_line)
+    b.push_str(", ")
+    mef_push_i64(mut b, r.end_exclusive)
+    b.push_byte(41u8)
+    b.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// MergeTextBuffer (headless ITextModel equivalent)
+
+pub struct MergeTextBuffer {
+    pub lines: Vec<str>
+    pub eol: str
+}
+
+pub fn MergeTextBuffer.from_str(text: str) -> MergeTextBuffer {
+    MergeTextBuffer {
+        lines: mef_split_lines_lf(text)
+        eol: mef_detect_eol(text)
+    }
+}
+
+pub fn MergeTextBuffer.from_lines(lines: Vec<str>, eol: str) -> MergeTextBuffer {
+    let ls: Vec<str> = if lines.is_empty() { [""] } else { mef_clone_str_vec(lines) }
+    MergeTextBuffer { lines: ls, eol: eol.clone() }
+}
+
+pub fn MergeTextBuffer.get_line_count(buf: MergeTextBuffer) -> i64 {
+    buf.lines.len().to_i64()
+}
+
+pub fn MergeTextBuffer.get_line_content(buf: MergeTextBuffer, line_number: i64) -> str {
+    if line_number < 1i64 || line_number > MergeTextBuffer.get_line_count(buf) {
+        return ""
+    }
+    buf.lines[(line_number - 1i64).to_u64()].clone()
+}
+
+pub fn MergeTextBuffer.get_line_max_column(buf: MergeTextBuffer, line_number: i64) -> i64 {
+    mef_line_char_len(MergeTextBuffer.get_line_content(buf, line_number)) + 1i64
+}
+
+pub fn MergeTextBuffer.get_value(buf: MergeTextBuffer) -> str {
+    mef_join_lines(buf.lines, buf.eol)
+}
+
+pub fn MergeTextBuffer.get_value_lf(buf: MergeTextBuffer) -> str {
+    mef_join_lines(buf.lines, "\n")
+}
+
+priv fn mef_clamp_pos(buf: MergeTextBuffer, line_in: i64, col_in: i64) -> MergePosition {
+    let count = MergeTextBuffer.get_line_count(buf)
+    if line_in < 1i64 {
+        return MergePosition { line_number: 1i64, column: 1i64 }
+    }
+    if line_in > count {
+        return MergePosition {
+            line_number: count
+            column: MergeTextBuffer.get_line_max_column(buf, count)
+        }
+    }
+    let max_c = MergeTextBuffer.get_line_max_column(buf, line_in)
+    let c = if col_in < 1i64 { 1i64 } else if col_in > max_c { max_c } else { col_in }
+    MergePosition { line_number: line_in, column: c }
+}
+
+pub fn MergeTextBuffer.get_value_in_range(buf: MergeTextBuffer, range: MergeRange) -> str {
+    let s = mef_clamp_pos(buf, range.start_line, range.start_col)
+    let e = mef_clamp_pos(buf, range.end_line, range.end_col)
+    let sp = if MergePosition.is_before(e, s) { e } else { s }
+    let ep = if MergePosition.is_before(e, s) { s } else { e }
+
+    if sp.line_number == ep.line_number {
+        let line = MergeTextBuffer.get_line_content(buf, sp.line_number)
+        let b0 = mef_col_to_byte(line, sp.column)
+        let b1 = mef_col_to_byte(line, ep.column)
+        return line[b0..b1].clone()
+    }
+
+    let out = std.bytes.Bytes.new()
+    let first_line = MergeTextBuffer.get_line_content(buf, sp.line_number)
+    let fb = mef_col_to_byte(first_line, sp.column)
+    out.push_str(first_line[fb..first_line.len()])
+
+    let l = sp.line_number + 1i64
+    while l < ep.line_number {
+        out.push_str(buf.eol)
+        out.push_str(MergeTextBuffer.get_line_content(buf, l))
+        l += 1i64
+    }
+
+    out.push_str(buf.eol)
+    let last_line = MergeTextBuffer.get_line_content(buf, ep.line_number)
+    let lb = mef_col_to_byte(last_line, ep.column)
+    out.push_str(last_line[0u64..lb])
+    out.to_str() ?? ""
+}
+
+@derive(Copy)
+priv struct MergeEditCut {
+    lo: u64
+    hi: u64
+    index: u64
+}
+
+/// Apply edits against the same snapshot. If two edits overlap, leave the buffer intact.
+/// Insertions at the same position keep their input order.
+pub fn MergeTextBuffer.apply_edits(mut buf: MergeTextBuffer, edits: Vec<MergeTextEdit>) {
+    if edits.is_empty() { return }
+    let snapshot = std.text.Builder.new()
+    let starts: Vec<u64> = Vec.with_capacity<u64>(buf.lines.len())
+    for line in buf.lines {
+        if !starts.is_empty() { snapshot.push_byte(10u8) }
+        starts.push(snapshot.len())
+        snapshot.push_str(line)
+    }
+    let source = snapshot.finish()
+    let cuts: Vec<MergeEditCut> = Vec.with_capacity<MergeEditCut>(edits.len())
+    for i in 0..edits.len() {
+        let range = edits[i].range
+        let s = mef_clamp_pos(buf, range.start_line, range.start_col)
+        let e = mef_clamp_pos(buf, range.end_line, range.end_col)
+        let sr = (s.line_number - 1i64).to_u64()
+        let er = (e.line_number - 1i64).to_u64()
+        let a = starts[sr] + mef_col_to_byte(buf.lines[sr], s.column)
+        let b = starts[er] + mef_col_to_byte(buf.lines[er], e.column)
+        if a <= b {
+            cuts.push(MergeEditCut { lo: a, hi: b, index: i })
+        } else {
+            cuts.push(MergeEditCut { lo: b, hi: a, index: i })
+        }
+    }
+    cuts.sort_by { a: MergeEditCut, b: MergeEditCut =>
+        if a.lo != b.lo { a.lo.cmp(b.lo) }
+        else if a.hi != b.hi { a.hi.cmp(b.hi) }
+        else { a.index.cmp(b.index) }
+    }
+    let out = std.text.Builder.with_capacity(source.len())
+    let at: u64 = 0
+    for cut in cuts {
+        if cut.lo < at { return }
+        out.push_str(source[at..cut.lo])
+        let inserted = edits[cut.index].text
+        if inserted.contains("\r") {
+            out.push_str(mef_join_lines(mef_split_lines_lf(inserted), "\n"))
+        } else {
+            out.push_str(inserted)
+        }
+        at = cut.hi
+    }
+    out.push_str(source[at..source.len()])
+    buf.lines = mef_split_lines_lf(out.finish())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Editing types
+// upstream: src/vs/workbench/contrib/mergeEditor/browser/model/editing.ts
+
+pub struct MergeTextEdit {
+    pub range: MergeRange
+    pub text: str
+}
+
+pub struct MergeLineRangeEdit {
+    pub range: MergeLineRange
+    pub new_lines: Vec<str>
+}
+
+pub fn MergeLineRangeEdit.equals(a: MergeLineRangeEdit, b: MergeLineRangeEdit) -> bool {
+    a.range == b.range && mef_str_vec_eq(a.new_lines, b.new_lines)
+}
+
+pub fn MergeLineRangeEdit.to_edits(e: MergeLineRangeEdit, model_line_count: i64) -> Vec<MergeTextEdit> {
+    let arr: Vec<MergeLineRangeEdit> = [e.clone()]
+    MergeLineEdits.to_edits(MergeLineEdits { edits: arr }, model_line_count)
+}
+
+pub struct MergeRangeEdit {
+    pub range: MergeRange
+    pub new_text: str
+}
+
+pub fn MergeRangeEdit.equals(a: MergeRangeEdit, b: MergeRangeEdit) -> bool {
+    a.range == b.range && a.new_text == b.new_text
+}
+
+pub struct MergeLineEdits {
+    pub edits: Vec<MergeLineRangeEdit>
+}
+
+pub fn MergeLineEdits.to_edits(le: MergeLineEdits, model_line_count: i64) -> Vec<MergeTextEdit> {
+    let out: Vec<MergeTextEdit> = []
+    for e in le.edits {
+        if e.range.end_exclusive <= model_line_count {
+            let b = std.bytes.Bytes.new()
+            for s in e.new_lines {
+                b.push_str(s)
+                b.push_byte(10u8)
+            }
+            out.push(MergeTextEdit {
+                range: MergeRange.new(e.range.start_line, 1i64, e.range.end_exclusive, 1i64)
+                text: b.to_str() ?? ""
+            })
+        } else if e.range.start_line == 1i64 {
+            out.push(MergeTextEdit {
+                range: MergeRange.new(1i64, 1i64, model_line_count, merge_max_col())
+                text: mef_join_lines(e.new_lines, "\n")
+            })
+        } else {
+            let b = std.bytes.Bytes.new()
+            for s in e.new_lines {
+                b.push_byte(10u8)
+                b.push_str(s)
+            }
+            out.push(MergeTextEdit {
+                range: MergeRange.new(e.range.start_line - 1i64, merge_max_col(), model_line_count, merge_max_col())
+                text: b.to_str() ?? ""
+            })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mapping types
+// upstream: src/vs/workbench/contrib/mergeEditor/browser/model/mapping.ts
+
+@derive(Copy, Eq, Show)
+pub struct MergeRangeMapping {
+    pub input_range: MergeRange
+    pub output_range: MergeRange
+}
+
+pub fn MergeRangeMapping.new(input_range: MergeRange, output_range: MergeRange) -> MergeRangeMapping {
+    MergeRangeMapping { input_range: input_range, output_range: output_range }
+}
+
+pub fn MergeRangeMapping.to_str(m: MergeRangeMapping) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(MergeRange.to_str(m.input_range))
+    b.push_str(" -> ")
+    b.push_str(MergeRange.to_str(m.output_range))
+    b.to_str() ?? ""
+}
+
+pub fn MergeRangeMapping.add_output_line_delta(m: MergeRangeMapping, delta: i64) -> MergeRangeMapping {
+    MergeRangeMapping {
+        input_range: m.input_range
+        output_range: MergeRange.new(
+            m.output_range.start_line + delta
+            m.output_range.start_col
+            m.output_range.end_line + delta
+            m.output_range.end_col
+        )
+    }
+}
+
+pub fn MergeRangeMapping.add_input_line_delta(m: MergeRangeMapping, delta: i64) -> MergeRangeMapping {
+    MergeRangeMapping {
+        input_range: MergeRange.new(
+            m.input_range.start_line + delta
+            m.input_range.start_col
+            m.input_range.end_line + delta
+            m.input_range.end_col
+        )
+        output_range: m.output_range
+    }
+}
+
+pub fn MergeRangeMapping.reverse(m: MergeRangeMapping) -> MergeRangeMapping {
+    MergeRangeMapping { input_range: m.output_range, output_range: m.input_range }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MergeLineRangeMapping {
+    pub input_range: MergeLineRange
+    pub output_range: MergeLineRange
+}
+
+pub fn MergeLineRangeMapping.new(input_range: MergeLineRange, output_range: MergeLineRange) -> MergeLineRangeMapping {
+    MergeLineRangeMapping { input_range: input_range, output_range: output_range }
+}
+
+pub fn MergeLineRangeMapping.extend_input_range(m: MergeLineRangeMapping, extended: MergeLineRange) -> MergeLineRangeMapping {
+    let start_delta = extended.start_line - m.input_range.start_line
+    let end_delta = extended.end_exclusive - m.input_range.end_exclusive
+    MergeLineRangeMapping {
+        input_range: extended
+        output_range: MergeLineRange.from_length(
+            m.output_range.start_line + start_delta
+            MergeLineRange.len(m.output_range) - start_delta + end_delta
+        )
+    }
+}
+
+pub fn MergeLineRangeMapping.join(a: MergeLineRangeMapping, b: MergeLineRangeMapping) -> MergeLineRangeMapping {
+    MergeLineRangeMapping {
+        input_range: MergeLineRange.join(a.input_range, b.input_range)
+        output_range: MergeLineRange.join(a.output_range, b.output_range)
+    }
+}
+
+pub fn MergeLineRangeMapping.join_all(mappings: Vec<MergeLineRangeMapping>) -> Option<MergeLineRangeMapping> {
+    if mappings.is_empty() { return Option.None }
+    let acc = mappings[0]
+    let i: u64 = 1
+    while i < mappings.len() {
+        acc = MergeLineRangeMapping.join(acc, mappings[i])
+        i += 1u64
+    }
+    Option.Some(acc)
+}
+
+pub fn MergeLineRangeMapping.resulting_delta(m: MergeLineRangeMapping) -> i64 {
+    m.output_range.end_exclusive - m.input_range.end_exclusive
+}
+
+pub fn MergeLineRangeMapping.add_output_line_delta(m: MergeLineRangeMapping, delta: i64) -> MergeLineRangeMapping {
+    MergeLineRangeMapping {
+        input_range: m.input_range
+        output_range: MergeLineRange.delta(m.output_range, delta)
+    }
+}
+
+pub fn MergeLineRangeMapping.add_input_line_delta(m: MergeLineRangeMapping, delta: i64) -> MergeLineRangeMapping {
+    MergeLineRangeMapping {
+        input_range: MergeLineRange.delta(m.input_range, delta)
+        output_range: m.output_range
+    }
+}
+
+pub fn MergeLineRangeMapping.reverse(m: MergeLineRangeMapping) -> MergeLineRangeMapping {
+    MergeLineRangeMapping { input_range: m.output_range, output_range: m.input_range }
+}
+
+pub fn MergeLineRangeMapping.to_str(m: MergeLineRangeMapping) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(MergeLineRange.to_str(m.input_range))
+    b.push_str(" -> ")
+    b.push_str(MergeLineRange.to_str(m.output_range))
+    b.to_str() ?? ""
+}
+
+pub struct MergeDetailedLineRangeMapping {
+    pub input_range: MergeLineRange
+    pub output_range: MergeLineRange
+    pub range_mappings: Vec<MergeRangeMapping>
+    pub input_lines: Vec<str>
+    pub output_lines: Vec<str>
+}
+
+pub fn MergeDetailedLineRangeMapping.create(
+    input_range: MergeLineRange,
+    input_buf: MergeTextBuffer,
+    output_range: MergeLineRange,
+    output_buf: MergeTextBuffer,
+    range_mappings: Option<Vec<MergeRangeMapping>>,
+) -> MergeDetailedLineRangeMapping {
+    let rms: Vec<MergeRangeMapping> = match range_mappings {
+        .Some(v) => v.clone()
+        .None => [MergeRangeMapping.new(
+            MergeLineRange.to_exclusive_range(input_range),
+            MergeLineRange.to_exclusive_range(output_range)
+        )]
+    }
+    MergeDetailedLineRangeMapping {
+        input_range: input_range
+        output_range: output_range
+        range_mappings: rms
+        input_lines: MergeLineRange.get_lines(input_range, input_buf)
+        output_lines: MergeLineRange.get_lines(output_range, output_buf)
+    }
+}
+
+pub fn MergeDetailedLineRangeMapping.to_line_range_mapping(m: MergeDetailedLineRangeMapping) -> MergeLineRangeMapping {
+    MergeLineRangeMapping { input_range: m.input_range, output_range: m.output_range }
+}
+
+pub fn MergeDetailedLineRangeMapping.resulting_delta(m: MergeDetailedLineRangeMapping) -> i64 {
+    m.output_range.end_exclusive - m.input_range.end_exclusive
+}
+
+pub fn MergeDetailedLineRangeMapping.add_output_line_delta(m: MergeDetailedLineRangeMapping, delta: i64) -> MergeDetailedLineRangeMapping {
+    let rms: Vec<MergeRangeMapping> = []
+    for rm in m.range_mappings {
+        rms.push(MergeRangeMapping.add_output_line_delta(rm, delta))
+    }
+    MergeDetailedLineRangeMapping {
+        input_range: m.input_range
+        output_range: MergeLineRange.delta(m.output_range, delta)
+        range_mappings: rms
+        input_lines: mef_clone_str_vec(m.input_lines)
+        output_lines: mef_clone_str_vec(m.output_lines)
+    }
+}
+
+pub fn MergeDetailedLineRangeMapping.add_input_line_delta(m: MergeDetailedLineRangeMapping, delta: i64) -> MergeDetailedLineRangeMapping {
+    let rms: Vec<MergeRangeMapping> = []
+    for rm in m.range_mappings {
+        rms.push(MergeRangeMapping.add_input_line_delta(rm, delta))
+    }
+    MergeDetailedLineRangeMapping {
+        input_range: MergeLineRange.delta(m.input_range, delta)
+        output_range: m.output_range
+        range_mappings: rms
+        input_lines: mef_clone_str_vec(m.input_lines)
+        output_lines: mef_clone_str_vec(m.output_lines)
+    }
+}
+
+pub fn MergeDetailedLineRangeMapping.join(
+    a: MergeDetailedLineRangeMapping,
+    b: MergeDetailedLineRangeMapping,
+    input_buf: MergeTextBuffer,
+    output_buf: MergeTextBuffer,
+) -> MergeDetailedLineRangeMapping {
+    let ir = MergeLineRange.join(a.input_range, b.input_range)
+    let or = MergeLineRange.join(a.output_range, b.output_range)
+    MergeDetailedLineRangeMapping.create(ir, input_buf, or, output_buf, Option.None)
+}
+
+pub fn MergeDetailedLineRangeMapping.join_all(
+    mappings: Vec<MergeDetailedLineRangeMapping>,
+    input_buf: MergeTextBuffer,
+    output_buf: MergeTextBuffer,
+) -> Option<MergeDetailedLineRangeMapping> {
+    if mappings.is_empty() { return Option.None }
+    let acc = mappings[0].clone()
+    let i: u64 = 1
+    while i < mappings.len() {
+        acc = MergeDetailedLineRangeMapping.join(acc, mappings[i], input_buf, output_buf)
+        i += 1u64
+    }
+    Option.Some(acc)
+}
+
+pub fn MergeDetailedLineRangeMapping.get_line_edit(m: MergeDetailedLineRangeMapping) -> MergeLineRangeEdit {
+    MergeLineRangeEdit { range: m.input_range, new_lines: mef_clone_str_vec(m.output_lines) }
+}
+
+pub fn MergeDetailedLineRangeMapping.get_reverse_line_edit(m: MergeDetailedLineRangeMapping) -> MergeLineRangeEdit {
+    MergeLineRangeEdit { range: m.output_range, new_lines: mef_clone_str_vec(m.input_lines) }
+}
+
+pub fn MergeDetailedLineRangeMapping.equals_as_mapping(a: MergeDetailedLineRangeMapping, b: MergeDetailedLineRangeMapping) -> bool {
+    a.input_range == b.input_range &&
+        a.output_range == b.output_range &&
+        mef_str_vec_eq(a.input_lines, b.input_lines) &&
+        mef_str_vec_eq(a.output_lines, b.output_lines)
+}
+
+pub struct MergeDocumentRangeMap {
+    pub range_mappings: Vec<MergeRangeMapping>
+    pub input_line_count: i64
+}
+
+pub fn MergeDocumentRangeMap.new(range_mappings: Vec<MergeRangeMapping>, input_line_count: i64) -> MergeDocumentRangeMap {
+    MergeDocumentRangeMap { range_mappings: range_mappings.clone(), input_line_count: input_line_count }
+}
+
+pub fn MergeDocumentRangeMap.project(m: MergeDocumentRangeMap, pos: MergePosition) -> MergeRangeMapping {
+    let found: Option<MergeRangeMapping> = .None
+    for rm in m.range_mappings {
+        if MergePosition.is_before_or_equal(MergeRange.start_pos(rm.input_range), pos) {
+            found = Option.Some(rm)
+        }
+    }
+    match found {
+        .None => MergeRangeMapping.new(MergeRange.from_position(pos), MergeRange.from_position(pos))
+        .Some(last) => {
+            if merge_range_contains_position(last.input_range, pos) {
+                return last
+            }
+            let dist = merge_length_between_positions(MergeRange.end_pos(last.input_range), pos)
+            let out_pos = merge_add_length(MergeRange.end_pos(last.output_range), dist)
+            MergeRangeMapping.new(MergeRange.from_position(pos), MergeRange.from_position(out_pos))
+        }
+    }
+}
+
+pub fn MergeDocumentRangeMap.project_range(m: MergeDocumentRangeMap, range: MergeRange) -> MergeRangeMapping {
+    let start = MergeDocumentRangeMap.project(m, MergeRange.start_pos(range))
+    let end = MergeDocumentRangeMap.project(m, MergeRange.end_pos(range))
+    MergeRangeMapping.new(
+        MergeRange.plus_range(start.input_range, end.input_range)
+        MergeRange.plus_range(start.output_range, end.output_range)
+    )
+}
+
+pub fn MergeDocumentRangeMap.output_line_count(m: MergeDocumentRangeMap) -> i64 {
+    if m.range_mappings.is_empty() { return m.input_line_count }
+    let last = m.range_mappings[m.range_mappings.len() - 1u64]
+    let diff = last.output_range.end_line - last.input_range.end_line
+    m.input_line_count + diff
+}
+
+pub fn MergeDocumentRangeMap.reverse(m: MergeDocumentRangeMap) -> MergeDocumentRangeMap {
+    let rev: Vec<MergeRangeMapping> = []
+    for rm in m.range_mappings {
+        rev.push(MergeRangeMapping.reverse(rm))
+    }
+    MergeDocumentRangeMap {
+        range_mappings: rev
+        input_line_count: MergeDocumentRangeMap.output_line_count(m)
+    }
+}
+
+pub struct MergeDocumentLineRangeMap {
+    pub line_range_mappings: Vec<MergeLineRangeMapping>
+    pub input_line_count: i64
+}
+
+pub fn MergeDocumentLineRangeMap.new(line_range_mappings: Vec<MergeLineRangeMapping>, input_line_count: i64) -> MergeDocumentLineRangeMap {
+    MergeDocumentLineRangeMap {
+        line_range_mappings: line_range_mappings.clone()
+        input_line_count: input_line_count
+    }
+}
+
+pub fn MergeDocumentLineRangeMap.between_outputs(
+    input_to_output1: Vec<MergeLineRangeMapping>,
+    input_to_output2: Vec<MergeLineRangeMapping>,
+    input_line_count: i64,
+) -> MergeDocumentLineRangeMap {
+    let alignments = merge_align_line_mappings(input_to_output1, input_to_output2)
+    let mappings: Vec<MergeLineRangeMapping> = []
+    for a in alignments {
+        mappings.push(MergeLineRangeMapping.new(a.output1_range, a.output2_range))
+    }
+    MergeDocumentLineRangeMap { line_range_mappings: mappings, input_line_count: input_line_count }
+}
+
+pub fn MergeDocumentLineRangeMap.project(m: MergeDocumentLineRangeMap, line_number: i64) -> MergeLineRangeMapping {
+    let found: Option<MergeLineRangeMapping> = .None
+    for rm in m.line_range_mappings {
+        if rm.input_range.start_line <= line_number {
+            found = Option.Some(rm)
+        }
+    }
+    match found {
+        .None => MergeLineRangeMapping.new(
+            MergeLineRange.from_length(line_number, 1i64)
+            MergeLineRange.from_length(line_number, 1i64)
+        )
+        .Some(last) => {
+            if MergeLineRange.contains(last.input_range, line_number) {
+                return last
+            }
+            let mapped = line_number + last.output_range.end_exclusive - last.input_range.end_exclusive
+            MergeLineRangeMapping.new(
+                MergeLineRange.from_length(line_number, 1i64)
+                MergeLineRange.from_length(mapped, 1i64)
+            )
+        }
+    }
+}
+
+pub fn MergeDocumentLineRangeMap.output_line_count(m: MergeDocumentLineRangeMap) -> i64 {
+    if m.line_range_mappings.is_empty() { return m.input_line_count }
+    let last = m.line_range_mappings[m.line_range_mappings.len() - 1u64]
+    let diff = last.output_range.end_exclusive - last.input_range.end_exclusive
+    m.input_line_count + diff
+}
+
+pub fn MergeDocumentLineRangeMap.reverse(m: MergeDocumentLineRangeMap) -> MergeDocumentLineRangeMap {
+    let rev: Vec<MergeLineRangeMapping> = []
+    for rm in m.line_range_mappings {
+        rev.push(MergeLineRangeMapping.reverse(rm))
+    }
+    MergeDocumentLineRangeMap {
+        line_range_mappings: rev
+        input_line_count: MergeDocumentLineRangeMap.output_line_count(m)
+    }
+}
+
+pub struct MergeLineMappingAlignment {
+    pub input_range: MergeLineRange
+    pub output1_range: MergeLineRange
+    pub output2_range: MergeLineRange
+    pub output1_indices: Vec<u64>
+    pub output2_indices: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+struct CombinedLineMappingRef {
+    source: u64 // 0 = output1, 1 = output2
+    index: u64
+    mapping: MergeLineRangeMapping
+}
+
+pub fn merge_align_line_mappings(
+    from_input_to_output1: Vec<MergeLineRangeMapping>,
+    from_input_to_output2: Vec<MergeLineRangeMapping>,
+) -> Vec<MergeLineMappingAlignment> {
+    let combined: Vec<CombinedLineMappingRef> = []
+    let i: u64 = 0
+    while i < from_input_to_output1.len() {
+        combined.push(CombinedLineMappingRef {
+            source: 0u64
+            index: i
+            mapping: from_input_to_output1[i]
+        })
+        i += 1u64
+    }
+    i = 0u64
+    while i < from_input_to_output2.len() {
+        combined.push(CombinedLineMappingRef {
+            source: 1u64
+            index: i
+            mapping: from_input_to_output2[i]
+        })
+        i += 1u64
+    }
+
+    // Stable insertion sort by mapping.input_range.start_line.
+    let k: u64 = 1
+    while k < combined.len() {
+        let key = combined[k]
+        let j = k
+        while j > 0u64 && combined[j - 1u64].mapping.input_range.start_line > key.mapping.input_range.start_line {
+            combined[j] = combined[j - 1u64]
+            j -= 1u64
+        }
+        combined[j] = key
+        k += 1u64
+    }
+
+    let alignments: Vec<MergeLineMappingAlignment> = []
+    let cur_maps0: Vec<MergeLineRangeMapping> = []
+    let cur_maps1: Vec<MergeLineRangeMapping> = []
+    let cur_idx0: Vec<u64> = []
+    let cur_idx1: Vec<u64> = []
+    let delta0: i64 = 0
+    let delta1: i64 = 0
+    let cur_input: Option<MergeLineRange> = .None
+
+    for entry in combined {
+        let r = entry.mapping.input_range
+        match cur_input {
+            .Some(ci) => {
+                if !MergeLineRange.intersects_or_touches(ci, r) {
+                    let m1 = match MergeLineRangeMapping.join_all(cur_maps0) {
+                        .Some(jm) => jm
+                        .None => MergeLineRangeMapping.new(ci, MergeLineRange.delta(ci, delta0))
+                    }
+                    let m2 = match MergeLineRangeMapping.join_all(cur_maps1) {
+                        .Some(jm) => jm
+                        .None => MergeLineRangeMapping.new(ci, MergeLineRange.delta(ci, delta1))
+                    }
+                    alignments.push(MergeLineMappingAlignment {
+                        input_range: ci
+                        output1_range: MergeLineRangeMapping.extend_input_range(m1, ci).output_range
+                        output2_range: MergeLineRangeMapping.extend_input_range(m2, ci).output_range
+                        output1_indices: cur_idx0
+                        output2_indices: cur_idx1
+                    })
+                    cur_maps0 = []
+                    cur_maps1 = []
+                    cur_idx0 = []
+                    cur_idx1 = []
+                    cur_input = Option.None
+                }
+            }
+            .None => {}
+        }
+
+        let res_delta = MergeLineRangeMapping.resulting_delta(entry.mapping)
+        if entry.source == 0u64 {
+            delta0 = res_delta
+            cur_maps0.push(entry.mapping)
+            cur_idx0.push(entry.index)
+        } else {
+            delta1 = res_delta
+            cur_maps1.push(entry.mapping)
+            cur_idx1.push(entry.index)
+        }
+        cur_input = match cur_input {
+            .Some(ci) => Option.Some(MergeLineRange.join(ci, r))
+            .None => Option.Some(r)
+        }
+    }
+
+    match cur_input {
+        .Some(ci) => {
+            let m1 = match MergeLineRangeMapping.join_all(cur_maps0) {
+                .Some(jm) => jm
+                .None => MergeLineRangeMapping.new(ci, MergeLineRange.delta(ci, delta0))
+            }
+            let m2 = match MergeLineRangeMapping.join_all(cur_maps1) {
+                .Some(jm) => jm
+                .None => MergeLineRangeMapping.new(ci, MergeLineRange.delta(ci, delta1))
+            }
+            alignments.push(MergeLineMappingAlignment {
+                input_range: ci
+                output1_range: MergeLineRangeMapping.extend_input_range(m1, ci).output_range
+                output2_range: MergeLineRangeMapping.extend_input_range(m2, ci).output_range
+                output1_indices: cur_idx0
+                output2_indices: cur_idx1
+            })
+        }
+        .None => {}
+    }
+
+    alignments
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure-Blood line + character diff computer (modeled on VS Code LegacyLinesDiffComputer)
+// upstream: src/vs/workbench/contrib/mergeEditor/browser/model/diffComputer.ts
+//           src/vs/editor/common/diff/legacyLinesDiffComputer.ts
+
+@derive(Copy, Eq, Show)
+struct DiffHunk {
+    orig_start: i64
+    orig_len: i64
+    mod_start: i64
+    mod_len: i64
+}
+
+priv fn mef_compute_lcs_hunks_str(a: Vec<str>, b: Vec<str>) -> Vec<DiffHunk> {
+    let n = a.len().to_i64()
+    let m = b.len().to_i64()
+
+    // Trim common prefix and suffix for speed and clean boundaries.
+    let prefix: i64 = 0
+    while prefix < n && prefix < m && a[prefix.to_u64()] == b[prefix.to_u64()] {
+        prefix += 1i64
+    }
+    let suffix: i64 = 0
+    while suffix < (n - prefix) && suffix < (m - prefix) &&
+        a[(n - 1i64 - suffix).to_u64()] == b[(m - 1i64 - suffix).to_u64()] {
+        suffix += 1i64
+    }
+
+    let n2 = n - prefix - suffix
+    let m2 = m - prefix - suffix
+    let hunks: Vec<DiffHunk> = []
+
+    if n2 == 0i64 && m2 == 0i64 {
+        return hunks
+    }
+    if n2 == 0i64 || m2 == 0i64 {
+        hunks.push(DiffHunk { orig_start: prefix, orig_len: n2, mod_start: prefix, mod_len: m2 })
+        return hunks
+    }
+
+    // Bottom-up LCS DP table of size (n2 + 1) x (m2 + 1).
+    let cols = (m2 + 1i64).to_u64()
+    let total = (n2 + 1i64).to_u64() * cols
+    let dp: Vec<i64> = []
+    let z: u64 = 0
+    while z < total {
+        dp.push(0i64)
+        z += 1u64
+    }
+
+    let i = n2 - 1i64
+    while i >= 0i64 {
+        let j = m2 - 1i64
+        while j >= 0i64 {
+            let idx = i.to_u64() * cols + j.to_u64()
+            if a[(prefix + i).to_u64()] == b[(prefix + j).to_u64()] {
+                dp[idx] = dp[(i + 1i64).to_u64() * cols + (j + 1i64).to_u64()] + 1i64
+            } else {
+                let d1 = dp[(i + 1i64).to_u64() * cols + j.to_u64()]
+                let d2 = dp[i.to_u64() * cols + (j + 1i64).to_u64()]
+                dp[idx] = if d1 >= d2 { d1 } else { d2 }
+            }
+            j -= 1i64
+        }
+        i -= 1i64
+    }
+
+    // Walk forward to collect diff hunks.
+    let ci: i64 = 0
+    let cj: i64 = 0
+    let in_hunk = false
+    let hs_i: i64 = 0
+    let hs_j: i64 = 0
+    while ci < n2 || cj < m2 {
+        if ci < n2 && cj < m2 && a[(prefix + ci).to_u64()] == b[(prefix + cj).to_u64()] {
+            if in_hunk {
+                hunks.push(DiffHunk {
+                    orig_start: prefix + hs_i
+                    orig_len: ci - hs_i
+                    mod_start: prefix + hs_j
+                    mod_len: cj - hs_j
+                })
+                in_hunk = false
+            }
+            ci += 1i64
+            cj += 1i64
+        } else {
+            if !in_hunk {
+                hs_i = ci
+                hs_j = cj
+                in_hunk = true
+            }
+            if ci < n2 && (cj >= m2 || dp[(ci + 1i64).to_u64() * cols + cj.to_u64()] >= dp[ci.to_u64() * cols + (cj + 1i64).to_u64()]) {
+                ci += 1i64
+            } else {
+                cj += 1i64
+            }
+        }
+    }
+    if in_hunk {
+        hunks.push(DiffHunk {
+            orig_start: prefix + hs_i
+            orig_len: ci - hs_i
+            mod_start: prefix + hs_j
+            mod_len: cj - hs_j
+        })
+    }
+    hunks
+}
+
+struct CharSeq {
+    codes: Vec<i64>
+    lines: Vec<i64>
+    cols: Vec<i64>
+}
+
+priv fn mef_build_char_seq(lines: Vec<str>, start_idx: i64, end_idx: i64) -> CharSeq {
+    let codes: Vec<i64> = []
+    let line_nums: Vec<i64> = []
+    let col_nums: Vec<i64> = []
+    let idx = start_idx
+    while idx <= end_idx {
+        let line = lines[idx.to_u64()]
+        let n = line.len()
+        let bi: u64 = 0
+        let col: i64 = 1
+        while bi < n {
+            let b0 = line.byte(bi)
+            let step = mef_utf8_codepoint_len(b0)
+            let cp: i64 = b0.to_i64()
+            if step == 2u64 && bi + 1u64 < n {
+                cp = ((b0.to_i64() & 31i64) * 64i64) + (line.byte(bi + 1u64).to_i64() & 63i64)
+            } else if step == 3u64 && bi + 2u64 < n {
+                cp = ((b0.to_i64() & 15i64) * 4096i64) + ((line.byte(bi + 1u64).to_i64() & 63i64) * 64i64) + (line.byte(bi + 2u64).to_i64() & 63i64)
+            } else if step == 4u64 && bi + 3u64 < n {
+                cp = ((b0.to_i64() & 7i64) * 262144i64) + ((line.byte(bi + 1u64).to_i64() & 63i64) * 4096i64) + ((line.byte(bi + 2u64).to_i64() & 63i64) * 64i64) + (line.byte(bi + 3u64).to_i64() & 63i64)
+            }
+            codes.push(cp)
+            line_nums.push(idx + 1i64)
+            col_nums.push(col)
+            bi += step
+            col += if step == 4u64 { 2i64 } else { 1i64 }
+        }
+        if idx < end_idx {
+            codes.push(10i64)
+            line_nums.push(idx + 1i64)
+            col_nums.push(col)
+        }
+        idx += 1i64
+    }
+    CharSeq { codes: codes, lines: line_nums, cols: col_nums }
+}
+
+priv fn mef_char_start_line(cs: CharSeq, idx: i64) -> i64 {
+    if cs.lines.is_empty() { return 1i64 }
+    let i = if idx < 0i64 { 0i64 } else if idx >= cs.lines.len().to_i64() { cs.lines.len().to_i64() - 1i64 } else { idx }
+    cs.lines[i.to_u64()]
+}
+
+priv fn mef_char_start_col(cs: CharSeq, idx: i64) -> i64 {
+    if cs.cols.is_empty() { return 1i64 }
+    let i = if idx < 0i64 { 0i64 } else if idx >= cs.cols.len().to_i64() { cs.cols.len().to_i64() - 1i64 } else { idx }
+    cs.cols[i.to_u64()]
+}
+
+priv fn mef_char_end_line(cs: CharSeq, idx: i64) -> i64 {
+    if cs.lines.is_empty() { return 1i64 }
+    let i = if idx < 0i64 { 0i64 } else if idx >= cs.lines.len().to_i64() { cs.lines.len().to_i64() - 1i64 } else { idx }
+    if cs.codes[i.to_u64()] == 10i64 {
+        cs.lines[i.to_u64()] + 1i64
+    } else {
+        cs.lines[i.to_u64()]
+    }
+}
+
+priv fn mef_char_end_col(cs: CharSeq, idx: i64) -> i64 {
+    if cs.cols.is_empty() { return 1i64 }
+    let i = if idx < 0i64 { 0i64 } else if idx >= cs.cols.len().to_i64() { cs.cols.len().to_i64() - 1i64 } else { idx }
+    if cs.codes[i.to_u64()] == 10i64 {
+        1i64
+    } else {
+        cs.cols[i.to_u64()] + 1i64
+    }
+}
+
+priv fn mef_compute_lcs_hunks_i64(a: Vec<i64>, b: Vec<i64>) -> Vec<DiffHunk> {
+    let n = a.len().to_i64()
+    let m = b.len().to_i64()
+    let prefix: i64 = 0
+    while prefix < n && prefix < m && a[prefix.to_u64()] == b[prefix.to_u64()] {
+        prefix += 1i64
+    }
+    let suffix: i64 = 0
+    while suffix < (n - prefix) && suffix < (m - prefix) &&
+        a[(n - 1i64 - suffix).to_u64()] == b[(m - 1i64 - suffix).to_u64()] {
+        suffix += 1i64
+    }
+    let n2 = n - prefix - suffix
+    let m2 = m - prefix - suffix
+    let hunks: Vec<DiffHunk> = []
+    if n2 == 0i64 && m2 == 0i64 { return hunks }
+    if n2 == 0i64 || m2 == 0i64 {
+        hunks.push(DiffHunk { orig_start: prefix, orig_len: n2, mod_start: prefix, mod_len: m2 })
+        return hunks
+    }
+    if n2 * m2 > 40000i64 {
+        hunks.push(DiffHunk { orig_start: prefix, orig_len: n2, mod_start: prefix, mod_len: m2 })
+        return hunks
+    }
+
+    let cols = (m2 + 1i64).to_u64()
+    let total = (n2 + 1i64).to_u64() * cols
+    let dp: Vec<i64> = []
+    let z: u64 = 0
+    while z < total {
+        dp.push(0i64)
+        z += 1u64
+    }
+    let i = n2 - 1i64
+    while i >= 0i64 {
+        let j = m2 - 1i64
+        while j >= 0i64 {
+            let idx = i.to_u64() * cols + j.to_u64()
+            if a[(prefix + i).to_u64()] == b[(prefix + j).to_u64()] {
+                dp[idx] = dp[(i + 1i64).to_u64() * cols + (j + 1i64).to_u64()] + 1i64
+            } else {
+                let d1 = dp[(i + 1i64).to_u64() * cols + j.to_u64()]
+                let d2 = dp[i.to_u64() * cols + (j + 1i64).to_u64()]
+                dp[idx] = if d1 >= d2 { d1 } else { d2 }
+            }
+            j -= 1i64
+        }
+        i -= 1i64
+    }
+
+    let ci: i64 = 0
+    let cj: i64 = 0
+    let in_hunk = false
+    let hs_i: i64 = 0
+    let hs_j: i64 = 0
+    while ci < n2 || cj < m2 {
+        if ci < n2 && cj < m2 && a[(prefix + ci).to_u64()] == b[(prefix + cj).to_u64()] {
+            if in_hunk {
+                hunks.push(DiffHunk {
+                    orig_start: prefix + hs_i
+                    orig_len: ci - hs_i
+                    mod_start: prefix + hs_j
+                    mod_len: cj - hs_j
+                })
+                in_hunk = false
+            }
+            ci += 1i64
+            cj += 1i64
+        } else {
+            if !in_hunk {
+                hs_i = ci
+                hs_j = cj
+                in_hunk = true
+            }
+            if ci < n2 && (cj >= m2 || dp[(ci + 1i64).to_u64() * cols + cj.to_u64()] >= dp[ci.to_u64() * cols + (cj + 1i64).to_u64()]) {
+                ci += 1i64
+            } else {
+                cj += 1i64
+            }
+        }
+    }
+    if in_hunk {
+        hunks.push(DiffHunk {
+            orig_start: prefix + hs_i
+            orig_len: ci - hs_i
+            mod_start: prefix + hs_j
+            mod_len: cj - hs_j
+        })
+    }
+    hunks
+}
+
+/// Port of `postProcessCharChanges` (MINIMUM_MATCHING_CHARACTER_LENGTH = 3).
+priv fn mef_post_process_char_changes(raw: Vec<DiffHunk>) -> Vec<DiffHunk> {
+    if raw.len() <= 1u64 { return raw.clone() }
+    let out: Vec<DiffHunk> = [raw[0]]
+    let i: u64 = 1
+    while i < raw.len() {
+        let curr = raw[i]
+        let last_idx = out.len() - 1u64
+        let prev = out[last_idx]
+        let om = curr.orig_start - (prev.orig_start + prev.orig_len)
+        let mm = curr.mod_start - (prev.mod_start + prev.mod_len)
+        let matching = mef_i64_min(om, mm)
+        if matching < 3i64 {
+            out[last_idx] = DiffHunk {
+                orig_start: prev.orig_start
+                orig_len: (curr.orig_start + curr.orig_len) - prev.orig_start
+                mod_start: prev.mod_start
+                mod_len: (curr.mod_start + curr.mod_len) - prev.mod_start
+            }
+        } else {
+            out.push(curr)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn mef_hunk_to_char_mapping(h: DiffHunk, ocs: CharSeq, mcs: CharSeq) -> MergeRangeMapping {
+    let os_line: i64 = 0
+    let os_col: i64 = 0
+    let oe_line: i64 = 0
+    let oe_col: i64 = 0
+    if h.orig_len == 0i64 {
+        if h.orig_start == 0i64 {
+            os_line = mef_char_start_line(ocs, 0i64)
+            os_col = mef_char_start_col(ocs, 0i64)
+        } else {
+            os_line = mef_char_end_line(ocs, h.orig_start - 1i64)
+            os_col = mef_char_end_col(ocs, h.orig_start - 1i64)
+        }
+        oe_line = os_line
+        oe_col = os_col
+    } else {
+        os_line = mef_char_start_line(ocs, h.orig_start)
+        os_col = mef_char_start_col(ocs, h.orig_start)
+        oe_line = mef_char_end_line(ocs, h.orig_start + h.orig_len - 1i64)
+        oe_col = mef_char_end_col(ocs, h.orig_start + h.orig_len - 1i64)
+    }
+
+    let ms_line: i64 = 0
+    let ms_col: i64 = 0
+    let me_line: i64 = 0
+    let me_col: i64 = 0
+    if h.mod_len == 0i64 {
+        if h.mod_start == 0i64 {
+            ms_line = mef_char_start_line(mcs, 0i64)
+            ms_col = mef_char_start_col(mcs, 0i64)
+        } else {
+            ms_line = mef_char_end_line(mcs, h.mod_start - 1i64)
+            ms_col = mef_char_end_col(mcs, h.mod_start - 1i64)
+        }
+        me_line = ms_line
+        me_col = ms_col
+    } else {
+        ms_line = mef_char_start_line(mcs, h.mod_start)
+        ms_col = mef_char_start_col(mcs, h.mod_start)
+        me_line = mef_char_end_line(mcs, h.mod_start + h.mod_len - 1i64)
+        me_col = mef_char_end_col(mcs, h.mod_start + h.mod_len - 1i64)
+    }
+
+    MergeRangeMapping.new(
+        MergeRange.new(os_line, os_col, oe_line, oe_col)
+        MergeRange.new(ms_line, ms_col, me_line, me_col)
+    )
+}
+
+priv fn mef_hunk_to_detailed_mapping(
+    h: DiffHunk,
+    orig_buf: MergeTextBuffer,
+    mod_buf: MergeTextBuffer,
+) -> MergeDetailedLineRangeMapping {
+    let orig_range = if h.orig_len == 0i64 {
+        MergeLineRange.from_line_numbers(h.orig_start + 1i64, h.orig_start + 1i64)
+    } else {
+        MergeLineRange.from_line_numbers(h.orig_start + 1i64, h.orig_start + h.orig_len + 1i64)
+    }
+    let mod_range = if h.mod_len == 0i64 {
+        MergeLineRange.from_line_numbers(h.mod_start + 1i64, h.mod_start + 1i64)
+    } else {
+        MergeLineRange.from_line_numbers(h.mod_start + 1i64, h.mod_start + h.mod_len + 1i64)
+    }
+
+    let inner: Option<Vec<MergeRangeMapping>> = .None
+    if h.orig_len > 0i64 && h.orig_len < 20i64 && h.mod_len > 0i64 && h.mod_len < 20i64 {
+        let ocs = mef_build_char_seq(orig_buf.lines, h.orig_start, h.orig_start + h.orig_len - 1i64)
+        let mcs = mef_build_char_seq(mod_buf.lines, h.mod_start, h.mod_start + h.mod_len - 1i64)
+        if !ocs.codes.is_empty() && !mcs.codes.is_empty() {
+            let raw = mef_post_process_char_changes(mef_compute_lcs_hunks_i64(ocs.codes, mcs.codes))
+            let mapped: Vec<MergeRangeMapping> = []
+            for ch in raw {
+                mapped.push(mef_hunk_to_char_mapping(ch, ocs, mcs))
+            }
+            inner = Option.Some(mapped)
+        }
+    }
+
+    MergeDetailedLineRangeMapping.create(orig_range, orig_buf, mod_range, mod_buf, inner)
+}
+
+/// Shift pure insertion/deletion hunks down when adjacent lines match, matching VS Code
+/// `makePrettyDiff` so insertions/deletions land naturally between lines.
+priv fn mef_shift_hunks(hunks: Vec<DiffHunk>, a: Vec<str>, b: Vec<str>) -> Vec<DiffHunk> {
+    let out: Vec<DiffHunk> = []
+    let n = a.len().to_i64()
+    let m = b.len().to_i64()
+    for h in hunks {
+        let cur = h
+        if cur.orig_len == 0i64 && cur.mod_len > 0i64 {
+            while cur.mod_start + cur.mod_len < m && b[cur.mod_start.to_u64()] == b[(cur.mod_start + cur.mod_len).to_u64()] {
+                cur = DiffHunk {
+                    orig_start: cur.orig_start + 1i64
+                    orig_len: 0i64
+                    mod_start: cur.mod_start + 1i64
+                    mod_len: cur.mod_len
+                }
+            }
+        } else if cur.mod_len == 0i64 && cur.orig_len > 0i64 {
+            while cur.orig_start + cur.orig_len < n && a[cur.orig_start.to_u64()] == a[(cur.orig_start + cur.orig_len).to_u64()] {
+                cur = DiffHunk {
+                    orig_start: cur.orig_start + 1i64
+                    orig_len: cur.orig_len
+                    mod_start: cur.mod_start + 1i64
+                    mod_len: 0i64
+                }
+            }
+        }
+        out.push(cur)
+    }
+    out
+}
+
+/// Compute detailed line range mappings from `orig_buf` to `mod_buf` (matching VS Code's
+/// `LegacyLinesDiffComputer` semantics with `ignoreTrimWhitespace: false`).
+pub fn merge_compute_diff(orig_buf: MergeTextBuffer, mod_buf: MergeTextBuffer) -> Vec<MergeDetailedLineRangeMapping> {
+    let orig_trimmed: Vec<str> = []
+    for l in orig_buf.lines { orig_trimmed.push(mef_trim_line(l)) }
+    let mod_trimmed: Vec<str> = []
+    for l in mod_buf.lines { mod_trimmed.push(mef_trim_line(l)) }
+
+    let raw_hunks = mef_shift_hunks(
+        mef_compute_lcs_hunks_str(orig_trimmed, mod_trimmed),
+        orig_trimmed,
+        mod_trimmed
+    )
+
+    // Reintroduce changes on lines that match after trimming but differ in whitespace.
+    let changes: Vec<MergeDetailedLineRangeMapping> = []
+    let orig_idx: i64 = 0
+    let mod_idx: i64 = 0
+    let h_idx: u64 = 0
+    let h_len = raw_hunks.len()
+    let orig_len = orig_buf.lines.len().to_i64()
+    let mod_len = mod_buf.lines.len().to_i64()
+
+    while h_idx <= h_len {
+        let orig_stop = if h_idx < h_len { raw_hunks[h_idx].orig_start } else { orig_len }
+        let mod_stop = if h_idx < h_len { raw_hunks[h_idx].mod_start } else { mod_len }
+
+        while orig_idx < orig_stop && mod_idx < mod_stop {
+            let ol = orig_buf.lines[orig_idx.to_u64()]
+            let ml = mod_buf.lines[mod_idx.to_u64()]
+            if ol != ml {
+                let ws_hunk = DiffHunk {
+                    orig_start: orig_idx
+                    orig_len: 1i64
+                    mod_start: mod_idx
+                    mod_len: 1i64
+                }
+                let dm = mef_hunk_to_detailed_mapping(ws_hunk, orig_buf, mod_buf)
+                changes.push(dm)
+            }
+            orig_idx += 1i64
+            mod_idx += 1i64
+        }
+
+        if h_idx < h_len {
+            let h = raw_hunks[h_idx]
+            changes.push(mef_hunk_to_detailed_mapping(h, orig_buf, mod_buf))
+            orig_idx += h.orig_len
+            mod_idx += h.mod_len
+        }
+        h_idx += 1u64
+    }
+
+    // Join touching diffs (matching LegacyLinesDiffComputer lines 52-63).
+    let joined: Vec<MergeDetailedLineRangeMapping> = []
+    for c in changes {
+        if !joined.is_empty() {
+            let last_idx = joined.len() - 1u64
+            let last = joined[last_idx].clone()
+            if last.output_range.end_exclusive == c.output_range.start_line ||
+                last.input_range.end_exclusive == c.input_range.start_line {
+                let rms: Vec<MergeRangeMapping> = []
+                for rm in last.range_mappings { rms.push(rm) }
+                for rm in c.range_mappings { rms.push(rm) }
+                let ir = MergeLineRange.join(last.input_range, c.input_range)
+                let or = MergeLineRange.join(last.output_range, c.output_range)
+                joined[last_idx] = MergeDetailedLineRangeMapping.create(ir, orig_buf, or, mod_buf, Option.Some(rms))
+                continue
+            }
+        }
+        joined.push(c.clone())
+    }
+
+    joined
+}
+
+// ---------------------------------------------------------------------------------------------
+// ModifiedBaseRange & ModifiedBaseRangeState
+// upstream: src/vs/workbench/contrib/mergeEditor/browser/model/modifiedBaseRange.ts
+
+@derive(Copy, Eq, Show)
+pub enum MergeInputNumber {
+    One
+    Two
+}
+
+pub fn MergeInputNumber.other(n: MergeInputNumber) -> MergeInputNumber {
+    match n {
+        .One => .Two
+        .Two => .One
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MergeInputState {
+    Excluded
+    First
+    Second
+    Unrecognized
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModifiedBaseRangeStateKind {
+    Base
+    Input1
+    Input2
+    Both
+    Unrecognized
+}
+
+@derive(Copy, Eq, Show)
+pub struct ModifiedBaseRangeState {
+    pub kind: ModifiedBaseRangeStateKind
+    pub first_input: MergeInputNumber
+    pub smart_combination: bool
+}
+
+pub fn ModifiedBaseRangeState.base() -> ModifiedBaseRangeState {
+    ModifiedBaseRangeState { kind: .Base, first_input: .One, smart_combination: false }
+}
+
+pub fn ModifiedBaseRangeState.input1() -> ModifiedBaseRangeState {
+    ModifiedBaseRangeState { kind: .Input1, first_input: .One, smart_combination: false }
+}
+
+pub fn ModifiedBaseRangeState.input2() -> ModifiedBaseRangeState {
+    ModifiedBaseRangeState { kind: .Input2, first_input: .Two, smart_combination: false }
+}
+
+pub fn ModifiedBaseRangeState.both(first_input: MergeInputNumber, smart_combination: bool) -> ModifiedBaseRangeState {
+    ModifiedBaseRangeState { kind: .Both, first_input: first_input, smart_combination: smart_combination }
+}
+
+pub fn ModifiedBaseRangeState.unrecognized() -> ModifiedBaseRangeState {
+    ModifiedBaseRangeState { kind: .Unrecognized, first_input: .One, smart_combination: false }
+}
+
+pub fn ModifiedBaseRangeState.includes_input1(s: ModifiedBaseRangeState) -> bool {
+    match s.kind {
+        .Input1 => true
+        .Both => true
+        _ => false
+    }
+}
+
+pub fn ModifiedBaseRangeState.includes_input2(s: ModifiedBaseRangeState) -> bool {
+    match s.kind {
+        .Input2 => true
+        .Both => true
+        _ => false
+    }
+}
+
+pub fn ModifiedBaseRangeState.includes_input(s: ModifiedBaseRangeState, n: MergeInputNumber) -> bool {
+    match n {
+        .One => ModifiedBaseRangeState.includes_input1(s)
+        .Two => ModifiedBaseRangeState.includes_input2(s)
+    }
+}
+
+pub fn ModifiedBaseRangeState.equals(a: ModifiedBaseRangeState, b: ModifiedBaseRangeState) -> bool {
+    if a.kind != b.kind { return false }
+    match a.kind {
+        .Both => a.first_input == b.first_input && a.smart_combination == b.smart_combination
+        _ => true
+    }
+}
+
+pub fn ModifiedBaseRangeState.swap(s: ModifiedBaseRangeState) -> ModifiedBaseRangeState {
+    match s.kind {
+        .Base => s
+        .Input1 => ModifiedBaseRangeState.input2()
+        .Input2 => ModifiedBaseRangeState.input1()
+        .Both => ModifiedBaseRangeState.both(MergeInputNumber.other(s.first_input), s.smart_combination)
+        .Unrecognized => s
+    }
+}
+
+pub fn ModifiedBaseRangeState.with_input_value(
+    s: ModifiedBaseRangeState,
+    input_number: MergeInputNumber,
+    value: bool,
+    smart_combination: bool,
+) -> ModifiedBaseRangeState {
+    match s.kind {
+        .Base => {
+            match input_number {
+                .One => if value { ModifiedBaseRangeState.input1() } else { s }
+                .Two => if value { ModifiedBaseRangeState.input2() } else { s }
+            }
+        }
+        .Input1 => {
+            match input_number {
+                .One => if value { s } else { ModifiedBaseRangeState.base() }
+                // Upstream line 346: withInputValue(2, false) returns Input2.
+                .Two => if value { ModifiedBaseRangeState.both(.One, smart_combination) } else { ModifiedBaseRangeState.input2() }
+            }
+        }
+        .Input2 => {
+            match input_number {
+                .Two => if value { s } else { ModifiedBaseRangeState.base() }
+                // Upstream line 365: withInputValue(1, false) returns Input2.
+                .One => if value { ModifiedBaseRangeState.both(.Two, smart_combination) } else { ModifiedBaseRangeState.input2() }
+            }
+        }
+        .Both => {
+            if value { return s }
+            match input_number {
+                .One => ModifiedBaseRangeState.input2()
+                .Two => ModifiedBaseRangeState.input1()
+            }
+        }
+        .Unrecognized => {
+            if !value { return s }
+            match input_number {
+                .One => ModifiedBaseRangeState.input1()
+                .Two => ModifiedBaseRangeState.input2()
+            }
+        }
+    }
+}
+
+pub fn ModifiedBaseRangeState.toggle(s: ModifiedBaseRangeState, input_number: MergeInputNumber) -> ModifiedBaseRangeState {
+    ModifiedBaseRangeState.with_input_value(s, input_number, !ModifiedBaseRangeState.includes_input(s, input_number), true)
+}
+
+pub fn ModifiedBaseRangeState.get_input(s: ModifiedBaseRangeState, input_number: MergeInputNumber) -> MergeInputState {
+    match s.kind {
+        .Both => if s.first_input == input_number { .First } else { .Second }
+        _ => if ModifiedBaseRangeState.includes_input(s, input_number) { .First } else { .Excluded }
+    }
+}
+
+pub fn ModifiedBaseRangeState.to_str(s: ModifiedBaseRangeState) -> str {
+    match s.kind {
+        .Base => "base"
+        .Input1 => "1✓"
+        .Input2 => "2✓"
+        // Upstream ModifiedBaseRangeStateBoth.toString() returns '2✓'.
+        .Both => "2✓"
+        .Unrecognized => "unrecognized"
+    }
+}
+
+pub struct ModifiedBaseRangeEditResult {
+    pub edit: Option<MergeLineRangeEdit>
+    pub effective_state: ModifiedBaseRangeState
+}
+
+pub struct ModifiedBaseRange {
+    pub base_range: MergeLineRange
+    pub input1_range: MergeLineRange
+    pub input1_diffs: Vec<MergeDetailedLineRangeMapping>
+    pub input2_range: MergeLineRange
+    pub input2_diffs: Vec<MergeDetailedLineRangeMapping>
+    pub input1_combined_diff: Option<MergeDetailedLineRangeMapping>
+    pub input2_combined_diff: Option<MergeDetailedLineRangeMapping>
+    pub is_equal_change: bool
+}
+
+priv fn mef_detailed_vecs_equal_as_line_edits(
+    a: Vec<MergeDetailedLineRangeMapping>,
+    b: Vec<MergeDetailedLineRangeMapping>,
+) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let ea = MergeDetailedLineRangeMapping.get_line_edit(a[i])
+        let eb = MergeDetailedLineRangeMapping.get_line_edit(b[i])
+        if !MergeLineRangeEdit.equals(ea, eb) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn ModifiedBaseRange.create(
+    base_range: MergeLineRange,
+    base_buf: MergeTextBuffer,
+    input1_range: MergeLineRange,
+    input1_buf: MergeTextBuffer,
+    input1_diffs: Vec<MergeDetailedLineRangeMapping>,
+    input2_range: MergeLineRange,
+    input2_buf: MergeTextBuffer,
+    input2_diffs: Vec<MergeDetailedLineRangeMapping>,
+) -> ModifiedBaseRange {
+    let i1_comb = MergeDetailedLineRangeMapping.join_all(input1_diffs, base_buf, input1_buf)
+    let i2_comb = MergeDetailedLineRangeMapping.join_all(input2_diffs, base_buf, input2_buf)
+    let eq = mef_detailed_vecs_equal_as_line_edits(input1_diffs, input2_diffs)
+    ModifiedBaseRange {
+        base_range: base_range
+        input1_range: input1_range
+        input1_diffs: input1_diffs.clone()
+        input2_range: input2_range
+        input2_diffs: input2_diffs.clone()
+        input1_combined_diff: i1_comb
+        input2_combined_diff: i2_comb
+        is_equal_change: eq
+    }
+}
+
+pub fn ModifiedBaseRange.from_diffs(
+    diffs1: Vec<MergeDetailedLineRangeMapping>,
+    diffs2: Vec<MergeDetailedLineRangeMapping>,
+    base_buf: MergeTextBuffer,
+    input1_buf: MergeTextBuffer,
+    input2_buf: MergeTextBuffer,
+) -> Vec<ModifiedBaseRange> {
+    let lm1: Vec<MergeLineRangeMapping> = []
+    for d in diffs1 { lm1.push(MergeDetailedLineRangeMapping.to_line_range_mapping(d)) }
+    let lm2: Vec<MergeLineRangeMapping> = []
+    for d in diffs2 { lm2.push(MergeDetailedLineRangeMapping.to_line_range_mapping(d)) }
+    let alignments = merge_align_line_mappings(lm1, lm2)
+    let out: Vec<ModifiedBaseRange> = []
+    for a in alignments {
+        let d1: Vec<MergeDetailedLineRangeMapping> = []
+        for idx in a.output1_indices { d1.push(diffs1[idx].clone()) }
+        let d2: Vec<MergeDetailedLineRangeMapping> = []
+        for idx in a.output2_indices { d2.push(diffs2[idx].clone()) }
+        out.push(ModifiedBaseRange.create(
+            a.input_range,
+            base_buf,
+            a.output1_range,
+            input1_buf,
+            d1,
+            a.output2_range,
+            input2_buf,
+            d2,
+        ))
+    }
+    out
+}
+
+pub fn ModifiedBaseRange.get_input_range(r: ModifiedBaseRange, n: MergeInputNumber) -> MergeLineRange {
+    match n {
+        .One => r.input1_range
+        .Two => r.input2_range
+    }
+}
+
+pub fn ModifiedBaseRange.get_input_combined_diff(r: ModifiedBaseRange, n: MergeInputNumber) -> Option<MergeDetailedLineRangeMapping> {
+    match n {
+        .One => r.input1_combined_diff.clone()
+        .Two => r.input2_combined_diff.clone()
+    }
+}
+
+pub fn ModifiedBaseRange.get_input_diffs(r: ModifiedBaseRange, n: MergeInputNumber) -> Vec<MergeDetailedLineRangeMapping> {
+    match n {
+        .One => r.input1_diffs.clone()
+        .Two => r.input2_diffs.clone()
+    }
+}
+
+pub fn ModifiedBaseRange.is_conflicting(r: ModifiedBaseRange) -> bool {
+    !r.input1_diffs.is_empty() && !r.input2_diffs.is_empty()
+}
+
+struct TaggedRangeEdit {
+    range: MergeRange
+    input: MergeInputNumber
+    new_text: str
+}
+
+priv fn mef_edits_to_line_range_edit(
+    range: MergeLineRange,
+    sorted_edits: Vec<MergeRangeEdit>,
+    base_buf: MergeTextBuffer,
+) -> Option<MergeLineRangeEdit> {
+    let text = std.bytes.Bytes.new()
+    let line_count = MergeTextBuffer.get_line_count(base_buf)
+    let starts_line_before = range.start_line > 1i64
+    let cur_pos = if starts_line_before {
+        MergePosition.new(range.start_line - 1i64, MergeTextBuffer.get_line_max_column(base_buf, range.start_line - 1i64))
+    } else {
+        MergePosition.new(range.start_line, 1i64)
+    }
+
+    for ed in sorted_edits {
+        let diff_start = MergeRange.start_pos(ed.range)
+        if !MergePosition.is_before_or_equal(cur_pos, diff_start) {
+            return Option.None
+        }
+        let orig_text = MergeTextBuffer.get_value_in_range(base_buf, MergeRange.from_positions(cur_pos, diff_start))
+        text.push_str(orig_text)
+        if diff_start.line_number > line_count {
+            text.push_byte(10u8)
+        }
+        text.push_str(ed.new_text)
+        cur_pos = MergeRange.end_pos(ed.range)
+    }
+
+    let ends_line_after = range.end_exclusive <= line_count
+    let end_pos = if ends_line_after {
+        MergePosition.new(range.end_exclusive, 1i64)
+    } else {
+        MergePosition.new(range.end_exclusive - 1i64, merge_max_col())
+    }
+
+    let tail = MergeTextBuffer.get_value_in_range(base_buf, MergeRange.from_positions(cur_pos, end_pos))
+    text.push_str(tail)
+
+    let lines = mef_split_lines_lf(text.to_str() ?? "")
+    if starts_line_before {
+        if lines.is_empty() || lines[0] != "" {
+            return Option.None
+        }
+        let trimmed: Vec<str> = []
+        let i: u64 = 1
+        while i < lines.len() {
+            trimmed.push(lines[i].clone())
+            i += 1u64
+        }
+        lines = trimmed
+    }
+    if ends_line_after {
+        if lines.is_empty() || lines[lines.len() - 1u64] != "" {
+            return Option.None
+        }
+        let trimmed: Vec<str> = []
+        let i: u64 = 0
+        while i + 1u64 < lines.len() {
+            trimmed.push(lines[i].clone())
+            i += 1u64
+        }
+        lines = trimmed
+    }
+    Option.Some(MergeLineRangeEdit { range: range, new_lines: lines })
+}
+
+pub fn ModifiedBaseRange.smart_combine_inputs(
+    r: ModifiedBaseRange,
+    first_input: MergeInputNumber,
+    base_buf: MergeTextBuffer,
+    input1_buf: MergeTextBuffer,
+    input2_buf: MergeTextBuffer,
+) -> Option<MergeLineRangeEdit> {
+    let tagged: Vec<TaggedRangeEdit> = []
+    for d in r.input1_diffs {
+        for rm in d.range_mappings {
+            tagged.push(TaggedRangeEdit {
+                range: rm.input_range
+                input: .One
+                new_text: MergeTextBuffer.get_value_in_range(input1_buf, rm.output_range)
+            })
+        }
+    }
+    for d in r.input2_diffs {
+        for rm in d.range_mappings {
+            tagged.push(TaggedRangeEdit {
+                range: rm.input_range
+                input: .Two
+                new_text: MergeTextBuffer.get_value_in_range(input2_buf, rm.output_range)
+            })
+        }
+    }
+
+    // Sort by input range start (tie-break: end, then first_input before other).
+    let i: u64 = 1
+    while i < tagged.len() {
+        let key = tagged[i].clone()
+        let key_pri = if key.input == first_input { 1i64 } else { 2i64 }
+        let j = i
+        while j > 0u64 {
+            let prev = tagged[j - 1u64].clone()
+            let cmp = MergeRange.compare_using_starts(prev.range, key.range)
+            let prev_pri = if prev.input == first_input { 1i64 } else { 2i64 }
+            if cmp > 0i64 || (cmp == 0i64 && prev_pri > key_pri) {
+                tagged[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        tagged[j] = key
+        i += 1u64
+    }
+
+    let sorted_edits: Vec<MergeRangeEdit> = []
+    for t in tagged {
+        sorted_edits.push(MergeRangeEdit { range: t.range, new_text: t.new_text.clone() })
+    }
+    mef_edits_to_line_range_edit(r.base_range, sorted_edits, base_buf)
+}
+
+pub fn ModifiedBaseRange.dumb_combine_inputs(
+    r: ModifiedBaseRange,
+    first_input: MergeInputNumber,
+    input1_buf: MergeTextBuffer,
+    input2_buf: MergeTextBuffer,
+) -> MergeLineRangeEdit {
+    let l1 = MergeLineRange.get_lines(r.input1_range, input1_buf)
+    let l2 = MergeLineRange.get_lines(r.input2_range, input2_buf)
+    let combined: Vec<str> = []
+    match first_input {
+        .One => {
+            for s in l1 { combined.push(s.clone()) }
+            for s in l2 { combined.push(s.clone()) }
+        }
+        .Two => {
+            for s in l2 { combined.push(s.clone()) }
+            for s in l1 { combined.push(s.clone()) }
+        }
+    }
+    MergeLineRangeEdit { range: r.base_range, new_lines: combined }
+}
+
+pub fn ModifiedBaseRange.can_be_combined(
+    r: ModifiedBaseRange,
+    base_buf: MergeTextBuffer,
+    input1_buf: MergeTextBuffer,
+    input2_buf: MergeTextBuffer,
+) -> bool {
+    ModifiedBaseRange.smart_combine_inputs(r, .One, base_buf, input1_buf, input2_buf) is .Some(_)
+}
+
+pub fn ModifiedBaseRange.is_order_relevant(
+    r: ModifiedBaseRange,
+    base_buf: MergeTextBuffer,
+    input1_buf: MergeTextBuffer,
+    input2_buf: MergeTextBuffer,
+) -> bool {
+    let c1 = ModifiedBaseRange.smart_combine_inputs(r, .One, base_buf, input1_buf, input2_buf)
+    let c2 = ModifiedBaseRange.smart_combine_inputs(r, .Two, base_buf, input1_buf, input2_buf)
+    match c1 {
+        .Some(e1) => match c2 {
+            .Some(e2) => !MergeLineRangeEdit.equals(e1, e2)
+            .None => false
+        }
+        .None => false
+    }
+}
+
+pub fn ModifiedBaseRange.get_edit_for_base(
+    r: ModifiedBaseRange,
+    state: ModifiedBaseRangeState,
+    base_buf: MergeTextBuffer,
+    input1_buf: MergeTextBuffer,
+    input2_buf: MergeTextBuffer,
+) -> ModifiedBaseRangeEditResult {
+    let has1 = ModifiedBaseRangeState.includes_input1(state) && (r.input1_combined_diff is .Some(_))
+    let has2 = ModifiedBaseRangeState.includes_input2(state) && (r.input2_combined_diff is .Some(_))
+
+    if !has1 && !has2 {
+        return ModifiedBaseRangeEditResult {
+            edit: Option.None
+            effective_state: ModifiedBaseRangeState.base()
+        }
+    }
+    if has1 && !has2 {
+        let ed: Option<MergeLineRangeEdit> = match r.input1_combined_diff {
+            .Some(d) => Option.Some(MergeDetailedLineRangeMapping.get_line_edit(d))
+            .None => Option.None
+        }
+        return ModifiedBaseRangeEditResult {
+            edit: ed
+            effective_state: ModifiedBaseRangeState.input1()
+        }
+    }
+    if !has1 && has2 {
+        let ed: Option<MergeLineRangeEdit> = match r.input2_combined_diff {
+            .Some(d) => Option.Some(MergeDetailedLineRangeMapping.get_line_edit(d))
+            .None => Option.None
+        }
+        return ModifiedBaseRangeEditResult {
+            edit: ed
+            effective_state: ModifiedBaseRangeState.input2()
+        }
+    }
+
+    // Both inputs included.
+    if state.smart_combination {
+        let smart = ModifiedBaseRange.smart_combine_inputs(r, state.first_input, base_buf, input1_buf, input2_buf)
+        match smart {
+            .Some(ed) => {
+                return ModifiedBaseRangeEditResult { edit: Option.Some(ed), effective_state: state }
+            }
+            .None => {
+                // Upstream fallback: pick the other input's combined diff.
+                let other = MergeInputNumber.other(state.first_input)
+                let fallback_diff = match other {
+                    .One => r.input1_combined_diff.clone()
+                    .Two => r.input2_combined_diff.clone()
+                }
+                let fallback_edit: Option<MergeLineRangeEdit> = match fallback_diff {
+                    .Some(d) => Option.Some(MergeDetailedLineRangeMapping.get_line_edit(d))
+                    .None => Option.None
+                }
+                return ModifiedBaseRangeEditResult {
+                    edit: fallback_edit
+                    effective_state: ModifiedBaseRangeState.with_input_value(ModifiedBaseRangeState.base(), other, true, false)
+                }
+            }
+        }
+    } else {
+        let dumb = ModifiedBaseRange.dumb_combine_inputs(r, state.first_input, input1_buf, input2_buf)
+        ModifiedBaseRangeEditResult { edit: Option.Some(dumb), effective_state: state }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MergeEditorModel
+// upstream: src/vs/workbench/contrib/mergeEditor/browser/model/mergeEditorModel.ts
+
+@derive(Copy, Eq, Show)
+pub enum MergeEditorModelState {
+    Initializing
+    UpToDate
+    Updating
+}
+
+@derive(Copy, Eq, Show)
+pub struct ModifiedBaseRangeData {
+    pub accepted: ModifiedBaseRangeState
+    pub handled_input1: bool
+    pub handled_input2: bool
+    pub computed_from_diffing: bool
+    pub previous_non_diffing_state: Option<ModifiedBaseRangeState>
+}
+
+pub fn ModifiedBaseRangeData.new() -> ModifiedBaseRangeData {
+    ModifiedBaseRangeData {
+        accepted: ModifiedBaseRangeState.base()
+        handled_input1: false
+        handled_input2: false
+        computed_from_diffing: false
+        previous_non_diffing_state: Option.None
+    }
+}
+
+pub fn ModifiedBaseRangeData.is_handled(d: ModifiedBaseRangeData) -> bool {
+    d.handled_input1 && d.handled_input2
+}
+
+@derive(Copy, Eq, Show)
+pub struct MergeHandledUndoStep {
+    pub range_index: u64
+    pub prev_input1: bool
+    pub prev_input2: bool
+    pub next_input1: bool
+    pub next_input2: bool
+}
+
+pub struct MergeProjections {
+    pub base: Vec<str>
+    pub input1: Vec<str>
+    pub input2: Vec<str>
+    pub result: Vec<str>
+}
+
+pub struct MergeEditorModel {
+    pub base: MergeTextBuffer
+    pub input1: MergeTextBuffer
+    pub input1_title: str
+    pub input2: MergeTextBuffer
+    pub input2_title: str
+    pub result: MergeTextBuffer
+    pub initial_result_value: str
+    pub base_input1_diffs: Vec<MergeDetailedLineRangeMapping>
+    pub base_input2_diffs: Vec<MergeDetailedLineRangeMapping>
+    pub base_result_diffs: Vec<MergeDetailedLineRangeMapping>
+    pub modified_base_ranges: Vec<ModifiedBaseRange>
+    pub states: Vec<ModifiedBaseRangeData>
+    pub state: MergeEditorModelState
+    first_run: bool
+    pub undo_stack: Vec<MergeHandledUndoStep>
+    pub redo_stack: Vec<MergeHandledUndoStep>
+}
+
+priv fn mef_get_result_line_or_diff(
+    diffs: Vec<MergeDetailedLineRangeMapping>,
+    line_number: i64,
+) -> (bool, i64, u64) {
+    // Returns (is_diff, line_or_offset, diff_index).
+    let offset: i64 = 0
+    let i: u64 = 0
+    while i < diffs.len() {
+        let d = diffs[i].clone()
+        if MergeLineRange.contains(d.input_range, line_number) || d.input_range.end_exclusive == line_number {
+            return (true, 0i64, i)
+        } else if d.input_range.end_exclusive < line_number {
+            offset = MergeDetailedLineRangeMapping.resulting_delta(d)
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    (false, line_number + offset, 0u64)
+}
+
+priv fn mef_get_result_line_range(
+    diffs: Vec<MergeDetailedLineRangeMapping>,
+    base_range: MergeLineRange,
+) -> MergeLineRange {
+    let s = mef_get_result_line_or_diff(diffs, base_range.start_line)
+    let start_line = if s.0 { diffs[s.2].output_range.start_line } else { s.1 }
+    let e = mef_get_result_line_or_diff(diffs, base_range.end_exclusive)
+    let end_excl = if e.0 { diffs[e.2].output_range.end_exclusive } else { e.1 }
+    MergeLineRange.from_line_numbers(start_line, end_excl)
+}
+
+priv fn mef_edits_agree_with_diffs(
+    conflicting_edits: Vec<MergeLineRangeEdit>,
+    diffs: Vec<MergeDetailedLineRangeMapping>,
+) -> bool {
+    if conflicting_edits.len() != diffs.len() { return false }
+    let i: u64 = 0
+    while i < diffs.len() {
+        let de = MergeDetailedLineRangeMapping.get_line_edit(diffs[i])
+        if !MergeLineRangeEdit.equals(conflicting_edits[i], de) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mef_compute_state_for_range(
+    base_range: ModifiedBaseRange,
+    conflicting_diffs: Vec<MergeDetailedLineRangeMapping>,
+    all_result_diffs: Vec<MergeDetailedLineRangeMapping>,
+    base_buf: MergeTextBuffer,
+    input1_buf: MergeTextBuffer,
+    input2_buf: MergeTextBuffer,
+    result_buf: MergeTextBuffer,
+) -> ModifiedBaseRangeState {
+    if conflicting_diffs.is_empty() {
+        return ModifiedBaseRangeState.base()
+    }
+    let conflicting_edits: Vec<MergeLineRangeEdit> = []
+    for cd in conflicting_diffs {
+        conflicting_edits.push(MergeDetailedLineRangeMapping.get_line_edit(cd))
+    }
+
+    if mef_edits_agree_with_diffs(conflicting_edits, base_range.input1_diffs) {
+        return ModifiedBaseRangeState.input1()
+    }
+    if mef_edits_agree_with_diffs(conflicting_edits, base_range.input2_diffs) {
+        return ModifiedBaseRangeState.input2()
+    }
+
+    let candidates: Vec<ModifiedBaseRangeState> = [
+        ModifiedBaseRangeState.both(.One, true),
+        ModifiedBaseRangeState.both(.Two, true),
+        ModifiedBaseRangeState.both(.One, false),
+        ModifiedBaseRangeState.both(.Two, false),
+    ]
+    let result_range = mef_get_result_line_range(all_result_diffs, base_range.base_range)
+    let existing_lines = MergeLineRange.get_lines(result_range, result_buf)
+    for s in candidates {
+        let res = ModifiedBaseRange.get_edit_for_base(base_range, s, base_buf, input1_buf, input2_buf)
+        match res.edit {
+            .Some(ed) => {
+                if mef_str_vec_eq(ed.new_lines, existing_lines) {
+                    return s
+                }
+            }
+            .None => {}
+        }
+    }
+
+    ModifiedBaseRangeState.unrecognized()
+}
+
+priv fn mef_update_accepted_states(mut m: MergeEditorModel, recompute_handled: bool) {
+    // Left-join modified_base_ranges with base_result_diffs on intersectsOrTouches.
+    let r_idx: u64 = 0
+    let r_len = m.base_result_diffs.len()
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        let br = m.modified_base_ranges[i].clone()
+        while r_idx < r_len {
+            let rd = m.base_result_diffs[r_idx].input_range
+            if !MergeLineRange.intersects_or_touches(br.base_range, rd) &&
+                MergeLineRange.compare_by_start(br.base_range, rd) > 0i64 {
+                r_idx += 1u64
+            } else {
+                break
+            }
+        }
+        let touching: Vec<MergeDetailedLineRangeMapping> = []
+        let scan = r_idx
+        while scan < r_len {
+            let rd = m.base_result_diffs[scan].clone()
+            if MergeLineRange.intersects_or_touches(br.base_range, rd.input_range) {
+                touching.push(rd)
+                scan += 1u64
+            } else {
+                break
+            }
+        }
+        r_idx = scan
+
+        let new_state = mef_compute_state_for_range(
+            br,
+            touching,
+            m.base_result_diffs,
+            m.base,
+            m.input1,
+            m.input2,
+            m.result,
+        )
+        let old_state = m.states[i].accepted
+        if !ModifiedBaseRangeState.equals(old_state, new_state) {
+            if !m.first_run && !m.states[i].computed_from_diffing {
+                m.states[i].computed_from_diffing = true
+                m.states[i].previous_non_diffing_state = Option.Some(old_state)
+            }
+            m.states[i].accepted = new_state
+        }
+        i += 1u64
+    }
+
+    if m.first_run {
+        m.first_run = false
+    }
+
+    if recompute_handled {
+        let k: u64 = 0
+        while k < m.states.len() {
+            let st = m.states[k].accepted
+            let handled = !(st.kind == .Base || st.kind == .Unrecognized)
+            m.states[k].handled_input1 = handled
+            m.states[k].handled_input2 = handled
+            k += 1u64
+        }
+    }
+}
+
+pub fn MergeEditorModel.create(
+    base_text: str,
+    input1_text: str,
+    input2_text: str,
+    result_text: str,
+    reset_result: bool,
+) -> MergeEditorModel {
+    let base_buf = MergeTextBuffer.from_str(base_text)
+    let input1_buf = MergeTextBuffer.from_str(input1_text)
+    let input2_buf = MergeTextBuffer.from_str(input2_text)
+    let result_buf = MergeTextBuffer.from_str(result_text)
+
+    let d1 = merge_compute_diff(base_buf, input1_buf)
+    let d2 = merge_compute_diff(base_buf, input2_buf)
+    let dr = merge_compute_diff(base_buf, result_buf)
+    let mbrs = ModifiedBaseRange.from_diffs(d1, d2, base_buf, input1_buf, input2_buf)
+    let states: Vec<ModifiedBaseRangeData> = []
+    let i: u64 = 0
+    while i < mbrs.len() {
+        states.push(ModifiedBaseRangeData.new())
+        i += 1u64
+    }
+
+    let model = MergeEditorModel {
+        base: base_buf
+        input1: input1_buf
+        input1_title: ""
+        input2: input2_buf
+        input2_title: ""
+        result: result_buf
+        initial_result_value: result_text.clone()
+        base_input1_diffs: d1
+        base_input2_diffs: d2
+        base_result_diffs: dr
+        modified_base_ranges: mbrs
+        states: states
+        state: .UpToDate
+        first_run: true
+        undo_stack: []
+        redo_stack: []
+    }
+
+    if reset_result {
+        MergeEditorModel.reset(mut model)
+    } else {
+        mef_update_accepted_states(mut model, true)
+    }
+    model
+}
+
+pub fn MergeEditorModel.compute_auto_merged_result(m: MergeEditorModel) -> str {
+    let out_lines: Vec<str> = []
+    let base_start: i64 = 1
+
+    for br in m.modified_base_ranges {
+        let gap = MergeLineRange.from_line_numbers(base_start, br.base_range.start_line)
+        for l in MergeLineRange.get_lines(gap, m.base) {
+            out_lines.push(l.clone())
+        }
+        base_start = br.base_range.end_exclusive
+
+        if br.input1_diffs.is_empty() {
+            for l in MergeLineRange.get_lines(br.input2_range, m.input2) {
+                out_lines.push(l.clone())
+            }
+        } else if br.input2_diffs.is_empty() {
+            for l in MergeLineRange.get_lines(br.input1_range, m.input1) {
+                out_lines.push(l.clone())
+            }
+        } else if br.is_equal_change {
+            for l in MergeLineRange.get_lines(br.input1_range, m.input1) {
+                out_lines.push(l.clone())
+            }
+        } else {
+            for l in MergeLineRange.get_lines(br.base_range, m.base) {
+                out_lines.push(l.clone())
+            }
+        }
+    }
+
+    let tail = MergeLineRange.from_line_numbers(base_start, MergeTextBuffer.get_line_count(m.base) + 1i64)
+    for l in MergeLineRange.get_lines(tail, m.base) {
+        out_lines.push(l.clone())
+    }
+    mef_join_lines(out_lines, m.result.eol)
+}
+
+pub fn MergeEditorModel.reset(mut m: MergeEditorModel) {
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        let br = m.modified_base_ranges[i].clone()
+        let new_state = ModifiedBaseRangeState.base()
+        let handled = false
+        if br.input1_diffs.is_empty() {
+            new_state = ModifiedBaseRangeState.input2()
+            handled = true
+        } else if br.input2_diffs.is_empty() {
+            new_state = ModifiedBaseRangeState.input1()
+            handled = true
+        } else if br.is_equal_change {
+            new_state = ModifiedBaseRangeState.input1()
+            handled = true
+        }
+        m.states[i].accepted = new_state
+        m.states[i].computed_from_diffing = false
+        m.states[i].previous_non_diffing_state = Option.None
+        m.states[i].handled_input1 = handled
+        m.states[i].handled_input2 = handled
+        i += 1u64
+    }
+
+    let merged = MergeEditorModel.compute_auto_merged_result(m)
+    m.result = MergeTextBuffer.from_lines(mef_split_lines_lf(merged), m.result.eol)
+    m.base_result_diffs = merge_compute_diff(m.base, m.result)
+    m.first_run = false
+}
+
+/// Apply an external user edit to the result text buffer and recompute state from diffing.
+pub fn MergeEditorModel.set_result_text(mut m: MergeEditorModel, new_text: str) {
+    m.result = MergeTextBuffer.from_str(new_text)
+    m.base_result_diffs = merge_compute_diff(m.base, m.result)
+    mef_update_accepted_states(mut m, false)
+}
+
+/// Set the accepted state of a modified base range and apply its edit to `result`.
+/// Matches `MergeEditorModel.setState` + `TextModelDiffs.removeDiffs` +
+/// `TextModelDiffs.applyEditRelativeToOriginal`.
+pub fn MergeEditorModel.set_state(
+    mut m: MergeEditorModel,
+    range_index: u64,
+    new_state: ModifiedBaseRangeState,
+    _mark_input_as_handled: bool,
+) -> bool {
+    if range_index >= m.modified_base_ranges.len() { return false }
+    let br = m.modified_base_ranges[range_index].clone()
+
+    // 1. Find & remove touching diffs in base_result_diffs (bottom-up edits on result).
+    let to_remove: Vec<u64> = []
+    let i: u64 = 0
+    while i < m.base_result_diffs.len() {
+        if MergeLineRange.intersects_or_touches(m.base_result_diffs[i].input_range, br.base_range) {
+            to_remove.push(i)
+        }
+        i += 1u64
+    }
+
+    if !to_remove.is_empty() {
+        // Apply reverse edits in descending document order.
+        let r = to_remove.len()
+        while r > 0u64 {
+            r -= 1u64
+            let d = m.base_result_diffs[to_remove[r]].clone()
+            let rev_edit = MergeDetailedLineRangeMapping.get_reverse_line_edit(d)
+            let text_edits = MergeLineRangeEdit.to_edits(rev_edit, MergeTextBuffer.get_line_count(m.result))
+            MergeTextBuffer.apply_edits(mut m.result, text_edits)
+        }
+
+        // Rebuild base_result_diffs with cumulative output line deltas.
+        let cum_delta: i64 = 0
+        let next_diffs: Vec<MergeDetailedLineRangeMapping> = []
+        let k: u64 = 0
+        let rm_ptr: u64 = 0
+        while k < m.base_result_diffs.len() {
+            let d = m.base_result_diffs[k].clone()
+            if rm_ptr < to_remove.len() && to_remove[rm_ptr] == k {
+                cum_delta += MergeLineRange.len(d.input_range) - MergeLineRange.len(d.output_range)
+                rm_ptr += 1u64
+            } else {
+                if cum_delta != 0i64 {
+                    next_diffs.push(MergeDetailedLineRangeMapping.add_output_line_delta(d, cum_delta))
+                } else {
+                    next_diffs.push(d)
+                }
+            }
+            k += 1u64
+        }
+        m.base_result_diffs = next_diffs
+    }
+
+    // 2. Compute edit and effective state.
+    let edit_res = ModifiedBaseRange.get_edit_for_base(br, new_state, m.base, m.input1, m.input2)
+
+    m.states[range_index].accepted = edit_res.effective_state
+    m.states[range_index].previous_non_diffing_state = Option.None
+    m.states[range_index].computed_from_diffing = false
+
+    let prev1 = m.states[range_index].handled_input1
+    let prev2 = m.states[range_index].handled_input2
+    if !prev1 || !prev2 {
+        m.undo_stack.push(MergeHandledUndoStep {
+            range_index: range_index
+            prev_input1: prev1
+            prev_input2: prev2
+            next_input1: true
+            next_input2: true
+        })
+        m.redo_stack = []
+    }
+
+    // 3. Apply edit relative to original base coordinates.
+    match edit_res.edit {
+        .Some(ed) => {
+            let edit_map = MergeDetailedLineRangeMapping.create(
+                ed.range,
+                m.base,
+                MergeLineRange.from_length(ed.range.start_line, ed.new_lines.len().to_i64()),
+                MergeTextBuffer.from_lines(ed.new_lines, m.result.eol),
+                Option.None,
+            )
+            let first_after = false
+            let delta: i64 = 0
+            let next_diffs: Vec<MergeDetailedLineRangeMapping> = []
+            for d in m.base_result_diffs {
+                if MergeLineRange.is_after(d.input_range, ed.range) {
+                    if !first_after {
+                        first_after = true
+                        next_diffs.push(MergeDetailedLineRangeMapping.add_output_line_delta(edit_map, delta))
+                    }
+                    let shift = ed.new_lines.len().to_i64() - MergeLineRange.len(ed.range)
+                    next_diffs.push(MergeDetailedLineRangeMapping.add_output_line_delta(d, shift))
+                } else {
+                    next_diffs.push(d.clone())
+                }
+                if !first_after {
+                    delta += MergeLineRange.len(d.output_range) - MergeLineRange.len(d.input_range)
+                }
+            }
+            if !first_after {
+                next_diffs.push(MergeDetailedLineRangeMapping.add_output_line_delta(edit_map, delta))
+            }
+
+            let shifted = MergeLineRangeEdit {
+                range: MergeLineRange.delta(ed.range, delta)
+                new_lines: ed.new_lines
+            }
+            let text_edits = MergeLineRangeEdit.to_edits(shifted, MergeTextBuffer.get_line_count(m.result))
+            MergeTextBuffer.apply_edits(mut m.result, text_edits)
+            m.base_result_diffs = next_diffs
+        }
+        .None => {}
+    }
+
+    // Always mark conflict as handled.
+    m.states[range_index].handled_input1 = true
+    m.states[range_index].handled_input2 = true
+    true
+}
+
+pub fn MergeEditorModel.toggle_conflict(mut m: MergeEditorModel, range_index: u64, input_number: MergeInputNumber) -> bool {
+    if range_index >= m.states.len() { return false }
+    let cur = m.states[range_index].accepted
+    let next = ModifiedBaseRangeState.toggle(cur, input_number)
+    MergeEditorModel.set_state(mut m, range_index, next, true)
+}
+
+pub fn MergeEditorModel.reset_dirty_conflicts_to_base(mut m: MergeEditorModel) {
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if m.states[i].accepted.kind == .Unrecognized {
+            let _ = MergeEditorModel.set_state(mut m, i, ModifiedBaseRangeState.base(), false)
+        }
+        i += 1u64
+    }
+}
+
+pub fn MergeEditorModel.get_state(m: MergeEditorModel, range_index: u64) -> Option<ModifiedBaseRangeState> {
+    if range_index >= m.states.len() { return Option.None }
+    Option.Some(m.states[range_index].accepted)
+}
+
+pub fn MergeEditorModel.is_handled(m: MergeEditorModel, range_index: u64) -> bool {
+    if range_index >= m.states.len() { return false }
+    ModifiedBaseRangeData.is_handled(m.states[range_index])
+}
+
+pub fn MergeEditorModel.is_input_handled(m: MergeEditorModel, range_index: u64, input_number: MergeInputNumber) -> bool {
+    if range_index >= m.states.len() { return false }
+    match input_number {
+        .One => m.states[range_index].handled_input1
+        .Two => m.states[range_index].handled_input2
+    }
+}
+
+pub fn MergeEditorModel.set_input_handled(
+    mut m: MergeEditorModel,
+    range_index: u64,
+    input_number: MergeInputNumber,
+    handled: bool,
+) {
+    if range_index >= m.states.len() { return }
+    let prev1 = m.states[range_index].handled_input1
+    let prev2 = m.states[range_index].handled_input2
+    if ModifiedBaseRangeData.is_handled(m.states[range_index]) == handled {
+        // Still update the specific input if toggling from partial.
+        match input_number {
+            .One => { if prev1 == handled { return } }
+            .Two => { if prev2 == handled { return } }
+        }
+    }
+    match input_number {
+        .One => { m.states[range_index].handled_input1 = handled }
+        .Two => { m.states[range_index].handled_input2 = handled }
+    }
+    m.undo_stack.push(MergeHandledUndoStep {
+        range_index: range_index
+        prev_input1: prev1
+        prev_input2: prev2
+        next_input1: m.states[range_index].handled_input1
+        next_input2: m.states[range_index].handled_input2
+    })
+    m.redo_stack = []
+}
+
+pub fn MergeEditorModel.set_handled(mut m: MergeEditorModel, range_index: u64, handled: bool) {
+    if range_index >= m.states.len() { return }
+    if ModifiedBaseRangeData.is_handled(m.states[range_index]) == handled { return }
+    m.states[range_index].handled_input1 = handled
+    m.states[range_index].handled_input2 = handled
+}
+
+pub fn MergeEditorModel.undo_handled(mut m: MergeEditorModel) -> bool {
+    if m.undo_stack.is_empty() { return false }
+    let step = try { m.undo_stack.pop()? } catch { std.NotFound { .. } => { return false } }
+    m.states[step.range_index].handled_input1 = step.prev_input1
+    m.states[step.range_index].handled_input2 = step.prev_input2
+    m.redo_stack.push(step)
+    true
+}
+
+pub fn MergeEditorModel.redo_handled(mut m: MergeEditorModel) -> bool {
+    if m.redo_stack.is_empty() { return false }
+    let step = try { m.redo_stack.pop()? } catch { std.NotFound { .. } => { return false } }
+    m.states[step.range_index].handled_input1 = step.next_input1
+    m.states[step.range_index].handled_input2 = step.next_input2
+    m.undo_stack.push(step)
+    true
+}
+
+pub fn MergeEditorModel.unhandled_conflicts_count(m: MergeEditorModel) -> i64 {
+    let count: i64 = 0
+    for s in m.states {
+        if !ModifiedBaseRangeData.is_handled(s) {
+            count += 1i64
+        }
+    }
+    count
+}
+
+pub fn MergeEditorModel.has_unhandled_conflicts(m: MergeEditorModel) -> bool {
+    MergeEditorModel.unhandled_conflicts_count(m) > 0i64
+}
+
+pub fn MergeEditorModel.get_line_range_in_result(m: MergeEditorModel, base_range: MergeLineRange) -> MergeLineRange {
+    mef_get_result_line_range(m.base_result_diffs, base_range)
+}
+
+pub fn MergeEditorModel.find_modified_base_ranges_in_range(m: MergeEditorModel, range_in_base: MergeLineRange) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if MergeLineRange.intersects_or_touches(m.modified_base_ranges[i].base_range, range_in_base) {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn mef_adjust_empty_line_mappings(map: MergeDocumentLineRangeMap) -> MergeDocumentLineRangeMap {
+    let adjusted: Vec<MergeLineRangeMapping> = []
+    for rm in map.line_range_mappings {
+        if MergeLineRange.is_empty(rm.input_range) || MergeLineRange.is_empty(rm.output_range) {
+            adjusted.push(MergeLineRangeMapping.new(
+                MergeLineRange.delta_start(rm.input_range, -1i64)
+                MergeLineRange.delta_start(rm.output_range, -1i64)
+            ))
+        } else {
+            adjusted.push(rm)
+        }
+    }
+    MergeDocumentLineRangeMap.new(adjusted, map.input_line_count)
+}
+
+pub fn MergeEditorModel.input1_result_mapping(m: MergeEditorModel) -> MergeDocumentLineRangeMap {
+    let lm1: Vec<MergeLineRangeMapping> = []
+    for d in m.base_input1_diffs { lm1.push(MergeDetailedLineRangeMapping.to_line_range_mapping(d)) }
+    let lmr: Vec<MergeLineRangeMapping> = []
+    for d in m.base_result_diffs { lmr.push(MergeDetailedLineRangeMapping.to_line_range_mapping(d)) }
+    mef_adjust_empty_line_mappings(MergeDocumentLineRangeMap.between_outputs(lm1, lmr, MergeTextBuffer.get_line_count(m.input1)))
+}
+
+pub fn MergeEditorModel.result_input1_mapping(m: MergeEditorModel) -> MergeDocumentLineRangeMap {
+    MergeDocumentLineRangeMap.reverse(MergeEditorModel.input1_result_mapping(m))
+}
+
+pub fn MergeEditorModel.input2_result_mapping(m: MergeEditorModel) -> MergeDocumentLineRangeMap {
+    let lm2: Vec<MergeLineRangeMapping> = []
+    for d in m.base_input2_diffs { lm2.push(MergeDetailedLineRangeMapping.to_line_range_mapping(d)) }
+    let lmr: Vec<MergeLineRangeMapping> = []
+    for d in m.base_result_diffs { lmr.push(MergeDetailedLineRangeMapping.to_line_range_mapping(d)) }
+    mef_adjust_empty_line_mappings(MergeDocumentLineRangeMap.between_outputs(lm2, lmr, MergeTextBuffer.get_line_count(m.input2)))
+}
+
+pub fn MergeEditorModel.result_input2_mapping(m: MergeEditorModel) -> MergeDocumentLineRangeMap {
+    MergeDocumentLineRangeMap.reverse(MergeEditorModel.input2_result_mapping(m))
+}
+
+pub fn MergeEditorModel.base_result_mapping(m: MergeEditorModel) -> MergeDocumentLineRangeMap {
+    let lmr: Vec<MergeLineRangeMapping> = []
+    for d in m.base_result_diffs { lmr.push(MergeDetailedLineRangeMapping.to_line_range_mapping(d)) }
+    mef_adjust_empty_line_mappings(MergeDocumentLineRangeMap.new(lmr, -1i64))
+}
+
+pub fn MergeEditorModel.result_base_mapping(m: MergeEditorModel) -> MergeDocumentLineRangeMap {
+    MergeDocumentLineRangeMap.reverse(MergeEditorModel.base_result_mapping(m))
+}
+
+priv fn mef_flatten_range_mappings(diffs: Vec<MergeDetailedLineRangeMapping>) -> Vec<MergeRangeMapping> {
+    let out: Vec<MergeRangeMapping> = []
+    for d in diffs {
+        for rm in d.range_mappings {
+            out.push(rm)
+        }
+    }
+    out
+}
+
+pub fn MergeEditorModel.translate_input_range_to_base(m: MergeEditorModel, input: MergeInputNumber, range: MergeRange) -> MergeRange {
+    let diffs = match input {
+        .One => m.base_input1_diffs
+        .Two => m.base_input2_diffs
+    }
+    let map = MergeDocumentRangeMap.reverse(MergeDocumentRangeMap.new(mef_flatten_range_mappings(diffs), 0i64))
+    MergeDocumentRangeMap.project_range(map, range).output_range
+}
+
+pub fn MergeEditorModel.translate_base_range_to_input(m: MergeEditorModel, input: MergeInputNumber, range: MergeRange) -> MergeRange {
+    let diffs = match input {
+        .One => m.base_input1_diffs
+        .Two => m.base_input2_diffs
+    }
+    let map = MergeDocumentRangeMap.new(mef_flatten_range_mappings(diffs), 0i64)
+    MergeDocumentRangeMap.project_range(map, range).output_range
+}
+
+pub fn MergeEditorModel.translate_result_range_to_base(m: MergeEditorModel, range: MergeRange) -> MergeRange {
+    let map = MergeDocumentRangeMap.reverse(MergeDocumentRangeMap.new(mef_flatten_range_mappings(m.base_result_diffs), 0i64))
+    MergeDocumentRangeMap.project_range(map, range).output_range
+}
+
+pub fn MergeEditorModel.translate_base_range_to_result(m: MergeEditorModel, range: MergeRange) -> MergeRange {
+    let map = MergeDocumentRangeMap.new(mef_flatten_range_mappings(m.base_result_diffs), 0i64)
+    MergeDocumentRangeMap.project_range(map, range).output_range
+}
+
+pub fn MergeEditorModel.get_initial_result_value(m: MergeEditorModel) -> str {
+    m.initial_result_value.clone()
+}
+
+pub fn MergeEditorModel.get_result_value(m: MergeEditorModel) -> str {
+    MergeTextBuffer.get_value(m.result)
+}
+
+pub fn MergeEditorModel.get_result_value_with_conflict_markers(m: MergeEditorModel) -> str {
+    if MergeEditorModel.unhandled_conflicts_count(m) == 0i64 {
+        return MergeTextBuffer.get_value(m.result)
+    }
+
+    let out_lines: Vec<str> = []
+    let result_start: i64 = 1
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        let br = m.modified_base_ranges[i].clone()
+        let st = m.states[i]
+        if ModifiedBaseRangeData.is_handled(st) {
+            i += 1u64
+            continue
+        }
+        let rr = mef_get_result_line_range(m.base_result_diffs, br.base_range)
+        let gap_end = mef_i64_max(result_start, rr.start_line)
+        for l in MergeLineRange.get_lines(MergeLineRange.from_line_numbers(result_start, gap_end), m.result) {
+            out_lines.push(l.clone())
+        }
+        result_start = rr.end_exclusive
+
+        out_lines.push("<<<<<<<")
+        if st.accepted.kind == .Unrecognized {
+            for l in MergeLineRange.get_lines(rr, m.result) {
+                out_lines.push(l.clone())
+            }
+        } else {
+            for l in MergeLineRange.get_lines(br.input1_range, m.input1) {
+                out_lines.push(l.clone())
+            }
+        }
+        out_lines.push("=======")
+        for l in MergeLineRange.get_lines(br.input2_range, m.input2) {
+            out_lines.push(l.clone())
+        }
+        out_lines.push(">>>>>>>")
+        i += 1u64
+    }
+
+    let tail = MergeLineRange.from_line_numbers(result_start, MergeTextBuffer.get_line_count(m.result) + 1i64)
+    for l in MergeLineRange.get_lines(tail, m.result) {
+        out_lines.push(l.clone())
+    }
+    mef_join_lines(out_lines, "\n")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Conflict counters (upstream MergeEditorModel telemetry/count getters)
+
+pub fn MergeEditorModel.conflict_count(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    for br in m.modified_base_ranges {
+        if ModifiedBaseRange.is_conflicting(br) { c += 1i64 }
+    }
+    c
+}
+
+pub fn MergeEditorModel.combinable_conflict_count(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    for br in m.modified_base_ranges {
+        if ModifiedBaseRange.is_conflicting(br) && ModifiedBaseRange.can_be_combined(br, m.base, m.input1, m.input2) {
+            c += 1i64
+        }
+    }
+    c
+}
+
+pub fn MergeEditorModel.conflicts_resolved_with_base(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && m.states[i].accepted.kind == .Base {
+            c += 1i64
+        }
+        i += 1u64
+    }
+    c
+}
+
+pub fn MergeEditorModel.conflicts_resolved_with_input1(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && m.states[i].accepted.kind == .Input1 {
+            c += 1i64
+        }
+        i += 1u64
+    }
+    c
+}
+
+pub fn MergeEditorModel.conflicts_resolved_with_input2(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && m.states[i].accepted.kind == .Input2 {
+            c += 1i64
+        }
+        i += 1u64
+    }
+    c
+}
+
+pub fn MergeEditorModel.conflicts_resolved_with_smart_combination(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        let st = m.states[i].accepted
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && st.kind == .Both && st.smart_combination {
+            c += 1i64
+        }
+        i += 1u64
+    }
+    c
+}
+
+pub fn MergeEditorModel.manually_solved_conflict_count_that_equal_none(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && m.states[i].accepted.kind == .Unrecognized {
+            c += 1i64
+        }
+        i += 1u64
+    }
+    c
+}
+
+pub fn MergeEditorModel.manually_solved_conflict_count_that_equal_smart_combine(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        let st = m.states[i].accepted
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && m.states[i].computed_from_diffing &&
+            st.kind == .Both && st.smart_combination {
+            c += 1i64
+        }
+        i += 1u64
+    }
+    c
+}
+
+pub fn MergeEditorModel.manually_solved_conflict_count_that_equal_input1(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && m.states[i].computed_from_diffing &&
+            m.states[i].accepted.kind == .Input1 {
+            c += 1i64
+        }
+        i += 1u64
+    }
+    c
+}
+
+pub fn MergeEditorModel.manually_solved_conflict_count_that_equal_input2(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && m.states[i].computed_from_diffing &&
+            m.states[i].accepted.kind == .Input2 {
+            c += 1i64
+        }
+        i += 1u64
+    }
+    c
+}
+
+pub fn MergeEditorModel.manually_solved_conflict_count_that_equal_none_and_started_with_base(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && m.states[i].accepted.kind == .Unrecognized {
+            match m.states[i].previous_non_diffing_state {
+                .Some(ps) => if ps.kind == .Base { c += 1i64 }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    c
+}
+
+pub fn MergeEditorModel.manually_solved_conflict_count_that_equal_none_and_started_with_input1(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && m.states[i].accepted.kind == .Unrecognized {
+            match m.states[i].previous_non_diffing_state {
+                .Some(ps) => if ps.kind == .Input1 { c += 1i64 }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    c
+}
+
+pub fn MergeEditorModel.manually_solved_conflict_count_that_equal_none_and_started_with_input2(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && m.states[i].accepted.kind == .Unrecognized {
+            match m.states[i].previous_non_diffing_state {
+                .Some(ps) => if ps.kind == .Input2 { c += 1i64 }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    c
+}
+
+pub fn MergeEditorModel.manually_solved_conflict_count_that_equal_none_and_started_with_both_non_smart(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && m.states[i].accepted.kind == .Unrecognized {
+            match m.states[i].previous_non_diffing_state {
+                .Some(ps) => if ps.kind == .Both && !ps.smart_combination { c += 1i64 }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    c
+}
+
+pub fn MergeEditorModel.manually_solved_conflict_count_that_equal_none_and_started_with_both_smart(m: MergeEditorModel) -> i64 {
+    let c: i64 = 0
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        if ModifiedBaseRange.is_conflicting(m.modified_base_ranges[i]) && m.states[i].accepted.kind == .Unrecognized {
+            match m.states[i].previous_non_diffing_state {
+                .Some(ps) => if ps.kind == .Both && ps.smart_combination { c += 1i64 }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    c
+}
+
+// ---------------------------------------------------------------------------------------------
+// Projections helper matching upstream `test/browser/model.test.ts`
+
+priv fn mef_small_numbers(value: u64) -> str {
+    let digits: Vec<str> = ["₀", "₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉"]
+    if value == 0u64 { return "₀" }
+    let rev: Vec<str> = []
+    let v = value
+    while v > 0u64 {
+        rev.push(digits[v % 10u64].clone())
+        v = v / 10u64
+    }
+    let out = std.bytes.Bytes.new()
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_str(rev[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mef_apply_labeled_ranges(buf: MergeTextBuffer, ranges: Vec<MergeRange>, labels: Vec<str>) -> Vec<str> {
+    let copy = MergeTextBuffer.from_lines(buf.lines, "\n")
+    let edits: Vec<MergeTextEdit> = []
+    let i: u64 = 0
+    while i < ranges.len() {
+        let r = ranges[i]
+        let inner = MergeTextBuffer.get_value_in_range(buf, r)
+        let b = std.bytes.Bytes.new()
+        b.push_str("⟦")
+        b.push_str(inner)
+        b.push_str("⟧")
+        b.push_str(labels[i])
+        edits.push(MergeTextEdit { range: r, text: b.to_str() ?? "" })
+        i += 1u64
+    }
+    MergeTextBuffer.apply_edits(mut copy, edits)
+    mef_split_lines_lf(MergeTextBuffer.get_value_lf(copy))
+}
+
+pub fn MergeEditorModel.get_projections(m: MergeEditorModel) -> MergeProjections {
+    let base_ranges: Vec<MergeRange> = []
+    let i1_ranges: Vec<MergeRange> = []
+    let i2_ranges: Vec<MergeRange> = []
+    let res_ranges: Vec<MergeRange> = []
+    let labels: Vec<str> = []
+    let res_labels: Vec<str> = []
+
+    let i: u64 = 0
+    while i < m.modified_base_ranges.len() {
+        let br = m.modified_base_ranges[i].clone()
+        let lbl = mef_small_numbers(i)
+        base_ranges.push(MergeLineRange.to_exclusive_range(br.base_range))
+        i1_ranges.push(MergeLineRange.to_exclusive_range(br.input1_range))
+        i2_ranges.push(MergeLineRange.to_exclusive_range(br.input2_range))
+        res_ranges.push(MergeLineRange.to_exclusive_range(MergeEditorModel.get_line_range_in_result(m, br.base_range)))
+        labels.push(lbl.clone())
+
+        let rl = std.bytes.Bytes.new()
+        rl.push_byte(123u8) // '{'
+        rl.push_str(ModifiedBaseRangeState.to_str(m.states[i].accepted))
+        rl.push_byte(125u8) // '}'
+        rl.push_str(lbl)
+        res_labels.push(rl.to_str() ?? "")
+        i += 1u64
+    }
+
+    MergeProjections {
+        base: mef_apply_labeled_ranges(m.base, base_ranges, labels)
+        input1: mef_apply_labeled_ranges(m.input1, i1_ranges, labels)
+        input2: mef_apply_labeled_ranges(m.input2, i2_ranges, labels)
+        result: mef_apply_labeled_ranges(m.result, res_ranges, res_labels)
+    }
+}

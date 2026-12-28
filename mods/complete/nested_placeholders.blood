@@ -1,0 +1,275 @@
+/// Nested placeholder hierarchy helpers for snippet expansions.
+///
+/// Code OSS keeps placeholder nesting in the parse tree (`Placeholder.children`
+/// in `src/vs/editor/contrib/snippet/browser/snippetParser.ts`). Aorta's
+/// [[expand]] returns a flat list of tab stops with byte spans, so the helpers
+/// here reconstruct the parent/child hierarchy from span containment alone.
+/// They are pure and allocation-light: no snippets are re-parsed and no state
+/// outside the given stops is read.
+///
+/// Conventions shared by every helper below:
+/// - `outer` contains `inner` when `is_nested_within(inner, outer)` holds, i.e.
+///   `outer.start <= inner.start && inner.end <= outer.end`. The comparison is
+///   inclusive, so a child that starts with its parent or ends with it (for
+///   example `${2:cond}` inside `${1:${2:cond} && ...}`) is contained.
+/// - Stop number 0 (`$0`) is never a parent. A zero-width `$0` on an outer
+///   stop's closing boundary is outside the outer's half-open span, so the
+///   implicit `$0` that [[expand]] appends at the end of the text is not a
+///   child of the placeholder that ends there. A `$0` elsewhere inside an outer
+///   span is a child. [[prune_descendants_on_replace]] never drops `$0`.
+/// - "Strictly nested" means contained and not the same stop. Placeholders
+///   whose expanded spans are identical (for example `${1:${2}}` or
+///   `${1:${2:x}}`) cannot be ordered by width, so they are ordered by stop
+///   number: the smaller number is the outer placeholder. This matches the
+///   usual outer-to-inner numbering. Flat spans cannot distinguish structural
+///   nesting from these identical-span shapes, so two consequences follow:
+///   adjacent zero-width stops such as `$1$2` are reported as `1` enclosing
+///   `2` (same rule as `${1:${2}}`), and a reversed identical-span chain such
+///   as `${3:${2:${1:x}}}` or `${2:${1:x}}` is ordered by number, not by its
+///   source nesting.
+/// - Results that list stop numbers are in visit order: ascending stop number
+///   with `$0` last, matching [[Expansion.stops]].
+namespace aorta.complete
+
+/// Index of the first stop with `number` in `stops`, or `.None`.
+priv fn nst_find_index(stops: Vec<TabStop>, number: u64) -> Option<u64> {
+    let i = 0u64
+    while i < stops.len() {
+        if stops[i].number == number { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Visit order key: ascending stop number, with `$0` always last.
+priv fn nst_visit_key(number: u64) -> u64 {
+    if number == 0u64 { std.u64.MAX } else { number }
+}
+
+/// Orders two stop numbers in visit order (ascending number, `$0` last).
+priv fn nst_visit_order(a: u64, b: u64) -> std.Ordering {
+    let ka = nst_visit_key(a)
+    let kb = nst_visit_key(b)
+    if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+}
+
+/// The primary span of `stop` (mirrors are not part of the hierarchy).
+priv fn nst_span_of(stop: TabStop) -> Span {
+    Span { start: stop.start, end: stop.end }
+}
+
+/// True when `inner` lies within `outer`:
+/// `outer.start <= inner.start && inner.end <= outer.end`.
+///
+/// The relation is inclusive (a span is nested within itself and a zero-width
+/// span at either boundary of `outer` counts as within it), matching the
+/// `Span` comparisons used by the snippet parser. `$0` handling and tie-breaks
+/// between equal spans live in `enclosing_stop` / `child_stops`.
+pub fn is_nested_within(inner: Span, outer: Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+/// Whether `outer` may act as a placeholder parent of `inner`: it contains it
+/// as a non-`$0` stop, and `inner` is not a zero-width `$0` sitting on the
+/// outer's closing boundary. Rejects inverted spans so widths never underflow.
+priv fn nst_contains(outer: TabStop, inner: TabStop) -> bool {
+    if outer.number == 0u64 || outer.number == inner.number { return false }
+    if outer.start > outer.end || inner.start > inner.end { return false }
+    if !is_nested_within(nst_span_of(inner), nst_span_of(outer)) { return false }
+    // Half-open spans: a zero-width exit stop at `outer.end` is just past the
+    // placeholder's last byte, so the implicit `$0` at the end of the text is
+    // outside the final placeholder.
+    if inner.number == 0u64 && inner.start == inner.end && inner.start >= outer.end {
+        return false
+    }
+    true
+}
+
+/// Whether `outer` is a parent of `inner`: contained, and either wider or (for
+/// identical expanded spans) earlier in stop number.
+priv fn nst_is_parent_of(outer: TabStop, inner: TabStop) -> bool {
+    if !nst_contains(outer, inner) { return false }
+    let ow = outer.end - outer.start
+    let iw = inner.end - inner.start
+    if ow != iw { return ow > iw }
+    // Equal widths that contain each other imply identical spans.
+    outer.number < inner.number
+}
+
+/// Index of the tightest enclosing stop of `stops[target_index]`.
+/// Prefers the smaller span width; equal widths (identical spans) prefer the
+/// greater stop number, which is the innermost placeholder of an
+/// outer-to-inner numbered chain.
+priv fn nst_enclosing_index(stops: Vec<TabStop>, target_index: u64) -> Option<u64> {
+    if target_index >= stops.len() { return .None }
+    let best: Option<u64> = .None
+    let best_width = 0u64
+    let i = 0u64
+    while i < stops.len() {
+        if i != target_index && nst_is_parent_of(stops[i], stops[target_index]) {
+            let w = stops[i].end - stops[i].start
+            if best is .None || w < best_width {
+                best = .Some(i)
+                best_width = w
+            } else if w == best_width {
+                if best is .Some(bi) {
+                    if stops[i].number > stops[bi].number {
+                        best = .Some(i)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// The tightest stop that strictly encloses `target_number`, or `.None` when
+/// `target_number` is top level or not present.
+///
+/// Candidates are every other non-`$0` stop whose span contains the target's
+/// primary span. Among them the smallest span width wins; identical spans
+/// (which all have the same width) prefer the greatest stop number, so the
+/// chain `${1:${2:${3:x}}}` gives `3 -> 2 -> 1 -> None`. `$0` never encloses
+/// anything, and a zero-width `$0` on the target's closing boundary does not
+/// count as an enclosing stop of `$0`.
+pub fn enclosing_stop(stops: Vec<TabStop>, target_number: u64) -> Option<u64> {
+    let .Some(ti) = nst_find_index(stops, target_number) else { return .None }
+    let .Some(pi) = nst_enclosing_index(stops, ti) else { return .None }
+    .Some(stops[pi].number)
+}
+
+/// Every stop nested directly or indirectly inside `parent_number`, in visit
+/// order (ascending number, `$0` last).
+///
+/// The result excludes the parent itself and any stop outside its span; a `$0`
+/// that lies inside the parent span is included, while the implicit `$0` after
+/// the parent's closing boundary is not. An unknown `parent_number` has no
+/// children. Each returned number is a full descendant, not only an immediate
+/// child.
+pub fn child_stops(stops: Vec<TabStop>, parent_number: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(pi) = nst_find_index(stops, parent_number) else { return out }
+    let i = 0u64
+    while i < stops.len() {
+        if nst_is_parent_of(stops[pi], stops[i]) {
+            out.push(stops[i].number)
+        }
+        i += 1u64
+    }
+    out.sort_by { a: u64, b: u64 => nst_visit_order(a, b) }
+    out
+}
+
+/// Nesting depth of `target_number`: 0 for a top-level stop (or an unknown
+/// number), 1 when it sits inside one parent, 2 when doubly nested, and so on.
+/// Counts the links of the `enclosing_stop` chain, so it is bounded by the
+/// number of stops even for hand-built input.
+pub fn stop_depth(stops: Vec<TabStop>, target_number: u64) -> u64 {
+    let .Some(ti) = nst_find_index(stops, target_number) else { return 0u64 }
+    let depth = 0u64
+    let cur = ti
+    let guard = 0u64
+    while guard <= stops.len() {
+        if nst_enclosing_index(stops, cur) is .Some(pi) {
+            depth += 1u64
+            cur = pi
+        } else {
+            break
+        }
+        guard += 1u64
+    }
+    depth
+}
+
+/// Maximum `stop_depth` over all stops in `stops`; 0 for an empty list or a
+/// flat expansion.
+pub fn max_nesting_depth(stops: Vec<TabStop>) -> u64 {
+    let best = 0u64
+    let i = 0u64
+    while i < stops.len() {
+        let num = stops[i].number
+        let d = stop_depth(stops, num)
+        if d > best { best = d }
+        i += 1u64
+    }
+    best
+}
+
+/// Validates the nesting invariants of `expand(snippet)`:
+/// - every primary stop span and every mirror span is ordered (`start <= end`)
+///   and ends within the expanded text;
+/// - primary stop numbers are unique;
+/// - every non-zero stop lies within each enclosing outer placeholder's span,
+///   and its parent chain terminates.
+///
+/// Returns `true` when all hold. An empty or flat snippet trivially passes.
+pub fn expand_nested_check(snippet: str) -> bool {
+    let ex = expand(snippet)
+    let text_len = ex.text.len()
+    let n = ex.stops.len()
+    let i = 0u64
+    while i < n {
+        let stop = ex.stops[i].clone()
+        if stop.start > stop.end || stop.end > text_len { return false }
+        let j = i + 1u64
+        while j < n {
+            if ex.stops[j].number == stop.number { return false }
+            j += 1u64
+        }
+        let m = stop.mirrors.len()
+        let k = 0u64
+        while k < m {
+            let ms = stop.mirrors[k]
+            if ms.start > ms.end || ms.end > text_len { return false }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    let a = 0u64
+    while a < n {
+        let num = ex.stops[a].number
+        if num != 0u64 {
+            let inner = nst_span_of(ex.stops[a])
+            let cur: Option<u64> = enclosing_stop(ex.stops, num)
+            let guard = 0u64
+            while guard <= n {
+                if cur is .Some(cn) {
+                    let .Some(ci) = nst_find_index(ex.stops, cn) else { return false }
+                    if !is_nested_within(inner, nst_span_of(ex.stops[ci])) { return false }
+                    cur = enclosing_stop(ex.stops, cn)
+                    guard += 1u64
+                } else {
+                    break
+                }
+            }
+            if cur is .Some(_) { return false }
+        }
+        a += 1u64
+    }
+    true
+}
+
+/// Drops the stops strictly nested inside `active_number`, mirroring Code OSS
+/// where typing over an outer placeholder discards its nested placeholders.
+///
+/// `active_number` itself stays, `$0` always stays (even when it lies inside
+/// the active span), and stops outside the active span - including siblings
+/// and the active stop's own ancestors - are kept untouched in their original
+/// order. An unknown `active_number`, or `0`, returns the stops unchanged.
+pub fn prune_descendants_on_replace(stops: Vec<TabStop>, active_number: u64) -> Vec<TabStop> {
+    let out: Vec<TabStop> = []
+    let ai = nst_find_index(stops, active_number)
+    let i = 0u64
+    while i < stops.len() {
+        if ai is .Some(a) {
+            let number = stops[i].number
+            let keep = i == a || number == 0u64 || !nst_is_parent_of(stops[a], stops[i])
+            if keep { out.push(stops[i].clone()) }
+        } else {
+            out.push(stops[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}

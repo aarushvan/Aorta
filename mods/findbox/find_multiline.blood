@@ -1,0 +1,361 @@
+/// Ported from VS Code 1.151.0 src/vs/editor/common/model/textModelSearch.ts
+/// (`isMultilineRegexSource`, multiline search flag). Copyright (c) Microsoft Corporation.
+/// MIT License.
+///
+/// Multi-line queries (a literal newline, or a regex with `\n`, `\r` or `\W`) cannot be
+/// answered by the line-oriented `aorta.regexfind` scanner. They run here on whole-text
+/// windows through `pkg/regex` with the `mR` flags: each window owns `ML_WINDOW` bytes of whole
+/// lines and carries `ML_OVERLAP` extra bytes so a match can run past the owned region. A match
+/// starting in the owned region is reported once; a match longer than the overlap past its
+/// start line region is not found (see README).
+namespace aorta.findbox
+
+/// Bytes owned per multi-line window, and extra bytes carried for matches that cross its end.
+pub const ML_WINDOW: u64 = 65_536
+pub const ML_OVERLAP: u64 = 8_192
+
+/// Upstream `isMultilineRegexSource`: literal LF, or a backslash followed by `n`, `r` or `W`.
+pub fn is_multiline_regex_source(search_string: str) -> bool {
+    let i: u64 = 0
+    let len = search_string.len()
+    while i < len {
+        let ch = search_string.byte(i)
+        if ch == 10u8 || ch == 13u8 { return true }
+        if ch == 92u8 {
+            i += 1
+            if i >= len { break }
+            let next_ch = search_string.byte(i)
+            if next_ch == 110u8 || next_ch == 114u8 || next_ch == 87u8 { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// True when VS Code would take its multiline search path for this query.
+pub fn query_multiline(term: str, is_regex: bool) -> bool {
+    if term.is_empty() { return false }
+    if is_regex { is_multiline_regex_source(term) } else { term.contains("\n") || term.contains("\r") }
+}
+
+/// Regex metacharacters escaped (`strings.escapeRegExpCharacters`).
+priv fn ml_quote(term: str) -> str {
+    let n = term.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c = term.byte(i)
+        i += 1
+        if c == 10u8 {
+            let breaks: [u8] = "(?:\\r\\n|\\r|\\n)"
+            for b in breaks { out.push_byte(b) }
+            continue
+        }
+        if c == 13u8 {
+            out.push_byte(c)
+            if i < n && term.byte(i) == 10u8 {
+                out.push_byte(10u8)
+                i += 1
+            }
+            continue
+        }
+        let special = c == 92u8 || c == 123u8 || c == 125u8 || c == 42u8 || c == 43u8 || c == 63u8
+            || c == 124u8 || c == 94u8 || c == 36u8 || c == 46u8 || c == 91u8 || c == 93u8
+            || c == 40u8 || c == 41u8
+        if special { out.push_byte(92u8) }
+        out.push_byte(c)
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Compile a whole-text matcher for the query: `(?i)` when case-insensitive, `(?mR)` for line
+/// anchors, regex mode uses the term as written, literal mode escapes it.
+pub fn compile_ml(term: str, match_case: bool, whole_word: bool, is_regex: bool) -> regex.Matcher fails { regex.Refused } {
+    let p = ""
+    if !match_case { p.push("(?i)") }
+    p.push("(?mR)")
+    if is_regex { p.push(term.clone()) } else { p.push(ml_quote(term)) }
+    regex.Matcher.compile(p, regex.CompileOptions { word: whole_word, budget: .Runtime })?
+}
+
+/// One multi-line match: absolute span plus capture groups (group 0 first; unmatched groups
+/// are `Span { lo: u64.MAX, hi: u64.MAX }`).
+pub struct MlMatch {
+    pub span: Span = Span {}
+    pub groups: Vec<Span> = []
+}
+
+/// Result of one window step.
+pub enum MlStep {
+    Found(MlMatch)
+    /// Window finished (or loaded); call again to continue.
+    More
+    End
+}
+
+/// Cursor over one scope for the multi-line matcher. Plain owned data (`std.Storable`).
+pub struct MlState {
+    /// Absolute offset where the next window starts.
+    next_pos: u64 = 0
+    scope_lo: u64 = 0
+    scope_hi: u64 = 0
+    // current window
+    base: u64 = 0
+    win_end: u64 = 0
+    owned_end: u64 = 0
+    at: u64 = 0
+    started: bool = false
+    done: bool = false
+    finished: bool = false
+    last_end: Option<u64> = .None
+    scratch: regex.Scratch = regex.Scratch.new()
+}
+
+pub fn ml_start(scope_lo: u64, scope_hi: u64) -> MlState {
+    MlState { next_pos: scope_lo, scope_lo, scope_hi }
+}
+
+/// Offset after the line break holding or following `target`, clamped to `limit`.
+fn ml_line_end(text: str, target: u64, limit: u64) -> u64 {
+    if target >= limit { return limit }
+    let br = std.bytes.find_byte2(text, target, limit, 13u8, 10u8)
+    if br == limit { return limit }
+    if text.byte(br) == 13u8 && br + 1 < limit && text.byte(br + 1) == 10u8 { br + 2 } else { br + 1 }
+}
+
+/// Start of the line containing `at`. A window beginning at a known line start usually
+/// checks only the preceding byte.
+fn ml_line_start(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 {
+        let b = text.byte(i - 1)
+        if b == 10u8 || (b == 13u8 && (i == text.len() || text.byte(i) != 10u8)) { break }
+        i -= 1
+    }
+    i
+}
+
+/// Byte offset after the scalar starting at `at`.
+fn ml_after_scalar(text: str, at: u64) -> u64 {
+    let next = at + 1
+    while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+    next
+}
+
+priv fn ml_load(mut st: MlState, text: str) {
+    let start = st.next_pos
+    let scope_hi = std.num.min(st.scope_hi, text.len())
+    if start > scope_hi {
+        st.finished = true
+        return
+    }
+    let base = ml_line_start(text, start)
+    let owned_end = ml_line_end(text, start + ML_WINDOW, scope_hi)
+    st.base = base
+    st.owned_end = owned_end
+    st.win_end = ml_line_end(text, owned_end + ML_OVERLAP, scope_hi)
+    st.at = start - base
+    st.started = true
+    st.done = false
+}
+
+priv fn ml_finish_window(mut st: MlState, text: str) -> MlStep {
+    st.next_pos = st.owned_end
+    st.done = true
+    if st.owned_end == std.num.min(st.scope_hi, text.len()) {
+        st.finished = true
+        return .End
+    }
+    .More
+}
+
+/// The next match owned by the current window, or `.More` between windows.
+pub fn ml_step(mut st: MlState, text: str, matcher: regex.Matcher) -> MlStep {
+    ml_step_with_groups(mut st, text, matcher, true)
+}
+
+priv fn ml_step_with_groups(mut st: MlState, text: str, matcher: regex.Matcher, want_groups: bool) -> MlStep {
+    if st.finished { return .End }
+    if !st.started || st.done {
+        ml_load(mut st, text)
+        if st.finished { return .End }
+        return .More
+    }
+    let hay: view str = text[st.base..st.win_end]
+    let at = st.at
+    if at > hay.len() { return ml_finish_window(mut st, text) }
+    let caps = if want_groups { matcher.captures_at(hay, at) } else { Option<regex.Captures>.None }
+    let found: Option<regex.Span> = if want_groups {
+        if caps is .Some(g) { g.get(0) } else { .None }
+    } else {
+        matcher.find_bytes_at_scratch(hay, at, mut st.scratch)
+    }
+    let .Some(sp) = found else { return ml_finish_window(mut st, text) }
+    let lo = st.base + sp.lo
+    let hi = st.base + sp.hi
+    // Starts in the overlap belong to the next window. The last window also owns its endpoint.
+    if lo >= st.owned_end && st.owned_end < std.num.min(st.scope_hi, text.len()) {
+        return ml_finish_window(mut st, text)
+    }
+    let next_at = if hi > lo { hi } else { ml_after_scalar(text, hi) }
+    if next_at <= st.owned_end || (next_at == st.win_end + 1 && st.win_end == st.owned_end) {
+        st.at = next_at - st.base
+    } else {
+        st.next_pos = next_at
+        st.done = true
+    }
+    let stale = lo == hi && st.last_end == .Some(lo)
+    st.last_end = .Some(hi)
+    if stale { return .More }
+    let groups: Vec<Span> = []
+    if caps is .Some(g) {
+        groups = Vec.with_capacity(g.len())
+        for i in 0..g.len() {
+            match g.get(i) {
+                .Some(part) => groups.push(Span { lo: st.base + part.lo, hi: st.base + part.hi }),
+                .None => groups.push(Span { lo: std.u64.MAX, hi: std.u64.MAX }),
+            }
+        }
+    }
+    .Found(MlMatch { span: Span { lo, hi }, groups })
+}
+
+/// All multi-line matches of `matcher` inside scope `[lo, hi)`, left to right, non-overlapping.
+/// Used by the synchronous path (small texts) and by Replace One capture lookup.
+pub fn ml_find_all(matcher: regex.Matcher, text: str, lo: u64, hi: u64, want_groups: bool) -> Vec<MlMatch> {
+    let out: Vec<MlMatch> = []
+    if lo > hi { return out }
+    let st = ml_start(lo, hi)
+    loop {
+        match ml_step_with_groups(mut st, text, matcher, want_groups) {
+            .Found(m) => out.push(move m),
+            .More => ()
+            .End => break,
+        }
+    }
+    out
+}
+
+/// First multi-line match starting at or after `from` inside `[lo, hi)`; wraps once to `lo`
+/// unless `wrap` is false. `force_move` skips an empty match sitting exactly on `from`.
+pub fn ml_find_next(matcher: regex.Matcher, text: str, from: u64, lo: u64, hi: u64, wrap: bool, force_move: bool, want_groups: bool) -> Option<MlMatch> {
+    ml_find_next_word(matcher, text, from, lo, hi, wrap, force_move, want_groups, false, aorta.search.WordConfig {})
+}
+
+/// Like [[ml_find_next]], filtering candidates with `aorta.search.word_is_whole_match` when
+/// `whole_word` is true.
+pub fn ml_find_next_word(matcher: regex.Matcher, text: str, from: u64, lo: u64, hi: u64, wrap: bool, force_move: bool, want_groups: bool, whole_word: bool, word_cfg: aorta.search.WordConfig) -> Option<MlMatch> {
+    if lo > hi { return .None }
+    let start = if from < lo { lo } else { from }
+    let st = ml_start(start, hi)
+    let wrapped = false
+    loop {
+        match ml_step_with_groups(mut st, text, matcher, want_groups) {
+            .Found(m) => {
+                if force_move && !wrapped && m.span.empty() && m.span.lo == start { continue }
+                if whole_word && !aorta.search.word_is_whole_match(text, m.span.lo, m.span.hi, word_cfg) { continue }
+                return .Some(move m)
+            }
+            .More => ()
+            .End => {
+                if !wrap || wrapped || start == lo { return .None }
+                wrapped = true
+                st = ml_start(lo, hi)
+            }
+        }
+    }
+}
+
+test "isMultilineRegexSource matches upstream rules" {
+    assert is_multiline_regex_source("a\nb")
+    assert is_multiline_regex_source("a\\nb")
+    assert is_multiline_regex_source("a\\rb")
+    assert is_multiline_regex_source("a\\Wb")
+    assert is_multiline_regex_source("\\n")
+    assert !is_multiline_regex_source("a\\tb")
+    assert !is_multiline_regex_source("a\\wb")
+    assert !is_multiline_regex_source("abc")
+    assert !is_multiline_regex_source("abc\\")
+    assert query_multiline("a\nb", false) && !query_multiline("ab", false)
+    assert query_multiline("a\\nb", true) && !query_multiline("a\\nb", false)
+}
+
+test "multi-line query matches across lines, steps and replaces" {
+    let text = "alpha\nbeta\ngamma\nbeta alpha\nend"
+    let cfg = FindConfig { seed_setting: .Never }
+    let b = FindBox.new()
+    let _ = open_replace(mut b, text, Span {}, 0, false, cfg)
+    let _ = act(mut b, .Term("beta\ngamma".clone()), text)
+    assert b.state.matches_count == 1u64
+    let spans = match_spans(b)
+    assert spans.len() == 1u64 && spans[0].lo == 6u64 && spans[0].hi == 16u64
+    // Regex mode with an explicit \n escape and capture groups.
+    let _ = act(mut b, .ToggleRegex, text)
+    let _ = act(mut b, .Term("(alpha)\n(beta)".clone()), text)
+    assert b.state.matches_count == 1u64
+    let _ = act(mut b, .Replace("$2-$1".clone()), text)
+    let _ = act(mut b, .ReplaceAll, text)
+    let effs = take_effects(mut b)
+    let out = ""
+    let got: u64 = 0
+    for e in move effs {
+        match move e {
+            .Replace { edits, count } => { out = apply_edits(text.clone(), edits); got = count }
+            _ => ()
+        }
+    }
+    assert got == 1u64 && out == "beta-alpha\ngamma\nbeta alpha\nend"
+
+    // Literal LF matches CRLF too (VS Code LF-normalised multi-line search).
+    let crlf = "one\r\ntwo\r\nthree"
+    let b2 = FindBox.new()
+    let _ = open_replace(mut b2, crlf, Span {}, 0, false, cfg)
+    let _ = act(mut b2, .Term("one\ntwo".clone()), crlf)
+    assert b2.state.matches_count == 1u64
+    let sp2 = match_spans(b2)
+    assert sp2.len() == 1u64 && sp2[0].lo == 0u64 && sp2[0].hi == 8u64
+    // Literal CRLF matches only CRLF; next/prev step between its occurrences.
+    let mixed = "a\r\nb\nc\r\nd"
+    let b3 = FindBox.new()
+    let _ = open_find(mut b3, mixed, Span {}, 0, cfg)
+    let _ = act(mut b3, .Term("\r\n".clone()), mixed)
+    assert b3.state.matches_count == 2u64
+    let s3 = match_spans(b3)
+    assert s3.len() == 2u64 && s3[0].lo == 1u64 && s3[1].lo == 6u64
+    let _ = act(mut b3, .Next, mixed)
+    assert b3.selection.lo == 6u64 && b3.selection.hi == 8u64
+}
+
+test "multi-line literal query escapes metacharacters and preserves non-ASCII text" {
+    let text = "café [日]\n本語 🚀 end"
+    let cfg = FindConfig { seed_setting: .Never }
+    let b = FindBox.new()
+    let _ = open_find(mut b, text, Span {}, 0, cfg)
+    // The literal query contains regex metacharacters and a newline; ml_quote must escape the
+    // former and copy the multibyte UTF-8 bytes of the latter unchanged.
+    let _ = act(mut b, .Term("café [日]\n本語 🚀".clone()), text)
+    assert b.state.matches_count == 1u64
+    let spans = match_spans(b)
+    assert spans.len() == 1u64 && spans[0].lo == 0u64 && spans[0].hi == 23u64
+}
+
+test "a literal LF matches LF, CRLF and lone CR" {
+    let text = "a\rb\na\r\nb\na\nb"
+    let m = compile_ml("a\nb", true, false, false)?
+    let hits = ml_find_all(m, text, 0, text.len(), false)
+    assert hits.len() == 3
+    assert hits[0].span == Span { lo: 0, hi: 3 }
+    assert hits[1].span == Span { lo: 4, hi: 8 }
+    assert hits[2].span == Span { lo: 9, hi: 12 }
+}
+
+test "multiline zero-width matches progress by scalar and include the buffer end" {
+    let text = "e\u{301}\r\n"
+    let m = compile_ml("", true, false, true)?
+    let hits = ml_find_all(m, text, 0, text.len(), false)
+    assert hits.len() == 5
+    assert hits[1].span.lo == 1 && hits[2].span.lo == 3 && hits[4].span.lo == text.len()
+    let end = compile_ml("\\z", true, false, true)?
+    let eof = ml_find_next(end, text, text.len(), 0, text.len(), false, false, true)
+    assert eof is .Some(found) && found.span.lo == text.len() && found.groups.len() == 1
+}

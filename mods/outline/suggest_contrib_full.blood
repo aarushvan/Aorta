@@ -1,0 +1,3265 @@
+// VS Code 1.151.0 `editor/contrib/suggest` complete headless port (pure owned data).
+//
+// Self-contained (no dependency on `mods/suggest`) port of:
+//   - `src/vs/base/common/filters.ts` fuzzy/any scoring (`fuzzyScore`, `fuzzyScoreGracefulAggressive`)
+//   - `browser/suggest.ts` (`CompletionItem`, validation, `getSuggestionComparator`,
+//     provider-order deduplication helpers `dedupe_suggestions` / `merge_provider_items`)
+//   - `browser/completionModel.ts` (`LineContext`, `CompletionModel` refilter/sort/score cache)
+//   - `browser/suggestMemory.ts` (`NoMemory`, `LRUMemory`, `PrefixMemory`, `SuggestMemory`)
+//   - `browser/wordDistance.ts` (`WordDistance`)
+//   - `browser/suggestModel.ts` (`should_auto_trigger`, trigger characters, quick suggest gating,
+//     `reopenOnDelete`, incomplete-provider retrigger, refilter/freeze/cancel state machine)
+//   - `browser/suggestController.ts` / `suggestCommitCharacters.ts` (trigger request tokens,
+//     selection, accept, commit characters, details, wheel/paging)
+//
+// Copyright (c) Microsoft Corporation. MIT License.
+// Everything is plain owned data (`std.Storable`): no GUI, no clipboard, no globals, no I/O.
+
+namespace aorta.outline
+// VS Code's fuzzy scoring used by the suggest list (IntelliSense).
+//
+// Ported from VS Code 1.151.0 src/vs/base/common/filters.ts (fuzzyScore,
+// fuzzyScoreGracefulAggressive, anyScore, createMatches, FuzzyScoreOptions).
+// Copyright (c) Microsoft Corporation. MIT License.
+//
+// Text is walked as UTF-8 bytes and only ASCII letters fold case, matching the rest of
+// Aorta; match positions are byte offsets. The 128-character table bound and every
+// scoring branch (prefix, upper case, separator, post-separator, gap penalties, backwards
+// diagonal fix-up, full-match boost) follow the TypeScript.
+// Maximum pattern and word length the bit table handles, as in filters.ts `_maxLen`.
+pub const MAX_LEN: u64 = 128u64
+const SUG_ROW: u64 = 129u64
+const NEG: i64 = -9000000000000000000i64
+// One fuzzy match. `score` is `-100` when the score is the default (no match).
+// `positions` are ascending byte offsets inside the word (already absolute).
+pub struct Score {
+    pub score: i64 = -100i64
+    pub word_start: u64 = 0u64
+    pub positions: Vec<u64> = []
+}
+// `FuzzyScoreOptions`: whether the first matched character may be weak and whether a
+// whole-word match gets the +2 boost.
+@derive(Copy, Eq)
+pub struct FuzzyOptions {
+    pub first_match_can_be_weak: bool = false
+    pub boost_full_match: bool = true
+}
+// `FuzzyScoreOptions.default`.
+pub fn default_options() -> FuzzyOptions {
+    FuzzyOptions { first_match_can_be_weak: false, boost_full_match: true }
+}
+// `FuzzyScore.Default`: `[-100, 0]`.
+pub fn default_score() -> Score {
+    Score { score: -100i64, word_start: 0u64, positions: [] }
+}
+// True when `score` is the default (`-100`, no positions).
+pub fn is_default(score: Score) -> bool {
+    score.score == -100i64 && score.word_start == 0u64 && score.positions.is_empty()
+}
+// Reusable scratch tables for [[Tables.score]] (the module-level tables of filters.ts).
+// One instance serves thousands of items; the cells used by a call are overwritten, the
+// zero border (row 0, column 0) is never written.
+pub struct Tables {
+    table: Vec<i64> = []
+    diag: Vec<i64> = []
+    arrows: Vec<u8> = []
+    min_pos: Vec<u64> = []
+    max_pos: Vec<u64> = []
+    strong: bool = false
+}
+
+pub fn Tables.new() -> Tables {
+    let t: Vec<i64> = []
+    let d: Vec<i64> = []
+    let a: Vec<u8> = []
+    let mn: Vec<u64> = []
+    let mx: Vec<u64> = []
+    let size = SUG_ROW * SUG_ROW
+    let i = 0u64
+    while i < size {
+        t.push(0i64)
+        d.push(0i64)
+        a.push(0u8)
+        i += 1u64
+    }
+    let j = 0u64
+    while j < MAX_LEN * 2u64 + 2u64 {
+        mn.push(0u64)
+        mx.push(0u64)
+        j += 1u64
+    }
+    Tables { table: t, diag: d, arrows: a, min_pos: mn, max_pos: mx, strong: false }
+}
+
+// ---- Character helpers ----
+
+fn is_cont(c: u8) -> bool { (c & 192u8) == 128u8 }
+
+fn lower_cp(cp: u32) -> u32 {
+    if cp >= 65u32 && cp <= 90u32 { return cp + 32u32 }
+    // Latin-1 Supplement letters.
+    if (cp >= 0xC0u32 && cp <= 0xD6u32) || (cp >= 0xD8u32 && cp <= 0xDEu32) { return cp + 32u32 }
+    if cp == 0x178u32 { return 0xFFu32 }
+    // Latin Extended-A pairs (even/odd letter pairs).
+    if cp >= 0x100u32 && cp <= 0x137u32 && (cp & 1u32) == 0u32 { return cp + 1u32 }
+    if cp >= 0x139u32 && cp <= 0x148u32 && (cp & 1u32) == 1u32 { return cp + 1u32 }
+    if cp >= 0x14Au32 && cp <= 0x177u32 && (cp & 1u32) == 0u32 { return cp + 1u32 }
+    if cp >= 0x179u32 && cp <= 0x17Eu32 && (cp & 1u32) == 1u32 { return cp + 1u32 }
+    // Greek and Coptic.
+    if cp == 0x386u32 { return 0x3ACu32 }
+    if cp >= 0x388u32 && cp <= 0x38Au32 { return cp + 37u32 }
+    if cp == 0x38Cu32 { return 0x3CCu32 }
+    if cp >= 0x38Eu32 && cp <= 0x38Fu32 { return cp + 63u32 }
+    if cp >= 0x391u32 && cp <= 0x3A1u32 { return cp + 32u32 }
+    if cp >= 0x3A3u32 && cp <= 0x3ABu32 { return cp + 32u32 }
+    // Cyrillic.
+    if cp >= 0x400u32 && cp <= 0x40Fu32 { return cp + 80u32 }
+    if cp >= 0x410u32 && cp <= 0x42Fu32 { return cp + 32u32 }
+    if cp >= 0x460u32 && cp <= 0x481u32 && (cp & 1u32) == 0u32 { return cp + 1u32 }
+    if cp >= 0x48Au32 && cp <= 0x4BFu32 && (cp & 1u32) == 0u32 { return cp + 1u32 }
+    cp
+}
+// Unicode lowercase copy of `s` for ASCII, Latin-1, Latin Extended-A, Greek and Cyrillic.
+// Every mapped scalar keeps its UTF-8 byte length, so byte positions stay valid.
+pub fn unicode_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    let n = b.len()
+    while i < n {
+        let c = b[i]
+        if c < 128u8 {
+            if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+            i += 1u64
+            continue
+        }
+        let cp: u32 = 0u32
+        let len = 1u64
+        if (c & 224u8) == 192u8 && i + 1u64 < n && is_cont(b[i + 1u64]) {
+            cp = ((c & 31u8).to_u32() << 6u32) | (b[i + 1u64] & 63u8).to_u32()
+            len = 2u64
+        } else if (c & 240u8) == 224u8 && i + 2u64 < n && is_cont(b[i + 1u64]) && is_cont(b[i + 2u64]) {
+            cp = ((c & 15u8).to_u32() << 12u32) | ((b[i + 1u64] & 63u8).to_u32() << 6u32) | (b[i + 2u64] & 63u8).to_u32()
+            len = 3u64
+        } else if (c & 248u8) == 240u8 && i + 3u64 < n && is_cont(b[i + 1u64]) && is_cont(b[i + 2u64]) && is_cont(b[i + 3u64]) {
+            cp = ((c & 7u8).to_u32() << 18u32) | ((b[i + 1u64] & 63u8).to_u32() << 12u32)
+                | ((b[i + 2u64] & 63u8).to_u32() << 6u32) | (b[i + 3u64] & 63u8).to_u32()
+            len = 4u64
+        }
+        if len > 1u64 {
+            let lc = lower_cp(cp)
+            let enc: [u8; 4] = [0u8; 4]
+            let elen = 0u64
+            if lc < 0x80u32 { enc[0] = lc.to_u8(); elen = 1u64 }
+            else if lc < 0x800u32 {
+                enc[0] = (0xC0u32 | (lc >> 6u32)).to_u8(); enc[1] = (0x80u32 | (lc & 63u32)).to_u8(); elen = 2u64
+            } else if lc < 0x10000u32 {
+                enc[0] = (0xE0u32 | (lc >> 12u32)).to_u8(); enc[1] = (0x80u32 | ((lc >> 6u32) & 63u32)).to_u8()
+                enc[2] = (0x80u32 | (lc & 63u32)).to_u8(); elen = 3u64
+            } else {
+                enc[0] = (0xF0u32 | (lc >> 18u32)).to_u8(); enc[1] = (0x80u32 | ((lc >> 12u32) & 63u32)).to_u8()
+                enc[2] = (0x80u32 | ((lc >> 6u32) & 63u32)).to_u8(); enc[3] = (0x80u32 | (lc & 63u32)).to_u8(); elen = 4u64
+            }
+            let k = 0u64
+            while k < elen { out.push_byte(enc[k]); k += 1u64 }
+            i += len
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+// Lowercase copy of `s` (kept under the old name for callers; now Unicode-aware).
+pub fn ascii_lower(s: str) -> str {
+    unicode_lower(s)
+}
+
+fn is_separator_byte(c: u8) -> bool {
+    c == 95u8 || c == 45u8 || c == 46u8 || c == 32u8 || c == 47u8 || c == 92u8
+        || c == 39u8 || c == 34u8 || c == 58u8 || c == 36u8 || c == 60u8 || c == 62u8
+        || c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8
+}
+
+fn is_separator_at(value: str, index: i64) -> bool {
+    if index < 0i64 || index.to_u64() >= value.len() { return false }
+    let c = value.byte(index.to_u64())
+    // Non-ASCII scalars (emoji and other symbols) are not separators here.
+    if c >= 128u8 { return false }
+    is_separator_byte(c)
+}
+
+fn is_whitespace_at(value: str, index: i64) -> bool {
+    if index < 0i64 || index.to_u64() >= value.len() { return false }
+    let c = value.byte(index.to_u64())
+    c == 32u8 || c == 9u8
+}
+
+fn is_upper_at(pos: i64, word: str, word_low: str) -> bool {
+    if pos < 0i64 { return false }
+    let p = pos.to_u64()
+    if p >= word.len() || p >= word_low.len() { return false }
+    word.byte(p) != word_low.byte(p)
+}
+
+fn byte_at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0u8 }
+}
+
+// ---- The scorer ----
+// `fuzzyScore(pattern, patternLow, patternStart, word, wordLow, wordStart, options)`.
+pub fn Tables.score(mut t: Tables, pattern: str, pattern_low: str, pattern_start: u64,
+        word: str, word_low: str, word_start: u64, opts: FuzzyOptions) -> Option<Score> {
+        let pattern_len = if pattern.len() > MAX_LEN { MAX_LEN } else { pattern.len() }
+        let word_len = if word.len() > MAX_LEN { MAX_LEN } else { word.len() }
+        if pattern_start >= pattern_len || word_start >= word_len
+            || (pattern_len - pattern_start) > (word_len - word_start) {
+            return .None
+        }
+        // Every pattern char must occur in order in the word; fill min positions.
+        let pp = pattern_start
+        let wp = word_start
+        while pp < pattern_len && wp < word_len {
+            if byte_at(pattern_low, pp) == byte_at(word_low, wp) {
+                t.min_pos[pp] = wp
+                pp += 1u64
+            }
+            wp += 1u64
+        }
+        if pp != pattern_len { return .None }
+
+        // Fill max matching word position for each pattern position.
+        let mp: i64 = pattern_len.to_i64() - 1i64
+        let mw: i64 = word_len.to_i64() - 1i64
+        while mp >= pattern_start.to_i64() && mw >= word_start.to_i64() {
+            if byte_at(pattern_low, mp.to_u64()) == byte_at(word_low, mw.to_u64()) {
+                t.max_pos[mp.to_u64()] = mw.to_u64()
+                mp -= 1i64
+            }
+            mw -= 1i64
+        }
+
+        t.strong = false
+        let row = 1u64
+        let last_row = 0u64
+        let last_col = 0u64
+        let pattern_pos = pattern_start
+        while pattern_pos < pattern_len {
+            let min_word_match_pos = t.min_pos[pattern_pos]
+            let max_word_match_pos = t.max_pos[pattern_pos]
+            let next_max = if pattern_pos + 1u64 < pattern_len { t.max_pos[pattern_pos + 1u64] } else { word_len }
+            let column = min_word_match_pos - word_start + 1u64
+            let word_pos = min_word_match_pos
+            while word_pos < next_max {
+                let score = NEG
+                let can_come_diag = false
+                if word_pos <= max_word_match_pos {
+                    let idx = (row - 1u64) * SUG_ROW + (column - 1u64)
+                    let new_start = t.diag[idx] == 0i64
+                    score = t.do_score(pattern, pattern_low, pattern_pos, pattern_start,
+                        word, word_low, word_pos, word_len, word_start, new_start)
+                }
+                let diag_score = 0i64
+                if score != NEG {
+                    can_come_diag = true
+                    diag_score = score + t.table[(row - 1u64) * SUG_ROW + (column - 1u64)]
+                }
+                let can_come_left = word_pos > min_word_match_pos
+                let left_score = if can_come_left {
+                    let c = column - 1u64
+                    let pen = if t.diag[row * SUG_ROW + c] > 0i64 { -5i64 } else { 0i64 }
+                    t.table[row * SUG_ROW + c] + pen
+                } else { 0i64 }
+                let can_come_left_left = word_pos > min_word_match_pos + 1u64
+                    && t.diag[row * SUG_ROW + (column - 1u64)] > 0i64
+                let left_left_score = if can_come_left_left {
+                    let c = column - 2u64
+                    let pen = if t.diag[row * SUG_ROW + c] > 0i64 { -5i64 } else { 0i64 }
+                    t.table[row * SUG_ROW + c] + pen
+                } else { 0i64 }
+                let at = row * SUG_ROW + column
+                if can_come_left_left && (!can_come_left || left_left_score >= left_score)
+                    && (!can_come_diag || left_left_score >= diag_score) {
+                    t.table[at] = left_left_score
+                    t.arrows[at] = 3u8
+                    t.diag[at] = 0i64
+                } else if can_come_left && (!can_come_diag || left_score >= diag_score) {
+                    t.table[at] = left_score
+                    t.arrows[at] = 2u8
+                    t.diag[at] = 0i64
+                } else if can_come_diag {
+                    t.table[at] = diag_score
+                    t.arrows[at] = 1u8
+                    t.diag[at] = t.diag[(row - 1u64) * SUG_ROW + (column - 1u64)] + 1i64
+                } else {
+                    t.table[at] = NEG
+                    t.arrows[at] = 1u8
+                    t.diag[at] = 0i64
+                }
+                last_row = row
+                last_col = column
+                column += 1u64
+                word_pos += 1u64
+            }
+            row += 1u64
+            pattern_pos += 1u64
+        }
+
+        if !t.strong && !opts.first_match_can_be_weak {
+            return .None
+        }
+
+        let r = last_row
+        let c = last_col
+        let total_score = t.table[r * SUG_ROW + c]
+
+        let positions_rev: Vec<u64> = []
+        let backwards_diag_length = 0u64
+        let max_match_column = 0u64
+        let rr = r
+        let cc = c
+        while rr >= 1u64 {
+            let diag_column = cc
+            while diag_column >= 1u64 {
+                let arrow = t.arrows[rr * SUG_ROW + diag_column]
+                if arrow == 3u8 {
+                    if diag_column >= 2u64 { diag_column -= 2u64 } else { break }
+                } else if arrow == 2u8 {
+                    diag_column -= 1u64
+                } else {
+                    break
+                }
+            }
+            if backwards_diag_length > 1u64
+                && byte_at(pattern_low, pattern_start + rr - 1u64) == byte_at(word_low, word_start + cc - 1u64)
+                && !is_upper_at((diag_column + word_start).to_i64() - 1i64, word, word_low)
+                && backwards_diag_length + 1u64 > t.diag[rr * SUG_ROW + diag_column].to_u64() {
+                diag_column = cc
+            }
+            if diag_column == cc {
+                backwards_diag_length += 1u64
+            } else {
+                backwards_diag_length = 1u64
+            }
+            if max_match_column == 0u64 { max_match_column = diag_column }
+            rr -= 1u64
+            cc = if diag_column == 0u64 { 0u64 } else { diag_column - 1u64 }
+            positions_rev.push(cc)
+        }
+        // positions_rev is descending; reverse it to ascending byte offsets.
+        let positions: Vec<u64> = []
+        let n = positions_rev.len()
+        let i = 0u64
+        while i < n {
+            let rel = positions_rev[n - 1u64 - i]
+            positions.push(rel + word_start)
+            i += 1u64
+        }
+        let final_score = total_score
+        if word_len - word_start == pattern_len && opts.boost_full_match {
+            final_score += 2i64
+        }
+        let skipped = max_match_column.to_i64() - pattern_len.to_i64()
+        final_score -= skipped
+        .Some(Score { score: final_score, word_start: word_start, positions: positions })
+    }
+
+pub fn Tables.do_score(mut t: Tables, pattern: str, pattern_low: str, pattern_pos: u64, pattern_start: u64,
+        word: str, word_low: str, word_pos: u64, word_len: u64, word_start: u64,
+        new_match_start: bool) -> i64 {
+        if byte_at(pattern_low, pattern_pos) != byte_at(word_low, word_pos) {
+            return NEG
+        }
+        let score = 1i64
+        let is_gap_location = false
+        if word_pos == pattern_pos - pattern_start {
+            score = if byte_at(pattern, pattern_pos) == byte_at(word, word_pos) { 7i64 } else { 5i64 }
+        } else if is_upper_at(word_pos.to_i64(), word, word_low)
+            && (word_pos == 0u64 || !is_upper_at(word_pos.to_i64() - 1i64, word, word_low)) {
+            score = if byte_at(pattern, pattern_pos) == byte_at(word, word_pos) { 7i64 } else { 5i64 }
+            is_gap_location = true
+        } else if is_separator_at(word_low, word_pos.to_i64())
+            && (word_pos == 0u64 || !is_separator_at(word_low, word_pos.to_i64() - 1i64)) {
+            score = 5i64
+        } else if is_separator_at(word_low, word_pos.to_i64() - 1i64)
+            || is_whitespace_at(word_low, word_pos.to_i64() - 1i64) {
+            score = 5i64
+            is_gap_location = true
+        }
+        if score > 1i64 && pattern_pos == pattern_start {
+            t.strong = true
+        }
+        if !is_gap_location {
+            is_gap_location = is_upper_at(word_pos.to_i64(), word, word_low)
+                || is_separator_at(word_low, word_pos.to_i64() - 1i64)
+                || is_whitespace_at(word_low, word_pos.to_i64() - 1i64)
+        }
+        if pattern_pos == pattern_start {
+            if word_pos > word_start {
+                score -= if is_gap_location { 3i64 } else { 5i64 }
+            }
+        } else if new_match_start {
+            score += if is_gap_location { 2i64 } else { 0i64 }
+        } else {
+            score += if is_gap_location { 0i64 } else { 1i64 }
+        }
+        if word_pos + 1u64 == word_len {
+            score -= if is_gap_location { 3i64 } else { 5i64 }
+        }
+        score
+    }
+// No match sentinel for the numeric scorer (normal scores are small integers; the default
+// score is -100).
+pub const NO_SCORE: i64 = -9000000000000000000i64
+// Numeric-only `fuzzyScore`: computes the exact same score as [[Tables.score]] without
+// allocating the match-position list. Positions are filled only for rows that are drawn.
+pub fn Tables.score_num(mut t: Tables, pattern: str, pattern_low: str, pattern_start: u64,
+        word: str, word_low: str, word_start: u64, opts: FuzzyOptions) -> i64 {
+    let pattern_len = if pattern.len() > MAX_LEN { MAX_LEN } else { pattern.len() }
+    let word_len = if word.len() > MAX_LEN { MAX_LEN } else { word.len() }
+    if pattern_start >= pattern_len || word_start >= word_len
+        || (pattern_len - pattern_start) > (word_len - word_start) {
+        return NO_SCORE
+    }
+    let pp = pattern_start
+    let wp = word_start
+    while pp < pattern_len && wp < word_len {
+        if byte_at(pattern_low, pp) == byte_at(word_low, wp) {
+            t.min_pos[pp] = wp
+            pp += 1u64
+        }
+        wp += 1u64
+    }
+    if pp != pattern_len { return NO_SCORE }
+    let mp: i64 = pattern_len.to_i64() - 1i64
+    let mw: i64 = word_len.to_i64() - 1i64
+    while mp >= pattern_start.to_i64() && mw >= word_start.to_i64() {
+        if byte_at(pattern_low, mp.to_u64()) == byte_at(word_low, mw.to_u64()) {
+            t.max_pos[mp.to_u64()] = mw.to_u64()
+            mp -= 1i64
+        }
+        mw -= 1i64
+    }
+    t.strong = false
+    let row = 1u64
+    let last_row = 0u64
+    let last_col = 0u64
+    let pattern_pos = pattern_start
+    while pattern_pos < pattern_len {
+        let min_word_match_pos = t.min_pos[pattern_pos]
+        let max_word_match_pos = t.max_pos[pattern_pos]
+        let next_max = if pattern_pos + 1u64 < pattern_len { t.max_pos[pattern_pos + 1u64] } else { word_len }
+        let column = min_word_match_pos - word_start + 1u64
+        let word_pos = min_word_match_pos
+        while word_pos < next_max {
+            let score = NEG
+            let can_come_diag = false
+            if word_pos <= max_word_match_pos {
+                let idx = (row - 1u64) * SUG_ROW + (column - 1u64)
+                let new_start = t.diag[idx] == 0i64
+                score = t.do_score(pattern, pattern_low, pattern_pos, pattern_start,
+                    word, word_low, word_pos, word_len, word_start, new_start)
+            }
+            let diag_score = 0i64
+            if score != NEG {
+                can_come_diag = true
+                diag_score = score + t.table[(row - 1u64) * SUG_ROW + (column - 1u64)]
+            }
+            let can_come_left = word_pos > min_word_match_pos
+            let left_score = if can_come_left {
+                let c = column - 1u64
+                let pen = if t.diag[row * SUG_ROW + c] > 0i64 { -5i64 } else { 0i64 }
+                t.table[row * SUG_ROW + c] + pen
+            } else { 0i64 }
+            let can_come_left_left = word_pos > min_word_match_pos + 1u64
+                && t.diag[row * SUG_ROW + (column - 1u64)] > 0i64
+            let left_left_score = if can_come_left_left {
+                let c = column - 2u64
+                let pen = if t.diag[row * SUG_ROW + c] > 0i64 { -5i64 } else { 0i64 }
+                t.table[row * SUG_ROW + c] + pen
+            } else { 0i64 }
+            let at = row * SUG_ROW + column
+            if can_come_left_left && (!can_come_left || left_left_score >= left_score)
+                && (!can_come_diag || left_left_score >= diag_score) {
+                t.table[at] = left_left_score
+                t.arrows[at] = 3u8
+                t.diag[at] = 0i64
+            } else if can_come_left && (!can_come_diag || left_score >= diag_score) {
+                t.table[at] = left_score
+                t.arrows[at] = 2u8
+                t.diag[at] = 0i64
+            } else if can_come_diag {
+                t.table[at] = diag_score
+                t.arrows[at] = 1u8
+                t.diag[at] = t.diag[(row - 1u64) * SUG_ROW + (column - 1u64)] + 1i64
+            } else {
+                t.table[at] = NEG
+                t.arrows[at] = 1u8
+                t.diag[at] = 0i64
+            }
+            last_row = row
+            last_col = column
+            column += 1u64
+            word_pos += 1u64
+        }
+        row += 1u64
+        pattern_pos += 1u64
+    }
+    if !t.strong && !opts.first_match_can_be_weak { return NO_SCORE }
+    let total_score = t.table[last_row * SUG_ROW + last_col]
+    let backwards_diag_length = 0u64
+    let max_match_column = 0u64
+    let rr = last_row
+    let cc = last_col
+    while rr >= 1u64 {
+        let diag_column = cc
+        while diag_column >= 1u64 {
+            let arrow = t.arrows[rr * SUG_ROW + diag_column]
+            if arrow == 3u8 {
+                if diag_column >= 2u64 { diag_column -= 2u64 } else { break }
+            } else if arrow == 2u8 {
+                diag_column -= 1u64
+            } else {
+                break
+            }
+        }
+        if backwards_diag_length > 1u64
+            && byte_at(pattern_low, pattern_start + rr - 1u64) == byte_at(word_low, word_start + cc - 1u64)
+            && !is_upper_at((diag_column + word_start).to_i64() - 1i64, word, word_low)
+            && backwards_diag_length + 1u64 > t.diag[rr * SUG_ROW + diag_column].to_u64() {
+            diag_column = cc
+        }
+        if diag_column == cc { backwards_diag_length += 1u64 } else { backwards_diag_length = 1u64 }
+        if max_match_column == 0u64 { max_match_column = diag_column }
+        rr -= 1u64
+        cc = if diag_column == 0u64 { 0u64 } else { diag_column - 1u64 }
+    }
+    let final_score = total_score
+    let boost = if word_len - word_start == pattern_len && opts.boost_full_match { 2i64 } else { 0i64 }
+    let skipped = max_match_column.to_i64() - pattern_len.to_i64()
+    final_score + boost - skipped
+}
+// Numeric graceful aggressive scoring (no positions). Returns [[NO_SCORE]] on no match.
+pub fn Tables.graceful_num(mut t: Tables, pattern: str, low_pattern: str, pattern_pos: u64,
+        word: str, low_word: str, word_pos: u64, opts: FuzzyOptions) -> i64 {
+    let top = t.score_num(pattern, low_pattern, pattern_pos, word, low_word, word_pos, opts)
+    let best = top
+    if pattern.len() >= 3u64 {
+        let tries = if pattern.len() - 1u64 < 7u64 { pattern.len() - 1u64 } else { 7u64 }
+        let moving = pattern_pos + 1u64
+        while moving < tries {
+            if next_typo_permutation(pattern, moving) is .Some(np) {
+                let np_low = unicode_lower(np)
+                let cand = t.score_num(np, np_low, pattern_pos, word, low_word, word_pos, opts)
+                if cand != NO_SCORE {
+                    let c = cand - 3i64
+                    if best == NO_SCORE || c > best { best = c }
+                }
+            }
+            moving += 1u64
+        }
+    }
+    best
+}
+// Numeric score with the model's exact/graceful choice.
+pub fn Tables.model_num(mut t: Tables, pattern: str, pattern_low: str, pattern_start: u64,
+        word: str, word_low: str, word_start: u64, opts: FuzzyOptions, exact: bool) -> i64 {
+    if exact {
+        t.score_num(pattern, pattern_low, pattern_start, word, word_low, word_start, opts)
+    } else {
+        t.graceful_num(pattern, pattern_low, pattern_start, word, word_low, word_start, opts)
+    }
+}
+// `anyScore` reusing this table (positions for highlights).
+pub fn Tables.any(mut t: Tables, pattern: str, pattern_low: str, pattern_pos: u64,
+    word: str, word_low: str, word_pos: u64) -> Score {
+    let max = if pattern.len() < 13u64 { pattern.len() } else { 13u64 }
+    let p = pattern_pos
+    while p < max {
+        let opts = FuzzyOptions { first_match_can_be_weak: true, boost_full_match: true }
+        if t.score(pattern, pattern_low, p, word, word_low, word_pos, opts) is .Some(s) {
+            return s
+        }
+        p += 1u64
+    }
+    Score { score: 0i64, word_start: word_pos, positions: [] }
+}
+// Standalone `fuzzyScore` with a fresh table.
+pub fn fuzzy_score(pattern: str, pattern_low: str, pattern_start: u64,
+    word: str, word_low: str, word_start: u64, opts: FuzzyOptions) -> Option<Score> {
+    let tbl = Tables.new()
+    tbl.score(pattern, pattern_low, pattern_start, word, word_low, word_start, opts)
+}
+// `anyScore`: try pattern positions 0..min(13, len) with a weak first match allowed and
+// the full-match boost, returning the first score or `[0, wordPos]`.
+pub fn any_score(pattern: str, pattern_low: str, pattern_pos: u64,
+    word: str, word_low: str, word_pos: u64) -> Score {
+    let max = if pattern.len() < 13u64 { pattern.len() } else { 13u64 }
+    let p = pattern_pos
+    while p < max {
+        let opts = FuzzyOptions { first_match_can_be_weak: true, boost_full_match: true }
+        if fuzzy_score(pattern, pattern_low, p, word, word_low, word_pos, opts) is .Some(s) {
+            return s
+        }
+        p += 1u64
+    }
+    Score { score: 0i64, word_start: word_pos, positions: [] }
+}
+// Swaps the characters starting at `pos` and after it (whole UTF-8 characters).
+fn next_typo_permutation(pattern: str, pos: u64) -> Option<str> {
+    let n = pattern.len()
+    if pos + 1u64 >= n || !pattern.is_char_boundary(pos) { return .None }
+    let mid = pos + 1u64
+    while mid < n && !pattern.is_char_boundary(mid) { mid += 1u64 }
+    if mid >= n { return .None }
+    let end = mid + 1u64
+    while end < n && !pattern.is_char_boundary(end) { end += 1u64 }
+    let a = pattern[pos..mid]
+    let b = pattern[mid..end]
+    if a == b { return .None }
+    let out = pattern[0..pos].clone()
+    out.push(b)
+    out.push(a)
+    out.push(pattern[end..n])
+    .Some(out)
+}
+
+// upstream: src/vs/base/common/test/filters.test.ts > fuzzyScoreGracefulAggressive > typo permutations swap whole characters
+test "typo permutations swap whole characters in non-ASCII patterns" {
+    let p = "a\u{e9}\u{1f642}b"
+    assert (next_typo_permutation(p, 0) ?? "") == "\u{e9}a\u{1f642}b"
+    assert (next_typo_permutation(p, 1) ?? "") == "a\u{1f642}\u{e9}b"
+    assert next_typo_permutation(p, 2) is .None
+    assert (next_typo_permutation(p, 3) ?? "") == "a\u{e9}b\u{1f642}"
+    assert next_typo_permutation(p, p.len() - 1) is .None
+}
+// `fuzzyScoreGracefulAggressive`: score the pattern and, when it is at least 3 chars long,
+// also try single adjacent swaps (up to 7) with a -3 penalty, keeping the best score.
+pub fn fuzzy_score_graceful_aggressive(pattern: str, low_pattern: str, pattern_pos: u64,
+    word: str, low_word: str, word_pos: u64, opts: FuzzyOptions) -> Option<Score> {
+    let tbl = Tables.new()
+    tbl.graceful(pattern, low_pattern, pattern_pos, word, low_word, word_pos, opts)
+}
+// Graceful aggressive scoring reusing this table (the CompletionModel loop uses one
+// `Tables` for every item).
+pub fn Tables.graceful(mut t: Tables, pattern: str, low_pattern: str, pattern_pos: u64,
+        word: str, low_word: str, word_pos: u64, opts: FuzzyOptions) -> Option<Score> {
+        let top = t.score(pattern, low_pattern, pattern_pos, word, low_word, word_pos, opts)
+        let best: Option<Score> = .None
+        if top is .Some(s) { best = .Some(s) }
+        if pattern.len() >= 3u64 {
+            let tries = if pattern.len() - 1u64 < 7u64 { pattern.len() - 1u64 } else { 7u64 }
+            let moving = pattern_pos + 1u64
+            while moving < tries {
+                if next_typo_permutation(pattern, moving) is .Some(np) {
+                    let np_low = ascii_lower(np)
+                    if t.score(np, np_low, pattern_pos, word, low_word, word_pos, opts) is .Some(cand) {
+                        let c = cand
+                        c.score -= 3i64
+                        let replace = false
+                        if best is .Some(current) {
+                            replace = c.score > current.score
+                        } else {
+                            replace = true
+                        }
+                        if replace { best = .Some(c) }
+                    }
+                }
+                moving += 1u64
+            }
+        }
+        best
+    }
+// One matched byte range, `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+// `createMatches`: turn a score's positions into merged ascending byte ranges.
+pub fn create_matches(score: Score) -> Vec<Span> {
+    let res: Vec<Span> = []
+    for p in score.positions {
+        let pos = p + score.word_start
+        let n = res.len()
+        if n > 0u64 && res[n - 1u64].end == pos {
+            res[n - 1u64].end = pos + 1u64
+        } else {
+            res.push(Span { start: pos, end: pos + 1u64 })
+        }
+    }
+    res
+}
+
+// ---- Tests ----
+
+// upstream: src/vs/base/common/test/filters.test.ts > fuzzyScore > basics (prefix, case, separator, gap, default)
+test "filters: fuzzyScore basics (prefix, case, separator, gap, default)" {
+    let d = default_options()
+    match fuzzy_score("foo", "foo", 0u64, "foobar", "foobar", 0u64, d) {
+        .Some(sc) => {
+            assert sc.score > 0i64
+            let spans = create_matches(sc)
+            assert spans.len() == 1u64 && spans[0].start == 0u64 && spans[0].end == 3u64
+        }
+        .None => assert false
+    }
+    assert fuzzy_score("zzz", "zzz", 0u64, "foobar", "foobar", 0u64, d) is .None
+    let exact = fuzzy_score("foo", "foo", 0u64, "foo", "foo", 0u64, d)
+    let folded = fuzzy_score("FOO", "foo", 0u64, "foo", "foo", 0u64, d)
+    match exact {
+        .Some(e) => match folded {
+            .Some(f) => assert e.score > f.score
+            .None => assert false
+        }
+        .None => assert false
+    }
+    assert fuzzy_score("o", "o", 0u64, "foo", "foo", 0u64, d) is .None
+    let weakopts = FuzzyOptions { first_match_can_be_weak: true, boost_full_match: true }
+    match fuzzy_score("o", "o", 0u64, "foo", "foo", 0u64, weakopts) {
+        .Some(sc2) => assert sc2.positions.len() == 1u64
+        .None => assert false
+    }
+    let full = fuzzy_score("form", "form", 0u64, "form", "form", 0u64, d)
+    let longer = fuzzy_score("form", "form", 0u64, "formula", "formula", 0u64, d)
+    match full {
+        .Some(a) => match longer {
+            .Some(b) => assert a.score > b.score
+            .None => assert false
+        }
+        .None => assert false
+    }
+}
+
+// upstream: src/vs/base/common/test/filters.test.ts > anyScore / createMatches > merge adjacent positions
+test "filters: anyScore and createMatches merge adjacent positions" {
+    let sc = any_score("rlut", "rlut", 0u64, "result", "result", 0u64)
+    assert sc.positions.len() >= 1u64
+    let spans = create_matches(sc)
+    assert spans.len() >= 1u64
+    match fuzzy_score("foo", "foo", 0u64, "foobar", "foobar", 0u64, default_options()) {
+        .Some(c) => {
+            let merged = create_matches(c)
+            assert merged.len() == 1u64
+        }
+        .None => assert false
+    }
+    let e = any_score("", "", 0u64, "abc", "abc", 0u64)
+    assert e.score == 0i64 && e.word_start == 0u64
+}
+
+// upstream: src/vs/base/common/test/filters.test.ts > fuzzyScoreGracefulAggressive > tries transposes with a penalty
+test "filters: graceful aggressive tries transposes with a penalty" {
+    let opts = default_options()
+    match fuzzy_score_graceful_aggressive("cno", "cno", 0u64, "console", "console", 0u64, opts) {
+        .Some(s) => assert s.positions.len() == 3u64
+        .None => assert false
+    }
+    let plain = fuzzy_score("cn", "cn", 0u64, "console", "console", 0u64, opts)
+    let two = fuzzy_score_graceful_aggressive("cn", "cn", 0u64, "console", "console", 0u64, opts)
+    match two {
+        .Some(t) => match plain {
+            .Some(p) => assert t.score == p.score
+            .None => assert false
+        }
+        .None => assert false
+    }
+}
+// The completion list's filtered, sorted view model and its item shape.
+//
+// Ported from VS Code 1.151.0 src/vs/editor/contrib/suggest/browser/completionModel.ts,
+// browser/suggest.ts (CompletionItem validation and comparator) and
+// src/vs/editor/common/config/editorOptions.ts (InternalSuggestOptions defaults).
+// Copyright (c) Microsoft Corporation. MIT License.
+// CompletionItemKind values (the 0-based Monaco order used by mods/icons).
+pub const KIND_TEXT: u64 = 0u64
+pub const KIND_METHOD: u64 = 1u64
+pub const KIND_FUNCTION: u64 = 2u64
+pub const KIND_CONSTRUCTOR: u64 = 3u64
+pub const KIND_FIELD: u64 = 4u64
+pub const KIND_VARIABLE: u64 = 5u64
+pub const KIND_CLASS: u64 = 6u64
+pub const KIND_STRUCT: u64 = 7u64
+pub const KIND_INTERFACE: u64 = 8u64
+pub const KIND_MODULE: u64 = 9u64
+pub const KIND_PROPERTY: u64 = 10u64
+pub const KIND_EVENT: u64 = 11u64
+pub const KIND_OPERATOR: u64 = 12u64
+pub const KIND_UNIT: u64 = 13u64
+pub const KIND_VALUE: u64 = 14u64
+pub const KIND_CONSTANT: u64 = 15u64
+pub const KIND_ENUM: u64 = 16u64
+pub const KIND_ENUM_MEMBER: u64 = 17u64
+pub const KIND_KEYWORD: u64 = 18u64
+pub const KIND_SNIPPET: u64 = 19u64
+// `InternalSuggestOptions` (editorOptions.ts defaults; the fields the suggest model,
+// widget and controller use).
+@derive(Copy, Eq)
+pub struct SuggestOptions {
+    pub insert_mode_replace: bool = false
+    pub snippets_prevent_quick_suggestions: bool = false
+    pub filter_graceful: bool = true
+    pub locality_bonus: bool = false
+    pub share_suggest_selections: bool = false
+    pub show_icons: bool = true
+    pub show_status_bar: bool = false
+    pub show_inline_details: bool = true
+    pub fit_width_to_details: bool = false
+    pub reopen_on_delete: bool = false
+    pub match_on_word_start_only: bool = true
+    pub show_deprecated: bool = true
+    pub accept_suggestion_on_enter: bool = true
+    pub accept_suggestion_on_commit_char: bool = true
+}
+// One extra document edit carried by a completion item (`additionalTextEdits`), as absolute
+// UTF-8 byte offsets in the document before the main edit.
+pub struct TextChange {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+    pub text: str = ""
+}
+// Maps an LSP `CompletionItemKind` (1..25) to the 0-based Monaco icon kind used by
+// `aorta.icons.completion_glyph` (the table VS Code's languageFeatures uses).
+pub fn lsp_kind_icon(lsp_kind: u64) -> u64 {
+    if lsp_kind < 1u64 || lsp_kind > 25u64 { return 0u64 }
+    let map: [u64; 26] = [0u64, 0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 8u64, 9u64, 10u64, 13u64, 14u64,
+        16u64, 18u64, 19u64, 20u64, 21u64, 22u64, 23u64, 17u64, 15u64, 7u64, 11u64, 12u64, 25u64]
+    map[lsp_kind]
+}
+// Source-neutral completion item: the one shape language servers, local words and snippets
+// hand to the suggest session (absolute UTF-8 byte offsets for all ranges and extra edits).
+pub struct SourceItem {
+    pub label: str = ""
+    pub detail: str = ""
+    pub documentation: str = ""
+    pub insert_text: str = ""
+    pub filter_text: str = ""
+    pub sort_text: str = ""
+// Monaco icon kind (use [[lsp_kind_icon]] for an LSP protocol kind).
+    pub kind: u64 = 0u64
+    pub provider: u64 = 0u64
+// Main edit range `[edit_lo, edit_hi)` absolute document bytes.
+    pub edit_lo: u64 = 0u64
+    pub edit_hi: u64 = 0u64
+// Separate replace range when `has_replace` is true.
+    pub replace_lo: u64 = 0u64
+    pub replace_hi: u64 = 0u64
+    pub has_replace: bool = false
+    pub extra_edits: Vec<TextChange> = []
+    pub is_snippet: bool = false
+    pub preselect: bool = false
+    pub deprecated: bool = false
+    pub incomplete: bool = false
+    pub commit_chars: Vec<str> = []
+    pub trigger_chars: Vec<str> = []
+    pub lazy_docs: bool = false
+    pub resolve_id: u64 = 0u64
+}
+// One completion item (suggest.ts `CompletionItem` + the language CompletionItem fields
+// the model, widget and controller read).
+pub struct Item {
+    pub label: str = ""
+// CompletionItemLabel.detail (shown after the label when the label is an object).
+    pub label_detail: str = ""
+// CompletionItemLabel.description (shown at the right when the label is an object).
+    pub label_description: str = ""
+// CompletionItem.detail (shown at the right for a string label).
+    pub detail: str = ""
+    pub documentation: str = ""
+    pub insert_text: str = ""
+    pub kind: u64 = 0u64
+    pub provider: u64 = 0u64
+    pub incomplete: bool = false
+    pub is_invalid: bool = false
+    pub is_snippet: bool = false
+    pub preselect: bool = false
+    pub deprecated: bool = false
+    pub commit_chars: Vec<str> = []
+// True when the label came from an object (CompletionItemLabel) rather than a string.
+    pub is_object_label: bool = false
+    pub sort_text: str = ""
+    pub has_sort_text: bool = false
+    pub filter_text: str = ""
+    pub has_filter_text: bool = false
+// Position at which the item was requested (1-based line and column, byte columns).
+    pub position_line: u64 = 1u64
+    pub position_col: u64 = 1u64
+// Start of the insert/replace range (`editStart`).
+    pub edit_start_line: u64 = 1u64
+    pub edit_start_col: i64 = 1i64
+    pub edit_insert_end_line: u64 = 1u64
+    pub edit_insert_end_col: i64 = 1i64
+    pub edit_replace_start_line: u64 = 1u64
+    pub edit_replace_start_col: i64 = 1i64
+    pub edit_replace_end_line: u64 = 1u64
+    pub edit_replace_end_col: i64 = 1i64
+// True when the item supplied separate insert and replace ranges.
+    pub has_insert_replace: bool = false
+// Absolute document byte ranges supplied by a language server. `edit_start_off < 0`
+// means the line/column fields above are used instead (local sources and old tests).
+    pub edit_start_off: i64 = -1i64
+    pub edit_insert_end_off: i64 = -1i64
+    pub edit_replace_end_off: i64 = -1i64
+// Absolute caret byte offset at request time (for extending the end as the user types).
+    pub req_caret_off: i64 = -1i64
+// `additionalTextEdits`, applied in the same undo step as the main edit.
+    pub extra_edits: Vec<TextChange> = []
+// Documentation is resolved lazily (completionItem/resolve) when the details box opens.
+    pub lazy_docs: bool = false
+// Server handle for lazy documentation resolution (0 = none).
+    pub resolve_id: u64 = 0u64
+// Trigger characters registered by the source/server for opening the list.
+    pub trigger_chars: Vec<str> = []
+    // Computed by validate():
+    pub text_label: str = ""
+    pub label_low: str = ""
+    pub sort_text_low: str = ""
+    pub filter_text_low: str = ""
+    // Filled while filtering:
+    pub score: Score = Score {}
+    pub distance: i64 = 0i64
+    pub idx: u64 = 0u64
+    pub word: str = ""
+// True once the highlight positions have been computed for this item's score.
+    pub positions_ready: bool = false
+}
+// The label displayed on the row: `textLabel`.
+pub fn item_text_label(it: Item) -> str {
+    if !it.text_label.is_empty() || it.label.is_empty() { it.text_label.clone() } else { it.label.clone() }
+}
+// Fills the derived fields and range validation of CompletionItem's constructor.
+pub fn validate(mut it: Item) -> Item {
+    it.text_label = it.label.clone()
+    it.label_low = unicode_lower(it.text_label)
+    let invalid = it.text_label.is_empty()
+    if it.edit_start_off >= 0i64 {
+        // Absolute byte ranges from a language server may span lines.
+        it.is_invalid = invalid
+    } else if !it.has_insert_replace {
+        it.edit_replace_start_line = it.edit_start_line
+        it.edit_replace_start_col = it.edit_start_col
+        it.edit_replace_end_line = it.edit_insert_end_line
+        it.edit_replace_end_col = it.edit_insert_end_col
+        it.is_invalid = invalid
+            || it.edit_insert_end_line != it.edit_start_line
+            || it.edit_start_line != it.position_line
+    } else {
+        it.is_invalid = invalid
+            || it.edit_insert_end_line != it.edit_start_line
+            || it.edit_replace_end_line != it.edit_replace_start_line
+            || it.edit_start_line != it.position_line
+            || it.edit_replace_start_line != it.position_line
+            || it.edit_start_col != it.edit_replace_start_col
+    }
+    if it.has_sort_text { it.sort_text_low = unicode_lower(it.sort_text) } else { it.sort_text_low = "" }
+    if it.has_filter_text { it.filter_text_low = unicode_lower(it.filter_text) } else { it.filter_text_low = "" }
+    if it.insert_text.is_empty() { it.insert_text = it.text_label.clone() }
+    it.clone()
+}
+
+fn check_col(col: u64, before: u64) -> i64 {
+    col.to_i64() - before.to_i64()
+}
+// `createSuggestItem(label, overwriteBefore, kind, incomplete, position line/col, sortText?, filterText?)`.
+pub fn make_item(label: str, overwrite_before: u64, kind: u64) -> Item {
+    make_item_at(label, overwrite_before, kind, 1u64, 1u64)
+}
+
+pub fn make_item_at(label: str, overwrite_before: u64, kind: u64, line: u64, col: u64) -> Item {
+    make_item_full(label, overwrite_before, kind, false, line, col, "", "", false, false)
+}
+
+pub fn make_item_full(label: str, overwrite_before: u64, kind: u64, incomplete: bool,
+    line: u64, col: u64, sort_text: str, filter_text: str, has_sort: bool, has_filter: bool) -> Item {
+    let start = check_col(col, overwrite_before)
+    let it = Item {
+        label: label.clone(), kind: kind, incomplete: incomplete, insert_text: label.clone()
+        position_line: line, position_col: col
+        edit_start_line: line, edit_start_col: start
+        edit_insert_end_line: line, edit_insert_end_col: col.to_i64()
+        edit_replace_end_line: line, edit_replace_end_col: col.to_i64()
+        sort_text: sort_text.clone(), has_sort_text: has_sort
+        filter_text: filter_text.clone(), has_filter_text: has_filter
+    }
+    validate(mut it)
+}
+// Builds an item with separate insert/replace ranges (suggest.test.ts #97650 shape).
+pub fn make_item_insert_replace(label: str, kind: u64, pos_line: u64, pos_col: u64,
+    ins_start_line: u64, ins_start_col: u64, ins_end_line: u64, ins_end_col: u64,
+    rep_start_line: u64, rep_start_col: u64, rep_end_line: u64, rep_end_col: u64) -> Item {
+    let it = Item {
+        label: label.clone(), kind: kind, insert_text: label.clone(), has_insert_replace: true
+        position_line: pos_line, position_col: pos_col
+        edit_start_line: ins_start_line, edit_start_col: ins_start_col.to_i64()
+        edit_insert_end_line: ins_end_line, edit_insert_end_col: ins_end_col.to_i64()
+        edit_replace_start_line: rep_start_line, edit_replace_start_col: rep_start_col.to_i64()
+        edit_replace_end_line: rep_end_line, edit_replace_end_col: rep_end_col.to_i64()
+    }
+    validate(mut it)
+}
+// `LineContext` of completionModel.ts: the line prefix before the cursor and how many
+// characters were typed since the suggest request.
+pub struct LineContext {
+    pub leading_line_content: str = ""
+    pub character_count_delta: i64 = 0i64
+}
+// Provider bucket of `getItemsByProvider()`.
+pub struct ProviderItems {
+    pub provider: u64 = 0u64
+    pub items: Vec<Item> = []
+}
+// Sorted, filtered completion view model. The raw items are kept once and the filtered
+// list is a sorted vector of indexes into `raw`; scoring only computes numbers during a
+// refilter and match positions are built for the rows that are actually shown.
+pub struct CompletionModel {
+    pub raw: Vec<Item> = []
+    pub column: u64 = 1u64
+    pub word_distance: WordDistance = WordDistance {}
+    pub options: SuggestOptions = SuggestOptions {}
+    pub snippet_suggestions: str = "inline"
+    pub fuzzy_options: FuzzyOptions = FuzzyOptions {}
+    pub line_context: LineContext = LineContext {}
+    pub clipboard_text: str = ""
+    filtered: Vec<u64> = []
+    p_label_len: u64 = 0u64
+    refilter: u8 = 1u8
+    generation: u64 = 0u64
+    tables: Tables = Tables {}
+    use_exact: bool = false
+}
+// Compact sort key: score descending, distance ascending, source order ascending, with the
+// optional snippet placement, exactly as VS Code's comparator.
+@derive(Copy, Eq)
+struct RankKey {
+    ridx: u64 = 0u64
+    score: i64 = 0i64
+    distance: i64 = 0i64
+    ord: u64 = 0u64
+    snippet: bool = false
+}
+// Builds a model; `snippet_suggestions` is `"top" | "bottom" | "inline" | "none"`.
+pub fn CompletionModel.new(move items: Vec<Item>, column: u64, leading: str, delta: i64,
+    distance: WordDistance, options: SuggestOptions, snippet_suggestions: str,
+    fuzzy: FuzzyOptions, clipboard: str) -> CompletionModel {
+    CompletionModel {
+        raw: items, column: column, word_distance: distance.clone(), options: options
+        snippet_suggestions: snippet_suggestions.clone(), fuzzy_options: fuzzy
+        line_context: LineContext { leading_line_content: leading.clone(), character_count_delta: delta }
+        clipboard_text: clipboard.clone(), refilter: 1u8, generation: 0u64, tables: Tables.new()
+    }
+}
+// Convenience constructor with `FuzzyScoreOptions.default` and no clipboard text.
+pub fn new_model(move items: Vec<Item>, column: u64, leading: str, delta: i64,
+    distance: WordDistance, options: SuggestOptions, snippet_suggestions: str) -> CompletionModel {
+    CompletionModel.new(move items, column, leading, delta, distance, options, snippet_suggestions,
+        default_options(), "")
+}
+
+pub fn CompletionModel.set_line_context(mut m: CompletionModel, leading: str, delta: i64) {
+    if m.line_context.leading_line_content != leading || m.line_context.character_count_delta != delta {
+        let has_filtered = m.refilter == 0u8
+        m.refilter = if has_filtered && m.line_context.character_count_delta < delta { 2u8 } else { 1u8 }
+        m.line_context = LineContext { leading_line_content: leading.clone(), character_count_delta: delta }
+    }
+}
+
+pub fn CompletionModel.get_line_context(m: CompletionModel) -> LineContext { m.line_context.clone() }
+// Revision of the cached filtered list; unchanged while the line context is unchanged.
+pub fn CompletionModel.generation(m: CompletionModel) -> u64 { m.generation }
+
+priv fn ensure_cached(mut m: CompletionModel) {
+    if m.refilter != 0u8 {
+        if m.tables.table.is_empty() { m.tables = Tables.new() }
+        create_cached_state(mut m)
+        m.refilter = 0u8
+    }
+}
+// The filtered, sorted items (with match positions for highlights).
+pub fn CompletionModel.items(mut m: CompletionModel) -> Vec<Item> {
+    ensure_cached(mut m)
+    let out: Vec<Item> = []
+    let n = m.filtered.len()
+    let i = 0u64
+    while i < n {
+        if m.row_item(i) is .Some(it) { out.push(it) }
+        i += 1u64
+    }
+    out
+}
+
+pub fn CompletionModel.len(mut m: CompletionModel) -> u64 {
+    ensure_cached(mut m)
+    m.filtered.len()
+}
+// Number of filtered rows without triggering a refilter (the controller keeps this current).
+pub fn CompletionModel.count_ready(m: CompletionModel) -> u64 { m.filtered.len() }
+
+pub fn CompletionModel.item(mut m: CompletionModel, index: u64) -> Option<Item> {
+    ensure_cached(mut m)
+    m.row_item(index)
+}
+// Row text and highlights for row `index`; computes positions only once per row.
+pub fn CompletionModel.row_item(mut m: CompletionModel, index: u64) -> Option<Item> {
+    ensure_cached(mut m)
+    if index >= m.filtered.len() { return .None }
+    let ridx = m.filtered[index]
+    let ready = m.raw[ridx].positions_ready
+    if ready { return .Some(m.raw[ridx].clone()) }
+    prepare_positions(mut m, ridx)
+    .Some(m.raw[ridx].clone())
+}
+// Read-only row access for the view: the controller has already prepared visible rows.
+pub fn CompletionModel.row_ready(m: CompletionModel, index: u64) -> Option<Item> {
+    if index >= m.filtered.len() { return .None }
+    let ridx = m.filtered[index]
+    .Some(m.raw[ridx].clone())
+}
+
+pub fn CompletionModel.row_score_ready(m: CompletionModel, index: u64) -> i64 {
+    if index >= m.filtered.len() { return -100i64 }
+    m.raw[m.filtered[index]].score.score
+}
+
+pub fn CompletionModel.row_preselect_ready(m: CompletionModel, index: u64) -> bool {
+    if index >= m.filtered.len() { return false }
+    m.raw[m.filtered[index]].preselect
+}
+// Computes highlight positions for the first `count` rows so the view never mutates the model.
+pub fn CompletionModel.prepare_rows(mut m: CompletionModel, first: u64, count: u64) {
+    ensure_cached(mut m)
+    let n = m.filtered.len()
+    let stop = if first + count > n { n } else { first + count }
+    let i = first
+    while i < stop {
+        let ridx = m.filtered[i]
+        if !m.raw[ridx].positions_ready { prepare_positions(mut m, ridx) }
+        i += 1u64
+    }
+}
+
+pub fn CompletionModel.providers(mut m: CompletionModel) -> Vec<ProviderItems> {
+    ensure_cached(mut m)
+    let out: Vec<ProviderItems> = []
+    let i = 0u64
+    while i < m.filtered.len() {
+        let item = m.raw[m.filtered[i]].clone()
+        add_provider_item(mut out, item)
+        i += 1u64
+    }
+    out
+}
+// Number of providers whose items came from an incomplete list (`getIncompleteProvider().size`).
+pub fn CompletionModel.incomplete_provider_count(mut m: CompletionModel) -> u64 {
+    ensure_cached(mut m)
+    m.incomplete_providers().len()
+}
+
+pub fn CompletionModel.incomplete_providers(mut m: CompletionModel) -> Vec<u64> {
+    ensure_cached(mut m)
+    let out: Vec<u64> = []
+    let seen: Vec<u64> = []
+    let i = 0u64
+    while i < m.filtered.len() {
+        let it = m.raw[m.filtered[i]].clone()
+        let known = false
+        for p in seen { if p == it.provider { known = true } }
+        if !known {
+            seen.push(it.provider)
+            if it.incomplete { out.push(it.provider) }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn CompletionModel.p_label_len(mut m: CompletionModel) -> u64 {
+    ensure_cached(mut m)
+    m.p_label_len
+}
+
+priv fn compare_rank(a: RankKey, b: RankKey, mode: str) -> i64 {
+    if mode == "top" && a.snippet != b.snippet {
+        if a.snippet { return -1i64 } else { return 1i64 }
+    }
+    if mode == "bottom" && a.snippet != b.snippet {
+        if a.snippet { return 1i64 } else { return -1i64 }
+    }
+    if a.score > b.score { return -1i64 }
+    if a.score < b.score { return 1i64 }
+    if a.distance < b.distance { return -1i64 }
+    if a.distance > b.distance { return 1i64 }
+    if a.ord < b.ord { return -1i64 }
+    if a.ord > b.ord { return 1i64 }
+    0i64
+}
+
+priv fn sort_rank_keys(mut keys: Vec<RankKey>, mode: str) {
+    keys.sort_by { a: RankKey, b: RankKey =>
+        let c = compare_rank(a, b, mode.clone())
+        if c < 0i64 { .Less } else if c > 0i64 { .Greater } else { .Equal }
+    }
+}
+
+priv fn add_provider_item(mut list: Vec<ProviderItems>, item: Item) {
+    let n = list.len()
+    let i = 0u64
+    while i < n {
+        if list[i].provider == item.provider {
+            list[i].items.push(item.clone())
+            return
+        }
+        i += 1u64
+    }
+    let bucket = ProviderItems { provider: item.provider, items: [item.clone()] }
+    list.push(bucket)
+}
+
+priv fn word_len_for(item: Item, column: u64, leading: str, delta: i64) -> i64 {
+    let overwrite_before_i = item.position_col.to_i64() - item.edit_start_col
+    let overwrite_before = if overwrite_before_i > 0i64 { overwrite_before_i } else { 0i64 }
+    let pos_delta = item.position_col.to_i64() - column.to_i64()
+    overwrite_before + delta - pos_delta
+}
+
+priv fn word_start_for(word: str, overwrite_before: u64, word_len: i64) -> u64 {
+    let word_pos = 0u64
+    while word_pos < overwrite_before && word_pos < word.len() {
+        let ch = word.byte(word_pos)
+        if ch == 32u8 || ch == 9u8 { word_pos += 1u64 } else { break }
+    }
+    let _ = word_len
+    word_pos
+}
+// Start byte of the last `word_len` bytes of `leading`, rounded back to a character boundary.
+// Stale line contexts can leave a byte length that splits a multi-byte character.
+priv fn word_suffix_start(leading: str, word_len: i64) -> u64 {
+    let llen = leading.len().to_i64()
+    if word_len >= llen { return 0u64 }
+    let start = (llen - word_len).to_u64()
+    let at = start
+    while at > 0u64 && !leading.is_char_boundary(at) { at -= 1u64 }
+    at
+}
+
+priv fn word_text_for(leading: str, word_len: i64) -> str {
+    if word_len == 0i64 || word_len < 0i64 { return "".clone() }
+    let start = word_suffix_start(leading, word_len)
+    leading[start..leading.len()].clone()
+}
+
+priv fn create_cached_state(mut m: CompletionModel) {
+    let leading = m.line_context.leading_line_content.clone()
+    let delta = m.line_context.character_count_delta
+    let incremental = m.refilter == 2u8
+    let source: Vec<u64> = []
+    if incremental {
+        let k = 0u64
+        while k < m.filtered.len() {
+            source.push(m.filtered[k])
+            k += 1u64
+        }
+    } else {
+        let k = 0u64
+        while k < m.raw.len() {
+            source.push(k)
+            k += 1u64
+        }
+    }
+    let use_exact = !m.options.filter_graceful || source.len() > 2000u64
+    m.use_exact = use_exact
+    let opts = m.fuzzy_options
+    let keys: Vec<RankKey> = []
+    let word = ""
+    let word_low = ""
+    let cached_word_len = -999999i64
+    let max_len = 0u64
+    let i = 0u64
+    while i < source.len() {
+        let ridx = source[i]
+        let invalid = m.raw[ridx].is_invalid
+        if invalid { i += 1u64; continue }
+        let item_col = m.raw[ridx].position_col
+        let edit_start = m.raw[ridx].edit_start_col
+        let overwrite_before_i = item_col.to_i64() - edit_start
+        let overwrite_before = if overwrite_before_i > 0i64 { overwrite_before_i.to_u64() } else { 0u64 }
+        let pos_delta = item_col.to_i64() - m.column.to_i64()
+        let word_len = overwrite_before.to_i64() + delta - pos_delta
+        if word_len != cached_word_len {
+            if word_len == 0i64 || word_len < 0i64 {
+                word = "".clone()
+            } else {
+                let start = word_suffix_start(leading, word_len)
+                word = leading[start..leading.len()].clone()
+            }
+            word_low = unicode_lower(word)
+            cached_word_len = word_len
+        }
+        let score_num = -100i64
+        let matched = true
+        let need_positions = false
+        if word_len != 0i64 {
+            let word_pos = word_start_for(word, overwrite_before, word_len)
+            if word_pos.to_i64() >= word_len {
+                score_num = -100i64
+            } else if m.raw[ridx].has_filter_text {
+                let fscore = if use_exact {
+                    m.tables.score_num(word, word_low, word_pos, m.raw[ridx].filter_text, m.raw[ridx].filter_text_low, 0u64, opts)
+                } else {
+                    m.tables.graceful_num(word, word_low, word_pos, m.raw[ridx].filter_text, m.raw[ridx].filter_text_low, 0u64, opts)
+                }
+                if fscore == NO_SCORE {
+                    matched = false
+                } else {
+                    score_num = fscore
+                    need_positions = true
+                }
+            } else {
+                let lscore = if use_exact {
+                    m.tables.score_num(word, word_low, word_pos, m.raw[ridx].text_label, m.raw[ridx].label_low, 0u64, opts)
+                } else {
+                    m.tables.graceful_num(word, word_low, word_pos, m.raw[ridx].text_label, m.raw[ridx].label_low, 0u64, opts)
+                }
+                if lscore == NO_SCORE {
+                    matched = false
+                } else {
+                    score_num = lscore
+                    need_positions = true
+                }
+            }
+        }
+        if !matched { i += 1u64; continue }
+        m.raw[ridx].score = Score { score: score_num, word_start: 0u64, positions: [] }
+        m.raw[ridx].word = word.clone()
+        m.raw[ridx].idx = i
+        m.raw[ridx].positions_ready = !need_positions
+        let dist = 0i64
+        if m.word_distance.active {
+            let it = m.raw[ridx].clone()
+            dist = m.word_distance.distance(it.position_line, it.position_col, it.kind, it.label, it.text_label)
+        }
+        m.raw[ridx].distance = dist
+        let llen = m.raw[ridx].text_label.len()
+        if llen > max_len { max_len = llen }
+        let snippet = m.raw[ridx].kind == KIND_SNIPPET
+        keys.push(RankKey { ridx: ridx, score: score_num, distance: dist, ord: i, snippet: snippet })
+        i += 1u64
+    }
+    sort_rank_keys(mut keys, m.snippet_suggestions.clone())
+    let filtered: Vec<u64> = Vec.with_capacity(keys.len())
+    for k in keys { filtered.push(k.ridx) }
+    m.filtered = move filtered
+    m.refilter = 0u8
+    m.generation += 1u64
+    m.p_label_len = max_len
+}
+// Recomputes the full score with highlight positions for one raw item when a row is needed.
+priv fn prepare_positions(mut m: CompletionModel, ridx: u64) {
+    let item = m.raw[ridx].clone()
+    let leading = m.line_context.leading_line_content.clone()
+    let delta = m.line_context.character_count_delta
+    let word_len = word_len_for(item, m.column, leading, delta)
+    let word = word_text_for(leading, word_len)
+    let word_low = unicode_lower(word)
+    let overwrite_before_i = item.position_col.to_i64() - item.edit_start_col
+    let overwrite_before = if overwrite_before_i > 0i64 { overwrite_before_i.to_u64() } else { 0u64 }
+    let word_pos = word_start_for(word, overwrite_before, word_len)
+    let opts = m.fuzzy_options
+    let sc = default_score()
+    if word_len != 0i64 && word_pos.to_i64() < word_len {
+        if item.has_filter_text {
+            let full: Option<Score> = if m.use_exact {
+                m.tables.score(word, word_low, word_pos, item.filter_text, item.filter_text_low, 0u64, opts)
+            } else {
+                m.tables.graceful(word, word_low, word_pos, item.filter_text, item.filter_text_low, 0u64, opts)
+            }
+            if full is .Some(fs) {
+                if item.filter_text_low == item.label_low {
+                    sc = fs
+                } else {
+                    let any = m.tables.any(word, word_low, word_pos, item.text_label, item.label_low, 0u64)
+                    any.score = fs.score
+                    sc = any
+                }
+            } else {
+                sc = Score { score: item.score.score, word_start: 0u64, positions: [] }
+            }
+        } else {
+            let full: Option<Score> = if m.use_exact {
+                m.tables.score(word, word_low, word_pos, item.text_label, item.label_low, 0u64, opts)
+            } else {
+                m.tables.graceful(word, word_low, word_pos, item.text_label, item.label_low, 0u64, opts)
+            }
+            if full is .Some(fs) { sc = fs } else { sc = Score { score: item.score.score, word_start: 0u64, positions: [] } }
+        }
+    }
+    m.raw[ridx].score = sc
+    m.raw[ridx].word = word
+    m.raw[ridx].positions_ready = true
+}
+// ---- Line word helpers (wordHelper.ts defaults) ----
+
+fn is_word_sep_byte(c: u8) -> bool {
+    c == 96u8 || c == 126u8 || c == 33u8 || c == 64u8 || c == 35u8 || c == 36u8 || c == 37u8
+        || c == 94u8 || c == 38u8 || c == 42u8 || c == 40u8 || c == 41u8 || c == 45u8 || c == 61u8
+        || c == 43u8 || c == 91u8 || c == 123u8 || c == 93u8 || c == 125u8 || c == 92u8 || c == 124u8
+        || c == 59u8 || c == 58u8 || c == 39u8 || c == 34u8 || c == 44u8 || c == 46u8 || c == 60u8
+        || c == 62u8 || c == 47u8 || c == 63u8
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    c >= 128u8 || (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+// Decodes one UTF-8 scalar at `i`: value and byte length (invalid byte -> (byte, 1)).
+pub fn decode_scalar(s: str, i: u64) -> (u32, u64) {
+    let n = s.len()
+    if i >= n { return (0u32, 0u64) }
+    let c = s.byte(i)
+    if c < 128u8 { return (c.to_u32(), 1u64) }
+    if (c & 224u8) == 192u8 && i + 1u64 < n && (s.byte(i + 1u64) & 192u8) == 128u8 {
+        let cp = ((c & 31u8).to_u32() << 6u32) | (s.byte(i + 1u64) & 63u8).to_u32()
+        return (cp, 2u64)
+    }
+    if (c & 240u8) == 224u8 && i + 2u64 < n && (s.byte(i + 1u64) & 192u8) == 128u8 && (s.byte(i + 2u64) & 192u8) == 128u8 {
+        let cp = ((c & 15u8).to_u32() << 12u32) | ((s.byte(i + 1u64) & 63u8).to_u32() << 6u32)
+            | (s.byte(i + 2u64) & 63u8).to_u32()
+        return (cp, 3u64)
+    }
+    if (c & 248u8) == 240u8 && i + 3u64 < n && (s.byte(i + 1u64) & 192u8) == 128u8
+        && (s.byte(i + 2u64) & 192u8) == 128u8 && (s.byte(i + 3u64) & 192u8) == 128u8 {
+        let cp = ((c & 7u8).to_u32() << 18u32) | ((s.byte(i + 1u64) & 63u8).to_u32() << 12u32)
+            | ((s.byte(i + 2u64) & 63u8).to_u32() << 6u32) | (s.byte(i + 3u64) & 63u8).to_u32()
+        return (cp, 4u64)
+    }
+    (c.to_u32(), 1u64)
+}
+// Start byte of the scalar ending at `i` (`i > 0` and clamped).
+pub fn prev_scalar_start(s: str, i: u64) -> u64 {
+    let p = if i > s.len() { s.len() } else { i }
+    if p == 0u64 { return 0u64 }
+    let k = p - 1u64
+    let q = k
+    let steps = 0u64
+    while q > 0u64 && steps < 3u64 && (s.byte(q) & 192u8) == 128u8 {
+        q -= 1u64
+        steps += 1u64
+    }
+    q
+}
+// A word scalar: ASCII identifier bytes and Unicode letters/digits (accents, Greek/Cyrillic,
+// CJK, ...). Emoji and symbols are separators, so a word never swallows an emoji before the
+// caret.
+pub fn is_word_cp(cp: u32) -> bool {
+    if cp < 128u32 { return !is_word_sep_byte(cp.to_u8()) && !(cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32) }
+    if cp >= 0xC0u32 && cp <= 0x24Fu32 && cp != 0xD7u32 && cp != 0xF7u32 { return true }
+    if cp >= 0x370u32 && cp <= 0x52Fu32 { return true }
+    if cp >= 0x590u32 && cp <= 0x6FFu32 { return true }
+    if cp >= 0x900u32 && cp <= 0xDFFu32 { return true }
+    if cp >= 0x1E00u32 && cp <= 0x1EFFu32 { return true }
+    if cp >= 0x3040u32 && cp <= 0x30FFu32 { return true }
+    if cp >= 0x3400u32 && cp <= 0x9FFFu32 { return true }
+    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 { return true }
+    false
+}
+// True when the scalar starting at `i` is a word scalar.
+pub fn is_word_at(s: str, i: u64) -> bool {
+    if i >= s.len() { return false }
+    let (cp, _) = decode_scalar(s, i)
+    is_word_cp(cp)
+}
+// End byte of the scalar starting at `i`.
+pub fn scalar_end_at(s: str, i: u64) -> u64 {
+    let (_, len) = decode_scalar(s, i)
+    if len == 0u64 { return s.len() }
+    let e = i + len
+    if e > s.len() { s.len() } else { e }
+}
+// Position (1-based line and byte column) of byte offset `at` in `text`.
+@derive(Copy, Eq, Show)
+pub struct Pos {
+    pub line: u64 = 1u64
+    pub col: u64 = 1u64
+}
+
+pub fn pos_of(text: str, at: u64) -> Pos {
+    let n = text.len()
+    let end = if at > n { n } else { at }
+    let line = 1u64
+    let line_start = 0u64
+    let i = 0u64
+    while i < end {
+        if text.byte(i) == 10u8 {
+            line += 1u64
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    Pos { line: line, col: end - line_start + 1u64 }
+}
+// Byte offset of line (1-based) start and end (without newline).
+pub fn line_bounds(text: str, line: u64) -> (u64, u64) {
+    let cur = 1u64
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if cur == line { break }
+        if text.byte(i) == 10u8 {
+            cur += 1u64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if cur != line { return (text.len(), text.len()) }
+    let end = start
+    while end < text.len() && text.byte(end) != 10u8 { end += 1u64 }
+    if end > start && text.byte(end - 1u64) == 13u8 { end -= 1u64 }
+    (start, end)
+}
+// Line content without its line ending (1-based line).
+pub fn line_content(text: str, line: u64) -> str {
+    let (a, b) = line_bounds(text, line)
+    text[a..b].clone()
+}
+// Leading part of the line before `col` (1-based byte column).
+pub fn leading_at(text: str, pos: Pos) -> str {
+    let (a, b) = line_bounds(text, pos.line)
+    let col = pos.col
+    let max_col = b - a + 1u64
+    if col > max_col { col = max_col }
+    if col <= 1u64 { return "".clone() }
+    let end = a + col - 1u64
+    text[a..end].clone()
+}
+// `IWordAtPosition` of `wordHelper.ts`.
+@derive(Copy, Eq, Show)
+pub struct WordAt {
+    pub found: bool = false
+    pub start_col: u64 = 1u64
+    pub end_col: u64 = 1u64
+}
+// `model.getWordUntilPosition(position)`: word characters ending at the cursor.
+@derive(Copy, Eq, Show)
+pub struct WordUntil {
+    pub word_start_col: u64 = 1u64
+    pub word_end_col: u64 = 1u64
+    pub has_word: bool = false
+}
+// Word enclosed by the regex match at `pos` (`getWordAtPosition`): the word's match
+// covers the 0-based offset `pos.col - 1` (start <= offset <= end).
+pub fn word_at_position(text: str, pos: Pos) -> WordAt {
+    let line = line_content(text, pos.line)
+    let n = line.len()
+    let offset = if pos.col > 0u64 { pos.col - 1u64 } else { 0u64 }
+    let o = if offset > n { n } else { offset }
+    // Find the run of word scalars whose [start, end] contains o (end may equal o).
+    let start = 0u64
+    let has = false
+    if o < n && is_word_at(line, o) {
+        let s = o
+        while s > 0u64 { let q = prev_scalar_start(line, s); if is_word_at(line, q) { s = q } else { break } }
+        start = s
+        has = true
+    } else if o > 0u64 && o <= n {
+        let q = prev_scalar_start(line, o)
+        if is_word_at(line, q) {
+            let s = q
+            while s > 0u64 { let p = prev_scalar_start(line, s); if is_word_at(line, p) { s = p } else { break } }
+            if o < n && is_word_at(line, o) { start = s; has = true }
+            else { return WordAt { found: true, start_col: s + 1u64, end_col: o + 1u64 } }
+        } else {
+            return WordAt {}
+        }
+    } else {
+        return WordAt {}
+    }
+    if !has { return WordAt {} }
+    let end = start
+    while end < n && is_word_at(line, end) { end = scalar_end_at(line, end) }
+    if start <= o && o <= end && end > start {
+        WordAt { found: true, start_col: start + 1u64, end_col: end + 1u64 }
+    } else {
+        WordAt {}
+    }
+}
+// `model.getWordUntilPosition(position)`: identifier scalars immediately before `pos`.
+pub fn word_until_position(text: str, pos: Pos) -> WordUntil {
+    let line = line_content(text, pos.line)
+    let n = line.len()
+    let col = if pos.col > 0u64 { pos.col - 1u64 } else { 0u64 }
+    if col > n { col = n }
+    let end = col
+    while col > 0u64 {
+        let q = prev_scalar_start(line, col)
+        if is_word_at(line, q) { col = q } else { break }
+    }
+    WordUntil { word_start_col: col + 1u64, word_end_col: pos.col, has_word: col < end }
+}
+// Bytes of the word before the cursor.
+pub fn word_text_until(text: str, pos: Pos) -> str {
+    let w = word_until_position(text, pos)
+    let line = line_content(text, pos.line)
+    let a = w.word_start_col - 1u64
+    let b = w.word_end_col - 1u64
+    if b > line.len() { b = line.len() }
+    if a >= b { return "".clone() }
+    line[a..b].clone()
+}
+// `isNaN(Number(word))`: true when the word looks like a number (quick suggest skips it).
+pub fn is_number_word(word: str) -> bool {
+    if word.is_empty() { return false }
+    let digits = 0u64
+    let dots = 0u64
+    let i = 0u64
+    while i < word.len() {
+        let c = word.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            digits += 1u64
+        } else if c == 46u8 && i > 0u64 && i + 1u64 < word.len() && dots == 0u64 {
+            dots += 1u64
+        } else if (c == 45u8 || c == 43u8) && i == 0u64 && word.len() > 1u64 {
+            // sign
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    digits > 0u64
+}
+// Leading whitespace of a line prefix (`getLeadingWhitespace`).
+pub fn leading_whitespace(s: str) -> str {
+    let i = 0u64
+    while i < s.len() && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
+    s[0..i].clone()
+}
+// First pattern position of a word that matches a pattern, used by the provider sorting.
+pub fn compare_ignore_case(a: str, b: str) -> i64 {
+    let la = ascii_lower(a)
+    let lb = ascii_lower(b)
+    if la < lb { -1i64 } else if la > lb { 1i64 } else { 0i64 }
+}
+// Sort providers' suggestions as `provideSuggestionItems` does before CompletionModel:
+// `order` is "top", "bottom" or "inline"; sortText, then label, then kind.
+pub fn sort_suggestions(items: Vec<Item>, order: str) -> Vec<Item> {
+    let out = items.clone()
+    out.sort_by { a: Item, b: Item =>
+        let c = compare_provider_items(a, b, order)
+        if c < 0i64 { .Less } else if c > 0i64 { .Greater } else { .Equal }
+    }
+    out
+}
+
+fn compare_provider_items(a: Item, b: Item, order: str) -> i64 {
+    if a.kind != b.kind {
+        if order == "top" {
+            if a.kind == KIND_SNIPPET { return -1i64 }
+            if b.kind == KIND_SNIPPET { return 1i64 }
+        } else if order == "bottom" {
+            if a.kind == KIND_SNIPPET { return 1i64 }
+            if b.kind == KIND_SNIPPET { return -1i64 }
+        }
+    }
+    if a.has_sort_text && b.has_sort_text {
+        if a.sort_text_low < b.sort_text_low { return -1i64 }
+        if a.sort_text_low > b.sort_text_low { return 1i64 }
+    }
+    if a.text_label < b.text_label { return -1i64 }
+    if a.text_label > b.text_label { return 1i64 }
+    if a.kind < b.kind { return -1i64 }
+    if a.kind > b.kind { return 1i64 }
+    0i64
+}
+// Sorts source items the way `sort_suggestions` sorts items before the model: snippet
+// placement, then sortText, label, kind. `order` is "top", "bottom" or "inline".
+pub fn sort_source_items(move items: Vec<SourceItem>, order: str) -> Vec<SourceItem> {
+    let out: Vec<SourceItem> = []
+    for it in items { out.push(it.clone()) }
+    out.sort_by { a: SourceItem, b: SourceItem =>
+        let c = compare_source_items(a, b, order.clone())
+        if c < 0i64 { .Less } else if c > 0i64 { .Greater } else { .Equal }
+    }
+    out
+}
+
+priv fn compare_source_items(a: SourceItem, b: SourceItem, order: str) -> i64 {
+    if a.kind != b.kind {
+        if order == "top" {
+            if a.kind == KIND_SNIPPET { return -1i64 }
+            if b.kind == KIND_SNIPPET { return 1i64 }
+        } else if order == "bottom" {
+            if a.kind == KIND_SNIPPET { return 1i64 }
+            if b.kind == KIND_SNIPPET { return -1i64 }
+        }
+    }
+    let a_has = !a.sort_text.is_empty()
+    let b_has = !b.sort_text.is_empty()
+    if a_has && b_has {
+        let asort = unicode_lower(a.sort_text)
+        let bsort = unicode_lower(b.sort_text)
+        if asort < bsort { return -1i64 }
+        if asort > bsort { return 1i64 }
+    }
+    if a.label < b.label { return -1i64 }
+    if a.label > b.label { return 1i64 }
+    if a.kind < b.kind { return -1i64 }
+    if a.kind > b.kind { return 1i64 }
+    0i64
+}
+
+// ---- Word distance ----
+// One word occurrence range (`start`/`end` 1-based line and column).
+pub struct WordRange {
+    pub word: str = ""
+    pub start_line: u64 = 1u64
+    pub start_col: u64 = 1u64
+    pub end_line: u64 = 1u64
+    pub end_col: u64 = 1u64
+}
+// Locality bonus (`wordDistance.ts`): computed from the enclosing bracket block of the
+// cursor and the words inside it. Inactive returns distance 0 (localityBonus off).
+pub struct WordDistance {
+    pub active: bool = false
+    pub anchor_line: u64 = 1u64
+    pub anchor_col: u64 = 1u64
+    pub missing: i64 = 0i64
+    pub words: Vec<WordRange> = []
+    pub blocks: Vec<WordRange> = []
+}
+
+pub const FAR_DISTANCE: i64 = 2i64 << 20i64;
+// `WordDistance.None`.
+pub fn distance_none() -> WordDistance {
+    WordDistance {}
+}
+// `WordDistance.create`: when `locality_bonus` is on, bracket selection ranges around
+// `caret` give the enclosing block; words of `ranges[0]` (line span of the inner bracket
+// range, whole lines, as editorWebWorker `$computeWordRanges` walks them) are collected,
+// the current word is removed and distances count enclosing ranges containing the match.
+pub fn word_distance_create(text: str, caret: u64, locality_bonus: bool) -> WordDistance {
+    if !locality_bonus { return WordDistance {} }
+    let pos = pos_of(text, caret)
+    let blocks = bracket_selection_ranges(text, caret)
+    if blocks.is_empty() { return WordDistance {} }
+    let first = blocks[0].clone()
+    // Walk the lines of ranges[0].range, inclusive of its start line, exclusive of its end
+    // line (the worker loops `line < range.endLineNumber`), but when the range is on one line
+    // include that line.
+    let line = first.start_line
+    let last_line = if first.end_line > first.start_line { first.end_line - 1u64 } else { first.start_line }
+    let current_word = word_text_until(text, pos)
+    let words: Vec<WordRange> = []
+    while line <= last_line {
+        let lc = line_content(text, line)
+        let i = 0u64
+        while i < lc.len() {
+            if is_word_at(lc, i) {
+                let s = i
+                while i < lc.len() && is_word_at(lc, i) { i = scalar_end_at(lc, i) }
+                let w = lc[s..i].clone()
+                if !is_number_word(w) && w != current_word {
+                    words.push(WordRange {
+                        word: w, start_line: line, start_col: s + 1u64, end_line: line, end_col: i + 1u64
+                    })
+                }
+            } else {
+                i = scalar_end_at(lc, i)
+            }
+        }
+        line += 1u64
+    }
+    WordDistance {
+        active: true, anchor_line: pos.line, anchor_col: pos.col
+        missing: FAR_DISTANCE, words: words, blocks: blocks
+    }
+}
+// `distance(anchor, item)`: 0 outside the anchor position or when inactive; keywords and
+// words absent from the block are `2 << 20`; otherwise the number of enclosing blocks not
+// containing the word's best occurrence.
+pub fn WordDistance.distance(d: WordDistance, anchor_line: u64, anchor_col: u64, kind: u64, label: str, text_label: str) -> i64 {
+    if !d.active { return 0i64 }
+    if anchor_line != d.anchor_line || anchor_col != d.anchor_col { return 0i64 }
+    if kind == KIND_KEYWORD { return d.missing }
+    let word = if !text_label.is_empty() { text_label } else { label }
+    // Binary search occurrences of `word` by start position, comparing with the anchor.
+    let lo = 0u64
+    let hi = d.words.len()
+    // Occurrences are sorted by (start_line, start_col) overall.
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let w = d.words[mid].clone()
+        let less = w.start_line < anchor_line || (w.start_line == anchor_line && w.start_col < anchor_col)
+        if less { lo = mid + 1u64 } else { hi = mid }
+    }
+    // Find the nearest occurrence of `word`: first with word == target at or after insertion.
+    let idx: Option<u64> = .None
+    let j = 0u64
+    while j < d.words.len() {
+        if d.words[j].word == word {
+            let w = d.words[j].clone()
+            let cmp_start = w.start_line < anchor_line || (w.start_line == anchor_line && w.start_col < anchor_col)
+            if !cmp_start { idx = .Some(j); break }
+            if w.start_line > anchor_line || (w.start_line == anchor_line && w.start_col == anchor_col) {
+                idx = .Some(j); break
+            }
+        }
+        j += 1u64
+    }
+    let _ = lo
+    if idx is .None {
+        // Check earlier occurrences (binary search would choose the previous one when the
+        // insertion point is past the last occurrence of this word).
+        let k = d.words.len()
+        while k > 0u64 {
+            k -= 1u64
+            if d.words[k].word == word {
+                idx = .Some(k)
+                break
+            }
+        }
+    }
+    if idx is .None { return d.missing }
+    let best = d.words[idx ?? 0u64].clone()
+    let block_distance = d.blocks.len().to_i64()
+    let bi = 0u64
+    while bi < d.blocks.len() {
+        let r = d.blocks[bi].clone()
+        let starts_before = r.start_line < best.start_line || (r.start_line == best.start_line && r.start_col <= best.start_col)
+        let ends_after = r.end_line > best.end_line || (r.end_line == best.end_line && r.end_col >= best.end_col)
+        if !starts_before || !ends_after { break }
+        block_distance -= 1i64
+        bi += 1u64
+    }
+    block_distance
+}
+// Bracket selection ranges around `caret` (innermost first): for every enclosing bracket
+// pair, the content range (inner) then the bracket range (outer), as
+// BracketSelectionRangeProvider's bucket. Column numbers are 1-based.
+pub fn bracket_selection_ranges(text: str, caret: u64) -> Vec<WordRange> {
+    let out: Vec<WordRange> = []
+    // Walk the text maintaining a stack of open brackets; record pairs enclosing caret.
+    let stack: Vec<(u8, u64)> = []
+    let pairs: Vec<(u64, u64)> = []
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 123u8 || c == 91u8 || c == 40u8 {
+            stack.push((c, i))
+        } else if c == 125u8 || c == 93u8 || c == 41u8 {
+            let open = if c == 125u8 { 123u8 } else if c == 93u8 { 91u8 } else { 40u8 }
+            // Find nearest matching opener on the stack.
+            let k = stack.len()
+            while k > 0u64 {
+                k -= 1u64
+                if stack[k].0 == open {
+                    let o = stack[k].1
+                    // remove it
+                    stack.truncate(k)
+                    if o < caret && caret <= i {
+                        pairs.push((o, i))
+                    }
+                    break
+                }
+            }
+        }
+        i += 1u64
+    }
+    // Pairs were pushed innermost-first as closing brackets are seen (closing order is inner
+    // before outer for nested brackets). Reverse so innermost is first.
+    let idx = pairs.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let (o, c) = pairs[idx]
+        let open_pos = pos_of(text, o)
+        let close_pos = pos_of(text, c)
+        // Line/column of the inner range: after the opening bracket to before the closing one.
+        let inner_start = pos_of(text, o + 1u64)
+        let inner = WordRange {
+            word: "", start_line: inner_start.line, start_col: inner_start.col,
+            end_line: close_pos.line, end_col: close_pos.col
+        }
+        let outer = WordRange {
+            word: "", start_line: open_pos.line, start_col: open_pos.col,
+            end_line: close_pos.line, end_col: close_pos.col + 1u64
+        }
+        // Inner range starts after the opening bracket on the same line; the word worker
+        // visits whole lines from startLineNumber to < endLineNumber, so widen the inner
+        // start to column 1 to include the opening line's words (as the worker does).
+        out.push(inner)
+        out.push(outer)
+    }
+    out
+}
+
+// Remembering which suggestion was picked, per editor.suggestSelection.
+//
+// Ported from VS Code 1.151.0 src/vs/editor/contrib/suggest/browser/suggestMemory.ts.
+// Copyright (c) Microsoft Corporation. MIT License.
+//
+// `NoMemory` ("first"), `LRUMemory` ("recentlyUsed", 300 entries) and `PrefixMemory`
+// ("recentlyUsedByPrefix", longest matching prefix). The preference persistence JSON
+// of SuggestMemoryService is represented as plain `MemEntry` lists the app may save.
+// One remembered pick (suggestMemory.ts `MemItem`).
+pub struct MemItem {
+    pub kind: u64 = 0u64
+    pub insert_text: str = ""
+    pub touch: i64 = 0i64
+}
+// One cache/trie entry: key `${language}/${label or word}`.
+pub struct MemEntry {
+    pub key: str = ""
+    pub item: MemItem = MemItem {}
+}
+// Strategy name.
+pub const MEM_FIRST: str = "first"
+pub const MEM_RECENTLY_USED: str = "recentlyUsed"
+pub const MEM_RECENTLY_USED_BY_PREFIX: str = "recentlyUsedByPrefix"
+// `Memory.select` shared by every strategy: first item with a preselect among the top
+// score group, else 0.
+pub fn base_select(items: Vec<Item>) -> u64 {
+    if items.is_empty() { return 0u64 }
+    let top_score = items[0].score.score
+    let i = 0u64
+    while i < items.len() {
+        if items[i].score.score != top_score { break }
+        if items[i].preselect { return i }
+        i += 1u64
+    }
+    0u64
+}
+// "first": always the first (or the preselect among top-scoring items).
+pub struct NoMemory {
+    pub name: str = "first"
+}
+
+pub fn NoMemory.new() -> NoMemory { NoMemory { name: MEM_FIRST.clone() } }
+
+pub fn NoMemory.select(m: NoMemory, text: str, language: str, pos: Pos, items: Vec<Item>) -> u64 {
+    let _ = text
+    let _ = language
+    let _ = pos
+    let _ = m
+    base_select(items)
+}
+
+pub fn NoMemory.memorize(m: NoMemory, text: str, language: str, pos: Pos, item: Item) {
+    let _ = m
+    let _ = text
+    let _ = language
+    let _ = pos
+    let _ = item
+}
+// "recentlyUsed": LRU of 300 `${language}/${textLabel}` entries; ignored while the line
+// suffix before the cursor ends in whitespace, and only considered among top-score items.
+pub struct LRUMemory {
+    pub name: str = "recentlyUsed"
+    pub entries: Vec<MemEntry> = []
+    pub seq: i64 = 0i64
+}
+
+pub fn LRUMemory.new() -> LRUMemory { LRUMemory { name: MEM_RECENTLY_USED.clone() } }
+// JavaScript `String.prototype.substr(pos.column - 10, pos.column - 1)`: a negative start
+// counts from the end of the line.
+fn line_suffix(text: str, pos: Pos) -> str {
+    let line = line_content(text, pos.line)
+    let raw_start = pos.col.to_i64() - 10i64
+    let len_i = line.len().to_i64()
+    let start_i = if raw_start < 0i64 { len_i + raw_start } else { raw_start }
+    let start = if start_i < 0i64 { 0u64 } else if start_i > len_i { len_i.to_u64() } else { start_i.to_u64() }
+    let length = if pos.col > 1u64 { pos.col - 1u64 } else { 0u64 }
+    let stop = start + length
+    if stop > line.len() { stop = line.len() }
+    if start >= line.len() { return "".clone() }
+    line[start..stop].clone()
+}
+
+fn ends_with_whitespace(s: str) -> bool {
+    if s.is_empty() { return false }
+    let c = s.byte(s.len() - 1u64)
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+pub fn LRUMemory.peek(m: LRUMemory, key: str) -> Option<MemItem> {
+        let i = m.entries.len()
+        while i > 0u64 {
+            i -= 1u64
+            if m.entries[i].key == key { return .Some(m.entries[i].item.clone()) }
+        }
+        .None
+    }
+
+pub fn LRUMemory.set(mut m: LRUMemory, key: str, item: MemItem) {
+        let out: Vec<MemEntry> = []
+        let i = 0u64
+        while i < m.entries.len() {
+            if m.entries[i].key != key {
+                out.push(MemEntry { key: m.entries[i].key.clone(), item: m.entries[i].item.clone() })
+            }
+            i += 1u64
+        }
+        out.push(MemEntry { key: key.clone(), item: item.clone() })
+        if out.len() > 300u64 {
+            let kept: Vec<MemEntry> = []
+            let start = out.len() - 300u64
+            let k = start
+            while k < out.len() {
+                kept.push(out[k].clone())
+                k += 1u64
+            }
+            m.entries = kept
+        } else {
+            m.entries = out
+        }
+    }
+
+pub fn LRUMemory.memorize(mut m: LRUMemory, text: str, language: str, pos: Pos, item: Item) {
+        let _ = text
+        let _ = pos
+        let key = "${language}/${item.text_label}"
+        let mi = MemItem { kind: item.kind, insert_text: item.insert_text.clone(), touch: m.seq }
+        m.seq += 1i64
+        m.set(key, mi)
+    }
+
+pub fn LRUMemory.select(mut m: LRUMemory, text: str, language: str, pos: Pos, items: Vec<Item>) -> u64 {
+        if items.is_empty() { return 0u64 }
+        let suffix = line_suffix(text, pos)
+        if ends_with_whitespace(suffix) {
+            return base_select(items)
+        }
+        let top_score = items[0].score.score
+        let index_preselect: i64 = -1i64
+        let index_recency: i64 = -1i64
+        let seq: i64 = -1i64
+        let i = 0u64
+        while i < items.len() {
+            if items[i].score.score != top_score { break }
+            let key = "${language}/${items[i].text_label}"
+            if m.peek(key) is .Some(entry) {
+                if entry.touch > seq && entry.kind == items[i].kind && entry.insert_text == items[i].insert_text {
+                    seq = entry.touch
+                    index_recency = i.to_i64()
+                }
+            }
+            if items[i].preselect && index_preselect == -1i64 {
+                index_preselect = i.to_i64()
+                return i
+            }
+            i += 1u64
+        }
+        if index_recency != -1i64 { return index_recency.to_u64() }
+        if index_preselect != -1i64 { return index_preselect.to_u64() }
+        0u64
+    }
+
+pub fn LRUMemory.to_entries(m: LRUMemory) -> Vec<MemEntry> {
+        m.entries.clone()
+    }
+
+pub fn LRUMemory.from_entries(mut m: LRUMemory, data: Vec<MemEntry>) {
+        m.entries = []
+        let seq = 0i64
+        let i = 0u64
+        while i < data.len() {
+            let item = data[i].item.clone()
+            item.touch = seq
+            seq += 1i64
+            m.entries.push(MemEntry { key: data[i].key.clone(), item: item })
+            i += 1u64
+        }
+        m.seq = m.entries.len().to_i64()
+    }
+// "recentlyUsedByPrefix": remembers the pick per `${language}/${word before cursor}` and
+// looks up the exact prefix first, then the longest stored key that is a prefix of it.
+pub struct PrefixMemory {
+    pub name: str = "recentlyUsedByPrefix"
+    pub entries: Vec<MemEntry> = []
+    pub seq: i64 = 0i64
+}
+
+pub fn PrefixMemory.new() -> PrefixMemory { PrefixMemory { name: MEM_RECENTLY_USED_BY_PREFIX.clone() } }
+
+pub fn PrefixMemory.get(m: PrefixMemory, key: str) -> Option<MemItem> {
+        let i = m.entries.len()
+        while i > 0u64 {
+            i -= 1u64
+            if m.entries[i].key == key { return .Some(m.entries[i].item.clone()) }
+        }
+        .None
+    }
+
+pub fn PrefixMemory.set(mut m: PrefixMemory, key: str, item: MemItem) {
+        let out: Vec<MemEntry> = []
+        let i = 0u64
+        while i < m.entries.len() {
+            if m.entries[i].key != key {
+                out.push(MemEntry { key: m.entries[i].key.clone(), item: m.entries[i].item.clone() })
+            }
+            i += 1u64
+        }
+        out.push(MemEntry { key: key.clone(), item: item.clone() })
+        m.entries = out
+    }
+// TernarySearchTree.findSubstr: value of the longest stored key that is a prefix of
+// `key` (keys always contain '/', so a key that starts with another key plus '/' or
+// more characters matches).
+pub fn PrefixMemory.find_substr(m: PrefixMemory, key: str) -> Option<MemItem> {
+        let best_len = 0u64
+        let best: Option<MemItem> = .None
+        let i = 0u64
+        while i < m.entries.len() {
+            let k = m.entries[i].key
+            if k.len() >= best_len && key.starts_with(k) {
+                if k.len() > best_len || best is .None {
+                    best_len = k.len()
+                    best = .Some(m.entries[i].item.clone())
+                }
+            }
+            i += 1u64
+        }
+        best
+    }
+
+pub fn PrefixMemory.memorize(mut m: PrefixMemory, text: str, language: str, pos: Pos, item: Item) {
+        let word = word_text_until(text, pos)
+        let key = "${language}/${word}"
+        let mi = MemItem { kind: item.kind, insert_text: item.insert_text.clone(), touch: m.seq }
+        m.seq += 1i64
+        m.set(key, mi)
+    }
+
+pub fn PrefixMemory.select(mut m: PrefixMemory, text: str, language: str, pos: Pos, items: Vec<Item>) -> u64 {
+        let word = word_text_until(text, pos)
+        if word.is_empty() { return base_select(items) }
+        let key = "${language}/${word}"
+        let item: Option<MemItem> = .None
+        if m.get(key) is .Some(it) { item = .Some(it) }
+        if item is .None {
+            if m.find_substr(key) is .Some(it) { item = .Some(it) }
+        }
+        if item is .Some(found) {
+            let i = 0u64
+            while i < items.len() {
+                if items[i].kind == found.kind && items[i].insert_text == found.insert_text {
+                    return i
+                }
+                i += 1u64
+            }
+        }
+        base_select(items)
+    }
+
+pub fn PrefixMemory.to_entries(m: PrefixMemory) -> Vec<MemEntry> {
+        let sorted = m.entries.clone()
+        sorted.sort_by { a: MemEntry, b: MemEntry =>
+            if a.item.touch > b.item.touch { .Less } else if a.item.touch < b.item.touch { .Greater } else { .Equal }
+        }
+        let out: Vec<MemEntry> = []
+        let i = 0u64
+        while i < sorted.len() && i < 200u64 {
+            let e = sorted[i].clone()
+            e.item.touch = i.to_i64()
+            out.push(e)
+            i += 1u64
+        }
+        out
+    }
+
+pub fn PrefixMemory.from_entries(mut m: PrefixMemory, data: Vec<MemEntry>) {
+        m.entries = []
+        if data.len() > 0u64 {
+            m.seq = data[0].item.touch + 1i64
+            let i = 0u64
+            while i < data.len() {
+                m.entries.push(data[i].clone())
+                i += 1u64
+            }
+        }
+    }
+// The service: picks the strategy from `editor.suggestSelection` ("first",
+// "recentlyUsed", "recentlyUsedByPrefix") and keeps its loaded data plain.
+pub struct SuggestMemory {
+    pub mode: str = "first"
+    pub no: NoMemory = NoMemory { name: "first" }
+    pub lru: LRUMemory = LRUMemory { name: "recentlyUsed" }
+    pub prefix: PrefixMemory = PrefixMemory { name: "recentlyUsedByPrefix" }
+}
+
+pub fn SuggestMemory.new() -> SuggestMemory {
+    SuggestMemory { mode: MEM_FIRST.clone(), no: NoMemory.new(), lru: LRUMemory.new(), prefix: PrefixMemory.new() }
+}
+
+pub fn SuggestMemory.select(mut m: SuggestMemory, text: str, language: str, pos: Pos, items: Vec<Item>) -> u64 {
+    if m.mode == MEM_RECENTLY_USED { return m.lru.select(text, language, pos, items) }
+    if m.mode == MEM_RECENTLY_USED_BY_PREFIX { return m.prefix.select(text, language, pos, items) }
+    m.no.select(text, language, pos, items)
+}
+
+pub fn SuggestMemory.memorize(mut m: SuggestMemory, text: str, language: str, pos: Pos, item: Item) {
+    if m.mode == MEM_RECENTLY_USED {
+        m.lru.memorize(text, language, pos, item)
+    } else if m.mode == MEM_RECENTLY_USED_BY_PREFIX {
+        m.prefix.memorize(text, language, pos, item)
+    } else {
+        m.no.memorize(text, language, pos, item)
+    }
+}
+// Switches the active strategy; like `_withStrategy` this saves the old data first (the
+// caller can read the entries before switching when it persists them).
+pub fn SuggestMemory.set_mode(mut m: SuggestMemory, mode: str) {
+    if m.mode != mode { m.mode = mode.clone() }
+}
+
+// ---- Persistence (plain text the app stores in the data folder) ----
+
+fn mem_escape(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    for c in b {
+        if c == 92u8 { out.push_byte(92u8); out.push_byte(92u8) }
+        else if c == 9u8 { out.push_byte(92u8); out.push_byte(116u8) }
+        else if c == 10u8 { out.push_byte(92u8); out.push_byte(110u8) }
+        else if c == 13u8 { out.push_byte(92u8); out.push_byte(114u8) }
+        else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+fn mem_unescape(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let c = s.byte(i)
+        if c == 92u8 && i + 1u64 < n {
+            let d = s.byte(i + 1u64)
+            if d == 92u8 { out.push_byte(92u8) }
+            else if d == 116u8 { out.push_byte(9u8) }
+            else if d == 110u8 { out.push_byte(10u8) }
+            else if d == 114u8 { out.push_byte(13u8) }
+            else { out.push_byte(d) }
+            i += 2u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+// Serializes the active memory strategy name and both memories' entries.
+pub fn memory_to_text(m: SuggestMemory) -> str {
+    let out = "M\t${mem_escape(m.mode)}\n".clone()
+    let lru = m.lru.to_entries()
+    for e in lru {
+        out.push("L\t${mem_escape(e.key)}\t${mem_escape(e.item.insert_text)}\t${e.item.kind}\t${e.item.touch}\n".clone())
+    }
+    for e in m.prefix.entries {
+        out.push("P\t${mem_escape(e.key)}\t${mem_escape(e.item.insert_text)}\t${e.item.kind}\t${e.item.touch}\n".clone())
+    }
+    out
+}
+
+fn mem_fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    while i <= line.len() {
+        if i == line.len() || line.byte(i) == 9u8 {
+            out.push(line[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+// Restores what [[memory_to_text]] wrote; unreadable lines are ignored.
+pub fn memory_from_text(mut m: SuggestMemory, text: str) -> bool {
+    let lru_data: Vec<MemEntry> = []
+    let prefix_data: Vec<MemEntry> = []
+    let mode = m.mode.clone()
+    let start = 0u64
+    let i = 0u64
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == 10u8 {
+            let end = i
+            if end > start && text.byte(end - 1u64) == 13u8 { end -= 1u64 }
+            let line = text[start..end].clone()
+            if !line.is_empty() {
+                let f = mem_fields(line)
+                if f.len() == 2u64 && f[0] == "M" {
+                    let md = mem_unescape(f[1].clone())
+                    if md == MEM_FIRST || md == MEM_RECENTLY_USED || md == MEM_RECENTLY_USED_BY_PREFIX { mode = md }
+                } else if f.len() == 5u64 && (f[0] == "L" || f[0] == "P") {
+                    let key = mem_unescape(f[1].clone())
+                    let ins = mem_unescape(f[2].clone())
+                    let kind = try { std.num.parse_u64(f[3])? } catch { _ => 0u64 }
+                    let touch = try { std.num.parse_i64(f[4])? } catch { _ => 0i64 }
+                    let ent = MemEntry { key: key, item: MemItem { kind: kind, insert_text: ins, touch: touch } }
+                    if f[0] == "L" { lru_data.push(ent) } else { prefix_data.push(ent) }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    m.mode = mode
+    m.lru.from_entries(lru_data)
+    m.prefix.entries = []
+    let max_touch = 0i64
+    for e in prefix_data {
+        if e.item.touch > max_touch { max_touch = e.item.touch }
+        m.prefix.entries.push(e.clone())
+    }
+    m.prefix.seq = max_touch + 1i64
+    true
+}
+// The suggest controller and model state machine: when typing opens, refilters or closes the
+// list, trigger characters, Ctrl+Space, keys, commit characters and acceptance.
+//
+// Ported from VS Code 1.151.0 src/vs/editor/contrib/suggest/browser/suggestModel.ts,
+// suggestController.ts, suggestCommitCharacters.ts and the widget key handlers of
+// suggestWidget.ts. Copyright (c) Microsoft Corporation. MIT License.
+//
+// The provider registry is not part of this module: the app (or a test) asks the
+// controller what to do (`on_edit` -> [[Step]]) and gathers items from whatever sources it
+// has (mods/complete, language servers, words, snippets). Typing never waits for a source:
+// `begin_trigger` returns a request id, and `complete_request` drops any answer whose id is
+// no longer current (a late answer for an old position).
+// Widget states of suggestWidget.ts `State` (plus Loading).
+pub const WIDGET_HIDDEN: u8 = 0u8
+pub const WIDGET_LOADING: u8 = 1u8
+pub const WIDGET_EMPTY: u8 = 2u8
+pub const WIDGET_OPEN: u8 = 3u8
+pub const WIDGET_FROZEN: u8 = 4u8
+// Model states of suggestModel.ts `State`.
+pub const STATE_IDLE: u8 = 0u8
+pub const STATE_MANUAL: u8 = 1u8
+pub const STATE_AUTO: u8 = 2u8
+// CompletionTriggerKind values.
+pub const TRIGGER_INVOKE: u8 = 0u8
+pub const TRIGGER_CHARACTER: u8 = 1u8
+pub const TRIGGER_FOR_INCOMPLETE: u8 = 2u8
+// Settings the controller and widget read (defaults follow editorOptions.ts).
+pub struct Config {
+    pub options: SuggestOptions = SuggestOptions {}
+    pub snippet_suggestions: str = "inline"
+    pub trigger_characters: Vec<str> = []
+    pub quick_suggestions: bool = true
+    pub memory_mode: str = "first"
+    pub accept_on_commit_char: bool = true
+    pub docs_open: bool = false
+// Suggest widget font size and line height (`editor.suggestFontSize/LineHeight`, 0 -> editor).
+    pub font_size: f32 = 14.0
+    pub line_height: f32 = 19.0
+// Number of rows a page key moves when the widget is not laid out.
+    pub page_rows: u64 = 12u64
+}
+// Default config: VS Code defaults, no trigger characters until the app supplies them.
+pub fn default_config() -> Config {
+    Config {}
+}
+// Everything the controller needs to know about the cursor's line.
+pub struct LineInfo {
+    pub line: u64 = 1u64
+    pub col: u64 = 1u64
+    pub leading: str = ""
+    pub leading_ws: str = ""
+// Start column of the current word (getWordUntilPosition).
+    pub word_start_col: u64 = 1u64
+// End column of the leading word (always the cursor column, as getWordUntilPosition).
+    pub word_end_col: u64 = 1u64
+// The word before the cursor (may be empty).
+    pub leading_word: str = ""
+}
+
+pub fn line_info(text: str, caret: u64) -> LineInfo {
+    let pos = pos_of(text, caret)
+    let leading = leading_at(text, pos)
+    let ws = leading_whitespace(leading)
+    let wu = word_until_position(text, pos)
+    let word = word_text_until(text, pos)
+    LineInfo {
+        line: pos.line, col: pos.col, leading: leading, leading_ws: ws
+        word_start_col: wu.word_start_col, word_end_col: wu.word_end_col, leading_word: word
+    }
+}
+// `LineContext.shouldAutoTrigger`: the cursor is at the end of a word or right after a
+// single typed character at the word start, and the word is not a number.
+pub fn should_auto_trigger(text: str, caret: u64) -> bool {
+    let pos = pos_of(text, caret)
+    let w = word_at_position(text, pos)
+    if !w.found { return false }
+    if w.end_col != pos.col && w.start_col + 1u64 != pos.col { return false }
+    let line = line_content(text, pos.line)
+    let a = w.start_col - 1u64
+    let b = w.end_col - 1u64
+    if b > line.len() { b = line.len() }
+    if a >= b { return false }
+    let word = line[a..b].clone()
+    !is_number_word(word)
+}
+
+fn last_scalar(s: str) -> str {
+    if s.is_empty() { return "".clone() }
+    let i = s.len() - 1u64
+    while i > 0u64 && !s.is_char_boundary(i) { i -= 1u64 }
+    s[i..s.len()].clone()
+}
+// True when `ch` is one of the configured trigger characters.
+pub fn is_trigger_character(cfg: Config, ch: str) -> bool {
+    for t in cfg.trigger_characters {
+        if t == ch { return true }
+    }
+    false
+}
+
+fn has_whitespace(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { return true }
+        i += 1u64
+    }
+    false
+}
+// Closing prefix remembered for `reopenOnDelete`: `leadingLineContent.slice(0, search(/\S*\s*$/))`.
+pub fn closing_prefix(leading: str) -> str {
+    // Find the start of the trailing run of non-whitespace followed by whitespace.
+    let i = leading.len()
+    while i > 0u64 && (leading.byte(i - 1u64) == 32u8 || leading.byte(i - 1u64) == 9u8) { i -= 1u64 }
+    let end_ws = i
+    while i > 0u64 && !(leading.byte(i - 1u64) == 32u8 || leading.byte(i - 1u64) == 9u8) { i -= 1u64 }
+    let _ = end_ws
+    leading[0..i].clone()
+}
+// What `on_edit` asks the app to do next.
+pub enum Step {
+// Nothing changed.
+    Idle
+// The list was cancelled or closed without a new trigger.
+    Cancel
+// The completion model was refiltered; the widget shows the new list (or is frozen).
+    Refilter
+// Start a request: call [[Session.begin_trigger]] then gather items and deliver them
+// with [[Session.complete_request]].
+    Trigger { auto: bool, kind: u8, trigger_character: str, retrigger: bool }
+}
+// What accepting an item inserts. Columns are 1-based byte columns on the request line.
+pub struct Insertion {
+    pub start_line: u64 = 1u64
+    pub start_col: u64 = 1u64
+    pub end_line: u64 = 1u64
+    pub end_col: u64 = 1u64
+// Raw insert text (snippet body when `snippet` is true).
+    pub text: str = ""
+    pub snippet: bool = false
+    pub label: str = ""
+// Absolute document byte range when the item carried server ranges (`-1` = use columns).
+    pub start_off: i64 = -1i64
+    pub end_off: i64 = -1i64
+    pub req_caret_off: i64 = -1i64
+// Extra edits to apply in the same undo step as the main edit.
+    pub extra_edits: Vec<TextChange> = []
+    pub lazy_docs: bool = false
+    pub resolve_id: u64 = 0u64
+}
+// The controller/model session. Plain owned data: fits in the app's `S`.
+pub struct Session {
+    pub config: Config = Config {}
+    pub language: str = ""
+    pub state: u8 = STATE_IDLE
+    pub auto: bool = false
+    pub trigger_kind: u8 = TRIGGER_INVOKE
+    pub trigger_character: str = ""
+    // Request context (suggestModel `_context`).
+    pub line: u64 = 1u64
+    pub col: u64 = 1u64
+    pub leading: str = ""
+    pub leading_ws: str = ""
+    pub word_start_col: u64 = 1u64
+    pub word_end_col: u64 = 1u64
+    pub leading_word: str = ""
+    // Completion state.
+    pub model: CompletionModel = CompletionModel {}
+    pub has_model: bool = false
+    pub frozen: bool = false
+    pub showed_items: bool = false
+    // Widget state.
+    pub widget: u8 = WIDGET_HIDDEN
+    pub focused: u64 = 0u64
+    pub top: u64 = 0u64
+    pub details_open: bool = false
+    pub page_rows: u64 = 12u64
+    // reopenOnDelete memory.
+    pub closed_without_match: bool = false
+    pub closed_line: u64 = 1u64
+    pub closed_prefix: str = ""
+    // Request token: every begin_trigger/cancel bumps it; stale answers are dropped.
+    pub request_seq: u64 = 0u64
+    pub req_line: u64 = 1u64
+    pub req_col: u64 = 1u64
+    pub memory: SuggestMemory = SuggestMemory.new()
+// Filtered row count kept current by every refilter (the view reads it without copying).
+    pub cached_len: u64 = 0u64
+// Resolve ids already asked for lazy documentation.
+    pub resolve_requested: Vec<u64> = []
+}
+
+pub fn Session.new() -> Session {
+    Session {
+        config: default_config(), memory: SuggestMemory.new()
+        details_open: false, request_seq: 0u64
+    }
+}
+
+pub fn Session.new_cfg(cfg: Config) -> Session {
+    let details = cfg.docs_open
+    Session { config: cfg.clone(), memory: SuggestMemory.new(), details_open: details }
+}
+// `state`: Idle / Manual / Auto.
+pub fn Session.state(s: Session) -> u8 { s.state }
+// True while the widget is showing (Open, Frozen, Empty or Loading).
+pub fn Session.visible(s: Session) -> bool { s.widget != WIDGET_HIDDEN }
+// True while the list rows are showing (Open or Frozen).
+pub fn Session.has_list(s: Session) -> bool { s.widget == WIDGET_OPEN || s.widget == WIDGET_FROZEN }
+// Filtered items of the current model (empty when there is none).
+pub fn Session.items(mut s: Session) -> Vec<Item> {
+    if !s.has_model { return [] }
+    s.model.items()
+}
+
+pub fn Session.len(s: Session) -> u64 {
+    if !s.has_model { return 0u64 }
+    s.cached_len
+}
+// The focused item (when the widget shows rows), with highlight positions ready.
+pub fn Session.focused_item(mut s: Session) -> Option<Item> {
+    if !s.has_list() { return .None }
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let idx = if s.focused >= n { n - 1u64 } else { s.focused }
+    let got = s.model.item(idx)
+    s.cached_len = s.model.count_ready()
+    got
+}
+// Read-only row access for the view (the controller prepares the visible rows).
+pub fn Session.row_item(s: Session, index: u64) -> Option<Item> {
+    if !s.has_model { return .None }
+    s.model.row_ready(index)
+}
+// Read-only focused row for the view's details box and status bar.
+pub fn Session.focused_ready(s: Session) -> Option<Item> {
+    if !s.has_list() { return .None }
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let idx = if s.focused >= n { n - 1u64 } else { s.focused }
+    s.model.row_ready(idx)
+}
+// "Loading..." or "No suggestions." when the widget shows a message.
+pub fn Session.message(s: Session) -> str {
+    if s.widget == WIDGET_LOADING { return "Loading...".clone() }
+    if s.widget == WIDGET_EMPTY { return "No suggestions.".clone() }
+    "".clone()
+}
+
+priv fn reset_context(mut s: Session) {
+    s.has_model = false
+    s.frozen = false
+}
+// `cancel(retrigger)`: close the list and invalidate any pending request.
+pub fn Session.cancel(mut s: Session) {
+    s.request_seq += 1u64
+    s.closed_without_match = false
+    if s.state != STATE_IDLE {
+        s.state = STATE_IDLE
+        reset_context(mut s)
+        s.widget = WIDGET_HIDDEN
+        s.focused = 0u64
+        s.leading = "".clone()
+    }
+}
+
+priv fn remember_line_context(mut s: Session, info: LineInfo) {
+    s.line = info.line
+    s.col = info.col
+    s.leading = info.leading.clone()
+    s.leading_ws = info.leading_ws.clone()
+    s.word_start_col = info.word_start_col
+    s.word_end_col = info.word_end_col
+    s.leading_word = info.leading_word.clone()
+}
+// `trigger(options)`: begin a request. Returns its request id; state becomes Manual/Auto.
+pub fn Session.begin_trigger(mut s: Session, text: str, caret: u64, auto: bool, kind: u8,
+    trigger_character: str, retrigger: bool) -> u64 {
+    let _ = retrigger
+    // Cancel previous requests, change state and update UI.
+    s.request_seq += 1u64
+    s.closed_without_match = false
+    reset_context(mut s)
+    let info = line_info(text, caret)
+    remember_line_context(mut s, info)
+    s.auto = auto
+    s.state = if auto { STATE_AUTO } else { STATE_MANUAL }
+    s.trigger_kind = kind
+    s.trigger_character = trigger_character.clone()
+    s.frozen = false
+    s.focused = 0u64
+    s.top = 0u64
+    s.widget = if auto { WIDGET_HIDDEN } else { WIDGET_LOADING }
+    s.req_line = s.line
+    s.req_col = s.col
+    s.request_seq
+}
+// Deliver provider items for request `req`. Returns false (and drops them) when the
+// request is stale: cancelled, retriggered, or a different position.
+pub fn Session.complete_request(mut s: Session, req: u64, text: str, caret: u64,
+    language: str, move items: Vec<Item>) -> bool {
+    if req != s.request_seq || s.state == STATE_IDLE { return false }
+    let ctx = line_info(text, caret)
+    if ctx.line != s.line { s.cancel(); return false }
+    if ctx.leading_ws != s.leading_ws { s.cancel(); return false }
+    let delta = ctx.col.to_i64() - s.col.to_i64()
+    let dist = distance_none()
+    if s.config.options.locality_bonus {
+        dist = word_distance_create(text.clone(), caret, true)
+    }
+    let fuzzy = FuzzyOptions {
+        first_match_can_be_weak: !s.config.options.match_on_word_start_only
+        boost_full_match: true
+    }
+    s.language = language.clone()
+    s.model = CompletionModel.new(move items, s.col, ctx.leading.clone(), delta, dist,
+        s.config.options, s.config.snippet_suggestions.clone(), fuzzy, "")
+    s.has_model = true
+    s.frozen = false
+    s.page_rows = if s.config.page_rows == 0u64 { 1u64 } else { s.config.page_rows }
+    let n = s.model.len()
+    s.cached_len = n
+    if n == 0u64 {
+        if !s.auto {
+            // Manual request with no matches: show the "No suggestions." message.
+            s.widget = WIDGET_EMPTY
+            s.focused = 0u64
+            return true
+        }
+        // Nothing left: close and remember the text for reopenOnDelete.
+        s.cancel()
+        if s.showed_items && s.config.options.reopen_on_delete {
+            s.closed_without_match = true
+            s.closed_line = ctx.line
+            s.closed_prefix = closing_prefix(ctx.leading.clone())
+        }
+        return false
+    }
+    s.showed_items = true
+    s.widget = WIDGET_OPEN
+    s.cached_len = n
+    let pos = Pos { line: ctx.line, col: ctx.col }
+    s.focused = s.select_memory(text, language, pos)
+    if s.focused >= n { s.focused = 0u64 }
+    s.model.prepare_rows(0u64, 12u64)
+    let prep = if s.focused >= 12u64 { s.focused } else { 0u64 }
+    if prep > 0u64 { s.model.prepare_rows(prep, 1u64) }
+    true
+}
+// Chooses the focused row through suggest memory. The default "first" strategy reads the
+// model rows directly (no item clones); recent strategies inspect only the top score group.
+priv fn Session.select_memory(mut s: Session, text: str, language: str, pos: Pos) -> u64 {
+    let n = s.model.count_ready()
+    if n == 0u64 { return 0u64 }
+    if s.memory.mode == MEM_FIRST {
+        let top = s.model.row_score_ready(0u64)
+        let i = 0u64
+        while i < n {
+            if s.model.row_score_ready(i) != top { break }
+            if s.model.row_preselect_ready(i) { return i }
+            i += 1u64
+        }
+        return 0u64
+    }
+    let top_score = s.model.row_score_ready(0u64)
+    let top_items: Vec<Item> = []
+    let i = 0u64
+    while i < n {
+        if s.model.row_score_ready(i) != top_score { break }
+        if s.model.row_item(i) is .Some(it) { top_items.push(it) }
+        i += 1u64
+    }
+    s.memory.select(text, language, pos, top_items)
+}
+
+priv fn deliver_focus(mut s: Session, text: str, caret: u64) {
+    let n = s.model.count_ready()
+    if n == 0u64 { return }
+    let pos = pos_of(text, caret)
+    let lang = s.language.clone()
+    s.focused = s.select_memory(text, lang, pos)
+    if s.focused >= n { s.focused = 0u64 }
+}
+// Cursor/content change after an edit at the current `caret`. `inserted_text` is the text
+// just inserted (empty for Backspace/Delete). Applies the rules of `_onCursorChange`,
+// `_refilterCompletionItems`, `_onNewContext`, `_triggerOnLastCharacter` and
+// `_doTriggerQuickSuggest`, returning the next [[Step]].
+pub fn Session.on_edit(mut s: Session, text: str, caret: u64, inserted_text: str, removed: u64) -> Step {
+    let ctx = line_info(text, caret)
+    let inserted = !inserted_text.is_empty()
+    let last_ch = if inserted { last_scalar(inserted_text.clone()) } else { "".clone() }
+    if s.state == STATE_IDLE {
+        // Backspace brings back suggestions that closed because nothing matched
+        // (`reopenOnDelete`), while the cursor stays in the text that failed to match.
+        if !inserted && removed > 0u64 && s.closed_without_match && s.config.options.reopen_on_delete {
+            let prefix = s.closed_prefix.clone()
+            if ctx.line == s.closed_line && ctx.leading.starts_with(prefix.clone()) && ctx.leading.len() > prefix.len() {
+                s.closed_without_match = false
+                let rest = ctx.leading[prefix.len()..ctx.leading.len()].clone()
+                if !has_whitespace(rest) {
+                    if !ctx.leading_word.is_empty() {
+                        return Step.Trigger { auto: true, kind: TRIGGER_INVOKE, trigger_character: "".clone(), retrigger: true }
+                    }
+                    if !ctx.leading.is_empty() {
+                        let ch = last_scalar(ctx.leading.clone())
+                        if is_trigger_character(s.config, ch.clone()) {
+                            return Step.Trigger { auto: true, kind: TRIGGER_CHARACTER, trigger_character: ch, retrigger: true }
+                        }
+                    }
+                }
+            }
+        }
+        // Typing a trigger character (unless this is a quick-suggest word position).
+        if inserted && is_trigger_character(s.config, last_ch.clone()) && !should_auto_trigger(text, caret) {
+            return Step.Trigger { auto: true, kind: TRIGGER_CHARACTER, trigger_character: last_ch, retrigger: false }
+        }
+        if inserted && s.config.quick_suggestions && should_auto_trigger(text, caret)
+            && !s.config.options.snippets_prevent_quick_suggestions {
+            return Step.Trigger { auto: true, kind: TRIGGER_INVOKE, trigger_character: "".clone(), retrigger: false }
+        }
+        return Step.Idle
+    }
+    // Active session.
+    if ctx.line != s.line || ctx.leading_ws != s.leading_ws {
+        s.cancel()
+        return Step.Cancel
+    }
+    // Trigger character forces a new completion session (unless quick suggest position).
+    if inserted && is_trigger_character(s.config, last_ch.clone()) && !should_auto_trigger(text, caret) {
+        return Step.Trigger { auto: true, kind: TRIGGER_CHARACTER, trigger_character: last_ch, retrigger: s.has_model }
+    }
+    if ctx.col < s.col {
+        // Moved cursor LEFT (Backspace/Delete): retrigger if still on a word, or on a
+        // trigger character before the cursor when reopenOnDelete is on.
+        if !ctx.leading_word.is_empty() {
+            return Step.Trigger { auto: s.auto, kind: TRIGGER_INVOKE, trigger_character: "".clone(), retrigger: true }
+        }
+        if removed > 0u64 && s.config.options.reopen_on_delete && !ctx.leading.is_empty() {
+            let ch = last_scalar(ctx.leading.clone())
+            if is_trigger_character(s.config, ch.clone()) {
+                return Step.Trigger { auto: true, kind: TRIGGER_CHARACTER, trigger_character: ch, retrigger: true }
+            }
+        }
+        s.cancel()
+        return Step.Cancel
+    }
+    if !s.has_model {
+        // IntelliSense not computed yet; the answer will use the current cursor.
+        return Step.Idle
+    }
+    // Started a new word while showing -> retrigger.
+    if !ctx.leading_word.is_empty() && ctx.word_start_col > s.word_start_col {
+        if should_auto_trigger(text, caret) {
+            return Step.Trigger { auto: s.auto, kind: TRIGGER_INVOKE, trigger_character: "".clone(), retrigger: true }
+        }
+        return Step.Idle
+    }
+    // Incomplete list and typing right on a word -> retrigger only incomplete providers.
+    if ctx.col > s.col && !ctx.leading_word.is_empty() && s.model.incomplete_provider_count() > 0u64 {
+        return Step.Trigger { auto: s.auto, kind: TRIGGER_FOR_INCOMPLETE, trigger_character: "".clone(), retrigger: true }
+    }
+    // Refilter in place.
+    let old_leading = s.model.get_line_context().leading_line_content.clone()
+    let old_delta = s.model.get_line_context().character_count_delta
+    let delta = ctx.col.to_i64() - s.col.to_i64()
+    s.model.set_line_context(ctx.leading.clone(), delta)
+    let n = s.model.len()
+    s.cached_len = n
+    if n == 0u64 {
+        let auto_trigger = should_auto_trigger(text, caret)
+        if auto_trigger && s.word_end_col < ctx.word_start_col {
+            return Step.Trigger { auto: s.auto, kind: TRIGGER_INVOKE, trigger_character: "".clone(), retrigger: true }
+        }
+        if !s.auto {
+            // Freeze when IntelliSense was manually requested.
+            s.model.set_line_context(old_leading, old_delta)
+            n = s.model.len()
+            s.frozen = n > 0u64
+            if s.frozen && ctx.leading_word.is_empty() {
+                s.cancel()
+                return Step.Cancel
+            }
+            if s.frozen {
+                s.widget = WIDGET_FROZEN
+                s.cached_len = n
+                s.model.prepare_rows(0u64, 12u64)
+                return Step.Refilter
+            }
+        } else {
+            s.cancel()
+            if s.showed_items && s.config.options.reopen_on_delete {
+                s.closed_without_match = true
+                s.closed_line = ctx.line
+                s.closed_prefix = closing_prefix(ctx.leading.clone())
+            }
+            return Step.Cancel
+        }
+    }
+    if n > 0u64 {
+        s.showed_items = true
+        s.frozen = false
+        s.widget = WIDGET_OPEN
+        s.cached_len = n
+        deliver_focus(mut s, text, caret)
+        let n2 = s.model.count_ready()
+        s.cached_len = n2
+        if s.focused >= n2 { s.focused = 0u64 }
+        s.model.prepare_rows(0u64, 12u64)
+        if s.focused >= 12u64 { s.model.prepare_rows(s.focused, 1u64) }
+    }
+    Step.Refilter
+}
+
+// ---- Selection movement (suggestWidget.ts selectNext/Previous/Page/First/Last) ----
+// Makes sure the focused row (and the page it sits on) has highlight positions.
+pub fn Session.prepare_focused(mut s: Session) {
+    if s.focused >= s.cached_len && s.cached_len > 0u64 { s.focused = s.cached_len - 1u64 }
+    let _ = s.model.row_item(s.focused)
+    let first = if s.focused >= 12u64 { s.focused - 12u64 } else { 0u64 }
+    s.model.prepare_rows(first, 25u64)
+}
+
+pub fn Session.select_next(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    let n = s.len()
+    if n == 0u64 { return true }
+    s.focused = if s.focused + 1u64 >= n { 0u64 } else { s.focused + 1u64 }
+    s.prepare_focused()
+    true
+}
+
+pub fn Session.select_prev(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    let n = s.len()
+    if n == 0u64 { return true }
+    s.focused = if s.focused == 0u64 { n - 1u64 } else { s.focused - 1u64 }
+    s.prepare_focused()
+    true
+}
+
+pub fn Session.select_first(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    s.focused = 0u64
+    s.prepare_focused()
+    true
+}
+
+pub fn Session.select_last(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    let n = s.len()
+    if n > 0u64 { s.focused = n - 1u64 }
+    s.prepare_focused()
+    true
+}
+// `list.focusNextPage` as RSCode's selectNextPageSuggestion: if the focused row is the
+// last visible row, move a page further; otherwise go to the last visible row.
+pub fn Session.select_next_page(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    let n = s.len()
+    if n == 0u64 { return true }
+    let visible = if s.page_rows == 0u64 { 1u64 } else { s.page_rows }
+    let top = if s.top > n { n } else { s.top }
+    let last = if top + visible < n { top + visible - 1u64 } else { n - 1u64 }
+    if s.focused >= last {
+        let max_top = if n > visible { n - visible } else { 0u64 }
+        let next_top = if top + visible < max_top { top + visible } else { max_top }
+        s.top = next_top
+        let next_focus = next_top + visible - 1u64
+        s.focused = if next_focus < n { next_focus } else { n - 1u64 }
+    } else {
+        s.focused = last
+    }
+    true
+}
+
+pub fn Session.select_prev_page(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    let n = s.len()
+    if n == 0u64 { return true }
+    let visible = if s.page_rows == 0u64 { 1u64 } else { s.page_rows }
+    if s.focused <= s.top {
+        if s.top >= visible { s.top -= visible } else { s.top = 0u64 }
+        s.focused = s.top
+    } else {
+        s.focused = s.top
+    }
+    true
+}
+// Recomputes `top` so the focused row is visible in `visible` rows.
+pub fn Session.ensure_visible(mut s: Session, visible: u64) {
+    if visible == 0u64 { return }
+    let n = s.len()
+    if n == 0u64 { s.top = 0u64; return }
+    let max_top = if n > visible { n - visible } else { 0u64 }
+    if s.top > max_top { s.top = max_top }
+    if s.focused < s.top { s.top = s.focused }
+    if s.focused >= s.top + visible { s.top = s.focused + 1u64 - visible }
+    if s.top > max_top { s.top = max_top }
+}
+// Wheel scroll by `dy` points at `row_h` pixels per row.
+pub fn Session.wheel(mut s: Session, dy: f32, row_h: f32, visible: u64) -> bool {
+    if !s.has_list() { return false }
+    let row = if row_h > 0.0 { row_h } else { 19.0 }
+    let delta = (dy / row).to_i64()
+    if delta == 0i64 { delta = if dy > 0.0 { 1i64 } else if dy < 0.0 { -1i64 } else { 0i64 } }
+    let n = s.len()
+    let max_top = if n > visible { n - visible } else { 0u64 }
+    let next = s.top.to_i64() + delta
+    if next < 0i64 { s.top = 0u64 } else if next > max_top.to_i64() { s.top = max_top } else { s.top = next.to_u64() }
+    true
+}
+// Click on a row: focus it and accept it.
+pub fn Session.click(mut s: Session, index: u64, text: str, caret: u64) -> Option<Insertion> {
+    if !s.has_list() { return .None }
+    let n = s.len()
+    if index >= n { return .None }
+    s.focused = index
+    s.accept(text, caret)
+}
+// `toggleSuggestionDetails`: show/hide the documentation box for the focused item.
+pub fn Session.toggle_details(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    let can_expand = match s.focused_item() {
+        .Some(it) => !it.detail.is_empty() || !it.documentation.is_empty() || !it.label_description.is_empty() || it.lazy_docs
+        .None => false
+    }
+    if s.details_open || can_expand {
+        s.details_open = !s.details_open
+        return true
+    }
+    false
+}
+// `acceptSelectedSuggestion`: remembers the pick, closes the list and returns what to
+// insert. `alternative` toggles insert/replace mode.
+pub fn Session.accept(mut s: Session, text: str, caret: u64) -> Option<Insertion> {
+    let item = match s.focused_item() {
+        .Some(it) => it
+        .None => {
+            s.cancel()
+            return .None
+        }
+    }
+    let ctx = line_info(text, caret)
+    let pos = Pos { line: ctx.line, col: ctx.col }
+    // Keep the item in memory before closing.
+    s.memory.memorize(text, s.language.clone(), pos, item.clone())
+    let replace = s.config.options.insert_mode_replace
+    let end_col_item = if replace { item.edit_replace_end_col } else { item.edit_insert_end_col }
+    let extra_after = end_col_item - item.position_col.to_i64()
+    let end_col = ctx.col.to_i64() + extra_after
+    if end_col < ctx.col.to_i64() { end_col = ctx.col.to_i64() }
+    let snippet = item.kind == KIND_SNIPPET || item.is_snippet
+    let text_out = if item.insert_text.is_empty() { item.text_label.clone() } else { item.insert_text.clone() }
+    let start_off = item.edit_start_off
+    let end_off = if start_off >= 0i64 {
+        if replace { item.edit_replace_end_off } else { item.edit_insert_end_off }
+    } else { -1i64 }
+    let ins = Insertion {
+        start_line: ctx.line, start_col: if item.edit_start_col > 1i64 { item.edit_start_col.to_u64() } else { 1u64 }
+        end_line: ctx.line, end_col: end_col.to_u64()
+        text: text_out, snippet: snippet, label: item.text_label.clone()
+        start_off: start_off, end_off: end_off, req_caret_off: item.req_caret_off, extra_edits: item.extra_edits.clone()
+        lazy_docs: item.lazy_docs, resolve_id: item.resolve_id
+    }
+    s.cancel()
+    .Some(ins)
+}
+// `CommitCharacterController` + `onWillType`: when the typed text's last character is one
+// of the focused item's commit characters and the list is open (not frozen), accept the
+// item. Returns the insertion for the item; the caller still inserts the typed character
+// after the accepted text.
+pub fn Session.on_commit_character(mut s: Session, text: str, caret: u64, typed: str) -> Option<Insertion> {
+    if s.state == STATE_IDLE || !s.config.accept_on_commit_char || !s.config.options.accept_suggestion_on_commit_char {
+        return .None
+    }
+    if !s.has_list() || s.frozen { return .None }
+    let ch = last_scalar(typed.clone())
+    if ch.is_empty() { return .None }
+    let item = match s.focused_item() {
+        .Some(it) => it
+        .None => return .None
+    }
+    let matched = false
+    let ci = 0u64
+    while ci < item.commit_chars.len() {
+        let c = item.commit_chars[ci].clone()
+        if !c.is_empty() && last_scalar(c.clone()) == ch { matched = true }
+        ci += 1u64
+    }
+    if !matched { return .None }
+    s.accept(text, caret)
+}
+
+fn scalar_end(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i >= n { return n }
+    let j = i + 1u64
+    while j < n && !s.is_char_boundary(j) { j += 1u64 }
+    j
+}
+// Applies a widget message by the app's own key map; mirrors the controller commands:
+// `Accept`, `Cancel`, `Move`, `Page`, `Wheel`, `Pick`, `First`, `Last`, `ToggleDetails`.
+pub enum Msg {
+    Accept
+    Cancel
+    Move { delta: i64 }
+    Page { delta: i64 }
+    Wheel { dy: f32 }
+    Pick { index: u64 }
+    First
+    Last
+    ToggleDetails
+}
+// Result of applying a [[Msg]].
+pub enum Outcome {
+    None
+    Insert { ins: Insertion }
+    Closed
+}
+
+pub fn Session.apply(mut s: Session, move m: Msg, text: str, caret: u64, row_h: f32) -> Outcome {
+    match move m {
+        Msg.Accept => if s.accept(text, caret) is .Some(ins) { Outcome.Insert { ins: ins } } else { Outcome.Closed }
+        Msg.Cancel => { s.cancel(); Outcome.Closed }
+        Msg.Move { delta } => {
+            if delta > 0i64 {
+                let k = 0u64
+                while k < delta.to_u64() { let _ = s.select_next(); k += 1u64 }
+            } else {
+                let k = 0u64
+                while k < (-delta).to_u64() { let _ = s.select_prev(); k += 1u64 }
+            }
+            Outcome.None
+        }
+        Msg.Page { delta } => {
+            if delta > 0i64 { let _ = s.select_next_page() } else if delta < 0i64 { let _ = s.select_prev_page() }
+            Outcome.None
+        }
+        Msg.Wheel { dy } => {
+            let rows = if s.page_rows == 0u64 { 1u64 } else { s.page_rows }
+            let _ = s.wheel(dy, row_h, rows)
+            Outcome.None
+        }
+        Msg.Pick { index } => if s.click(index, text, caret) is .Some(ins) { Outcome.Insert { ins: ins } } else { Outcome.None }
+        Msg.First => { let _ = s.select_first(); Outcome.None }
+        Msg.Last => { let _ = s.select_last(); Outcome.None }
+        Msg.ToggleDetails => { let _ = s.toggle_details(); Outcome.None }
+    }
+}
+// Applies an old `aorta.complete.Msg` to the new session (the app keeps the old popup
+// message type for compatibility: accept, close, move, page, wheel, pick).
+pub fn Session.accept_legacy(mut s: Session, kind: u8, a: i64, b: i64, text: str, caret: u64) -> Option<Insertion> {
+    match kind {
+        0u8 => { // Move { delta }
+            let _ = s.apply(Msg.Move { delta: a }, text, caret, 19.0)
+            .None
+        }
+        1u8 => { // Page { delta, rows }
+            let _ = s.apply(Msg.Page { delta: a }, text, caret, 19.0)
+            .None
+        }
+        2u8 => { // Wheel { dy*1000, rows }
+            let _ = s.apply(Msg.Wheel { dy: a.to_f32() / 1000.0 }, text, caret, 19.0)
+            .None
+        }
+        3u8 => s.click(b.to_u64(), text, caret), // Pick { index in b }
+        4u8 => s.accept(text, caret), // Accept
+        _ => { s.cancel(); .None } // Close
+    }
+}
+// Converts one source-neutral item into the model item shape at request position
+// `request_col` (1-based byte column) on the line starting at document byte `base`.
+pub fn source_to_item(src: SourceItem, base: u64, request_col: u64, req_caret_off: u64) -> Item {
+    let start_col = if src.edit_lo >= base { src.edit_lo - base + 1u64 } else { 1u64 }
+    let ins_end_col = if src.edit_hi >= base { src.edit_hi - base + 1u64 } else { 1u64 }
+    let rep_lo = if src.has_replace { src.replace_lo } else { src.edit_lo }
+    let rep_hi = if src.has_replace { src.replace_hi } else { src.edit_hi }
+    let rep_start_col = if rep_lo >= base { rep_lo - base + 1u64 } else { 1u64 }
+    let rep_end_col = if rep_hi >= base { rep_hi - base + 1u64 } else { 1u64 }
+    let it = Item {
+        label: src.label.clone()
+        detail: src.detail.clone()
+        documentation: src.documentation.clone()
+        insert_text: if src.insert_text.is_empty() { src.label.clone() } else { src.insert_text.clone() }
+        filter_text: src.filter_text.clone(), has_filter_text: !src.filter_text.is_empty()
+        sort_text: src.sort_text.clone(), has_sort_text: !src.sort_text.is_empty()
+        kind: src.kind, provider: src.provider
+        position_line: 1u64, position_col: request_col
+        edit_start_line: 1u64, edit_start_col: start_col.to_i64()
+        edit_insert_end_line: 1u64, edit_insert_end_col: ins_end_col.to_i64()
+        edit_replace_start_line: 1u64, edit_replace_start_col: rep_start_col.to_i64()
+        edit_replace_end_line: 1u64, edit_replace_end_col: rep_end_col.to_i64()
+        has_insert_replace: src.has_replace
+        edit_start_off: src.edit_lo.to_i64()
+        edit_insert_end_off: src.edit_hi.to_i64()
+        edit_replace_end_off: rep_hi.to_i64()
+        req_caret_off: req_caret_off.to_i64()
+        extra_edits: src.extra_edits.clone()
+        lazy_docs: src.lazy_docs, resolve_id: src.resolve_id
+        commit_chars: src.commit_chars.clone(), trigger_chars: src.trigger_chars.clone()
+        is_snippet: src.is_snippet, preselect: src.preselect, deprecated: src.deprecated
+        incomplete: src.incomplete
+    }
+    validate(mut it)
+}
+// Adds trigger characters from a source/server (deduplicated).
+pub fn Session.add_trigger_characters(mut s: Session, chars: Vec<str>) {
+    for c in chars {
+        if !c.is_empty() {
+            let have = false
+            for t0 in s.config.trigger_characters {
+                if t0 == c { have = true }
+            }
+            if !have { s.config.trigger_characters.push(c.clone()) }
+        }
+    }
+}
+// Delivers source-neutral items for request `req`; absolute ranges are relative to the
+// document whose request line starts at `base` and whose text is `text` (caret `caret`).
+pub fn Session.complete_source_request(mut s: Session, req: u64, base: u64, text: str, caret: u64,
+    language: str, items: Vec<SourceItem>) -> bool {
+    let request_col = caret + 1u64
+    let converted: Vec<Item> = []
+    let triggers: Vec<str> = []
+    for src in items {
+        for ch in src.trigger_chars { triggers.push(ch.clone()) }
+        converted.push(source_to_item(src, base, request_col, base + caret))
+    }
+    s.add_trigger_characters(triggers)
+    s.complete_request(req, text, caret, language, move converted)
+}
+// Applies lazily resolved documentation to every item carrying `resolve_id`.
+pub fn Session.apply_resolved_docs(mut s: Session, resolve_id: u64, docs: str) -> bool {
+    if resolve_id == 0u64 || !s.has_model { return false }
+    let found = false
+    let i = 0u64
+    while i < s.model.raw.len() {
+        if s.model.raw[i].resolve_id == resolve_id {
+            s.model.raw[i].documentation = docs.clone()
+            s.model.raw[i].lazy_docs = false
+            found = true
+        }
+        i += 1u64
+    }
+    found
+}
+// Returns the focused item's resolve id when its documentation should be requested now
+// (details box opened, lazy docs still empty), once per id.
+pub fn Session.take_resolve_request(mut s: Session) -> Option<u64> {
+    if !s.has_list() { return .None }
+    if s.focused_item() is .Some(it) {
+        if it.lazy_docs && it.documentation.is_empty() && it.resolve_id > 0u64 {
+            let seen = false
+            for id in s.resolve_requested { if id == it.resolve_id { seen = true } }
+            if !seen {
+                s.resolve_requested.push(it.resolve_id)
+                return .Some(it.resolve_id)
+            }
+        }
+    }
+    .None
+}
+// Convenience for the controller tests: start a manual/auto request and deliver `items`
+// synchronously.
+pub fn Session.request_sync(mut s: Session, text: str, caret: u64, language: str,
+    auto: bool, kind: u8, trigger_character: str, move items: Vec<Item>) -> bool {
+    let id = s.begin_trigger(text, caret, auto, kind, trigger_character, false)
+    s.complete_request(id, text, caret, language, move items)
+}
+
+// =============================================================================================
+// Deduplication and merge helpers (suggest.ts provider item collection / controller reuse)
+
+/// Deduplicates completion items across providers. Two items are duplicates when they target
+/// the same label, kind, insert text and (when both carry one) sort/filter text. The first
+/// occurrence in provider order wins; later duplicates are dropped. Empty/invalid items are
+/// dropped as in `provideSuggestionItems`.
+pub fn dedupe_suggestions(move items: Vec<Item>) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for it in items {
+        if it.is_invalid { continue }
+        let dup = false
+        let j = 0u64
+        while j < out.len() {
+            if out[j].text_label == it.text_label && out[j].kind == it.kind
+                && out[j].insert_text == it.insert_text
+                && out[j].sort_text == it.sort_text
+                && out[j].filter_text == it.filter_text {
+                dup = true
+                break
+            }
+            j += 1u64
+        }
+        if !dup { out.push(it.clone()) }
+    }
+    out
+}
+
+/// Keeps earlier provider items when a trigger-character retrigger reports the same
+/// (label, kind, insertText, provider) item, appending newly provided items in order, then
+/// sorts with the configured snippet comparator. Mirrors `providerItemsToReuse` +
+/// `getSuggestionComparator`.
+pub fn merge_provider_items(existing: Vec<Item>, fresh: Vec<Item>, snippet_order: str) -> Vec<Item> {
+    let combined: Vec<Item> = []
+    for it in existing { combined.push(it.clone()) }
+    for it in fresh {
+        let dup = false
+        let j = 0u64
+        while j < combined.len() {
+            if combined[j].text_label == it.text_label && combined[j].kind == it.kind
+                && combined[j].insert_text == it.insert_text && combined[j].provider == it.provider {
+                dup = true
+                break
+            }
+            j += 1u64
+        }
+        if !dup { combined.push(it.clone()) }
+    }
+    sort_suggestions(combined, snippet_order)
+}
+
+/// Headless suggestion controller alias: the state machine lives in [[Session]], which is the
+/// port of suggestModel.ts + suggestController.ts. These wrapper calls make the controller role
+/// explicit for app code and tests.
+pub fn suggest_controller_new() -> Session { Session.new() }
+
+pub fn suggest_controller_new_cfg(cfg: Config) -> Session { Session.new_cfg(cfg) }
+
+/// Returns true when `text`/`caret` should open quick suggestions automatically (not a number,
+/// caret at word end or one char into a word). Mirrors `LineContext.shouldAutoTrigger`.
+pub fn suggest_should_auto_trigger(text: str, caret: u64) -> bool {
+    should_auto_trigger(text, caret)
+}
+
+/// True when `ch` is registered as a trigger character for `cfg`.
+pub fn suggest_is_trigger_character(cfg: Config, ch: str) -> bool {
+    is_trigger_character(cfg, ch)
+}
+
+/// Headless auto-trigger decision for an edit, combining quick suggestions, trigger characters
+/// and `suggestOnTriggerCharacters` gating from suggestModel.ts. Returns a [[Step]].
+pub fn suggest_gate_edit(cfg: Config, text: str, caret: u64, inserted: str) -> Step {
+    let last = last_scalar(inserted.clone())
+    let auto = should_auto_trigger(text, caret)
+    if !inserted.is_empty() && is_trigger_character(cfg, last.clone()) && !auto {
+        return Step.Trigger { auto: true, kind: TRIGGER_CHARACTER, trigger_character: last, retrigger: false }
+    }
+    if !inserted.is_empty() && cfg.quick_suggestions && auto
+        && !cfg.options.snippets_prevent_quick_suggestions {
+        return Step.Trigger { auto: true, kind: TRIGGER_INVOKE, trigger_character: "", retrigger: false }
+    }
+    Step.Idle
+}

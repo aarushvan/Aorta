@@ -1,0 +1,289 @@
+# aorta.tabgroups
+
+State for one Aorta editor tab strip: pinned tabs kept on the left, a single reusable preview
+tab, dirty tracking that stops a preview from discarding unsaved work, drag reordering that never
+crosses the pinned boundary, and a bounded reopen-closed stack.
+
+Pure owned data only. The app draws the strip and owns buffers keyed by tab id; this module decides
+order, roles, the active tab and history.
+
+## What works
+
+- **Tabs and roles**: every open tab has a caller-chosen `u64` id, a `TabKind` (`.Normal`,
+  `.Preview`, `.Pinned`) and a `dirty` flag. Ids are unique in the strip; there is never more than
+  one `.Preview` tab, and `.Pinned` tabs always form a prefix at the left of the strip.
+- **Pinned tabs**: `.open(id, .Pinned)` inserts a new pinned tab at the end of the pinned region,
+  before every unpinned tab. `pin(id)` moves an open normal/preview tab there (pinning a preview
+  removes its preview role); `unpin(id)` turns a pinned tab into a normal tab at the start of the
+  unpinned region. Neither changes the active tab. Preview and normal opens never replace a pinned
+  tab.
+- **Preview tabs**: `.open(id, .Preview)` reuses the slot of a clean preview tab in place
+  (`OpenResult.Replaced(old_id)`, keeping its display position even if it was dragged) or appends
+  at the right end when there is no preview. Preview-opening an id that is already open only
+  activates it and never demotes a normal or pinned tab. `commit(id)` or a normal open promotes a
+  preview in place (`OpenResult.Promoted`).
+- **Dirty replacement is prevented**: `set_dirty(id, dirty)` records unsaved edits. If the preview
+  tab is dirty, `.open(new_id, .Preview)` and `.open(new_id, .Normal)` never overwrite it: the dirty
+  preview is promoted to `.Normal` in place, the dirty flag stays, and the new tab is appended
+  (`OpenResult.Added`). Opening the dirty preview's own id again only activates it. Replacement
+  never pushes the replaced preview onto the reopen-closed stack.
+- **Drag reordering**: `begin_drag(id)`, `drag_over(index)`, `drag_drop()` / `drag_cancel()`.
+  `drag_over` applies the new index live, keeps `dragging()` set, and clamps the index to the
+  dragged tab's own region (pinned tabs stop at the last pinned slot, unpinned tabs at the first
+  unpinned slot). `drag_drop` keeps the reached order and returns the id; `drag_cancel` puts the
+  tab back where the drag began. Dragging or moving never changes the active id. `move_tab(from,
+  to)` / `move_id(id, to)` are the non-drag forms and refuse a move across the pinned boundary.
+  Any structural change (`open`, `open` replacing a preview, `pin`, `unpin`, `close`, `reopen`,
+  `move_tab`, `move_id`, `begin_drag` on another tab) clears a live drag, keeping the order at
+  that moment; `commit`, `set_dirty`, `activate` and `cycle` leave a drag alone.
+- **Reopen-closed stack**: `close(id)` / `close_active()` remove a tab and push it, with its role
+  and display index at close time, onto a LIFO stack capped at `MAX_CLOSED` (20, oldest dropped).
+  Closing the active tab activates the right neighbour, else the left, else nothing. Closing again
+  replaces any older stack entry for the same id. `reopen()` pops the newest entry whose id is not
+  open again (stale entries are discarded and skipped), restores it at the remembered index
+  clamped to its current region, makes it active and returns its id. A remembered preview returns
+  as `.Preview` when no preview is open, otherwise as `.Normal`. `closed_tabs()` lists newest
+  first; `closed_peek()`, `closed_count()`, `can_reopen()` and `clear_closed()` complete the stack
+  API.
+- **Active tab**: `activate(id)` is the plain click (no role change, preview stays preview);
+  `cycle(back)` activates and returns the next/previous tab in display order with wraparound.
+- **State shape**: `TabGroups` holds only `Vec<Tab>`, `Vec<ClosedTab>`, `Option<u64>` and
+  `Option<Drag>` (ids, booleans, `TabKind` values). It satisfies `std.Storable`, so it can live
+  inside the `S` type of `ui.app.Runner.next`. No linear handles, views, closures, files, tasks or
+  OS resources are held; nothing has to live outside `S`. `Tab`, `ClosedTab`, `TabKind` and
+  `OpenResult` are `Copy` values. All functions are deterministic and touch no globals. A seeded
+  test runs 300 mixed operations for each default seed and checks the invariants after every step.
+
+## API (`namespace aorta.tabgroups`)
+
+Constants: `MAX_CLOSED: u64 = 20`.
+
+Types:
+
+- `@derive(Copy, Eq) pub enum TabKind { Normal, Preview, Pinned }`
+- `@derive(Copy, Eq) pub enum OpenResult { Added, Replaced(u64), Activated, Promoted }` — see the
+  doc comments on each value; `Replaced(old)` carries the clean preview tab that was overwritten.
+- `@derive(Copy, Eq) pub struct Tab { pub id: u64, pub kind: TabKind, pub dirty: bool = false }`
+- `@derive(Copy, Eq) pub struct ClosedTab { pub id: u64, pub kind: TabKind, pub index: u64 }`
+- `pub struct TabGroups` — created with `TabGroups.new()`; fields are private.
+
+Read calls:
+
+| Call | Returns | Meaning |
+|---|---|---|
+| `TabGroups.new()` | `TabGroups` | Empty strip, no active tab, no history, no drag. |
+| `TabGroups.len(s)` | `u64` | Open tab count (pinned and unpinned). |
+| `TabGroups.is_empty(s)` | `bool` | No open tabs. |
+| `TabGroups.tabs(s)` | `Vec<Tab>` | Open tabs left to right (snapshot). |
+| `TabGroups.ids(s)` | `Vec<u64>` | Ids left to right (snapshot). |
+| `TabGroups.active(s)` | `Option<u64>` | Active id; `.None` only when empty. |
+| `TabGroups.index_of(s, id)` | `Option<u64>` | Display index of `id`. |
+| `TabGroups.contains(s, id)` | `bool` | Whether `id` is open. |
+| `TabGroups.tab_of(s, id)` | `Option<Tab>` | Snapshot of one open tab. |
+| `TabGroups.kind_of(s, id)` | `Option<TabKind>` | Role of an open tab. |
+| `TabGroups.is_pinned(s, id)` | `bool` | Open and `.Pinned`. |
+| `TabGroups.is_preview(s, id)` | `bool` | Open and `.Preview`. |
+| `TabGroups.is_dirty(s, id)` | `bool` | Open and dirty; false for unknown ids. |
+| `TabGroups.pinned_count(s)` | `u64` | Size of the pinned prefix (`0 .. pinned_count`). |
+| `TabGroups.dragging(s)` | `Option<u64>` | Id being dragged. |
+| `TabGroups.closed_count(s)` | `u64` | Entries on the reopen-closed stack. |
+| `TabGroups.closed_peek(s)` | `Option<ClosedTab>` | Entry `reopen` would try next. |
+| `TabGroups.closed_tabs(s)` | `Vec<ClosedTab>` | Stack snapshot, most recently closed first. |
+| `TabGroups.can_reopen(s)` | `bool` | Stack has an entry whose id is not currently open. |
+
+Mutating calls (all take `mut s` first):
+
+| Call | Returns | Meaning |
+|---|---|---|
+| `TabGroups.open(mut s, id, kind)` | `OpenResult` | Open/activate `id` with role `kind`; see rules above. |
+| `TabGroups.activate(mut s, id)` | `bool` | Plain click: make open `id` active, nothing else changes. |
+| `TabGroups.cycle(mut s, back)` | `Option<u64>` | Activate next (`back == false`) or previous tab in display order, wrapping. |
+| `TabGroups.pin(mut s, id)` | `bool` | Move open unpinned `id` to the end of the pinned region. |
+| `TabGroups.unpin(mut s, id)` | `bool` | Move open pinned `id` to the start of the unpinned region as `.Normal`. |
+| `TabGroups.commit(mut s, id)` | `bool` | Make preview `id` `.Normal` in its current slot. |
+| `TabGroups.set_dirty(mut s, id, dirty)` | `bool` | Record/clear unsaved edits; does not change the role. |
+| `TabGroups.move_tab(mut s, from, to)` | `bool` | Move display index `from` to final index `to` within one region. |
+| `TabGroups.move_id(mut s, id, to)` | `bool` | `move_tab` by id. |
+| `TabGroups.begin_drag(mut s, id)` | `bool` | Start dragging open `id` from its current index. |
+| `TabGroups.drag_over(mut s, index)` | `bool` | Live-move the dragged tab to final index `index`, clamped to its region. |
+| `TabGroups.drag_drop(mut s)` | `Option<u64>` | End drag keeping the order; returns the dropped id. |
+| `TabGroups.drag_cancel(mut s)` | `bool` | End drag and restore the original slot. |
+| `TabGroups.close(mut s, id)` | `bool` | Close open `id` and remember it on the stack. |
+| `TabGroups.close_active(mut s)` | `Option<u64>` | Close the active tab and return its id. |
+| `TabGroups.reopen(mut s)` | `Option<u64>` | Restore the newest restorable closed tab and activate it. |
+| `TabGroups.clear_closed(mut s)` | `()` | Empty the reopen-closed stack. |
+
+Rules worth knowing when calling:
+
+- `open(id, kind)` on an already open id returns `.Activated` when the role stays the same,
+  `.Promoted` when `.Normal` turns a preview into a normal tab in place or `.Pinned` moves a
+  normal/preview tab into the pinned region, and never adds a tab. For a new id it returns
+  `.Added`, or `.Replaced(old)` when it took a clean preview's slot.
+- A dirty preview is only ever promoted in place by an open; it is never removed or replaced.
+- `close` does not ask about dirty tabs; the app checks `is_dirty(id)` and asks first. A closed
+  tab's dirty flag is not remembered, so a reopened tab is always clean.
+- `to`/`index` arguments are always final display indices after the move (same convention as
+  `core/tabs.blood`), not insertion points before removal.
+
+## App integration
+
+### State
+
+Keep one `TabGroups` inside the app's `S` value, created at startup:
+
+```blood
+let tabgroups = aorta.tabgroups.TabGroups.new()
+```
+
+It is `std.Storable` and owns no handles, so nothing needs to live outside `S`.
+
+### Each frame (drawing)
+
+The module draws nothing. When drawing the tab strip, iterate the snapshot in display order and
+ask the module for everything else:
+
+```blood
+for t in tabgroups.tabs() {                 // left to right, pinned prefix first
+    // t.id: buffer/tab key; t.kind: .Normal | .Preview | .Pinned; t.dirty: dirty dot
+    // highlight when tabgroups.active() == .Some(t.id)
+    // t.kind == .Preview can be shown with muted/italic styling; .Pinned with a pin mark
+}
+// tabgroups.dragging() == .Some(t.id) while a drag is live; the app draws the drop feedback.
+```
+
+### On input
+
+Opening a file (`id` is the app's next buffer id; create the buffer only for a new id):
+
+```blood
+let mut id = app.next_id
+if !tabgroups.contains(id) { app.next_id += 1 }   // else reuse the existing buffer's id
+let was_open = tabgroups.contains(id)
+let res = tabgroups.open(id, .Preview)            // or .Normal, or .Pinned
+if !was_open { /* create buffer for id */ }
+if res is .Replaced(old) { /* drop the buffer for old */ }
+// res == .Activated / .Promoted: no buffer was created or dropped.
+// For .Pinned: res == .Promoted means an existing tab was moved into the pinned region.
+```
+
+Single click on a tab (does not commit a preview): `let _ = tabgroups.activate(clicked_id)`.
+Ctrl+Tab / Ctrl+Shift+Tab: `let _ = tabgroups.cycle(false)` / `tabgroups.cycle(true)`.
+Pin / unpin active: `tabgroups.pin(active_id)` / `tabgroups.unpin(active_id)`.
+Commit active preview: `tabgroups.commit(active_id)`.
+
+Editing and saving:
+
+```blood
+// After the text changes:
+let _ = tabgroups.set_dirty(active_id, true)
+// Optional VS Code-like behavior: promote the preview on its first edit immediately.
+// let _ = tabgroups.commit(active_id)
+// After a successful save:
+let _ = tabgroups.set_dirty(active_id, false)
+```
+
+`set_dirty` alone leaves a preview as `.Preview`. If the app never calls `commit` on edit, a dirty
+preview stays a preview until the next preview/normal open protects it by promoting it in place;
+calling `commit` after the first edit gives immediate VS Code-style promotion.
+
+Drag reordering (on mouse down, move, up / Escape):
+
+```blood
+// Mouse down on a tab: tabgroups.begin_drag(pressed_id)
+// Mouse move: compute `k`, the final display index under the pointer (number of tab
+// midpoints left of the pointer, 0 .. len-1), then:
+let _ = tabgroups.drag_over(k)       // reorders live and clamps at the pinned boundary
+// Mouse up:
+let dropped = tabgroups.drag_drop()  // .Some(id), order kept
+// Escape or the pointer leaving the strip:
+let _ = tabgroups.drag_cancel()      // original slot restored
+```
+
+`move_id(id, to)` is available for keyboard "move tab left/right" commands.
+
+Closing (the app asks about dirty tabs; the module does not):
+
+```blood
+if tabgroups.is_dirty(id) { /* show the unsaved-changes bar; only continue if the user confirms */ }
+if tabgroups.close(id) {
+    // remove the buffer for id; then make the buffer of tabgroups.active() the shown one
+}
+// or: if tabgroups.close_active() is .Some(closed_id) { /* drop that buffer, sync active */ }
+```
+
+If the app's `bufs` vector order mirrors `tabgroups.ids()`, after any mutation sync the shown
+buffer index with `tabgroups.active()`: `app.active = tabgroups.index_of(tabgroups.active() ?? 0) ?? 0`.
+
+Reopen closed tab (Ctrl+Shift+T):
+
+```blood
+if tabgroups.reopen() is .Some(id) {
+    // The module keeps only id, role and index. Provide the buffer for exactly this `id`:
+    // restore it from the app's own closed-buffer stash (path/text/caret) or recreate it from
+    // the path, using `id` as its key, then show it. The reopened tab is clean.
+    // If the buffer cannot be recreated, close `id` again with tabgroups.close(id) or leave it
+    // as a clean placeholder; the module itself never reads files.
+}
+```
+
+Closing a tab drops its buffer in the current app, so to make reopen restore contents the app
+should keep the closed buffer (path, text, encoding/disk snapshot, scroll/caret) in its own stash
+keyed by the same id. `tabgroups.closed_tabs()` (newest first) or `closed_peek()` tells the app
+which id will come back if it wants to prune or label that stash.
+
+### On exit
+
+No call is needed. `TabGroups` owns only memory and is dropped with `S`; there are no handles,
+tasks, files or windows to close. Nothing is persisted by the module; session restore is the
+app's job if wanted (save ids, roles, order and closed entries itself).
+
+## Test command and output
+
+From `Aorta`:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane tabgroups test mods/tabgroups --engine native
+```
+
+Real output:
+
+```
+query-v2 test scope=reaching
+aorta.tabgroups.tabgroups random operations keep the strip invariants (depth 0, Direct) native
+  pass cases=8
+ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
+```
+
+`powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane tabgroups check mods/tabgroups`
+prints `ok: check`. `build` is not applicable: this is a library package with no `entry:` and no
+`main`, like the other pure mods; the lane's check and native tests compile it fully.
+
+The suite is in `tabgroups_tests.blood` (33 tests): empty strip, normal/pinned/preview opens, the
+`OpenResult` cases, in-place preview replacement and promotion, dirty preview protection for both
+preview and normal opens, pin/unpin ordering and active retention, pinned-boundary refusal for
+moves and clamping for drags, drag drop/replace/cancel and drag clearing by structural changes,
+close focus rules, reopen order/roles/clamped slots, stale-entry skipping, duplicate-id history
+replacement, `MAX_CLOSED` trimming, `clear_closed`, dirty lifetime, boundary ids (0 and `u64`
+maximum), `activate`, `cycle`, `std.Storable` with clone independence, and a seeded 300-step
+mixed-operation invariant test. Tests use no files, network, clock, processes or settings.
+
+## Known gaps
+
+- The module has no pixel geometry and draws nothing: the app measures tab widths, finds the tab
+  under the pointer and passes a final display index to `drag_over`; drop indicators and styling
+  are the app's job.
+- No buffer contents, paths or file I/O. The closed stack stores only `id`, `kind` and `index`, so
+  restoring file text after an explicit close (and dropping the old buffer on `.Replaced(old)`)
+  is the app's responsibility as described above.
+- No bulk operations (close others, close saved, close all, close to the right). The app can loop
+  `close(id)` after its own dirty prompts; there is no "confirm all" helper here.
+- No persistence or serialization helpers; the app persists whatever parts of the strip it wants
+  to restore across launches.
+- No automatic promotion on `set_dirty`: a dirty preview stays `.Preview` until `commit`, `pin`, or
+  an open that has to protect it. Call `commit` on edit if immediate promotion is wanted.
+- Drag-and-drop of tabs between split editor groups, or moving a tab into/out of a group, is not
+  part of this module; `mods/splits` supplies group ids/rectangles and the app would call
+  `close`/`open` across two `TabGroups` values.
+- `cycle` is sequential in display order only; there is no most-recently-used tab switcher and no
+  directional "tab to the left/right of this group" navigation.
+- Reopening is LIFO across the whole strip, not per editor group.

@@ -1,0 +1,1302 @@
+/// Headless, pure model of VS Code 1.151.0 `editor/contrib/rename`:
+/// `RenameSkeleton` (resolve/prepare, multi-provider fallback and ordering),
+/// `rename` / `prepareRename` / `rawRename` API bridges, the rename input field
+/// (candidate selection, suggestion filtering, preview, stats), and the controller
+/// guards for cancellation, stale models, edit validation/conflicts and undo-stop
+/// grouping. Owned data only: no windows, clipboard, filesystem, process or globals.
+namespace aorta.semantic
+
+// ---------------------------------------------------------------------------
+// Action / context / configuration descriptors
+// upstream: browser/rename.ts registerEditorAction/registerEditorCommand/registerAction2/config
+// ---------------------------------------------------------------------------
+
+pub const RENAME_ACTION_ID: str = "editor.action.rename"
+pub const RENAME_ACTION_LABEL: str = "Rename Symbol"
+pub const RENAME_COMMAND_ACCEPT: str = "acceptRenameInput"
+pub const RENAME_COMMAND_ACCEPT_PREVIEW: str = "acceptRenameInputWithPreview"
+pub const RENAME_COMMAND_CANCEL: str = "cancelRenameInput"
+pub const RENAME_COMMAND_NEXT_SUGGESTION: str = "focusNextRenameSuggestion"
+pub const RENAME_COMMAND_PREVIOUS_SUGGESTION: str = "focusPreviousRenameSuggestion"
+pub const RENAME_CONTEXT_INPUT_VISIBLE: str = "renameInputVisible"
+pub const RENAME_CONTEXT_INPUT_FOCUSED: str = "renameInputFocused"
+pub const RENAME_CONFIG_ENABLE_PREVIEW: str = "editor.rename.enablePreview"
+pub const RENAME_CONFIG_SCOPE: str = "LANGUAGE_OVERRIDABLE"
+pub const RENAME_UNDO_CODE: str = "undoredo.rename"
+pub const RENAME_FAILED_COMPUTE: str = "Rename failed to compute edits"
+pub const RENAME_FAILED_APPLY: str = "Rename failed to apply edits"
+pub const RENAME_NO_RESULT: str = "No result."
+pub const RENAME_UNKNOWN_RESOLVE_ERROR: str = "An unknown error occurred while resolving rename location"
+pub const RENAME_API_EXECUTE: str = "_executeDocumentRenameProvider"
+pub const RENAME_API_PREPARE: str = "_executePrepareRename"
+pub const RENAME_WIDGET_ID: str = "__renameInputWidget"
+
+/// `editor.rename.enablePreview` defaults to true and is language-overridable.
+pub fn rename_preview_config_default() -> bool { true }
+
+/// Whether a rename input can offer preview: a preview handler must exist and the
+/// language-overridable configuration value defaults to true.
+pub fn rename_preview_supported(has_preview_handler: bool, configured: Option<bool>) -> bool {
+    if !has_preview_handler { return false }
+    match configured {
+        .Some(v) => v
+        .None => rename_preview_config_default()
+    }
+}
+
+@derive(Eq, Show)
+pub struct RenameKeybinding {
+    pub command: str
+    pub precondition: str
+    pub primary: str
+    pub secondary: str
+    pub weight: u64
+}
+
+/// Command/keybinding metadata from `rename.ts`: F2 rename, Enter accept,
+/// Ctrl/Cmd+Enter accept with preview, Escape/Shift+Escape cancel, Down/Up suggestions.
+pub fn rename_command_keybindings() -> Vec<RenameKeybinding> {
+    let out: Vec<RenameKeybinding> = []
+    out.push(RenameKeybinding { command: RENAME_ACTION_ID.clone(), precondition: "editorTextFocus && editorWritable && editorHasRenameProvider".clone(), primary: "F2".clone(), secondary: "".clone(), weight: 0u64 })
+    out.push(RenameKeybinding { command: RENAME_COMMAND_ACCEPT.clone(), precondition: RENAME_CONTEXT_INPUT_VISIBLE.clone(), primary: "Enter".clone(), secondary: "".clone(), weight: 99u64 })
+    out.push(RenameKeybinding { command: RENAME_COMMAND_ACCEPT_PREVIEW.clone(), precondition: "renameInputVisible && config.editor.rename.enablePreview".clone(), primary: "CtrlCmd+Enter".clone(), secondary: "".clone(), weight: 99u64 })
+    out.push(RenameKeybinding { command: RENAME_COMMAND_CANCEL.clone(), precondition: RENAME_CONTEXT_INPUT_VISIBLE.clone(), primary: "Escape".clone(), secondary: "Shift+Escape".clone(), weight: 99u64 })
+    out.push(RenameKeybinding { command: RENAME_COMMAND_NEXT_SUGGESTION.clone(), precondition: RENAME_CONTEXT_INPUT_VISIBLE.clone(), primary: "DownArrow".clone(), secondary: "".clone(), weight: 100u64 })
+    out.push(RenameKeybinding { command: RENAME_COMMAND_PREVIOUS_SUGGESTION.clone(), precondition: RENAME_CONTEXT_INPUT_VISIBLE.clone(), primary: "UpArrow".clone(), secondary: "".clone(), weight: 100u64 })
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Positions, ranges, locations and faults
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct RenamePosition {
+    pub line: u64
+    pub col: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct RenameRange {
+    pub start_line: u64
+    pub start_col: u64
+    pub end_line: u64
+    pub end_col: u64
+}
+
+pub fn RenamePosition.new(line: u64, col: u64) -> RenamePosition { RenamePosition { line, col } }
+
+pub fn RenameRange.new(start_line: u64, start_col: u64, end_line: u64, end_col: u64) -> RenameRange {
+    RenameRange { start_line, start_col, end_line, end_col }
+}
+
+pub fn RenameRange.from_positions(a: RenamePosition, b: RenamePosition) -> RenameRange {
+    RenameRange { start_line: a.line, start_col: a.col, end_line: b.line, end_col: b.col }
+}
+
+pub fn RenameRange.from_position(p: RenamePosition) -> RenameRange {
+    RenameRange { start_line: p.line, start_col: p.col, end_line: p.line, end_col: p.col }
+}
+
+pub fn RenameRange.is_empty(r: RenameRange) -> bool {
+    r.start_line == r.end_line && r.start_col == r.end_col
+}
+
+pub fn RenameRange.spans_multiple_lines(r: RenameRange) -> bool {
+    r.start_line != r.end_line
+}
+
+/// Whether `r` lies entirely inside `outer` (inclusive endpoints, like Range.containsRange).
+pub fn RenameRange.contains_range(outer: RenameRange, r: RenameRange) -> bool {
+    let starts_before = outer.start_line < r.start_line
+        || (outer.start_line == r.start_line && outer.start_col <= r.start_col)
+    let ends_after = r.end_line < outer.end_line
+        || (r.end_line == outer.end_line && r.end_col <= outer.end_col)
+    starts_before && ends_after
+}
+
+pub fn RenameRange.contains_position(r: RenameRange, p: RenamePosition) -> bool {
+    let after_start = r.start_line < p.line || (r.start_line == p.line && r.start_col <= p.col)
+    let before_end = p.line < r.end_line || (p.line == r.end_line && p.col <= r.end_col)
+    after_start && before_end
+}
+
+pub fn RenameRange.is_valid(r: RenameRange) -> bool {
+    if r.start_line == 0u64 || r.end_line == 0u64 || r.start_col == 0u64 || r.end_col == 0u64 { return false }
+    if r.start_line > r.end_line { return false }
+    if r.start_line == r.end_line && r.start_col > r.end_col { return false }
+    true
+}
+
+@derive(Eq, Show)
+pub struct RenameLocationResult {
+    pub range: RenameRange
+    pub text: str
+    pub reject_reason: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct RenameRangeResult {
+    pub range: RenameRange
+    pub error: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum RenameFault {
+    Cancelled,
+    StaleModel,
+    NoProvider,
+    BadState,
+    InvalidNewName,
+    UnknownDocument { edit: u64 },
+    InvalidRange { edit: u64 },
+    ConflictingEdits { first: u64, second: u64 },
+    OverlappingEdits { first: u64, second: u64 },
+    WidgetRejected,
+    NoEdits,
+}
+
+// ---------------------------------------------------------------------------
+// Model text, word-at-position and staleness stamps
+// ---------------------------------------------------------------------------
+
+/// Model snapshot needed by rename. `version` is the model version id; `text` is the
+/// exact document text the positions refer to.
+@derive(Eq, Show)
+pub struct RenameModel {
+    pub uri: str
+    pub version: i64
+    pub text: str
+}
+
+pub fn RenameModel.new(uri: str, version: i64, text: str) -> RenameModel {
+    RenameModel { uri: uri.clone(), version, text: text.clone() }
+}
+
+@derive(Eq, Show)
+pub struct RenameWord {
+    pub word: str
+    pub start_col: u64
+    pub end_col: u64
+}
+
+@derive(Eq, Show)
+pub enum RenameModelFault {
+    NoModel,
+    UriChanged,
+    VersionChanged,
+    TextChanged,
+}
+
+pub fn rename_line_end(text: str, starts: Vec<u64>, line: u64) -> u64 {
+    if line + 1u64 >= starts.len() { return text.len() }
+    let hi = starts[line + 1u64] - 1u64
+    if text.byte(hi) == 10u8 && hi > starts[line] && text.byte(hi - 1u64) == 13u8 { hi -= 1u64 }
+    hi
+}
+
+priv fn rename_units_at(text: str, at: u64) -> u64 {
+    let b = text.byte(at)
+    if b >= 0xF0u8 { 2u64 } else if b >= 0xC0u8 || b < 0x80u8 { 1u64 } else { 0u64 }
+}
+
+/// UTF-16 column (0-based units) of a byte offset on a line.
+priv fn rename_byte_to_col(text: str, line_start: u64, at: u64) -> u64 {
+    let i = line_start
+    let col: u64 = 0
+    while i < at {
+        let step = rename_units_at(text, i)
+        if step == 0u64 { i += 1u64; col += 1u64 }
+        else {
+            col += step
+            i += 1u64
+            while i < at && !text.is_char_boundary(i) { i += 1u64 }
+        }
+    }
+    col
+}
+
+priv fn rename_is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        || b == 95u8 || b == 36u8 || b >= 128u8
+}
+
+/// `ITextModel.getWordAtPosition` over LF/CRLF/CR lines with 1-based UTF-16 columns.
+/// The returned range is the whole word and `end_col` is exclusive.
+pub fn RenameModel.word_at_position(m: RenameModel, p: RenamePosition) -> Option<RenameWord> {
+    if p.line == 0u64 || p.col == 0u64 { return .None }
+    let starts = line_starts(m.text)
+    let line = p.line - 1u64
+    if line >= starts.len() { return .None }
+    let line_start = starts[line]
+    let stop = rename_line_end(m.text, starts, line)
+    let .Some(at) = position_to_byte(m.text, starts, line, p.col - 1u64, .Utf16) else { return .None }
+    if at >= stop { return .None }
+    if !rename_is_word_byte(m.text.byte(at)) { return .None }
+    let start = at
+    while start > line_start && rename_is_word_byte(m.text.byte(start - 1u64)) { start -= 1u64 }
+    let end = at
+    while end < stop && rename_is_word_byte(m.text.byte(end)) { end += 1u64 }
+    let start_col = rename_byte_to_col(m.text, line_start, start) + 1u64
+    let end_col = rename_byte_to_col(m.text, line_start, end) + 1u64
+    .Some(RenameWord { word: m.text[start..end].clone(), start_col, end_col })
+}
+
+/// Stale-model guard: rename may only apply while the same model exists, keeps its
+/// version and exact text. A missing model, switch, edit or version bump rejects.
+pub fn rename_check_model(expected: RenameModel, current: Option<RenameModel>) -> Result<(), RenameModelFault> {
+    let .Some(cur) = current else { return .Err(.NoModel) }
+    if cur.uri != expected.uri { return .Err(.UriChanged) }
+    if cur.version != expected.version { return .Err(.VersionChanged) }
+    if cur.text != expected.text { return .Err(.TextChanged) }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation sources and tokens
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct RenameCancellationToken {
+    pub cancelled: bool
+}
+
+pub fn RenameCancellationToken.none() -> RenameCancellationToken { RenameCancellationToken { cancelled: false } }
+
+pub fn RenameCancellationToken.cancelled_token() -> RenameCancellationToken { RenameCancellationToken { cancelled: true } }
+
+pub fn rename_token_is_cancelled(t: RenameCancellationToken) -> bool { t.cancelled }
+
+/// Cancellation source hierarchy from `RenameController`: one parent source prevents
+/// reentrant renames, `resolve` cancels part 1 (position/value/range editor state) and
+/// `provide` cancels part 2 (rename edits and the input field).
+@derive(Eq, Show)
+pub struct RenameCancellationSource {
+    pub parent_cancelled: bool
+    pub resolve_cancelled: bool
+    pub provide_cancelled: bool
+}
+
+pub fn RenameCancellationSource.new() -> RenameCancellationSource {
+    RenameCancellationSource { parent_cancelled: false, resolve_cancelled: false, provide_cancelled: false }
+}
+
+pub fn RenameCancellationSource.cancel_all(move s: RenameCancellationSource) -> RenameCancellationSource {
+    s.parent_cancelled = true
+    s.resolve_cancelled = true
+    s.provide_cancelled = true
+    s
+}
+
+pub fn RenameCancellationSource.cancel_resolve(move s: RenameCancellationSource) -> RenameCancellationSource {
+    s.resolve_cancelled = true
+    s
+}
+
+pub fn RenameCancellationSource.cancel_provide(move s: RenameCancellationSource) -> RenameCancellationSource {
+    s.provide_cancelled = true
+    s
+}
+
+pub fn RenameCancellationSource.resolve_token(s: RenameCancellationSource) -> RenameCancellationToken {
+    RenameCancellationToken { cancelled: s.parent_cancelled || s.resolve_cancelled }
+}
+
+pub fn RenameCancellationSource.provide_token(s: RenameCancellationSource) -> RenameCancellationToken {
+    RenameCancellationToken { cancelled: s.parent_cancelled || s.provide_cancelled }
+}
+
+// ---------------------------------------------------------------------------
+// Provider registry and RenameSkeleton
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum RenameResolveOutcome {
+    Absent,
+    NoResult,
+    Reject { reason: str },
+    Location { range: RenameRange, text: str },
+}
+
+@derive(Eq, Show)
+pub struct RenameTextEdit {
+    pub uri: str
+    pub range: RenameRange
+    pub new_text: str
+}
+
+@derive(Eq, Show)
+pub struct RenameWorkspaceEdit {
+    pub edits: Vec<RenameTextEdit>
+}
+
+pub fn RenameWorkspaceEdit.empty() -> RenameWorkspaceEdit { RenameWorkspaceEdit { edits: [] } }
+
+pub fn RenameWorkspaceEdit.with_edit(edits: Vec<RenameTextEdit>) -> RenameWorkspaceEdit {
+    RenameWorkspaceEdit { edits: edits.clone() }
+}
+
+@derive(Eq, Show)
+pub enum RenameProvideOutcome {
+    NoResult,
+    Reject { reason: str },
+    Edits { edit: RenameWorkspaceEdit },
+}
+
+/// Ordered rename provider entry. `resolve` is `Option`: `.None` models a provider
+/// without `resolveRenameLocation`, which terminates skeleton resolution and resets
+/// the rename provider index to zero. `provide` is likewise optional.
+@derive(Eq, Show)
+pub struct RenameProvider {
+    pub id: str
+    pub resolve: Option<RenameResolveOutcome>,
+    pub provide: Option<RenameProvideOutcome>,
+}
+
+pub fn RenameProvider.new(p_id: str, p_resolve: Option<RenameResolveOutcome>, p_provide: Option<RenameProvideOutcome>) -> RenameProvider {
+    RenameProvider { id: p_id.clone(), resolve: p_resolve.clone(), provide: p_provide.clone() }
+}
+
+@derive(Eq, Show)
+pub struct RenameEditsResult {
+    pub edit: RenameWorkspaceEdit
+    pub reject_reason: Option<str>
+    pub provider: Option<str>
+}
+
+/// Mirrors private `RenameSkeleton` in `browser/rename.ts`.
+@derive(Eq, Show)
+pub struct RenameSkeleton {
+    pub providers: Vec<RenameProvider>,
+    pub provider_rename_idx: u64,
+}
+
+pub fn RenameSkeleton.new(providers: [RenameProvider]) -> RenameSkeleton {
+    let out: Vec<RenameProvider> = []
+    for p in providers { out.push(p.clone()) }
+    RenameSkeleton { providers: out, provider_rename_idx: 0u64 }
+}
+
+pub fn RenameSkeleton.has_provider(s: RenameSkeleton) -> bool {
+    s.providers.len() > 0u64
+}
+
+/// `hasProvider(registry, model)`.
+pub fn rename_has_provider(providers: [RenameProvider], model: RenameModel) -> bool {
+    let _ = model
+    providers.len() > 0u64
+}
+
+pub fn RenameSkeleton.provider_count(s: RenameSkeleton) -> u64 { s.providers.len() }
+
+/// `RenameSkeleton.resolveRenameLocation`: ask ordered providers that implement
+/// `resolveRenameLocation`; the first location without rejectReason wins and keeps
+/// its provider index for `provideRenameEdits`. If all are absent/no-result/rejected,
+/// fall back to the word under the cursor and join rejection reasons with newlines.
+pub fn RenameSkeleton.resolve_rename_location(
+    mut s: RenameSkeleton,
+    model: RenameModel,
+    position: RenamePosition,
+    token: RenameCancellationToken,
+) -> Result<RenameLocationResult, RenameFault> {
+    let rejects: Vec<str> = []
+    let i = s.provider_rename_idx
+    let stopped = false
+    while i < s.providers.len() && !stopped {
+        if token.cancelled { return .Err(.Cancelled) }
+        let provider = s.providers[i].clone()
+        match provider.resolve {
+            .None => { stopped = true }
+            .Some(.Absent) => { stopped = true }
+            .Some(.NoResult) => {}
+            .Some(.Reject { reason }) => rejects.push(reason)
+            .Some(.Location { range, text }) => {
+                s.provider_rename_idx = i
+                return .Ok(RenameLocationResult { range, text, reject_reason: .None })
+            }
+        }
+        if !stopped { i += 1u64 }
+    }
+    // No provider prepared a location: rely on the word under the cursor and reset
+    // the provider index to the first provider.
+    s.provider_rename_idx = 0u64
+    if token.cancelled { return .Err(.Cancelled) }
+    let joined: Option<str> = if rejects.len() > 0u64 {
+        .Some(std.text.join(rejects, "\n"))
+    } else {
+        .None
+    }
+    match model.word_at_position(position) {
+        .None => .Ok(RenameLocationResult {
+            range: RenameRange.from_position(position),
+            text: "",
+            reject_reason: joined,
+        }),
+        .Some(w) => .Ok(RenameLocationResult {
+            range: RenameRange { start_line: position.line, start_col: w.start_col, end_line: position.line, end_col: w.end_col },
+            text: w.word,
+            reject_reason: joined,
+        }),
+    }
+}
+
+/// `RenameSkeleton.provideRenameEdits`: start at the provider that resolved the
+/// location (or provider zero) and fall back in order on "No result." and
+/// rejectReason. Cancellation stops the chain immediately.
+pub fn RenameSkeleton.provide_rename_edits(
+    mut s: RenameSkeleton,
+    model: RenameModel,
+    position: RenamePosition,
+    new_name: str,
+    token: RenameCancellationToken,
+) -> Result<RenameEditsResult, RenameFault> {
+    let rejects: Vec<str> = []
+    let i = s.provider_rename_idx
+    while i < s.providers.len() {
+        if token.cancelled { return .Err(.Cancelled) }
+        let provider = s.providers[i].clone()
+        let outcome = match provider.provide {
+            .None => RenameProvideOutcome.NoResult
+            .Some(o) => o
+        }
+        match outcome {
+            .NoResult => rejects.push(RENAME_NO_RESULT.clone())
+            .Reject { reason } => rejects.push(reason)
+            .Edits { edit } => {
+                s.provider_rename_idx = i
+                return .Ok(RenameEditsResult { edit, reject_reason: .None, provider: .Some(provider.id) })
+            }
+        }
+        i += 1u64
+    }
+    s.provider_rename_idx = i
+    let joined: Option<str> = if rejects.len() > 0u64 {
+        .Some(std.text.join(rejects, "\n"))
+    } else {
+        .None
+    }
+    .Ok(RenameEditsResult { edit: RenameWorkspaceEdit.empty(), reject_reason: joined, provider: .None })
+}
+
+// ---------------------------------------------------------------------------
+// Top-level API bridges: prepareRename, rawRename, rename
+// ---------------------------------------------------------------------------
+
+/// `prepareRename(registry, model, position, token)`.
+pub fn rename_prepare(
+    providers: [RenameProvider],
+    model: RenameModel,
+    position: RenamePosition,
+    token: RenameCancellationToken,
+) -> Result<RenameLocationResult, RenameFault> {
+    let s = RenameSkeleton.new(providers)
+    s.resolve_rename_location(model, position, token)
+}
+
+/// `_executePrepareRename`: throws (returns an error) when the location has a rejectReason.
+pub fn rename_execute_prepare(
+    providers: [RenameProvider],
+    model: RenameModel,
+    position: RenamePosition,
+    token: RenameCancellationToken,
+) -> Result<RenameLocationResult, RenameRangeResult> {
+    match rename_prepare(providers, model, position, token) {
+        .Ok(loc) => match loc.reject_reason {
+            .Some(reason) => .Err(RenameRangeResult { range: loc.range, error: .Some(reason.clone()) })
+            .None => .Ok(loc)
+        }
+        .Err(_) => .Err(RenameRangeResult {
+            range: RenameRange.from_position(position),
+            error: .Some("cancelled"),
+        })
+    }
+}
+
+/// `rawRename(registry, model, position, newName, token)`: no prepare step.
+pub fn rename_raw(
+    providers: [RenameProvider],
+    model: RenameModel,
+    position: RenamePosition,
+    new_name: str,
+    token: RenameCancellationToken,
+) -> Result<RenameEditsResult, RenameFault> {
+    let s = RenameSkeleton.new(providers)
+    s.provide_rename_edits(model, position, new_name, token)
+}
+
+/// `rename(registry, model, position, newName)`: resolve first; a location rejection
+/// stops before any provider is asked for edits.
+pub fn rename_symbol(
+    providers: [RenameProvider],
+    model: RenameModel,
+    position: RenamePosition,
+    new_name: str,
+    token: RenameCancellationToken,
+) -> Result<RenameEditsResult, RenameFault> {
+    let s = RenameSkeleton.new(providers)
+    let loc = s.resolve_rename_location(model.clone(), position, token)?
+    match loc.reject_reason {
+        .Some(reason) => .Ok(RenameEditsResult {
+            edit: RenameWorkspaceEdit.empty(),
+            reject_reason: .Some(reason),
+            provider: .None,
+        })
+        .None => s.provide_rename_edits(model, position, new_name, token)
+    }
+}
+
+/// `_executeDocumentRenameProvider` API bridge: same as `rename`, refusing a
+/// cancelled token before touching providers.
+pub fn rename_execute_document_provider(
+    providers: [RenameProvider],
+    model: RenameModel,
+    position: RenamePosition,
+    new_name: str,
+    token: RenameCancellationToken,
+) -> Result<RenameEditsResult, RenameFault> {
+    if token.cancelled { return .Err(.Cancelled) }
+    rename_symbol(providers, model, position, new_name, token)
+}
+
+// ---------------------------------------------------------------------------
+// Edit validation, conflict detection and undo-stop apply plan
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct RenameValidatedEdit {
+    pub uri: str
+    pub range: RenameRange
+    pub new_text: str
+    pub byte_start: u64
+    pub byte_end: u64
+    pub version: i64
+}
+
+priv fn rename_find_doc(docs: [RenameModel], uri: str) -> Option<RenameModel> {
+    for d in docs {
+        if d.uri == uri { return .Some(d.clone()) }
+    }
+    .None
+}
+
+priv fn rename_edit_byte_range(doc: RenameModel, r: RenameRange) -> Option<(u64, u64)> {
+    if !r.is_valid() { return .None }
+    let starts = line_starts(doc.text)
+    if r.start_line > starts.len() || r.end_line > starts.len() { return .None }
+    let .Some(s) = position_to_byte(doc.text, starts, r.start_line - 1u64, r.start_col - 1u64, .Utf16) else { return .None }
+    let .Some(e) = position_to_byte(doc.text, starts, r.end_line - 1u64, r.end_col - 1u64, .Utf16) else { return .None }
+    if s > e { return .None }
+    .Some((s, e))
+}
+
+pub fn RenameValidatedEdit.overlaps(a: RenameValidatedEdit, b: RenameValidatedEdit) -> bool {
+    if a.uri != b.uri { return false }
+    let a_empty = a.byte_start == a.byte_end
+    let b_empty = b.byte_start == b.byte_end
+    if a_empty && b_empty { return a.byte_start == b.byte_start }
+    if a_empty { return a.byte_start >= b.byte_start && a.byte_start <= b.byte_end }
+    if b_empty { return b.byte_start >= a.byte_start && b.byte_start <= a.byte_end }
+    a.byte_start < b.byte_end && b.byte_start < a.byte_end
+}
+
+/// Validate every workspace edit against the exact document snapshot and reject
+/// conflicting or overlapping edits in the same document. Same-range edits are
+/// always conflicts (even with identical text, because a rename emits each site once).
+pub fn rename_validate_edits(
+    edit: RenameWorkspaceEdit,
+    documents: [RenameModel],
+) -> Result<Vec<RenameValidatedEdit>, RenameFault> {
+    let out: Vec<RenameValidatedEdit> = []
+    for i in 0..edit.edits.len() {
+        let e = edit.edits[i].clone()
+        let .Some(doc) = rename_find_doc(documents, e.uri.clone()) else {
+            return .Err(.UnknownDocument { edit: i })
+        }
+        let .Some((s, en)) = rename_edit_byte_range(doc.clone(), e.range) else {
+            return .Err(.InvalidRange { edit: i })
+        }
+        out.push(RenameValidatedEdit {
+            uri: e.uri
+            range: e.range
+            new_text: e.new_text
+            byte_start: s
+            byte_end: en
+            version: doc.version
+        })
+    }
+    for i in 0..out.len() {
+        for j in i + 1u64..out.len() {
+            let a = out[i].clone()
+            let b = out[j].clone()
+            if a.uri == b.uri && a.byte_start == b.byte_start && a.byte_end == b.byte_end {
+                return .Err(.ConflictingEdits { first: i, second: j })
+            }
+            if a.overlaps(b) {
+                return .Err(.OverlappingEdits { first: i, second: j })
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// A rename input must produce a non-whitespace name different from the current one.
+pub fn rename_new_name_acceptable(current_name: str, new_name: str) -> bool {
+    if new_name == current_name { return false }
+    std.text.trim(new_name.clone()).len() > 0u64
+}
+
+@derive(Eq, Show)
+pub struct RenameApplyPlan {
+    pub edits: Vec<RenameValidatedEdit>
+    pub old_name: str
+    pub new_name: str
+    pub label: str
+    pub quotable_label: str
+    pub code: str
+    pub reason: str
+    pub show_preview: bool
+    pub respect_auto_save_config: bool
+    pub undo_group: u64
+    pub undo_stop_before: bool
+    pub undo_stop_after: bool
+    pub undo_stops: Vec<u64>
+}
+
+/// Build the single undo-stop group for a rename. All edits share one group id and
+/// are bracketed by a before and after undo stop, so undo removes the whole rename
+/// in one step and redo restores it. Preview is enabled only when supported and asked.
+pub fn rename_build_apply_plan(
+    edit: RenameWorkspaceEdit,
+    old_name: str,
+    new_name: str,
+    support_preview: bool,
+    wants_preview: bool,
+    documents: [RenameModel],
+    undo_group: u64,
+) -> Result<RenameApplyPlan, RenameFault> {
+    if std.text.trim(new_name.clone()).len() == 0u64 { return .Err(.InvalidNewName) }
+    let validated = rename_validate_edits(edit, documents)?
+    let label = std.text.concat(
+        std.text.concat(std.text.concat(std.text.concat("Renaming '", old_name.clone()), "' to '"), new_name.clone()),
+        "'",
+    )
+    let quotable = std.text.concat(
+        std.text.concat(std.text.concat("Renaming ", old_name.clone()), " to "),
+        new_name.clone(),
+    )
+    let reason = std.text.concat(std.text.concat("rename:", old_name.clone()), new_name.clone())
+    .Ok(RenameApplyPlan {
+        edits: validated
+        old_name: old_name.clone()
+        new_name: new_name.clone()
+        label
+        quotable_label: quotable
+        code: RENAME_UNDO_CODE.clone()
+        reason
+        show_preview: support_preview && wants_preview
+        respect_auto_save_config: true
+        undo_group
+        undo_stop_before: true
+        undo_stop_after: true
+        undo_stops: [undo_group, undo_group + 1u64]
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Rename input field (headless `RenameWidget`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RenameTriggerKind {
+    Automatic,
+    Invoke,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RenameNewNameSource {
+    InputField,
+    RenameSuggestion,
+    UserEditedRenameSuggestion,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RenameButtonState {
+    None,
+    Sparkle,
+    Stop,
+}
+
+@derive(Eq, Show)
+pub struct RenameWidgetStats {
+    pub n_rename_suggestions: u64,
+    pub source: RenameNewNameSource,
+    pub time_before_first_input_field_edit: Option<u64>,
+    pub n_rename_suggestions_invocations: u64,
+    pub had_automatic_rename_suggestions_invocation: bool,
+}
+
+@derive(Eq, Show)
+pub struct RenameWidgetResult {
+    pub new_name: str,
+    pub wants_preview: bool,
+    pub stats: RenameWidgetStats,
+}
+
+@derive(Eq, Show)
+pub struct RenameSuggestion {
+    pub new_symbol_name: str,
+}
+
+@derive(Eq, Show)
+pub enum RenameSuggestionOutcome {
+    Fulfilled { value: Option<Vec<RenameSuggestion>> },
+    Rejected,
+}
+
+@derive(Eq, Show)
+pub struct RenameSuggestionProvider {
+    pub supports_automatic: bool,
+    pub outcome: RenameSuggestionOutcome,
+}
+
+/// Headless state of `RenameWidget` / `RenameCandidateListView` / input with button.
+@derive(Eq, Show)
+pub struct RenameInputField {
+    pub active: bool,
+    pub visible: bool,
+    pub where: RenameRange,
+    pub current_name: str,
+    pub input_value: str,
+    pub selection_start: u64,
+    pub selection_end: u64,
+    pub support_preview: bool,
+    pub has_suggestion_providers: bool,
+    pub button_state: RenameButtonState,
+    pub candidates: Vec<str>,
+    pub focused: Option<u64>,
+    pub editing_candidate: bool,
+    pub time_before_first_input_field_edit: Option<u64>,
+    pub elapsed_since_open: u64,
+    pub n_rename_suggestions_invocations: u64,
+    pub had_automatic_rename_suggestions_invocation: bool,
+    pub candidate_providers_cancelled: bool,
+    pub accepted: bool,
+    pub cancelled: bool,
+    pub focus_editor_requested: bool,
+    pub selection_applied: bool,
+    pub layout_count: u64,
+}
+
+pub fn RenameInputField.new() -> RenameInputField {
+    RenameInputField {
+        active: false
+        visible: false
+        where: RenameRange { start_line: 1u64, start_col: 1u64, end_line: 1u64, end_col: 1u64 }
+        current_name: ""
+        input_value: ""
+        selection_start: 0u64
+        selection_end: 0u64
+        support_preview: false
+        has_suggestion_providers: false
+        button_state: .None
+        candidates: []
+        focused: .None
+        editing_candidate: false
+        time_before_first_input_field_edit: .None
+        elapsed_since_open: 0u64
+        n_rename_suggestions_invocations: 0u64
+        had_automatic_rename_suggestions_invocation: false
+        candidate_providers_cancelled: false
+        accepted: false
+        cancelled: false
+        focus_editor_requested: false
+        selection_applied: false
+        layout_count: 0u64
+    }
+}
+
+/// `RenameWidget._getSelection`: select only the part of the symbol covered by a
+/// non-empty, single-line editor selection contained in the rename range; otherwise
+/// select the whole current name.
+pub fn rename_input_selection(where: RenameRange, current_name: str, selection: RenameRange) -> (u64, u64) {
+    let len = current_name.len()
+    if !selection.is_empty() && !selection.spans_multiple_lines() && where.contains_range(selection) {
+        let start = if selection.start_col > where.start_col { selection.start_col - where.start_col } else { 0u64 }
+        let end_col_capped = if selection.end_col < where.end_col { selection.end_col } else { where.end_col }
+        let end = if end_col_capped >= where.start_col { end_col_capped - where.start_col } else { 0u64 }
+        let end_clamped = if end > len { len } else { end }
+        let start_clamped = if start > len { len } else { start }
+        if start_clamped <= end_clamped { return (start_clamped, end_clamped) }
+        (0u64, len)
+    }
+    (0u64, len)
+}
+
+/// Open the input field for a resolved rename location (`getInput` setup).
+pub fn rename_input_open(
+    move f: RenameInputField,
+    where: RenameRange,
+    current_name: str,
+    editor_selection: RenameRange,
+    support_preview: bool,
+    has_suggestion_providers: bool,
+) -> RenameInputField {
+    let (sel_start, sel_end) = rename_input_selection(where, current_name.clone(), editor_selection)
+    f.active = true
+    f.visible = true
+    f.where = where
+    f.current_name = current_name.clone()
+    f.input_value = current_name.clone()
+    f.selection_start = sel_start
+    f.selection_end = sel_end
+    f.support_preview = support_preview
+    f.has_suggestion_providers = has_suggestion_providers
+    f.button_state = if has_suggestion_providers { .Sparkle } else { .None }
+    f.candidates.clear()
+    f.focused = .None
+    f.editing_candidate = false
+    f.time_before_first_input_field_edit = .None
+    f.elapsed_since_open = 0u64
+    f.n_rename_suggestions_invocations = 0u64
+    f.had_automatic_rename_suggestions_invocation = false
+    f.candidate_providers_cancelled = false
+    f.accepted = false
+    f.cancelled = false
+    f.focus_editor_requested = false
+    f.layout_count += 1u64
+    f
+}
+
+/// `onDidInputChange` from a user edit: mark a focused suggestion as user-edited,
+/// record time before first edit once, cancel in-flight candidate providers and
+/// clear candidate focus.
+pub fn rename_input_edit(move f: RenameInputField, value: str, elapsed_ms: u64) -> RenameInputField {
+    if !f.active || f.accepted || f.cancelled { return f }
+    if f.focused != .None { f.editing_candidate = true }
+    if f.time_before_first_input_field_edit == .None { f.time_before_first_input_field_edit = .Some(elapsed_ms) }
+    f.elapsed_since_open = elapsed_ms
+    f.candidate_providers_cancelled = true
+    f.focused = .None
+    f.input_value = value.clone()
+    f
+}
+
+/// `focusNextRenameSuggestion`: wraps through candidates; leaves focus cleared and
+/// resets the input to the current name at the end/with no candidates.
+pub fn rename_input_focus_next(move f: RenameInputField) -> RenameInputField {
+    if f.candidates.len() == 0u64 {
+        f.input_value = f.current_name.clone()
+        return f
+    }
+    match f.focused {
+        .None => { f.focused = .Some(0u64) }
+        .Some(i) => {
+            if i + 1u64 >= f.candidates.len() {
+                f.focused = .None
+                f.input_value = f.current_name.clone()
+            } else {
+                f.focused = .Some(i + 1u64)
+            }
+        }
+    }
+    f
+}
+
+/// `focusPreviousRenameSuggestion`.
+pub fn rename_input_focus_previous(move f: RenameInputField) -> RenameInputField {
+    if f.candidates.len() == 0u64 {
+        f.input_value = f.current_name.clone()
+        return f
+    }
+    match f.focused {
+        .None => { f.focused = .Some(f.candidates.len() - 1u64) }
+        .Some(i) => {
+            if i == 0u64 {
+                f.focused = .None
+                f.input_value = f.current_name.clone()
+            } else {
+                f.focused = .Some(i - 1u64)
+            }
+        }
+    }
+    f
+}
+
+/// Cancel the input field, clearing candidates and asking the editor to focus.
+pub fn rename_input_cancel(move f: RenameInputField, focus_editor: bool) -> RenameInputField {
+    f.focused = .None
+    f.candidates.clear()
+    f.cancelled = true
+    f.accepted = false
+    f.visible = false
+    f.active = false
+    f.focus_editor_requested = focus_editor
+    f
+}
+
+/// Accept the input (`_currentAcceptInput`): focused candidate wins as
+/// `renameSuggestion`; otherwise the input value is `inputField` or, if a candidate
+/// was focused before editing, `userEditedRenameSuggestion`. Same name or
+/// whitespace-only cancels with editor focus. Preview is gated by support.
+pub fn rename_input_accept(move f: RenameInputField, wants_preview: bool) -> (RenameInputField, Option<RenameWidgetResult>) {
+    if !f.active || f.accepted || f.cancelled { return (f, .None) }
+    let n_suggestions = f.candidates.len()
+    let focused_candidate: Option<str> = match f.focused {
+        .Some(i) => if i < f.candidates.len() { .Some(f.candidates[i].clone()) } else { .None }
+        .None => .None
+    }
+    let new_name = f.input_value.clone()
+    let source = if f.editing_candidate { RenameNewNameSource.UserEditedRenameSuggestion } else { RenameNewNameSource.InputField }
+    match focused_candidate {
+        .Some(c) => { new_name = c; source = .RenameSuggestion }
+        .None => {}
+    }
+    if !rename_new_name_acceptable(f.current_name.clone(), new_name.clone()) {
+        let cancelled = rename_input_cancel(move f, true)
+        return (cancelled, .None)
+    }
+    f.accepted = true
+    f.visible = false
+    f.active = false
+    f.focused = .None
+    f.candidates.clear()
+    let result = RenameWidgetResult {
+        new_name
+        wants_preview: f.support_preview && wants_preview
+        stats: RenameWidgetStats {
+            n_rename_suggestions: n_suggestions
+            source
+            time_before_first_input_field_edit: f.time_before_first_input_field_edit
+            n_rename_suggestions_invocations: f.n_rename_suggestions_invocations
+            had_automatic_rename_suggestions_invocation: f.had_automatic_rename_suggestions_invocation
+        }
+    }
+    (f, .Some(result))
+}
+
+/// Mouse selection of a candidate: clears editing state and accepts without preview.
+pub fn rename_input_select_candidate(move f: RenameInputField, index: u64) -> (RenameInputField, Option<RenameWidgetResult>) {
+    if index >= f.candidates.len() { return (f, .None) }
+    f.focused = .Some(index)
+    f.editing_candidate = false
+    rename_input_accept(move f, false)
+}
+
+/// `requestRenameSuggestions`: Automatic only asks providers that support automatic
+/// suggestions; Invoke asks all. The filtered list is returned even when empty.
+pub fn rename_request_suggestions(
+    providers: [RenameSuggestionProvider],
+    trigger: RenameTriggerKind,
+) -> Vec<RenameSuggestionOutcome> {
+    let out: Vec<RenameSuggestionOutcome> = []
+    for p in providers {
+        if trigger is .Automatic && !p.supports_automatic { continue }
+        out.push(p.outcome.clone())
+    }
+    out
+}
+
+/// Start a candidate request (`_requestRenameCandidates`): empty candidate list
+/// shows the sparkle button and records no invocation; otherwise automatic requests
+/// set the automatic flag, invocation count increments and the button shows stop.
+pub fn rename_input_start_suggestion_request(
+    move f: RenameInputField,
+    trigger: RenameTriggerKind,
+    providers: [RenameSuggestionProvider],
+) -> (RenameInputField, Vec<RenameSuggestionOutcome>) {
+    if !f.has_suggestion_providers { return (f, []) }
+    f.candidate_providers_cancelled = false
+    let outcomes = rename_request_suggestions(providers, trigger)
+    if outcomes.len() == 0u64 {
+        f.button_state = .Sparkle
+        return (f, outcomes)
+    }
+    if trigger is .Automatic { f.had_automatic_rename_suggestions_invocation = true }
+    f.n_rename_suggestions_invocations += 1u64
+    f.button_state = .Stop
+    (f, outcomes)
+}
+
+/// Complete a candidate request (`_updateRenameCandidates`): rejected/failed provider
+/// promises are ignored (`Promise.allSettled`), names are deduplicated keeping the
+/// first, whitespace-only/current/input/already-seen names are filtered, valid names
+/// are appended to the candidate list and the button returns to sparkle.
+pub fn rename_input_finish_suggestion_request(
+    move f: RenameInputField,
+    outcomes: [RenameSuggestionOutcome],
+) -> RenameInputField {
+    f.button_state = .Sparkle
+    let flattened: Vec<RenameSuggestion> = []
+    for o in outcomes {
+        match o {
+            .Fulfilled { value } => match value {
+                .Some(list) => { for s in list { flattened.push(s.clone()) } }
+                .None => {}
+            }
+            .Rejected => {}
+        }
+    }
+    let distinct: Vec<RenameSuggestion> = []
+    for s in flattened {
+        let seen = false
+        for d in distinct {
+            if d.new_symbol_name == s.new_symbol_name { seen = true }
+        }
+        if !seen { distinct.push(s.clone()) }
+    }
+    let fresh: Vec<RenameSuggestion> = []
+    for s in distinct {
+        let name = s.new_symbol_name.clone()
+        if std.text.trim(name.clone()).len() == 0u64 { continue }
+        if name == f.input_value || name == f.current_name { continue }
+        let already = false
+        for c in f.candidates {
+            if c == name { already = true }
+        }
+        if !already { fresh.push(s.clone()) }
+    }
+    if fresh.len() < 1u64 { return f }
+    for s in fresh { f.candidates.push(s.new_symbol_name.clone()) }
+    f.layout_count += 1u64
+    f
+}
+
+// ---------------------------------------------------------------------------
+// RenameController / session with cancellation, stale-model, apply guards
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RenamePhase {
+    Idle,
+    Resolving,
+    AwaitingInput,
+    Editing,
+    Providing,
+    Ready,
+    Applied,
+    Cancelled,
+    Failed,
+    Done,
+}
+
+/// Headless state machine for `RenameController.run`. Every async boundary is a
+/// method that re-checks cancellation and the stale-model guard before proceeding.
+@derive(Eq, Show)
+pub struct RenameSession {
+    pub phase: RenamePhase,
+    pub model: RenameModel,
+    pub position: RenamePosition,
+    pub skeleton: RenameSkeleton,
+    pub location: Option<RenameLocationResult>,
+    pub input: RenameInputField,
+    pub pending_new_name: Option<str>,
+    pub wants_preview: bool,
+    pub edits: Option<RenameWorkspaceEdit>,
+    pub plan: Option<RenameApplyPlan>,
+    pub reject_reason: Option<str>,
+    pub message: Option<str>,
+    pub focus_editor: bool,
+}
+
+/// Start a rename: no provider exits early; resolve location; a rejected
+/// location posts a message and stops before creating the input field.
+pub fn rename_session_begin(
+    model: RenameModel,
+    position: RenamePosition,
+    providers: [RenameProvider],
+    token: RenameCancellationToken,
+) -> RenameSession {
+    let skeleton = RenameSkeleton.new(providers)
+    let session = RenameSession {
+        phase: .Resolving
+        model: model.clone()
+        position
+        skeleton
+        location: .None
+        input: RenameInputField.new()
+        pending_new_name: .None
+        wants_preview: false
+        edits: .None
+        plan: .None
+        reject_reason: .None
+        message: .None
+        focus_editor: false
+    }
+    if token.cancelled {
+        let s = session
+        s.phase = .Cancelled
+        return s
+    }
+    if !session.skeleton.has_provider() {
+        let s = session
+        s.phase = .Done
+        return s
+    }
+    let s = session
+    match s.skeleton.resolve_rename_location(model, position, token) {
+        .Err(_) => { s.phase = .Cancelled }
+        .Ok(loc) => match loc.reject_reason {
+            .Some(reason) => {
+                s.message = .Some(reason.clone())
+                s.reject_reason = .Some(reason.clone())
+                s.phase = .Done
+            }
+            .None => {
+                s.location = .Some(loc)
+                s.phase = .AwaitingInput
+            }
+        }
+    }
+    s
+}
+
+/// Open the input field for the resolved location (`getInput`). Returns false when
+/// the session is not awaiting input or the token was cancelled (which cancels).
+pub fn rename_session_open_input(
+    mut s: RenameSession,
+    editor_selection: RenameRange,
+    support_preview: bool,
+    has_suggestion_providers: bool,
+    token: RenameCancellationToken,
+) -> bool {
+    if token.cancelled { s.phase = .Cancelled; return false }
+    if !(s.phase is .AwaitingInput) { return false }
+    let .Some(loc) = s.location.clone() else { s.phase = .Failed; return false }
+    s.input = rename_input_open(
+        s.input.clone(),
+        loc.range,
+        loc.text,
+        editor_selection,
+        support_preview,
+        has_suggestion_providers,
+    )
+    s.phase = .Editing
+    true
+}
+
+/// Accept the input field result and transition to Providing. A cancelled/rejected
+/// input focuses the editor and finishes without querying edits.
+pub fn rename_session_accept_input(mut s: RenameSession, wants_preview: bool) -> bool {
+    if !(s.phase is .Editing) { return false }
+    let (field, result) = rename_input_accept(s.input.clone(), wants_preview)
+    s.input = field
+    match result {
+        .None => {
+            s.focus_editor = s.input.focus_editor_requested
+            s.phase = .Done
+            false
+        }
+        .Some(r) => {
+            s.pending_new_name = .Some(r.new_name)
+            s.wants_preview = r.wants_preview
+            s.phase = .Providing
+            true
+        }
+    }
+}
+
+/// Compute rename edits, guarding cancellation and the stale model both before and
+/// after the provider call (the model may change while edits are computed).
+pub fn rename_session_provide_edits(
+    mut s: RenameSession,
+    current_model: Option<RenameModel>,
+    token: RenameCancellationToken,
+) -> Result<(), RenameFault> {
+    if token.cancelled { s.phase = .Cancelled; return .Err(.Cancelled) }
+    match rename_check_model(s.model.clone(), current_model) {
+        .Ok(()) => {}
+        .Err(_) => { s.phase = .Failed; s.message = .Some("stale model".clone()); return .Err(.StaleModel) }
+    }
+    if !(s.phase is .Providing) { s.phase = .Failed; return .Err(.BadState) }
+    let .Some(new_name) = s.pending_new_name.clone() else { s.phase = .Failed; return .Err(.BadState) }
+    match s.skeleton.provide_rename_edits(s.model.clone(), s.position, new_name, token) {
+        .Err(_) => { s.phase = .Cancelled; return .Err(.Cancelled) }
+        .Ok(res) => match res.reject_reason {
+            .Some(reason) => {
+                s.reject_reason = .Some(reason.clone())
+                s.message = .Some(reason)
+                s.phase = .Done
+                .Ok(())
+            }
+            .None => {
+                // Guard against cancellation/staleness that arrived with the result.
+                if token.cancelled { s.phase = .Cancelled; return .Err(.Cancelled) }
+                match rename_check_model(s.model.clone(), current_model) {
+                    .Ok(()) => {}
+                    .Err(_) => { s.phase = .Failed; return .Err(.StaleModel) }
+                }
+                s.edits = .Some(res.edit)
+                s.phase = .Ready
+                .Ok(())
+            }
+        }
+    }
+}
+
+/// Validate/compute the apply plan, guarding cancellation, stale model and edit
+/// conflicts before producing the undo-stop group. Edits from other documents use
+/// the snapshots in `documents`.
+pub fn rename_session_prepare_apply(
+    mut s: RenameSession,
+    current_model: Option<RenameModel>,
+    documents: [RenameModel],
+    token: RenameCancellationToken,
+    undo_group: u64,
+) -> Result<(), RenameFault> {
+    if token.cancelled { s.phase = .Cancelled; return .Err(.Cancelled) }
+    match rename_check_model(s.model.clone(), current_model) {
+        .Ok(()) => {}
+        .Err(_) => { s.phase = .Failed; return .Err(.StaleModel) }
+    }
+    if !(s.phase is .Ready) { s.phase = .Failed; return .Err(.BadState) }
+    let .Some(edit) = s.edits.clone() else { s.phase = .Failed; return .Err(.NoEdits) }
+    let .Some(new_name) = s.pending_new_name.clone() else { s.phase = .Failed; return .Err(.BadState) }
+    let old_name = match s.location.clone() {
+        .Some(l) => l.text
+        .None => "".clone()
+    }
+    match rename_build_apply_plan(edit, old_name, new_name, s.input.support_preview, s.wants_preview, documents, undo_group) {
+        .Ok(plan) => {
+            if token.cancelled { s.phase = .Cancelled; return .Err(.Cancelled) }
+            s.plan = .Some(plan)
+            .Ok(())
+        }
+        .Err(fault) => {
+            s.phase = .Failed
+            .Err(fault)
+        }
+    }
+}
+
+/// Commit the prepared apply plan (the bulk-edit service applies its edits as one
+/// undo-stop group). Returns None unless the session reached Ready/Applied.
+pub fn rename_session_commit(mut s: RenameSession) -> Option<RenameApplyPlan> {
+    if !(s.phase is .Ready) { return .None }
+    let plan = s.plan.clone()?
+    s.phase = .Applied
+    .Some(plan)
+}
+
+/// Apply a workspace edit directly with guards: token cancellation, exact model
+/// staleness check, validation/conflict detection and undo-stop plan construction.
+pub fn rename_guarded_apply(
+    expected_model: RenameModel,
+    current_model: Option<RenameModel>,
+    edit: RenameWorkspaceEdit,
+    old_name: str,
+    new_name: str,
+    support_preview: bool,
+    wants_preview: bool,
+    documents: [RenameModel],
+    token: RenameCancellationToken,
+    undo_group: u64,
+) -> Result<RenameApplyPlan, RenameFault> {
+    if token.cancelled { return .Err(.Cancelled) }
+    match rename_check_model(expected_model, current_model) {
+        .Ok(()) => {}
+        .Err(_) => return .Err(.StaleModel)
+    }
+    if token.cancelled { return .Err(.Cancelled) }
+    rename_build_apply_plan(edit, old_name, new_name, support_preview, wants_preview, documents, undo_group)
+}
+

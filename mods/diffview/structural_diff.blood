@@ -1,0 +1,963 @@
+// Ported from VS Code 1.151.0
+//   src/vs/editor/contrib/structuralDiff/common/structuralDiff.ts
+//   src/vs/editor/contrib/structuralDiff/common/structuralDiff.contribution.ts
+//   src/vs/editor/common/languages.ts (structural diff interfaces, SymbolKind)
+//   src/vs/editor/common/core/range.ts (clamping / containment helpers used above)
+// Copyright (c) Microsoft Corporation. MIT License (see THIRD-PARTY-NOTICES.md in this folder).
+//
+// Structural diffs: compute a character text diff, offer its paired changes as a context to
+// providers in selector order, validate every provider result against the documented contract,
+// and report/skip failing providers. The renderer command resolves both model references and
+// always disposes them, even when resolving the modified model fails.
+//
+// Unlike the line diff in this package, positions in this file count UTF-16 code units, exactly
+// like VS Code's text model (`Range` / `Position` there are UTF-16 based). The text diff is the
+// package's Myers/dynamic-programming sequence diff run over the UTF-16 code units of both
+// documents, and offsets are mapped back to one-based line/UTF-16-column positions.
+
+namespace aorta.diffview
+
+// ---------------------------------------------------------------------------------------------
+// Structural-diff positions, ranges and text model
+
+/// One-based line and UTF-16 column pair (the unit used by VS Code's `Position`).
+@derive(Copy, Eq, Show)
+pub struct SdPosition {
+    pub line: u64
+    pub col: u64
+}
+
+pub fn SdPosition.is_before(a: SdPosition, b: SdPosition) -> bool {
+    a.line < b.line || (a.line == b.line && a.col < b.col)
+}
+
+pub fn SdPosition.is_before_or_equal(a: SdPosition, b: SdPosition) -> bool {
+    a.line < b.line || (a.line == b.line && a.col <= b.col)
+}
+
+pub fn SdPosition.equals(a: SdPosition, b: SdPosition) -> bool {
+    a.line == b.line && a.col == b.col
+}
+
+/// One-based line/UTF-16-column range; end is exclusive, matching VS Code's `Range`.
+@derive(Copy, Eq, Show)
+pub struct SdRange {
+    pub start_line: u64
+    pub start_col: u64
+    pub end_line: u64
+    pub end_col: u64
+}
+
+pub fn SdRange.new(start_line: u64, start_col: u64, end_line: u64, end_col: u64) -> SdRange {
+    SdRange { start_line, start_col, end_line, end_col }
+}
+
+pub fn SdRange.from_positions(a: SdPosition, b: SdPosition) -> SdRange {
+    SdRange { start_line: a.line, start_col: a.col, end_line: b.line, end_col: b.col }
+}
+
+pub fn SdRange.start(r: SdRange) -> SdPosition { SdPosition { line: r.start_line, col: r.start_col } }
+pub fn SdRange.end(r: SdRange) -> SdPosition { SdPosition { line: r.end_line, col: r.end_col } }
+
+pub fn SdRange.is_empty(r: SdRange) -> bool {
+    r.start_line == r.end_line && r.start_col == r.end_col
+}
+
+pub fn SdRange.equals(a: SdRange, b: SdRange) -> bool {
+    a.start_line == b.start_line && a.start_col == b.start_col
+        && a.end_line == b.end_line && a.end_col == b.end_col
+}
+
+pub fn SdRange.contains_range(outer: SdRange, inner: SdRange) -> bool {
+    outer.start().is_before_or_equal(inner.start()) && inner.end().is_before_or_equal(outer.end())
+}
+
+pub fn SdRange.are_intersecting(a: SdRange, b: SdRange) -> bool {
+    a.start().is_before(b.end()) && b.start().is_before(a.end())
+}
+
+pub fn SdRange.compare_start(a: SdRange, b: SdRange) -> i64 {
+    if a.start_line < b.start_line || (a.start_line == b.start_line && a.start_col < b.start_col) { -1i64 }
+    else if a.start_line == b.start_line && a.start_col == b.start_col { 0i64 }
+    else { 1i64 }
+}
+
+pub fn SdRange.format(r: SdRange) -> str {
+    "[${r.start_line},${r.start_col} -> ${r.end_line},${r.end_col}]"
+}
+
+fn sd_utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if d.c.to_u64() > 65535u64 { n += 2u64 } else { n += 1u64 }
+        if d.len == 0u64 { break }
+        i += d.len
+    }
+    n
+}
+
+/// A text document with VS Code model semantics (UTF-16 columns, versions, disposal, language).
+pub struct SdTextModel {
+    pub text: str = ""
+    pub lines: Vec<str> = [""]
+    pub line_starts: Vec<u64> = [0u64]
+    pub total_utf16: u64 = 0u64
+    pub version: u64 = 1u64
+    pub disposed: bool = false
+    pub scheme: str = ""
+    pub name: str = "file.ts"
+}
+
+pub fn SdTextModel.new(text: str, scheme: str, name: str) -> SdTextModel {
+    let m = SdTextModel { scheme: scheme.clone(), name: name.clone() }
+    m.rebuild(text.clone())
+    m
+}
+
+pub fn SdTextModel.rebuild(mut m: SdTextModel, move text: str) {
+    m.text = text
+    m.lines = []
+    m.line_starts = []
+    let line = ""
+    let line_start: u64 = 0u64
+    let off: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m.text.len() {
+        let b = m.text.byte(i)
+        if b == 10u8 {
+            m.lines.push(line)
+            m.line_starts.push(line_start)
+            line = ""
+            off += 1u64
+            line_start = off
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(m.text, i)
+            let step: u64 = if d.len == 0u64 { 1u64 } else { d.len }
+            line.push(m.text[i..i + step])
+            if d.c.to_u64() > 65535u64 { off += 2u64 } else { off += 1u64 }
+            i += step
+        }
+    }
+    m.lines.push(line)
+    m.line_starts.push(line_start)
+    m.total_utf16 = off
+}
+
+pub fn SdTextModel.get_value(m: SdTextModel) -> str { m.text.clone() }
+
+pub fn SdTextModel.set_value(mut m: SdTextModel, text: str) {
+    m.rebuild(text.clone())
+    m.version += 1u64
+}
+
+pub fn SdTextModel.dispose(mut m: SdTextModel) {
+    m.disposed = true
+}
+
+pub fn SdTextModel.get_full_model_range(m: SdTextModel) -> SdRange {
+    let last = m.lines.len()
+    let last_len = sd_utf16_len(m.lines[last - 1u64])
+    SdRange { start_line: 1u64, start_col: 1u64, end_line: last, end_col: last_len + 1u64 }
+}
+
+pub fn SdTextModel.get_offset_at(m: SdTextModel, line: u64, col: u64) -> u64 {
+    let ln: u64 = if line < 1u64 { 1u64 } else if line > m.lines.len() { m.lines.len() } else { line }
+    let len = sd_utf16_len(m.lines[ln - 1u64])
+    let c: u64 = if col < 1u64 { 1u64 } else if col > len + 1u64 { len + 1u64 } else { col }
+    m.line_starts[ln - 1u64] + c - 1u64
+}
+
+pub fn SdTextModel.get_position_at(m: SdTextModel, offset: u64) -> SdPosition {
+    let off: u64 = if offset > m.total_utf16 { m.total_utf16 } else { offset }
+    let ln: u64 = 1u64
+    while ln < m.line_starts.len() && m.line_starts[ln] <= off { ln += 1u64 }
+    SdPosition { line: ln, col: off - m.line_starts[ln - 1u64] + 1u64 }
+}
+
+/// `clampRange`: maps a range through UTF-16 offsets, so surrogate pairs are never split apart
+/// differently on the two sides of a paired change.
+pub fn SdTextModel.clamp_range(m: SdTextModel, r: SdRange) -> SdRange {
+    let s = m.get_position_at(m.get_offset_at(r.start_line, r.start_col))
+    let e = m.get_position_at(m.get_offset_at(r.end_line, r.end_col))
+    SdRange.from_positions(s, e)
+}
+
+/// `toValidRange`: the range only when it already lies within the document unchanged.
+pub fn SdTextModel.to_valid_range(m: SdTextModel, r: SdRange) -> Option<SdRange> {
+    let valid = m.clamp_range(r)
+    if SdRange.equals(valid, r) { .Some(valid) } else { .None }
+}
+
+pub fn SdTextModel.validate_range(m: SdTextModel, r: SdRange) -> SdRange {
+    m.clamp_range(r)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Structural diff model (languages.ts interfaces)
+
+@derive(Copy, Eq)
+pub enum SdClassification {
+    Other
+    Implementation
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub enum SdTag {
+    Test
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub enum SdTriBool {
+    True
+    False
+    NotBoolean
+}
+
+pub struct StructuralDiffItem {
+    /// `false` models a non-object item (`null`) so validation can reject it.
+    pub is_object: bool = true
+    pub name: str = ""
+    pub detail: Option<str> = .None
+    pub detail_is_string: bool = true
+    pub kind: SymbolKind = SymbolKind.Variable
+    pub kind_valid: bool = true
+    pub range: SdRange = SdRange { start_line: 1u64, start_col: 1u64, end_line: 1u64, end_col: 1u64 }
+    pub selection_range: Option<SdRange> = .None
+    pub selection_invalid_null: bool = false
+    pub selection_invalid_range: bool = false
+}
+
+pub fn StructuralDiffItem.new(name: str, kind: SymbolKind, range: SdRange) -> StructuralDiffItem {
+    StructuralDiffItem { is_object: true, name: name.clone(), detail: .None, detail_is_string: true, kind, kind_valid: true, range }
+}
+
+pub fn StructuralDiffItem.with_selection(item: StructuralDiffItem, range: SdRange) -> StructuralDiffItem {
+    let i = item.clone()
+    i.selection_range = .Some(range)
+    i
+}
+
+pub struct StructuralDiffCoverage {
+    pub text_change_index: i64 = 0i64
+    pub range: SdRange = SdRange { start_line: 1u64, start_col: 1u64, end_line: 1u64, end_col: 1u64 }
+    pub classification: SdClassification = .Other
+    pub classification_valid: bool = true
+    pub tags: Vec<SdTag> = []
+    pub tags_valid: bool = true
+}
+
+pub fn StructuralDiffCoverage.new(text_change_index: i64, range: SdRange, classification: SdClassification) -> StructuralDiffCoverage {
+    StructuralDiffCoverage { text_change_index, range, classification }
+}
+
+pub struct StructuralDiffNode {
+    pub id: str = ""
+    pub original_item: Option<StructuralDiffItem> = .None
+    pub modified_item: Option<StructuralDiffItem> = .None
+    pub original_changes: Vec<StructuralDiffCoverage> = []
+    pub modified_changes: Vec<StructuralDiffCoverage> = []
+    pub children: Vec<StructuralDiffNode> = []
+}
+
+pub fn StructuralDiffNode.new(id: str) -> StructuralDiffNode {
+    StructuralDiffNode { id: id.clone() }
+}
+
+pub struct StructuralDiff {
+    pub root: StructuralDiffNode = StructuralDiffNode {}
+    pub is_incomplete: SdTriBool = .False
+}
+
+@derive(Copy, Eq)
+pub struct SdChange {
+    pub original_range: SdRange = SdRange { start_line: 1u64, start_col: 1u64, end_line: 1u64, end_col: 1u64 }
+    pub modified_range: SdRange = SdRange { start_line: 1u64, start_col: 1u64, end_line: 1u64, end_col: 1u64 }
+}
+
+pub struct StructuralDiffContext {
+    pub changes: Vec<SdChange> = []
+}
+
+pub struct StructuralDiffResult {
+    pub root: StructuralDiffNode = StructuralDiffNode {}
+    pub is_incomplete: SdTriBool = .False
+    pub context: StructuralDiffContext = StructuralDiffContext {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text diff (paired character changes with UTF-16 range mapping)
+
+pub struct SdTextDiff {
+    pub changes: Vec<SdChange> = []
+    pub quit_early: bool = false
+}
+
+fn sd_utf16_units(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        let c = d.c.to_u64()
+        if c > 65535u64 {
+            let v = c - 65536u64
+            out.push((55296u64 + (v >> 10u64)).to_u32())
+            out.push((56320u64 + (v & 1023u64)).to_u32())
+        } else {
+            out.push(c.to_u32())
+        }
+        if d.len == 0u64 { break }
+        i += d.len
+    }
+    out
+}
+
+fn sd_slice_seq(move elements: Vec<u32>) -> Seq {
+    Seq { slice: true, elements: elements }
+}
+
+/// Computes paired character changes, limited by `maxComputationTimeMs`; a quit-early result has
+/// `quit_early = true`.
+pub fn compute_structural_text_diff(original: SdTextModel, modified: SdTextModel, max_computation_time_ms: u64) -> SdTextDiff {
+    if original.text == modified.text {
+        return SdTextDiff { changes: [], quit_early: false }
+    }
+    let s1 = sd_slice_seq(sd_utf16_units(original.text))
+    let s2 = sd_slice_seq(sd_utf16_units(modified.text))
+    let n = s1.elements.len()
+    let m = s2.elements.len()
+    let timeout = timeout_new(max_computation_time_ms)
+    let res = myers_compute(s1, s2, mut timeout)
+    let changes: Vec<SdChange> = []
+    let i: u64 = 0u64
+    while i < res.diffs.len() {
+        let d = res.diffs[i]
+        let ac = original.get_position_at(d.seq1.start)
+        let ae = original.get_position_at(d.seq1.end)
+        let bc = modified.get_position_at(d.seq2.start)
+        let be = modified.get_position_at(d.seq2.end)
+        changes.push(SdChange {
+            original_range: original.clamp_range(SdRange.from_positions(ac, ae))
+            modified_range: modified.clamp_range(SdRange.from_positions(bc, be))
+        })
+        i += 1u64
+    }
+    SdTextDiff { changes, quit_early: res.hit_timeout }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Providers, registry and compute
+
+@derive(Copy, Eq)
+pub enum SdSetting {
+    Missing
+    Integer(i64)
+    Text
+}
+
+pub fn sd_max_computation_time(setting: SdSetting) -> u64 {
+    let v: i64 = match setting {
+        .Missing => 5000i64
+        .Integer(x) => x
+        .Text => 5000i64
+    }
+    if v < 0i64 { 0u64 } else { v.to_u64() }
+}
+
+pub enum SdProviderKind {
+    CreateResult
+    CreateIncomplete
+    InvalidChild
+    Fixed(StructuralDiff)
+    Decline
+    Null
+    Throw(str)
+    Cancel
+    Pending
+}
+
+pub struct StructuralDiffProvider {
+    pub label: str = ""
+    pub scheme: Option<str> = .None
+    pub kind: SdProviderKind = SdProviderKind.Decline
+}
+
+pub struct StructuralDiffRegistry {
+    pub providers: Vec<StructuralDiffProvider> = []
+}
+
+pub fn StructuralDiffRegistry.new() -> StructuralDiffRegistry { StructuralDiffRegistry { providers: [] } }
+
+pub fn StructuralDiffRegistry.register(mut r: StructuralDiffRegistry, scheme: Option<str>, kind: SdProviderKind) {
+    r.providers.push(StructuralDiffProvider { label: "", scheme: scheme.clone(), kind: kind.clone() })
+}
+
+pub fn StructuralDiffRegistry.register_named(mut r: StructuralDiffRegistry, label: str, scheme: Option<str>, kind: SdProviderKind) {
+    r.providers.push(StructuralDiffProvider { label: label.clone(), scheme: scheme.clone(), kind: kind.clone() })
+}
+
+/// Providers matching the model scheme in registration order, then wildcard providers.
+pub fn StructuralDiffRegistry.ordered(r: StructuralDiffRegistry, scheme: str) -> Vec<StructuralDiffProvider> {
+    let out: Vec<StructuralDiffProvider> = []
+    let i: u64 = 0u64
+    while i < r.providers.len() {
+        let p = r.providers[i]
+        match p.scheme {
+            .Some(s) => if s == scheme { out.push(p.clone()) }
+            .None => {}
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < r.providers.len() {
+        let p = r.providers[i]
+        match p.scheme {
+            .Some(_) => {}
+            .None => out.push(p.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum SdWorkerMode {
+    Normal
+    Unavailable
+    Incomplete
+    Pending
+}
+
+@derive(Copy, Eq)
+pub enum SdWaitEvent {
+    None
+    CallerCancel
+    OriginalChanged
+    ModifiedChanged
+    OriginalDisposed
+    ModifiedDisposed
+}
+
+pub struct SdComputeOutcome {
+    pub result: Option<StructuralDiffResult> = .None
+    pub cancelled: bool = false
+    pub provider_error: Option<str> = .None
+    pub reported: Vec<str> = []
+    pub computations: u64 = 0u64
+    pub budgets: Vec<u64> = []
+    pub pending: bool = false
+    pub provider_token_cancelled: bool = false
+    pub provider_invoked: bool = false
+    pub calls: Vec<str> = []
+}
+
+pub fn sd_create_result(context: StructuralDiffContext, original: SdTextModel, modified: SdTextModel) -> StructuralDiff {
+    let root = StructuralDiffNode {
+        id: "file"
+        original_item: .Some(StructuralDiffItem.new(original.name.clone(), .File, original.get_full_model_range()))
+        modified_item: .Some(StructuralDiffItem.new(modified.name.clone(), .File, modified.get_full_model_range()))
+    }
+    let i: u64 = 0u64
+    while i < context.changes.len() {
+        let c = context.changes[i]
+        let idx = i.to_i64()
+        if !SdRange.is_empty(c.original_range) {
+            root.original_changes.push(StructuralDiffCoverage.new(idx, c.original_range, .Other))
+        }
+        if !SdRange.is_empty(c.modified_range) {
+            root.modified_changes.push(StructuralDiffCoverage.new(idx, c.modified_range, .Other))
+        }
+        i += 1u64
+    }
+    StructuralDiff { root, is_incomplete: .False }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Validation (validateStructuralDiff)
+
+fn sd_invalid(node: StructuralDiffNode, problem: str) -> str {
+    "Invalid structural diff: node '${node.id}' ${problem}"
+}
+
+fn sd_contains_changed_text(range: SdRange, changed_ranges: Vec<SdRange>) -> bool {
+    let start = range.start()
+    let index: u64 = 0u64
+    while index < changed_ranges.len() {
+        if start.is_before(changed_ranges[index].end()) { break }
+        index += 1u64
+    }
+    index < changed_ranges.len() && SdRange.are_intersecting(range, changed_ranges[index])
+}
+
+struct SdSideModel {
+    original: SdTextModel
+    modified: SdTextModel
+}
+
+
+fn sd_validate_item(node: StructuralDiffNode, side: str, item: StructuralDiffItem, model: SdTextModel, parent: Option<StructuralDiffNode>) -> Option<str> {
+    if !item.is_object {
+        return .Some(sd_invalid(node, "has an invalid ${side} item"))
+    }
+    if item.name.len() < 0u64 || !item.detail_is_string || !item.kind_valid {
+        return .Some(sd_invalid(node, "has an invalid ${side} item name, detail or kind"))
+    }
+    let range_opt = model.to_valid_range(item.range)
+    if range_opt is .None {
+        return .Some(sd_invalid(node, "has a range outside the ${side} document"))
+    }
+    let range = match range_opt { .Some(r) => r, .None => item.range }
+    if item.selection_invalid_null || item.selection_invalid_range {
+        return .Some(sd_invalid(node, "has a selection range in the ${side} document that is invalid or not contained in the item range"))
+    }
+    match item.selection_range {
+        .Some(sel) => {
+            let sel_opt = model.to_valid_range(sel)
+            match sel_opt {
+                .None => return .Some(sd_invalid(node, "has a selection range in the ${side} document that is invalid or not contained in the item range"))
+                .Some(sr) => if !SdRange.contains_range(range, sr) {
+                    return .Some(sd_invalid(node, "has a selection range in the ${side} document that is invalid or not contained in the item range"))
+                }
+            }
+        }
+        .None => {}
+    }
+    match parent {
+        .Some(p) => {
+            let parent_item_opt = if side == "original" { p.original_item } else { p.modified_item }
+            match parent_item_opt {
+                .Some(pi) => if !pi.is_object || !SdRange.contains_range(pi.range, range) {
+                    return .Some(sd_invalid(node, "has an item in the ${side} document that is not contained in its parent"))
+                }
+                .None => return .Some(sd_invalid(node, "has an item in the ${side} document that is not contained in its parent"))
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+fn sd_validate_coverage(node: StructuralDiffNode, side: str, coverage: StructuralDiffCoverage, item: StructuralDiffItem, model: SdTextModel, context: StructuralDiffContext) -> Result<SdRange, str> {
+    let exists = coverage.text_change_index >= 0i64 && coverage.text_change_index.to_u64() < context.changes.len()
+    if !exists {
+        return .Err(sd_invalid(node, "has ${side} changes that refer to a text change that does not exist"))
+    }
+    let tc = context.changes[coverage.text_change_index.to_u64()]
+    let range_opt = model.to_valid_range(coverage.range)
+    match range_opt {
+        .None => return .Err(sd_invalid(node, "has ${side} changes with a range that is empty, invalid or not contained in its text change"))
+        .Some(range) => {
+            let tc_range = if side == "original" { tc.original_range } else { tc.modified_range }
+            if SdRange.is_empty(range) || !SdRange.contains_range(tc_range, range) {
+                return .Err(sd_invalid(node, "has ${side} changes with a range that is empty, invalid or not contained in its text change"))
+            }
+            if !SdRange.contains_range(item.range, range) {
+                return .Err(sd_invalid(node, "has ${side} changes that are not contained in its ${side} item"))
+            }
+            if !coverage.classification_valid || !coverage.tags_valid {
+                return .Err(sd_invalid(node, "has ${side} changes with an invalid classification or tag"))
+            }
+            .Ok(range)
+        }
+    }
+}
+
+struct SdCoverageBucket {
+    index: i64
+    ranges: Vec<SdRange>
+}
+
+fn sd_bucket_add(mut buckets: Vec<SdCoverageBucket>, index: i64, range: SdRange) {
+    let i: u64 = 0u64
+    while i < buckets.len() {
+        if buckets[i].index == index {
+            buckets[i].ranges.push(range)
+            return
+        }
+        i += 1u64
+    }
+    buckets.push(SdCoverageBucket { index, ranges: [range] })
+}
+
+fn sd_bucket_ranges(buckets: Vec<SdCoverageBucket>, index: i64) -> Vec<SdRange> {
+    let i: u64 = 0u64
+    while i < buckets.len() {
+        if buckets[i].index == index { return buckets[i].ranges.clone() }
+        i += 1u64
+    }
+    []
+}
+
+fn sd_sort_ranges(ranges: Vec<SdRange>) -> Vec<SdRange> {
+    let out = ranges.clone()
+    let i: u64 = 1u64
+    while i < out.len() {
+        let x = out[i]
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && SdRange.compare_start(out[j.to_u64()], x) > 0i64 {
+            out[(j + 1i64).to_u64()] = out[j.to_u64()]
+            j -= 1i64
+        }
+        out[(j + 1i64).to_u64()] = x
+        i += 1u64
+    }
+    out
+}
+
+struct SdValidationFailure {
+    message: str
+}
+
+fn sd_validate_node(node: StructuralDiffNode, parent: Option<StructuralDiffNode>, ids: Vec<str>, sides: SdSideModel, context: StructuralDiffContext, original_changed: Vec<SdRange>, modified_changed: Vec<SdRange>, buckets_original: Vec<SdCoverageBucket>, buckets_modified: Vec<SdCoverageBucket>) -> Result<(Vec<str>, Vec<SdCoverageBucket>, Vec<SdCoverageBucket>), SdValidationFailure> {
+    let has_id: bool = {
+        let found = false
+        let k: u64 = 0u64
+        while k < ids.len() {
+            if ids[k] == node.id { found = true }
+            k += 1u64
+        }
+        found
+    }
+    if has_id {
+        return .Err(SdValidationFailure { message: sd_invalid(node, "must have an identifier that is unique within the result") })
+    }
+    let mut_ids = ids.clone()
+    mut_ids.push(node.id.clone())
+    if node.original_item is .None && node.modified_item is .None {
+        return .Err(SdValidationFailure { message: sd_invalid(node, "must have an original or a modified item") })
+    }
+    let bo = buckets_original.clone()
+    let bm = buckets_modified.clone()
+    let is_changed = false
+    // original side
+    match node.original_item {
+        .None => if node.original_changes.len() > 0u64 {
+            return .Err(SdValidationFailure { message: sd_invalid(node, "has original changes but no original item") })
+        }
+        .Some(item) => {
+            match sd_validate_item(node, "original", item, sides.original, parent) {
+                .Some(msg) => return .Err(SdValidationFailure { message: msg })
+                .None => {}
+            }
+            if sd_contains_changed_text(item.range, original_changed) { is_changed = true }
+            let i: u64 = 0u64
+            while i < node.original_changes.len() {
+                match sd_validate_coverage(node, "original", node.original_changes[i].clone(), item, sides.original, context) {
+                    .Err(msg) => return .Err(SdValidationFailure { message: msg })
+                    .Ok(range) => {
+                        sd_bucket_add(mut bo, node.original_changes[i].text_change_index, range)
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    // modified side
+    match node.modified_item {
+        .None => if node.modified_changes.len() > 0u64 {
+            return .Err(SdValidationFailure { message: sd_invalid(node, "has modified changes but no modified item") })
+        }
+        .Some(item) => {
+            match sd_validate_item(node, "modified", item, sides.modified, parent) {
+                .Some(msg) => return .Err(SdValidationFailure { message: msg })
+                .None => {}
+            }
+            if sd_contains_changed_text(item.range, modified_changed) { is_changed = true }
+            let i: u64 = 0u64
+            while i < node.modified_changes.len() {
+                match sd_validate_coverage(node, "modified", node.modified_changes[i].clone(), item, sides.modified, context) {
+                    .Err(msg) => return .Err(SdValidationFailure { message: msg })
+                    .Ok(range) => {
+                        sd_bucket_add(mut bm, node.modified_changes[i].text_change_index, range)
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    let has_parent = parent is .Some(_)
+    if has_parent && !is_changed {
+        return .Err(SdValidationFailure { message: sd_invalid(node, "contains no changed text, so it must be omitted") })
+    }
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        let child = node.children[i].clone()
+        match sd_validate_node(child, .Some(node.clone()), mut_ids.clone(), sides, context, original_changed.clone(), modified_changed.clone(), bo.clone(), bm.clone()) {
+            .Err(e) => return .Err(e)
+            .Ok(res) => {
+                mut_ids = res.0
+                bo = res.1
+                bm = res.2
+            }
+        }
+        i += 1u64
+    }
+    .Ok((mut_ids.clone(), bo.clone(), bm.clone()))
+}
+
+fn sd_check_coverage_side(side: str, buckets: Vec<SdCoverageBucket>, context: StructuralDiffContext, is_incomplete: bool) -> Option<str> {
+    // overlapping coverage
+    let all: Vec<SdRange> = []
+    let i: u64 = 0u64
+    while i < buckets.len() {
+        let ranges = sd_sort_ranges(buckets[i].ranges.clone())
+        let j: u64 = 0u64
+        while j < ranges.len() {
+            all.push(ranges[j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let sorted = sd_sort_ranges(all)
+    let k: u64 = 1u64
+    while k < sorted.len() {
+        if !sorted[k - 1u64].end().is_before_or_equal(sorted[k].start()) {
+            return .Some("Invalid structural diff: ${side} changes ${sorted[k - 1u64].format()} and ${sorted[k].format()} overlap")
+        }
+        k += 1u64
+    }
+    if !is_incomplete {
+        let c: u64 = 0u64
+        while c < context.changes.len() {
+            let changed_range = if side == "original" { context.changes[c].original_range } else { context.changes[c].modified_range }
+            let covered = changed_range.start()
+            let ranges = sd_sort_ranges(sd_bucket_ranges(buckets.clone(), c.to_i64()))
+            let j: u64 = 0u64
+            while j < ranges.len() {
+                if !ranges[j].start().equals(covered) { break }
+                covered = ranges[j].end()
+                j += 1u64
+            }
+            if !covered.equals(changed_range.end()) {
+                return .Some("Invalid structural diff: the ${side} side of text change ${c} is not completely covered, although the result is not marked as incomplete")
+            }
+            c += 1u64
+        }
+    }
+    .None
+}
+
+/// `validateStructuralDiff`: checks a provider result and returns the first descriptive violation.
+pub fn validate_structural_diff(diff: StructuralDiff, context: StructuralDiffContext, original: SdTextModel, modified: SdTextModel) -> Option<str> {
+    if diff.is_incomplete is .NotBoolean {
+        return .Some("Invalid structural diff: isIncomplete must be true or false")
+    }
+    let root = diff.root
+    let root_ok = match root.original_item {
+        .Some(i) => i.is_object && i.kind_valid && i.kind == .File
+        .None => false
+    } && match root.modified_item {
+        .Some(i) => i.is_object && i.kind_valid && i.kind == .File
+        .None => false
+    }
+    if !root_ok {
+        return .Some(sd_invalid(root, "must be a file on both sides"))
+    }
+    match root.original_item {
+        .Some(i) => if !SdRange.equals(i.range, original.get_full_model_range()) {
+            return .Some(sd_invalid(root, "must cover the complete original document"))
+        }
+        .None => {}
+    }
+    match root.modified_item {
+        .Some(i) => if !SdRange.equals(i.range, modified.get_full_model_range()) {
+            return .Some(sd_invalid(root, "must cover the complete modified document"))
+        }
+        .None => {}
+    }
+    let original_changed: Vec<SdRange> = []
+    let modified_changed: Vec<SdRange> = []
+    let c: u64 = 0u64
+    while c < context.changes.len() {
+        original_changed.push(context.changes[c].original_range)
+        modified_changed.push(context.changes[c].modified_range)
+        c += 1u64
+    }
+    let sides = SdSideModel { original: original.clone(), modified: modified.clone() }
+    let res = sd_validate_node(root, .None, [], sides, context, original_changed, modified_changed, [], [])
+    let buckets = match res {
+        .Err(e) => return .Some(e.message)
+        .Ok(r) => r
+    }
+    let incomplete = diff.is_incomplete is .True
+    match sd_check_coverage_side("original", buckets.1, context, incomplete) {
+        .Some(msg) => return .Some(msg)
+        .None => {}
+    }
+    match sd_check_coverage_side("modified", buckets.2, context, incomplete) {
+        .Some(msg) => return .Some(msg)
+        .None => {}
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compute (StructuralDiffs.compute)
+
+fn sd_provider_result(kind: SdProviderKind, context: StructuralDiffContext, original: SdTextModel, modified: SdTextModel) -> SdProviderOutcome {
+    match kind {
+        .CreateResult => SdProviderOutcome { result: .Some(sd_create_result(context, original, modified)), error: .None, cancel: false, pending: false }
+        .CreateIncomplete => {
+            let r = sd_create_result(context, original, modified)
+            r.is_incomplete = .True
+            SdProviderOutcome { result: .Some(r), error: .None, cancel: false, pending: false }
+        }
+        .InvalidChild => {
+            let r = sd_create_result(context, original, modified)
+            r.root.children.push(r.root.clone())
+            SdProviderOutcome { result: .Some(r), error: .None, cancel: false, pending: false }
+        }
+        .Fixed(d) => SdProviderOutcome { result: .Some(d.clone()), error: .None, cancel: false, pending: false }
+        .Decline => SdProviderOutcome { result: .None, error: .None, cancel: false, pending: false }
+        .Null => SdProviderOutcome { result: .None, error: .None, cancel: false, pending: false }
+        .Throw(msg) => SdProviderOutcome { result: .None, error: .Some(msg.clone()), cancel: false, pending: false }
+        .Cancel => SdProviderOutcome { result: .None, error: .None, cancel: true, pending: false }
+        .Pending => SdProviderOutcome { result: .None, error: .None, cancel: false, pending: true }
+    }
+}
+
+struct SdProviderOutcome {
+    result: Option<StructuralDiff>
+    error: Option<str>
+    cancel: bool
+    pending: bool
+}
+
+/// StructuralDiffs.compute. The optional `event` simulates what happens while a pending text diff
+/// or pending provider is awaited (the caller cancelling, or a model changing/disposing).
+pub fn compute_structural_diff(registry: StructuralDiffRegistry, original: SdTextModel, modified: SdTextModel, token_cancelled: bool, setting: SdSetting, worker_mode: SdWorkerMode, event: SdWaitEvent) -> SdComputeOutcome {
+    let outcome = SdComputeOutcome {}
+    if token_cancelled || original.disposed || modified.disposed {
+        outcome.cancelled = true
+        return outcome
+    }
+    let providers = registry.ordered(modified.scheme)
+    if providers.len() == 0u64 {
+        return outcome
+    }
+    let original_version = original.version
+    let modified_version = modified.version
+    let max_ms = sd_max_computation_time(setting)
+    outcome.budgets.push(max_ms)
+    outcome.computations += 1u64
+
+    if worker_mode is .Pending {
+        if event is .None {
+            outcome.pending = true
+            return outcome
+        }
+        outcome.cancelled = true
+        return outcome
+    }
+    if worker_mode is .Unavailable {
+        outcome.reported.push("Cannot compute a structural diff without a complete text diff")
+        return outcome
+    }
+    if worker_mode is .Incomplete {
+        outcome.reported.push("Cannot compute a structural diff without a complete text diff: it did not complete within ${max_ms} ms. Increase \"diffEditor.maxComputationTime\" to allow more time.")
+        return outcome
+    }
+    let text_diff = compute_structural_text_diff(original, modified, max_ms)
+    if text_diff.quit_early {
+        outcome.reported.push("Cannot compute a structural diff without a complete text diff: it did not complete within ${max_ms} ms. Increase \"diffEditor.maxComputationTime\" to allow more time.")
+        return outcome
+    }
+    if token_cancelled || original.version != original_version || modified.version != modified_version || original.disposed || modified.disposed {
+        outcome.cancelled = true
+        return outcome
+    }
+    let context = StructuralDiffContext { changes: text_diff.changes }
+    let i: u64 = 0u64
+    while i < providers.len() {
+        let p = providers[i]
+        outcome.provider_invoked = true
+        if p.label.len() > 0u64 {
+            outcome.calls.push(p.label.clone())
+        } else {
+            match p.kind {
+                .Throw(msg) => outcome.calls.push("error")
+                .Decline => outcome.calls.push("declined")
+                .Null => outcome.calls.push("null")
+                .Cancel => outcome.calls.push("cancel")
+                .Pending => outcome.calls.push("pending")
+                _ => outcome.calls.push("provider")
+            }
+        }
+        let pr = sd_provider_result(p.kind, context.clone(), original, modified)
+        if pr.cancel {
+            outcome.cancelled = true
+            return outcome
+        }
+        if pr.pending {
+            if event is .None {
+                outcome.pending = true
+                return outcome
+            }
+            outcome.cancelled = true
+            outcome.provider_token_cancelled = event is .CallerCancel || event is .OriginalChanged || event is .ModifiedChanged || event is .OriginalDisposed || event is .ModifiedDisposed
+            return outcome
+        }
+        if pr.error is .Some(_) {
+            match pr.error {
+                .Some(msg) => {
+                    outcome.reported.push(msg.clone())
+                    outcome.provider_error = .Some(msg)
+                }
+                .None => {}
+            }
+            i += 1u64
+            continue
+        }
+        match pr.result {
+            .Some(diff) => {
+                match validate_structural_diff(diff.clone(), context.clone(), original, modified) {
+                    .Some(msg) => {
+                        outcome.reported.push(msg.clone())
+                        outcome.provider_error = .Some(msg)
+                    }
+                    .None => {
+                        let result = StructuralDiffResult { root: diff.root, is_incomplete: diff.is_incomplete, context: context }
+                        outcome.result = .Some(result)
+                        return outcome
+                    }
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    outcome
+}
+
+// ---------------------------------------------------------------------------------------------
+// Renderer command (_executeStructuralDiffProvider)
+
+pub struct SdCommandOutcome {
+    pub result: Option<StructuralDiffResult> = .None
+    pub released_original: bool = false
+    pub released_modified: bool = false
+    pub error: Option<str> = .None
+}
+
+/// The `_executeStructuralDiffProvider` command handler: resolve original, resolve modified,
+/// compute, and dispose every obtained reference in a `finally` block.
+pub fn execute_structural_diff_provider(registry: StructuralDiffRegistry, original: SdTextModel, modified: SdTextModel, token_cancelled: bool, setting: SdSetting, worker_mode: SdWorkerMode, fail_modified_resolution: bool, event: SdWaitEvent) -> SdCommandOutcome {
+    let out = SdCommandOutcome {}
+    if fail_modified_resolution {
+        out.released_original = true
+        out.error = .Some("Cannot resolve modified document")
+        return out
+    }
+    let computed = compute_structural_diff(registry, original, modified, token_cancelled, setting, worker_mode, event)
+    out.released_original = true
+    out.released_modified = true
+    out.result = computed.result
+    if computed.cancelled {
+        out.error = .Some("Canceled")
+    }
+    out
+}

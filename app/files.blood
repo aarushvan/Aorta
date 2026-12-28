@@ -1,0 +1,691 @@
+/// Opening, saving and closing files, and the folder tree.
+namespace aorta.app
+
+const MAX_FILE: u64 = 67_108_864
+const TREE_LIMIT: u64 = 5000
+
+pub fn base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != 47u8 && path.byte(i - 1) != 92u8 { i -= 1 }
+    path[i..path.len()].clone()
+}
+
+priv fn io_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "it no longer exists"
+        .Denied => "permission was denied"
+        _ => "the disk reported an error"
+    }
+}
+
+/// The user-facing refusal for a file over the open limit, or none when it may be opened.
+/// Applied before image previews too, so a huge picture cannot bypass the guard.
+priv fn file_open_refusal(name: str, size: u64) -> Option<str> {
+    if size > MAX_FILE { return .Some("${name} is larger than 64 MB, which Aorta cannot open yet.") }
+    .None
+}
+
+// --- tabs integration: open as normal or preview ---
+pub fn App.open_path(mut s: App, path: str) needs { std.sys.Fs } {
+    s.open_path_as(path, .Normal)
+}
+
+pub fn App.open_preview(mut s: App, path: str) needs { std.sys.Fs } {
+    s.open_path_as(path, .Preview)
+}
+
+priv fn App.open_path_as(mut s: App, path: str, kind: aorta.tabgroups.TabKind) needs { std.sys.Fs } {
+    // >>> welcome virtual tab: the walkThrough URI always focuses the Welcome tab, never a file buffer named from it.
+    if aorta.welcome.is_welcome_uri(path) { s.welcome_open_tab(); return }
+    // <<< welcome virtual tab
+    s.tab_sync()
+    for i in 0..s.bufs.len() {
+        if s.bufs[i].path is .Some(p) { if aorta.files.same_path(p, path) {
+            let id = s.bufs[i].id
+            s.tab_activate(id)
+            s.settle(false)
+            return
+        } }
+    }
+    let name = base_name(path)
+    let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { kind, .. } => {
+        s.say("Could not open ${name}: ${io_text(kind)}.", true)
+        return
+    } }
+    if file_open_refusal(name, size) is .Some(msg) { s.say(msg, true); return }
+    if aorta.mediapreview.is_image(name) { s.open_media(path, name, kind, size, true); return }
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => { s.say("Could not open ${name}: ${io_text(kind)}.", true); return }
+    }
+    // Hash the on-disk bytes before decoding, then release the raw byte buffer before the
+    // decoded text, rope chunks and window state are built (a large peak saving on big files).
+    let raw_len = raw.len()
+    let raw_hash = std.hash.xxh64(raw, 0)
+    let decoded = try { aorta.encoding.decode(raw)? } catch { _ => {
+        s.open_media(path, name, kind, size, false)
+        return
+    } }
+    raw = Vec.new<u8>()
+    let id = s.next_id
+    s.next_id += 1
+    // --- tabs integration ---
+    let encoding = decoded.encoding
+    let text = decoded.text
+    // `on_disk` needs the decoded text hash only for non-UTF-8 files; compute it before the
+    // text is moved into the buffer, then fill the fields directly instead of cloning the
+    // whole file text just to keep a second copy alive until `on_disk`.
+    let disk_text_hash = if encoding == .Utf8 { raw_hash } else { aorta.live.text_hash(text) }
+    let b = Buffer.new(id, .Some(path.clone()), name, move text)
+    b.encoding = encoding
+    b.disk_len = raw_len
+    b.disk_hash = raw_hash
+    b.disk_text_hash = disk_text_hash
+    s.bufs.push(move b)
+    s.tab_add(id, kind)
+    s.ux_opened(s.active)
+    s.say("", false)
+    // A previous save of this path may have been killed before its atomic rename.
+    let _ = s.recover_interrupted_save(path.clone())
+    s.settle(false)
+}
+
+pub fn App.new_file(mut s: App) {
+    s.tab_sync()
+    let id = s.next_id
+    s.next_id += 1
+    s.bufs.push(Buffer.new(id, .None, "Untitled", ""))
+    s.tab_add(id, .Normal)
+    s.ux_opened_untitled(s.active)
+    s.say("", false)
+    s.settle(false)
+}
+
+priv fn save_failed(error: aorta.DiskSaveError) -> str {
+    match error {
+        .Conflict => "the file changed on disk since you opened it"
+        .Missing => "the file was moved or deleted; use Save as"
+        .NotUtf8 => "the file on disk is not UTF-8"
+        .NotRegular => "it is a link or special file"
+        .ReadOnly => "the file is read-only"
+        .Io { .. } => "the disk reported an error"
+    }
+}
+
+/// Create a brand-new file with every byte written and flushed. A partial file is removed when
+/// writing or flushing fails. Returns why it failed, or none on success.
+priv fn create_new_file(path: str, bytes: [u8]) -> Option<str> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch { std.sys.IoError { kind, .. } => {
+        return .Some(io_text(kind))
+    } }
+    try {
+        {
+            errdefer std.sys.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, bytes)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.Fs.close(move fd)?
+    } catch { std.sys.IoError { kind, .. } => {
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+        return .Some(io_text(kind))
+    } }
+    .None
+}
+
+/// An explicit Save of an unchanged buffer must not be a silent no-op when the file vanished:
+/// leave an identical file alone, recreate a missing file with its saved bytes, and refuse to
+/// overwrite bytes that differ from the baseline. Returns why it failed, or none on success.
+priv fn ensure_unchanged_target(path: str, expected: [u8], bytes: [u8]) -> Option<str> needs { std.sys.Fs } {
+    let existing: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(path)?)
+    } catch { std.sys.IoError { kind, .. } => {
+        if kind is .NotFound { return create_new_file(path, bytes) }
+        return .Some(io_text(kind))
+    } }
+    match existing {
+        .Some(found) => {
+            if found.view_of() == expected { return .None }
+            .Some(save_failed(.Conflict))
+        },
+        .None => .None
+    }
+}
+
+/// Wall-clock stamp for a save snapshot from the saved file's modification time (epoch ms).
+priv fn saved_snapshot_stamp(path: str) -> u64 needs { std.sys.Fs } {
+    let ns: i64 = try { std.sys.Fs.stat(path)?.modified.ns } catch { _ => 0i64 }
+    if ns > 0i64 { (ns / 1_000_000i64).to_u64() } else { 0u64 }
+}
+
+/// Save one buffer to its own path. False when it still needs a path or the save failed.
+pub fn App.save_at(mut s: App, i: u64) -> bool needs { std.sys.Fs } {
+    if s.bufs[i].media.preview { return false }
+    let path = match s.bufs[i].path { .Some(p) => p.clone(), .None => return false }
+    let clean = !s.bufs[i].dirty
+    let text = s.bufs[i].full_text()
+    let name = s.bufs[i].name.clone()
+    let bytes = try { aorta.encoding.encode(text, s.bufs[i].encoding)? } catch { _ => {
+        s.say("Cannot save this text in its original encoding.", true)
+        return false
+    } }
+    if !s.text_saveable(text.clone(), s.bufs[i].encoding) {
+        s.integrity_failures += 1u64
+        s.say("Cannot save ${name}: the text would not survive its encoding intact.", true)
+        return false
+    }
+    if clean {
+        // The text is the saved text, so its encoding is the baseline the file must still hold.
+        match ensure_unchanged_target(path.clone(), bytes.view_of(), bytes.view_of()) {
+            .Some(why) => {
+                s.say("${name} was not saved: ${why}.", true)
+                return false
+            },
+            .None => ()
+        }
+    } else {
+        try {
+            let _ = aorta.disk_save_matching(path, s.bufs[i].disk_len, s.bufs[i].disk_hash, bytes.clone())?
+        } catch { e => {
+            s.say("${name} was not saved: ${save_failed(e)}.", true)
+            return false
+        } }
+    }
+    // Prove the file on disk holds exactly the verified bytes before clearing dirty state.
+    if !s.verify_saved_target(path.clone(), bytes.view_of()) { return false }
+    let _ = s.recover_interrupted_save(path.clone())
+    s.bufs[i].on_disk(bytes, text)
+    s.bufs[i].mark_saved()
+    let _ = s.history_record_saved_bytes(path.clone(), bytes, saved_snapshot_stamp(path.clone()), "save")
+    s.tab_refresh()
+    if s.bufs[i].path is .Some(p) { s.keybindings_reload_if_path(p, s.bufs[i].full_text()) }
+    s.ux_saved(i)
+    // >>> scm_more: a save refreshes Git status after a quiet spell
+    s.scm_note_change()
+    // <<< scm_more
+    s.say("Saved ${name}", false)
+    true
+}
+
+/// Save to a path chosen in the system dialog, which has already confirmed any replacement.
+pub fn App.save_as(mut s: App, id: u64, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(i) = s.index_of(id) else { return false }
+    if s.bufs[i].media.preview { return false }
+    if s.bufs[i].path is .Some(current) && aorta.files.same_path(path, current) { return s.save_at(i) }
+    let name = base_name(path)
+    for k in 0..s.bufs.len() {
+        if k != i && s.bufs[k].path is .Some(p) {
+            if aorta.files.same_path(p, path) { s.say("${name} is already open in another tab.", true); return false }
+        }
+    }
+    let text = s.bufs[i].full_text()
+    let bytes = try { aorta.encoding.encode(text, s.bufs[i].encoding)? } catch { _ => {
+        s.say("Cannot save this text in its original encoding.", true)
+        return false
+    } }
+    if !s.text_saveable(text.clone(), s.bufs[i].encoding) {
+        s.integrity_failures += 1u64
+        s.say("Cannot save ${name}: the text would not survive its encoding intact.", true)
+        return false
+    }
+    let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+    if there {
+        let old = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => {
+            s.say("${name} was not saved: ${io_text(kind)}.", true)
+            return false
+        } }
+        try { let _ = aorta.encoding.decode(old)? } catch { _ => {
+            s.say("Cannot replace a binary or unsupported file.", true)
+            return false
+        } }
+        try { let _ = aorta.disk_save_encoded(path, old, bytes.clone())? } catch { e => {
+            s.say("${name} was not saved: ${save_failed(e)}.", true)
+            return false
+        } }
+    } else {
+        // Create exclusively, flush, and remove the partial file on any write/flush failure.
+        if create_new_file(path.clone(), bytes) is .Some(why) {
+            s.say("${name} was not saved: ${why}.", true)
+            return false
+        }
+    }
+    // Read the renamed/new target back before committing the buffer to it.
+    if !s.verify_saved_target(path.clone(), bytes.view_of()) { return false }
+    let _ = s.recover_interrupted_save(path.clone())
+    if !s.bufs[i].manual_language { s.bufs[i].lang = aorta.kind_id(aorta.kind_detect(name, text)) }
+    s.bufs[i].marks.clear()
+    s.bufs[i].reindex(0)
+    s.bufs[i].path = .Some(path.clone())
+    s.bufs[i].on_disk(bytes, text)
+    s.bufs[i].mark_saved()
+    let _ = s.history_record_saved_bytes(path.clone(), bytes, saved_snapshot_stamp(path.clone()), "save")
+    s.keybindings_reload_if_path(path.clone(), s.bufs[i].full_text())
+    s.say("Saved ${name}", false)
+    s.bufs[i].name = move name
+    s.ux_resolve_indent(i)
+    s.ux_saved(i)
+    // >>> scm_more: a save refreshes Git status after a quiet spell
+    s.scm_note_change()
+    // <<< scm_more
+    s.tab_sync()
+    s.settle(false)
+    true
+}
+
+/// Remove a tab whose contents are saved or knowingly dropped.
+pub fn App.drop_tab(mut s: App, id: u64) {
+    let .Some(i) = s.index_of(id) else { return }
+    // LSP features (see lsp_features.blood): forget per-document state.
+    if s.bufs[i].path is .Some(p) { s.lsp_closed_path(p) }
+    // --- workspace trust: closing the Workspace Trust tab clears its cached page ---
+    if is_trust_buffer(s.bufs[i]) { s.trust_page = .None }
+    s.ux_forget(id)
+    // Forget split views that remembered this document; their panes fall back to the active
+    // buffer, never to a stale id.
+    let old_groups = std.mem.replace(mut s.group_tabs, [])
+    let kept_groups: Vec<GroupTab> = Vec.with_capacity(old_groups.len())
+    for entry in move old_groups {
+        if entry.tab != id { kept_groups.push(move entry) }
+    }
+    s.group_tabs = move kept_groups
+    s.tab_drop(id)
+}
+
+/// Close a tab, asking first when it has unsaved changes. When the active group is only one of
+/// several groups showing this document, close that split view alone without prompting.
+pub fn App.close_tab(mut s: App, id: u64) {
+    let .Some(i) = s.index_of(id) else { return }
+    if s.close_shared_view(id) { return }
+    if s.bufs[i].dirty { s.tab_activate(id); s.closing = .One(id); s.settle(false); return }
+    s.drop_tab(id)
+}
+
+/// The next unsaved file while quitting, or none when it is safe to close the window.
+pub fn App.quit_next(mut s: App) -> bool {
+    for i in 0..s.bufs.len() {
+        if s.bufs[i].dirty {
+            s.active = i
+            s.closing = .All(s.bufs[i].id)
+            s.settle(false)
+            return false
+        }
+    }
+    s.closing = .No
+    true
+}
+
+/// Read just the ancestors of this directory, never walk the whole workspace.
+priv fn tree_children(root: str, dir: str, parent: str, depth: u64, filter: bool) -> Option<Vec<TreeRow>> needs { std.sys.Fs } {
+    let listing = try { aorta.explorer_list(dir, TREE_LIMIT)? } catch { _ => return .None }
+    let rules = aorta.ignore.Ignore.empty()
+    if filter {
+        if aorta.ignore.load_layer(root, "") is .Some(layer) { rules.push_layer(move layer) }
+        for i in 1..(parent.len() + 1) {
+            if i == parent.len() || parent.byte(i) == 47u8 {
+                if aorta.ignore.load_layer(root, parent[0..i]) is .Some(layer) { rules.push_layer(move layer) }
+            }
+        }
+    }
+    let out: Vec<TreeRow> = []
+    for e in listing.entries {
+        if e.name == ".git" || e.name.contains("\\") { continue }
+        let rel = if parent.is_empty() { e.name.clone() } else { "${parent}/${e.name}" }
+        if filter && rules.is_ignored(rel, e.kind == .Directory) { continue }
+        out.push(TreeRow { path: std.path.join(dir, e.name), relative: move rel, name: e.name.clone(), depth, dir: e.kind == .Directory })
+    }
+    .Some(move out)
+}
+
+/// Project Explorer root entries into the legacy flat `s.tree` without listing the disk again.
+fn project_explorer_rows(entries: Vec<aorta.explorer.Entry>) -> Vec<TreeRow> {
+    let cap = if entries.len() < TREE_LIMIT { entries.len() } else { TREE_LIMIT }
+    let rows: Vec<TreeRow> = Vec.with_capacity(cap)
+    for entry in entries {
+        if rows.len() == TREE_LIMIT { break }
+        rows.push(TreeRow { path: entry.path.clone(), relative: entry.name.clone(), name: entry.name.clone(), depth: 0, dir: entry.dir })
+    }
+    rows
+}
+
+pub fn App.open_folder(mut s: App, dir: str) needs { std.sys.Fs } {
+    let _ = s.try_open_folder(dir)
+}
+
+fn App.try_open_folder(mut s: App, dir: str) -> bool needs { std.sys.Fs } {
+    // The modern Explorer already lists, sorts and filters the root. Project its cached
+    // entries into the legacy tree instead of reading the same directory a second time.
+    let tree = aorta.explorer.Explorer { hide_ignored: s.hide_ignored, compact: s.explorer.tree.compact }
+    tree.open(dir)
+    if !tree.dirs.is_empty() && tree.dirs[0].loaded {
+        let rows = project_explorer_rows(tree.dirs[0].entries)
+        // LSP features (see lsp_features.blood): reset only; never auto-start a language server.
+        s.lsp_folder_changed()
+        s.tree = move rows
+        s.tree_top = 0.0
+        s.root = dir.clone()
+        // --- workspace trust: load this folder's trust and refresh banner / status / page ---
+        s.trust_load_for_folder()
+        s.side = true
+        s.say(tree.error.clone(), !tree.error.is_empty())
+        // >>> explorer integration: open the lazy Explorer tree on the same folder
+        s.explorer_open(move tree)
+        // <<< explorer integration
+        if s.nesting_enabled { s.refresh_nesting() }
+        // Keep the tree/editor immediate. Quick Open indexing, an active Search query and the
+        // automatic Git scan wait for startup settle or an explicit request.
+        let _parked = s.startup_park_folder()
+        if !_parked {
+            s.sync_files()
+            if s.search.q.term.len() > 0 { s.chores.push(.SearchRun) }
+        }
+        s.settle(false)
+        // --- look: Explorer git decorations M/U/! need repository status before Source Control is opened ---
+        // --- workspace trust: never auto-open Git in an untrusted folder ---
+        if !_parked && s.workspace_trusted() && (s.git_folder != s.root || s.git.repo is .None) { s.git_open() }
+        // --- end look ---
+        true
+    } else {
+        s.say("Could not read ${base_name(dir)}.", true)
+        false
+    }
+}
+
+pub fn App.toggle_ignored(mut s: App) needs { std.sys.Fs } {
+    let prev = s.hide_ignored
+    let hide = !prev
+    if !s.root.is_empty() {
+        if !s.explorer.tree.root.is_empty() {
+            // Reload once through the Explorer and project its root entries instead of reading
+            // the same directory a second time with `tree_children`.
+            s.explorer.tree.set_hide_ignored(hide)
+            if s.explorer.tree.dirs.is_empty() || !s.explorer.tree.dirs[0].loaded {
+                s.explorer.tree.set_hide_ignored(prev)
+                s.say("Could not refresh the Explorer.", true)
+                return
+            }
+            s.tree = project_explorer_rows(s.explorer.tree.dirs[0].entries)
+            s.tree_top = 0.0
+            s.side = true
+        } else {
+            let .Some(rows) = tree_children(s.root, s.root, "", 0, hide) else {
+                s.say("Could not refresh the Explorer.", true)
+                return
+            }
+            s.tree = move rows
+            s.tree_top = 0.0
+            s.side = true
+        }
+    }
+    s.hide_ignored = hide
+    if s.root.is_empty() || s.explorer.tree.root.is_empty() {
+        // >>> explorer integration: honor the ignored-files filter in the lazy tree
+        s.explorer_ignored_changed()
+        // <<< explorer integration
+    }
+    if s.nesting_enabled { s.refresh_nesting() }
+    s.say(if hide { "Git-ignored files hidden" } else { "Git-ignored files visible" }, false)
+    s.settle(false)
+}
+
+/// Click a tree row: open the file, or open and close the folder in place.
+pub fn App.tree_click(mut s: App, i: u64) needs { std.sys.Fs } {
+    if i >= s.tree.len() { return }
+    let path = s.tree[i].path.clone()
+    if !s.tree[i].dir { s.open_preview(path); return }
+    let depth = s.tree[i].depth
+    let opening = !s.tree[i].open
+    let fresh: Vec<TreeRow> = []
+    if opening {
+        if tree_children(s.root, path, s.tree[i].relative, depth + 1, s.hide_ignored) is .Some(rows) { fresh = move rows } else {
+            s.say("Could not read ${s.tree[i].name}.", true)
+            return
+        }
+    }
+    let next: Vec<TreeRow> = []
+    let k: u64 = 0
+    let inside = false
+    let rows = std.mem.replace(mut s.tree, [])
+    for each in move rows {
+        let row = move each
+        if inside && row.depth <= depth { inside = false }
+        if k == i {
+            row.open = opening
+            next.push(move row)
+            for kid in move fresh { next.push(move kid) }
+            fresh = []
+            inside = !opening
+        } else if !inside {
+            next.push(move row)
+        }
+        k += 1
+    }
+    s.tree = move next
+}
+
+test "a file opens, saves and refuses to overwrite someone else's change" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("aorta-app")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = std.path.join(dir.path(), "zoë note.txt")
+    std.sys.write_text(path, "one\r\ntwo")?
+    let s = App {}
+    s.open_path(path)
+    assert s.bufs.len() == 1 && s.bufs[0].name == "zoë note.txt"
+    s.open_path(path)
+    assert s.bufs.len() == 1
+    s.bufs[0].insert("new ")
+    assert s.bufs[0].dirty && s.save_at(0) && !s.bufs[0].dirty
+    assert std.sys.Fs.read_text(path)? == "new one\r\ntwo"
+    std.sys.write_text(path, "theirs")?
+    s.bufs[0].insert("x")
+    assert !s.save_at(0) && s.bad && s.bufs[0].dirty
+    assert std.sys.Fs.read_text(path)? == "theirs"
+    }
+}
+
+test "preserve UTF-16 across save and Save As and refuse external changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-encoding")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "original.txt")
+        let copy = std.path.join(dir.path(), "copy.txt")
+        let raw = aorta.encoding.encode("a\r\n", .Utf16Le)?
+        std.sys.Fs.write(path, raw)?
+        let s = App {}
+        s.open_path(path)
+        assert s.bufs.len() == 1 && s.bufs[0].full_text() == "a\r\n"
+        s.bufs[0].insert("界")
+        assert s.save_at(0)
+        let expected = aorta.encoding.encode("界a\r\n", .Utf16Le)?
+        assert std.sys.Fs.read(path)? == expected
+        std.sys.Fs.write(path, raw)?
+        s.bufs[0].insert("b")
+        assert !s.save_at(0) && s.bufs[0].dirty
+        assert std.sys.Fs.read(path)? == raw
+        let id = s.bufs[0].id
+        assert s.save_as(id, copy)
+        assert std.sys.Fs.read(copy)? == aorta.encoding.encode(s.bufs[0].full_text(), .Utf16Le)?
+    }
+}
+
+test "explicit Save recreates a clean file deleted on disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-save-deleted")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "note.txt")
+        let raw = aorta.encoding.encode("keep\r\n", .Utf16Le)?
+        std.sys.Fs.write(path.clone(), raw)?
+        let s = App {}
+        s.open_path(path.clone())
+        assert s.bufs.len() == 1 && !s.bufs[0].dirty
+        assert s.bufs[0].encoding is aorta.encoding.Encoding.Utf16Le
+        std.sys.Fs.remove(path.clone())?
+        assert !std.sys.Fs.exists(path.clone())?
+        // Explicit Save must not be a silent no-op: it recreates the file with its saved bytes.
+        assert s.save_at(0)
+        assert !s.bad && !s.bufs[0].dirty && s.notice == "Saved note.txt"
+        assert std.sys.Fs.read(path.clone())? == raw
+        // Saving again with the file present and unchanged stays quiet and clean.
+        assert s.save_at(0)
+        assert std.sys.Fs.read(path.clone())? == raw
+        // External bytes are never overwritten by a clean explicit Save.
+        std.sys.write_text(path.clone(), "theirs")?
+        assert !s.save_at(0) && s.bad && !s.bufs[0].dirty
+        assert std.sys.Fs.read_text(path)? == "theirs"
+    }
+}
+
+test "a BOM and mixed line endings come back byte for byte, and undo still works after saving" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-verbatim")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "mixed.txt")
+        let raw = aorta.encoding.encode("one\r\ntwo\nthree\rfour\r\n", .Utf8Bom)?
+        std.sys.Fs.write(path, raw)?
+        let s = App {}
+        s.open_path(path)
+        assert s.bufs[0].full_text() == "one\r\ntwo\nthree\rfour\r\n" && !s.bufs[0].dirty
+        s.bufs[0].insert("new ")
+        assert s.save_at(0) && !s.bufs[0].dirty
+        assert std.sys.Fs.read(path)? == aorta.encoding.encode("new one\r\ntwo\nthree\rfour\r\n", .Utf8Bom)?
+        // Undo goes back past the save: the text is unsaved again, and saving restores the file.
+        s.bufs[0].step_history(false)
+        assert s.bufs[0].dirty
+        s.bufs[0].step_history(true)
+        assert !s.bufs[0].dirty
+        s.bufs[0].step_history(false)
+        assert s.save_at(0) && !s.bufs[0].dirty
+        assert std.sys.Fs.read(path)? == raw
+    }
+}
+
+test "split views edit one text with one history" {
+    let s = App {}
+    s.new_file()
+    s.bufs[0].insert("shared\n")
+    let _ = s.split_editor(.Horizontal)
+    s.bufs[s.active].insert("typed on the right")
+    let _ = s.focus_next_group()
+    assert s.bufs.len() == 1
+    assert s.bufs[s.active].full_text() == "shared\ntyped on the right"
+    s.bufs[s.active].step_history(false)
+    let _ = s.focus_next_group()
+    assert s.bufs[s.active].full_text() == "shared\n"
+}
+test "Explorer honors root exclusions and nested exceptions only when enabled" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-excludes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sub = std.path.join(dir.path(), "src")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text(std.path.join(dir.path(), ".gitignore"), "*.log\n")?
+        std.sys.write_text(std.path.join(sub, ".gitignore"), "!keep.log\n")?
+        std.sys.write_text(std.path.join(sub, "keep.log"), "keep")?
+        std.sys.write_text(std.path.join(sub, "skip.log"), "skip")?
+        let s = App {}
+        s.open_folder(dir.path())
+        s.toggle_ignored()
+        s.tree_click(0)
+        let found = false
+        for row in s.tree {
+            if row.name == "keep.log" { found = true }
+            assert row.name != "skip.log"
+        }
+        assert found
+        s.toggle_ignored()
+        s.tree_click(0)
+        let visible = false
+        for row in s.tree { if row.name == "skip.log" { visible = true } }
+        assert visible
+        assert !s.explorer.tree.hide_ignored
+        // Re-enabling keeps both legacy and Explorer trees aligned.
+        s.toggle_ignored()
+        assert s.hide_ignored && s.explorer.tree.hide_ignored
+    }
+}
+
+test "folders open and close in place" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("aorta-tree")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let sub = std.path.join(dir.path(), "src")
+    std.sys.Fs.make_dir_all(std.path.join(sub, "deep"))?
+    std.sys.write_text(std.path.join(sub, "a.txt"), "a")?
+    std.sys.write_text(std.path.join(dir.path(), "z.txt"), "z")?
+    let s = App {}
+    s.open_folder(dir.path())
+    assert s.tree.len() == 2 && s.tree[0].name == "src"
+    s.tree_click(0)
+    assert s.tree.len() == 4 && s.tree[1].depth == 1 && s.tree[3].name == "z.txt"
+    s.tree_click(1)
+    s.tree_click(0)
+    assert s.tree.len() == 2 && !s.tree[0].open
+    s.tree_click(1)
+    assert s.bufs.len() == 1 && s.bufs[0].name == "z.txt"
+    }
+}
+
+test "closing asks about unsaved work and quitting visits each file" {
+    let s = App {}
+    s.new_file()
+    s.new_file()
+    s.bufs[0].insert("a")
+    s.bufs[1].insert("b")
+    s.close_tab(1)
+    assert s.closing == .One(1) && s.bufs.len() == 2 && s.active == 0
+    s.drop_tab(1)
+    assert s.bufs.len() == 1
+    assert !s.quit_next() && s.closing == .All(2)
+    s.drop_tab(2)
+    assert s.quit_next()
+}
+
+test "dirty file renamed to a spaced non-ASCII path saves there and Save As refuses binary targets" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-rename-save-")?
+        defer dir.close_quiet()
+        let old = dir.join("zoë note.txt")?
+        let renamed = dir.join("renamed file.txt")?
+        std.sys.write_text(old.clone(), "one\r\n")?
+        let s = App {}
+        s.open_path(old.clone())
+        assert s.bufs.len() == 1 && !s.bufs[0].dirty
+        s.bufs[0].insert("new ")
+        assert s.bufs[0].dirty
+        assert s.rename_path_to(old.clone(), "renamed file.txt")
+        assert !std.sys.Fs.exists(old.clone())? && std.sys.Fs.exists(renamed.clone())?
+        assert s.bufs[0].path is .Some(p) && p == renamed
+        assert s.bufs[0].dirty
+        assert s.save_at(0) && !s.bufs[0].dirty
+        assert std.sys.Fs.read_text(renamed.clone())? == "new one\r\n"
+        // Undo after saving still returns to the pre-save text as a dirty buffer.
+        s.bufs[0].step_history(false)
+        assert s.bufs[0].full_text() == "one\r\n" && s.bufs[0].dirty
+        // Save As over a binary target is refused and leaves the target untouched.
+        let bin = dir.join("bin.dat")?
+        let bin_raw: Vec<u8> = [0u8, 1u8, 2u8]
+        std.sys.Fs.write(bin.clone(), bin_raw.clone())?
+        let id = s.bufs[0].id
+        assert !s.save_as(id, bin.clone()) && s.bad
+        assert std.sys.Fs.read(bin.clone())? == bin_raw
+        assert s.bufs[0].path is .Some(p) && p == renamed
+    }
+}
+
+test "oversized images are refused before media preview opens and permission copy is platform-neutral" {
+    assert file_open_refusal("notes.txt", MAX_FILE).is_none()
+    assert io_text(.Denied) == "permission was denied"
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-image-open-limit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("photo.png")?
+        std.sys.write_text(path, "")?
+        {
+            let fd = std.sys.Fs.open(path, .WriteOnly)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, MAX_FILE + 1u64)?
+        }
+        let s = App {}
+        s.open_path(path)
+        assert s.bufs.is_empty() && s.bad
+        assert s.notice.contains("photo.png") && s.notice.contains("larger than 64 MB")
+    }
+}

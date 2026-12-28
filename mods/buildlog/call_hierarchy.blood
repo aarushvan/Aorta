@@ -1,0 +1,929 @@
+/// Call hierarchy: symbols, provider resolution, call trees, cycle detection, sorting,
+/// ref-counted sessions and the small session cache.
+///
+/// Ported from VS Code 1.151.0:
+/// * `src/vs/workbench/contrib/callHierarchy/common/callHierarchy.ts`
+///   (`CallHierarchyDirection`, `CallHierarchyItem`, `IncomingCall`, `OutgoingCall`,
+///   `CallHierarchySession`, `CallHierarchyProvider`, `CallHierarchyModel`, the
+///   `_executePrepareCallHierarchy` / `_executeProvideIncomingCalls` /
+///   `_executeProvideOutgoingCalls` session cache)
+/// * `src/vs/workbench/contrib/callHierarchy/browser/callHierarchyTree.ts`
+///   (`Call`, `Call.compare`, `DataSource` incoming/outgoing traversal, `IdentityProvider`
+///   ancestor-keyed identity, `Sorter`)
+/// Copyright (c) Microsoft Corporation. MIT License.
+///
+/// Pure owned Blood data and functions: no files, processes, async tasks or UI. The async
+/// provider / cancellation boundary is represented by synchronous snapshot tables, and the
+/// workbench tree is represented by an arena `CallTree` with real cycle detection.
+namespace aorta.buildlog
+
+// ---------------------------------------------------------------------------------------------
+// Direction, ranges, items
+// ---------------------------------------------------------------------------------------------
+
+/// Mirror of upstream `CallHierarchyDirection`.
+@derive(Copy, Eq)
+pub enum CallHierarchyDirection {
+    CallsTo
+    CallsFrom
+}
+
+/// Wire/direction value (`incomingCalls` / `outgoingCalls`).
+pub fn CallHierarchyDirection.wire_name(d: CallHierarchyDirection) -> str {
+    match d {
+        .CallsTo => "incomingCalls"
+        .CallsFrom => "outgoingCalls"
+    }
+}
+
+/// Inverse of `wire_name`; `.None` for anything else.
+pub fn CallHierarchyDirection.from_wire_name(s: str) -> Option<CallHierarchyDirection> {
+    if s == "incomingCalls" { return .Some(.CallsTo) }
+    if s == "outgoingCalls" { return .Some(.CallsFrom) }
+    .None
+}
+
+/// Human readable direction label.
+pub fn CallHierarchyDirection.label(d: CallHierarchyDirection) -> str {
+    match d {
+        .CallsTo => "Callers"
+        .CallsFrom => "Calls"
+    }
+}
+
+/// Opposite direction, matching the peek widget's title toggle.
+pub fn CallHierarchyDirection.opposite(d: CallHierarchyDirection) -> CallHierarchyDirection {
+    match d {
+        .CallsTo => .CallsFrom
+        .CallsFrom => .CallsTo
+    }
+}
+
+/// 1-based editor range `(startLine, startColumn, endLine, endColumn)`.
+@derive(Copy, Eq)
+pub struct CallHierarchyRange {
+    pub start_line: u64 = 1
+    pub start_column: u64 = 1
+    pub end_line: u64 = 1
+    pub end_column: u64 = 1
+}
+
+pub fn CallHierarchyRange.new(start_line: u64, start_column: u64, end_line: u64, end_column: u64) -> CallHierarchyRange {
+    CallHierarchyRange {
+        start_line: start_line,
+        start_column: start_column,
+        end_line: end_line,
+        end_column: end_column,
+    }
+}
+
+/// `Range.compareRangesUsingStarts(a, b)`.
+pub fn CallHierarchyRange.compare_starts(a: CallHierarchyRange, b: CallHierarchyRange) -> i64 {
+    if a.start_line != b.start_line { return a.start_line.to_i64() - b.start_line.to_i64() }
+    if a.start_column != b.start_column { return a.start_column.to_i64() - b.start_column.to_i64() }
+    if a.end_line != b.end_line { return a.end_line.to_i64() - b.end_line.to_i64() }
+    if a.end_column != b.end_column { return a.end_column.to_i64() - b.end_column.to_i64() }
+    0
+}
+
+/// True when `(line, column)` lies inside the range, inclusive (`Position` in range).
+pub fn CallHierarchyRange.contains_position(r: CallHierarchyRange, line: u64, column: u64) -> bool {
+    let at_or_after_start = line > r.start_line || (line == r.start_line && column >= r.start_column)
+    let at_or_before_end = line < r.end_line || (line == r.end_line && column <= r.end_column)
+    at_or_after_start && at_or_before_end
+}
+
+/// `"startLine:startColumn-endLine:endColumn"` (used in identity keys).
+pub fn CallHierarchyRange.to_key(r: CallHierarchyRange) -> str {
+    "${r.start_line}:${r.start_column}-${r.end_line}:${r.end_column}"
+}
+
+/// Mirror of upstream `CallHierarchyItem` (the mutable `_sessionId` / `_itemId` fields keep
+/// their leading underscores in serialized form, but are plain fields here).
+pub struct CallHierarchyItem {
+    pub session_id: str = ""
+    pub item_id: str = ""
+    pub kind: u64 = 0
+    pub name: str = ""
+    pub detail: str = ""
+    pub uri: str = ""
+    pub range: CallHierarchyRange = CallHierarchyRange {}
+    pub selection_range: CallHierarchyRange = CallHierarchyRange {}
+    pub tags: Vec<str> = []
+}
+
+pub fn CallHierarchyItem.new(session_id: str, item_id: str, name: str, uri: str,
+                           range: CallHierarchyRange, selection_range: CallHierarchyRange) -> CallHierarchyItem {
+    CallHierarchyItem {
+        session_id: session_id.clone(),
+        item_id: item_id.clone(),
+        kind: 0,
+        name: name.clone(),
+        detail: "",
+        uri: uri.clone(),
+        range: range,
+        selection_range: selection_range,
+        tags: [],
+    }
+}
+
+pub fn CallHierarchyItem.with_kind(move it: CallHierarchyItem, kind: u64) -> CallHierarchyItem {
+    it.kind = kind
+    it
+}
+
+pub fn CallHierarchyItem.with_detail(move it: CallHierarchyItem, detail: str) -> CallHierarchyItem {
+    it.detail = detail.clone()
+    it
+}
+
+pub fn CallHierarchyItem.with_tags(move it: CallHierarchyItem, tags: Vec<str>) -> CallHierarchyItem {
+    it.tags = tags.clone()
+    it
+}
+
+/// Stable item identity used by the tree: `uri + range`. This mirrors
+/// `IdentityProvider.getId`, which keys calls by `item.uri` and `item.range` (not by
+/// `_itemId`), so the same symbol supplied by two providers shares one key.
+pub fn CallHierarchyItem.key(it: CallHierarchyItem) -> str {
+    "${it.uri}#${it.range.to_key()}"
+}
+
+/// Upstream `SymbolTag.Deprecated` is `1`; tags are stored as strings for a readable model,
+/// so both `"deprecated"` and `"1"` are accepted.
+pub fn CallHierarchyItem.is_deprecated(it: CallHierarchyItem) -> bool {
+    let i: u64 = 0
+    while i < it.tags.len() {
+        let t = it.tags[i].clone()
+        if t == "deprecated" || t == "1" { return true }
+        i += 1
+    }
+    false
+}
+
+/// `Call.compare(a, b)`: URI string first, then `Range.compareRangesUsingStarts`.
+pub fn compare_hierarchy_items(a: CallHierarchyItem, b: CallHierarchyItem) -> i64 {
+    if a.uri != b.uri {
+        if a.uri < b.uri { return -1 }
+        return 1
+    }
+    a.range.compare_starts(b.range)
+}
+
+/// Stable insertion sort by `compare_hierarchy_items` (ties keep input order).
+pub fn sort_hierarchy_items(items: Vec<CallHierarchyItem>) -> Vec<CallHierarchyItem> {
+    let sorted = items.clone()
+    let j: u64 = 1
+    while j < sorted.len() {
+        let key = sorted[j].clone()
+        let k = j
+        while k > 0 && compare_hierarchy_items(sorted[k - 1].clone(), key.clone()) > 0 {
+            sorted[k] = sorted[k - 1].clone()
+            k -= 1
+        }
+        sorted[k] = key
+        j += 1
+    }
+    sorted
+}
+
+// ---------------------------------------------------------------------------------------------
+// Calls, providers, registry
+// ---------------------------------------------------------------------------------------------
+
+/// Mirror of upstream `IncomingCall`.
+pub struct IncomingCall {
+    pub from: CallHierarchyItem = CallHierarchyItem {}
+    pub from_ranges: Vec<CallHierarchyRange> = []
+}
+
+/// Mirror of upstream `OutgoingCall`.
+pub struct OutgoingCall {
+    pub to: CallHierarchyItem = CallHierarchyItem {}
+    pub from_ranges: Vec<CallHierarchyRange> = []
+}
+
+fn ch_range_in(ranges: Vec<CallHierarchyRange>, r: CallHierarchyRange) -> bool {
+    let i: u64 = 0
+    while i < ranges.len() {
+        if ranges[i].compare_starts(r) == 0 { return true }
+        i += 1
+    }
+    false
+}
+
+fn ch_with_unique_ranges(base: Vec<CallHierarchyRange>, add: Vec<CallHierarchyRange>) -> Vec<CallHierarchyRange> {
+    let out = base.clone()
+    let i: u64 = 0
+    while i < add.len() {
+        if !ch_range_in(out.clone(), add[i]) { out.push(add[i]) }
+        i += 1
+    }
+    out
+}
+
+/// One prepared call hierarchy session: a document position and its roots.
+/// (`CallHierarchySession { roots, dispose() }` before disposal is modeled by the runtime.)
+pub struct PreparedCallHierarchy {
+    pub uri: str = ""
+    pub line: u64 = 1
+    pub column: u64 = 1
+    pub roots: Vec<CallHierarchyItem> = []
+}
+
+/// Incoming edge owned by a provider, keyed by the callee item it was resolved for.
+pub struct IncomingCallEntry {
+    pub target_key: str = ""
+    pub call: IncomingCall = IncomingCall {}
+}
+
+/// Outgoing edge owned by a provider, keyed by the caller item it was resolved for.
+pub struct OutgoingCallEntry {
+    pub source_key: str = ""
+    pub call: OutgoingCall = OutgoingCall {}
+}
+
+/// Synchronous snapshot of an upstream `CallHierarchyProvider`.
+///
+/// One provider owns one session id (the id stamped onto every item it returns), any number
+/// of prepared sessions, and lookup tables of incoming/outgoing calls. `priority` models
+/// `LanguageFeatureRegistry.ordered`: higher priority first, ties in registration order.
+pub struct CallHierarchyProvider {
+    pub id: str = ""
+    pub priority: i64 = 0
+    pub session_id: str = ""
+    pub prepared: Vec<PreparedCallHierarchy> = []
+    pub incoming: Vec<IncomingCallEntry> = []
+    pub outgoing: Vec<OutgoingCallEntry> = []
+}
+
+pub fn CallHierarchyProvider.new(id: str, priority: i64, session_id: str) -> CallHierarchyProvider {
+    CallHierarchyProvider {
+        id: id.clone(),
+        priority: priority,
+        session_id: session_id.clone(),
+        prepared: [],
+        incoming: [],
+        outgoing: [],
+    }
+}
+
+/// Register a prepared session covering `(uri, line, column)`. Items normally carry the
+/// provider's session id; an empty item session id inherits the provider's session id.
+pub fn CallHierarchyProvider.add_prepared(move p: CallHierarchyProvider, uri: str, line: u64,
+                                         column: u64, roots: Vec<CallHierarchyItem>) -> CallHierarchyProvider {
+    let fixed: Vec<CallHierarchyItem> = []
+    let i: u64 = 0
+    while i < roots.len() {
+        let r = roots[i].clone()
+        fixed.push(if r.session_id == "" { CallHierarchyItem { session_id: p.session_id.clone(), ..r } } else { r })
+        i += 1
+    }
+    p.prepared.push(PreparedCallHierarchy {
+        uri: uri.clone(),
+        line: line,
+        column: column,
+        roots: fixed,
+    })
+    p
+}
+
+/// Add an incoming-call edge for `target` (`provideIncomingCalls(target)` result entry).
+pub fn CallHierarchyProvider.add_incoming(move p: CallHierarchyProvider, target: CallHierarchyItem,
+                                          call: IncomingCall) -> CallHierarchyProvider {
+    p.incoming.push(IncomingCallEntry {
+        target_key: target.key(),
+        call: call.clone(),
+    })
+    p
+}
+
+/// Add an outgoing-call edge for `source` (`provideOutgoingCalls(source)` result entry).
+pub fn CallHierarchyProvider.add_outgoing(move p: CallHierarchyProvider, source: CallHierarchyItem,
+                                          call: OutgoingCall) -> CallHierarchyProvider {
+    p.outgoing.push(OutgoingCallEntry {
+        source_key: source.key(),
+        call: call.clone(),
+    })
+    p
+}
+
+/// `provider.prepareCallHierarchy(document, position)`: `.None` when no prepared session
+/// contains the position or the session has no roots.
+pub fn CallHierarchyProvider.prepare(p: CallHierarchyProvider, uri: str, line: u64,
+                                     column: u64) -> Option<Vec<CallHierarchyItem>> {
+    let i: u64 = 0
+    while i < p.prepared.len() {
+        let s = p.prepared[i].clone()
+        if s.uri == uri && s.roots.len() > 0 {
+            let contains = ch_prepared_contains(s.roots.clone(), line, column)
+            if contains { return .Some(s.roots) }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn ch_prepared_contains(roots: Vec<CallHierarchyItem>, line: u64, column: u64) -> bool {
+    let i: u64 = 0
+    while i < roots.len() {
+        if roots[i].range.contains_position(line, column) { return true }
+        i += 1
+    }
+    false
+}
+
+/// `provider.provideIncomingCalls(item)`: all stored edges keyed by `item.key()`.
+pub fn CallHierarchyProvider.provide_incoming(p: CallHierarchyProvider, item: CallHierarchyItem) -> Vec<IncomingCall> {
+    let out: Vec<IncomingCall> = []
+    let key = item.key()
+    let i: u64 = 0
+    while i < p.incoming.len() {
+        if p.incoming[i].target_key == key { out.push(p.incoming[i].call.clone()) }
+        i += 1
+    }
+    out
+}
+
+/// `provider.provideOutgoingCalls(item)`: all stored edges keyed by `item.key()`.
+pub fn CallHierarchyProvider.provide_outgoing(p: CallHierarchyProvider, item: CallHierarchyItem) -> Vec<OutgoingCall> {
+    let out: Vec<OutgoingCall> = []
+    let key = item.key()
+    let i: u64 = 0
+    while i < p.outgoing.len() {
+        if p.outgoing[i].source_key == key { out.push(p.outgoing[i].call.clone()) }
+        i += 1
+    }
+    out
+}
+
+/// Mirror of `CallHierarchyProviderRegistry`: providers ordered by priority (descending) and
+/// registration order (ascending) for ties.
+pub struct CallHierarchyRegistry {
+    pub providers: Vec<CallHierarchyProvider> = []
+}
+
+pub fn CallHierarchyRegistry.new() -> CallHierarchyRegistry {
+    CallHierarchyRegistry { providers: [] }
+}
+
+pub fn CallHierarchyRegistry.add(move r: CallHierarchyRegistry, provider: CallHierarchyProvider) -> CallHierarchyRegistry {
+    r.providers.push(provider.clone())
+    r
+}
+
+/// Indices into `providers` in `ordered()` order.
+pub fn CallHierarchyRegistry.ordered_indices(r: CallHierarchyRegistry) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let i: u64 = 0
+    while i < r.providers.len() {
+        let key_priority = r.providers[i].priority
+        let key_order = i
+        let k = indices.len()
+        while k > 0 {
+            let prev = indices[k - 1]
+            let pp = r.providers[prev].priority
+            let better = key_priority > pp || (key_priority == pp && key_order < prev)
+            if !better { break }
+            k -= 1
+        }
+        indices.push(i)
+        let pos = indices.len() - 1
+        let m = pos
+        while m > k {
+            indices[m] = indices[m - 1]
+            m -= 1
+        }
+        indices[k] = i
+        i += 1
+    }
+    indices
+}
+
+pub fn CallHierarchyRegistry.ordered_ids(r: CallHierarchyRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    let indices = r.ordered_indices()
+    let i: u64 = 0
+    while i < indices.len() {
+        out.push(r.providers[indices[i]].id.clone())
+        i += 1
+    }
+    out
+}
+
+fn ch_find_provider(r: CallHierarchyRegistry, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < r.providers.len() {
+        if r.providers[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// `CallHierarchyModel.create`: ask providers in order; the first one that returns a
+/// non-empty session wins. Returns the provider index and the session roots.
+pub fn CallHierarchyRegistry.prepare(r: CallHierarchyRegistry, uri: str, line: u64,
+                                     column: u64) -> Option<(u64, Vec<CallHierarchyItem>)> {
+    let order = r.ordered_indices()
+    let i: u64 = 0
+    while i < order.len() {
+        let idx = order[i]
+        let result = r.providers[idx].prepare(uri.clone(), line, column)
+        if result is .Some(roots) {
+            if roots.len() > 0 { return .Some((idx, roots)) }
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model, session cache, ref-counted disposal
+// ---------------------------------------------------------------------------------------------
+
+/// Mirror of upstream `CallHierarchyModel`, stored by value inside `CallHierarchyRuntime`.
+pub struct CallHierarchyModel {
+    pub id: str = ""
+    pub primary_provider: str = ""
+    /// Provider ids (in ordered order) consulted when resolving calls. Upstream uses only the
+    /// preparing provider; this port aggregates all ordered providers and deduplicates.
+    pub provider_ids: Vec<str> = []
+    pub root: CallHierarchyItem = CallHierarchyItem {}
+    pub roots: Vec<CallHierarchyItem> = []
+    pub session_slot: u64 = 0
+    pub is_fork: bool = false
+}
+
+/// One entry in the runtime's model handle table.
+pub struct ModelSlot {
+    pub alive: bool = false
+    pub model: CallHierarchyModel = CallHierarchyModel {}
+}
+
+/// `CallHierarchySession` plus `RefCountedDisposable` bookkeeping.
+pub struct SessionRecord {
+    pub id: str = ""
+    pub roots: Vec<CallHierarchyItem> = []
+    pub ref_count: u64 = 1
+    pub disposed: bool = false
+    pub dispose_calls: u64 = 0
+}
+
+/// One `_models` map entry (`id -> model`).
+pub struct CacheEntry {
+    pub id: str = ""
+    pub model_idx: u64 = 0
+}
+
+/// Owned runtime holding the registry, model handle table, sessions and session cache.
+/// All model operations go through it so ref counts and disposal are observable.
+pub struct CallHierarchyRuntime {
+    pub registry: CallHierarchyRegistry = CallHierarchyRegistry {}
+    pub models: Vec<ModelSlot> = []
+    pub sessions: Vec<SessionRecord> = []
+    pub cache: Vec<CacheEntry> = []
+    pub max_cached: u64 = 10
+}
+
+pub fn CallHierarchyRuntime.new(move registry: CallHierarchyRegistry) -> CallHierarchyRuntime {
+    CallHierarchyRuntime {
+        registry: registry,
+        models: [],
+        sessions: [],
+        cache: [],
+        max_cached: 10,
+    }
+}
+
+/// `CallHierarchyModel.create` + `_models.set` + eviction while `size > 10`.
+/// Returns the new model handle, or `.None` when no provider prepares a session.
+pub fn CallHierarchyRuntime.create_model(mut rt: CallHierarchyRuntime, uri: str, line: u64,
+                                         column: u64) -> Option<u64> {
+    let prepared = rt.registry.prepare(uri, line, column)
+    let .Some(found) = prepared else { return .None }
+    let provider_idx = found.0
+    let roots = found.1
+    let primary_id = rt.registry.providers[provider_idx].id.clone()
+    // Upstream model id: session.roots.reduce((p, c) => p + c._sessionId, '').
+    let session_id = ""
+    let ri: u64 = 0
+    while ri < roots.len() {
+        session_id.push(roots[ri].session_id.clone())
+        ri += 1
+    }
+    let session_slot = rt.sessions.len()
+    rt.sessions.push(SessionRecord {
+        id: session_id.clone(),
+        roots: roots.clone(),
+        ref_count: 1,
+        disposed: false,
+        dispose_calls: 0,
+    })
+    let root = roots[0].clone()
+    let model = CallHierarchyModel {
+        id: session_id.clone(),
+        primary_provider: primary_id,
+        provider_ids: rt.registry.ordered_ids(),
+        root: root,
+        roots: roots,
+        session_slot: session_slot,
+        is_fork: false,
+    }
+    let model_idx = rt.models.len()
+    rt.models.push(ModelSlot { alive: true, model: model })
+
+    // Replace an existing cached model with the same id, disposing it (its session ref is
+    // released) so re-preparing the same location cannot leak sessions.
+    let replaced = ch_cache_find(rt.clone(), session_id.clone())
+    if replaced is .Some(pos) {
+        let old_model = rt.cache[pos].model_idx
+        rt.cache = ch_cache_without_at(rt.cache.clone(), pos)
+        let _ = rt.dispose_model(old_model)
+    }
+    rt.cache.push(CacheEntry { id: session_id, model_idx: model_idx })
+    while rt.cache.len() > rt.max_cached {
+        let evicted = rt.cache[0].model_idx
+        rt.cache = ch_cache_without_at(rt.cache.clone(), 0)
+        let _ = rt.dispose_model(evicted)
+    }
+    .Some(model_idx)
+}
+
+fn ch_cache_without_at(entries: Vec<CacheEntry>, idx: u64) -> Vec<CacheEntry> {
+    let out: Vec<CacheEntry> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        if i != idx { out.push(entries[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+fn ch_cache_find(c: CallHierarchyRuntime, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < c.cache.len() {
+        if c.cache[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// `model.fork(item)`: shares the session lease with one new root and acquires a ref.
+pub fn CallHierarchyRuntime.fork_model(mut rt: CallHierarchyRuntime, model_idx: u64,
+                                       item: CallHierarchyItem) -> Option<u64> {
+    if model_idx >= rt.models.len() || !rt.models[model_idx].alive { return .None }
+    let source = rt.models[model_idx].model.clone()
+    let slot = source.session_slot
+    rt.sessions[slot].ref_count += 1
+    let forked = CallHierarchyModel {
+        id: source.id.clone(),
+        primary_provider: source.primary_provider.clone(),
+        provider_ids: source.provider_ids.clone(),
+        root: item.clone(),
+        roots: [item.clone()],
+        session_slot: slot,
+        is_fork: true,
+    }
+    let idx = rt.models.len()
+    rt.models.push(ModelSlot { alive: true, model: forked })
+    .Some(idx)
+}
+
+/// `model.dispose()`: releases one ref; the underlying session is disposed exactly once when
+/// the ref count reaches zero. Returns false for an unknown or already-disposed handle.
+pub fn CallHierarchyRuntime.dispose_model(mut rt: CallHierarchyRuntime, model_idx: u64) -> bool {
+    if model_idx >= rt.models.len() || !rt.models[model_idx].alive { return false }
+    rt.models[model_idx].alive = false
+    let slot = rt.models[model_idx].model.session_slot
+    if slot < rt.sessions.len() {
+        if rt.sessions[slot].ref_count > 0 { rt.sessions[slot].ref_count -= 1 }
+        if rt.sessions[slot].ref_count == 0 && !rt.sessions[slot].disposed {
+            rt.sessions[slot].disposed = true
+            rt.sessions[slot].dispose_calls += 1
+        }
+    }
+    true
+}
+
+/// Number of cache entries (upstream keeps at most 10).
+pub fn CallHierarchyRuntime.cache_len(rt: CallHierarchyRuntime) -> u64 {
+    rt.cache.len()
+}
+
+/// True when the cache currently holds a model with `id`.
+pub fn CallHierarchyRuntime.is_cached(rt: CallHierarchyRuntime, id: str) -> bool {
+    ch_cache_find(rt.clone(), id) is .Some(_)
+}
+
+/// True when the session backing `model_idx` has been disposed.
+pub fn CallHierarchyRuntime.is_session_disposed(rt: CallHierarchyRuntime, model_idx: u64) -> bool {
+    if model_idx >= rt.models.len() { return true }
+    let slot = rt.models[model_idx].model.session_slot
+    if slot >= rt.sessions.len() { return true }
+    rt.sessions[slot].disposed
+}
+
+/// `provider.provideIncomingCalls` for the model, aggregating every ordered provider and
+/// returning `[]` on empty / already-disposed handles (upstream try/catch fallback).
+/// Duplicate callers (same item key) are merged; their `from_ranges` are unioned in order.
+pub fn CallHierarchyRuntime.resolve_incoming(rt: CallHierarchyRuntime, model_idx: u64,
+                                              item: CallHierarchyItem) -> Vec<IncomingCall> {
+    let merged: Vec<IncomingCall> = []
+    if model_idx >= rt.models.len() || !rt.models[model_idx].alive { return merged }
+    let ids = rt.models[model_idx].model.provider_ids.clone()
+    let pi: u64 = 0
+    while pi < ids.len() {
+        let found = ch_find_provider(rt.registry.clone(), ids[pi].clone())
+        if found is .Some(idx) {
+            let calls = rt.registry.providers[idx].provide_incoming(item.clone())
+            let ci: u64 = 0
+            while ci < calls.len() {
+                let c = calls[ci].clone()
+                ch_merge_incoming(mut merged, c)
+                ci += 1
+            }
+        }
+        pi += 1
+    }
+    merged
+}
+
+fn ch_merge_incoming(mut dst: Vec<IncomingCall>, incoming: IncomingCall) {
+    let key = incoming.from.key()
+    let i: u64 = 0
+    while i < dst.len() {
+        if dst[i].from.key() == key {
+            let ranges = ch_with_unique_ranges(dst[i].from_ranges.clone(), incoming.from_ranges.clone())
+            dst[i].from_ranges = ranges
+            return
+        }
+        i += 1
+    }
+    dst.push(incoming.clone())
+}
+
+/// Outgoing counterpart of `resolve_incoming`.
+pub fn CallHierarchyRuntime.resolve_outgoing(rt: CallHierarchyRuntime, model_idx: u64,
+                                              item: CallHierarchyItem) -> Vec<OutgoingCall> {
+    let merged: Vec<OutgoingCall> = []
+    if model_idx >= rt.models.len() || !rt.models[model_idx].alive { return merged }
+    let ids = rt.models[model_idx].model.provider_ids.clone()
+    let pi: u64 = 0
+    while pi < ids.len() {
+        let found = ch_find_provider(rt.registry.clone(), ids[pi].clone())
+        if found is .Some(idx) {
+            let calls = rt.registry.providers[idx].provide_outgoing(item.clone())
+            let ci: u64 = 0
+            while ci < calls.len() {
+                let c = calls[ci].clone()
+                ch_merge_outgoing(mut merged, c)
+                ci += 1
+            }
+        }
+        pi += 1
+    }
+    merged
+}
+
+fn ch_merge_outgoing(mut dst: Vec<OutgoingCall>, outgoing: OutgoingCall) {
+    let key = outgoing.to.key()
+    let i: u64 = 0
+    while i < dst.len() {
+        if dst[i].to.key() == key {
+            let ranges = ch_with_unique_ranges(dst[i].from_ranges.clone(), outgoing.from_ranges.clone())
+            dst[i].from_ranges = ranges
+            return
+        }
+        i += 1
+    }
+    dst.push(outgoing.clone())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Call tree traversal (browser/callHierarchyTree.ts DataSource + IdentityProvider + Sorter)
+// ---------------------------------------------------------------------------------------------
+
+/// One call-tree node mirror of `Call` (`item`, preview `locations`, parent identity chain).
+pub struct CallNode {
+    pub item: CallHierarchyItem = CallHierarchyItem {}
+    /// Preview locations (`fromRanges` tagged with their URI). Empty for model roots,
+    /// matching upstream where roots are created with `locations: undefined`.
+    pub locations: Vec<CallLocation> = []
+    pub parent: Option<u64> = .None
+    pub depth: u64 = 0
+    pub children: Vec<u64> = []
+}
+
+/// Mirror of upstream `Location` for call-tree previews.
+pub struct CallLocation {
+    pub uri: str = ""
+    pub range: CallHierarchyRange = CallHierarchyRange {}
+}
+
+/// Flattened arena result of expanding a model in one direction.
+pub struct CallTree {
+    pub direction: CallHierarchyDirection = .CallsTo
+    pub nodes: Vec<CallNode> = []
+    pub roots: Vec<u64> = []
+    /// Number of child edges skipped because the target was already on the ancestor path.
+    pub cycles_blocked: u64 = 0
+    /// Number of provider resolutions performed while expanding.
+    pub resolutions: u64 = 0
+}
+
+/// Recompute `IdentityProvider.getId`-style path identity: direction + each item key from the
+/// root down to this node. Two rows with the same item but different ancestors stay distinct.
+pub fn CallTree.node_identity(tree: CallTree, direction: CallHierarchyDirection, node_idx: u64) -> str {
+    let parts: Vec<str> = []
+    let cur: Option<u64> = .Some(node_idx)
+    while cur is .Some(idx) {
+        if idx < tree.nodes.len() {
+            parts.push(tree.nodes[idx].item.key())
+            cur = tree.nodes[idx].parent
+        } else {
+            cur = .None
+        }
+    }
+    let out = direction.wire_name()
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        out.push("|")
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+fn ch_is_ancestor(tree: CallTree, parent_idx: u64, key: str) -> bool {
+    let cur: Option<u64> = .Some(parent_idx)
+    while cur is .Some(idx) {
+        if idx < tree.nodes.len() {
+            if tree.nodes[idx].item.key() == key { return true }
+            cur = tree.nodes[idx].parent
+        } else {
+            cur = .None
+        }
+    }
+    false
+}
+
+priv struct ChChildEdge {
+    item: CallHierarchyItem = CallHierarchyItem {}
+    locations: Vec<CallLocation> = []
+}
+
+fn ch_reverse_ranges(ranges: Vec<CallHierarchyRange>) -> Vec<CallHierarchyRange> {
+    let out: Vec<CallHierarchyRange> = []
+    let i = ranges.len()
+    while i > 0 {
+        i -= 1
+        out.push(ranges[i])
+    }
+    out
+}
+
+/// Stable insertion sort of child edges using `Call.compare` (URI, then range starts).
+fn ch_sort_edges(edges: Vec<ChChildEdge>) -> Vec<ChChildEdge> {
+    let sorted = edges.clone()
+    let j: u64 = 1
+    while j < sorted.len() {
+        let key = sorted[j].clone()
+        let k = j
+        while k > 0 && compare_hierarchy_items(sorted[k - 1].item.clone(), key.item.clone()) > 0 {
+            sorted[k] = sorted[k - 1].clone()
+            k -= 1
+        }
+        sorted[k] = key
+        j += 1
+    }
+    sorted
+}
+
+fn ch_child_edges(rt: CallHierarchyRuntime, model_idx: u64, direction: CallHierarchyDirection,
+                  item: CallHierarchyItem) -> Vec<ChChildEdge> {
+    let edges: Vec<ChChildEdge> = []
+    if direction == .CallsFrom {
+        let calls = rt.resolve_outgoing(model_idx, item.clone())
+        let i: u64 = 0
+        while i < calls.len() {
+            let call = calls[i].clone()
+            let locs: Vec<CallLocation> = []
+            let li: u64 = 0
+            while li < call.from_ranges.len() {
+                locs.push(CallLocation { uri: item.uri.clone(), range: call.from_ranges[li] })
+                li += 1
+            }
+            edges.push(ChChildEdge { item: call.to, locations: locs })
+            i += 1
+        }
+    } else {
+        let calls = rt.resolve_incoming(model_idx, item.clone())
+        let i: u64 = 0
+        while i < calls.len() {
+            let call = calls[i].clone()
+            let locs: Vec<CallLocation> = []
+            let li: u64 = 0
+            while li < call.from_ranges.len() {
+                locs.push(CallLocation { uri: call.from.uri.clone(), range: call.from_ranges[li] })
+                li += 1
+            }
+            edges.push(ChChildEdge { item: call.from, locations: locs })
+            i += 1
+        }
+    }
+    ch_sort_edges(edges)
+}
+
+fn ch_expand(rt: CallHierarchyRuntime, model_idx: u64, direction: CallHierarchyDirection,
+             parent_idx: u64, depth: u64, max_depth: Option<u64>, move tree: CallTree) -> CallTree {
+    match max_depth {
+        .Some(limit) => {
+            if depth >= limit { return tree }
+        }
+        .None => {}
+    }
+    let item = tree.nodes[parent_idx].item.clone()
+    tree.resolutions += 1
+    let edges = ch_child_edges(rt.clone(), model_idx, direction, item)
+    let ei: u64 = 0
+    while ei < edges.len() {
+        let edge = edges[ei].clone()
+        let key = edge.item.key()
+        if ch_is_ancestor(tree.clone(), parent_idx, key) {
+            tree.cycles_blocked += 1
+            ei += 1
+            continue
+        }
+        let child_idx = tree.nodes.len()
+        tree.nodes.push(CallNode {
+            item: edge.item,
+            locations: edge.locations,
+            parent: .Some(parent_idx),
+            depth: depth + 1,
+            children: [],
+        })
+        tree.nodes[parent_idx].children.push(child_idx)
+        tree = ch_expand(rt.clone(), model_idx, direction, child_idx, depth + 1, max_depth, move tree)
+        ei += 1
+    }
+    tree
+}
+
+/// Expand a live model into sorted call trees.
+///
+/// * `.CallsTo` follows incoming callers, `.CallsFrom` follows outgoing callees.
+/// * Roots and siblings are sorted with `Call.compare`.
+/// * A child whose item key equals any node on its ancestor path (root included) is skipped
+///   and counted in `cycles_blocked`, so cycles terminate while diamonds stay expanded.
+/// * `max_depth` limits node depth (`.Some(0)` returns roots only; `.None` is unbounded).
+/// * Disposed / unknown handles return `.None`, like the API command returning `[]`.
+pub fn CallHierarchyRuntime.traverse(mut rt: CallHierarchyRuntime, model_idx: u64,
+                                     direction: CallHierarchyDirection,
+                                     max_depth: Option<u64>) -> Option<CallTree> {
+    if model_idx >= rt.models.len() || !rt.models[model_idx].alive { return .None }
+    let model = rt.models[model_idx].model.clone()
+    let sorted_roots = sort_hierarchy_items(model.roots)
+    let tree = CallTree { direction: direction, nodes: [], roots: [], cycles_blocked: 0, resolutions: 0 }
+    let ri: u64 = 0
+    while ri < sorted_roots.len() {
+        let root_idx = tree.nodes.len()
+        tree.nodes.push(CallNode {
+            item: sorted_roots[ri].clone(),
+            locations: [],
+            parent: .None,
+            depth: 0,
+            children: [],
+        })
+        tree.roots.push(root_idx)
+        ri += 1
+    }
+    let expanded = tree
+    let rj: u64 = 0
+    while rj < expanded.roots.len() {
+        let root_idx = expanded.roots[rj]
+        expanded = ch_expand(rt.clone(), model_idx, direction, root_idx, 0, max_depth, move expanded)
+        rj += 1
+    }
+    .Some(expanded)
+}
+
+/// Flatten a tree's node indices in depth-first pre-order (roots in sorted order).
+pub fn CallTree.depth_first(tree: CallTree) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let ri: u64 = 0
+    while ri < tree.roots.len() {
+        ch_collect_depth_first(tree.clone(), tree.roots[ri], mut out)
+        ri += 1
+    }
+    out
+}
+
+fn ch_collect_depth_first(tree: CallTree, node_idx: u64, mut out: Vec<u64>) {
+    out.push(node_idx)
+    let children = tree.nodes[node_idx].children.clone()
+    let i: u64 = 0
+    while i < children.len() {
+        ch_collect_depth_first(tree.clone(), children[i], mut out)
+        i += 1
+    }
+}

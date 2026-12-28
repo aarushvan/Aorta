@@ -1,0 +1,765 @@
+// Translated and modified from RSCode, (c) 2026 Artur Rok, Apache-2.0.
+namespace aorta.textmate
+
+pub fn micros() -> u64 needs { Onig } { Onig.micros() }
+
+/// Current Windows app colour mode: 1 dark, 0 light, -1 unknown. Polled by the app's
+/// autoDetectColorScheme timer (never per frame).
+pub fn system_dark_mode() -> i32 needs { Onig } { Onig.system_dark() }
+
+priv fn field(id: u32, slot: u32) -> u32 needs { Onig } {
+    Onig.word(0u32, id * 9u32 + slot)
+}
+
+priv fn item(index: u32) -> u32 needs { Onig } {
+    Onig.word(1u32, index)
+}
+
+priv fn label(id: u32) -> str needs { Onig } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for _ in 0..64u64 { buf.push(0u8) }
+    let n = Onig.text(id, mut buf).to_u64()
+    if n <= 64u64 {
+        buf.truncate(n)
+    } else {
+        while buf.len() < n { buf.push(0u8) }
+        let _ = Onig.text(id, mut buf)
+    }
+    std.text.from_utf8(buf) ?? ""
+}
+
+@derive(Eq)
+priv struct Scope {
+    name: u32
+    dark: u32
+    light: u32
+    font: u32 = 0
+    /// Resolved scope name after `$1` / `${1:/downcase}` substitution; empty when static.
+    dyn: str = ""
+    /// 1-based index of this scope's chain node in the line's `paths`.
+    path: u32 = 0
+}
+
+// Legacy 2026 candidate entries pack foreground in low 24 bits (0 = inherit) and font style
+// in bits 24..28 (0 = inherit, 1 + FontStyle bits otherwise: italic 1, bold 2, underline 4,
+// strike 8). They remain for the fast default lexer path and its colour tests; the runtime
+// ThemeMatcher below resolves any theme from its own rules.
+
+priv fn parents_match(scopes: Vec<Scope>, start: u32) -> bool needs { Onig } {
+    let cursor = start
+    let i = scopes.len()
+    while item(cursor) != 0u32 {
+        let parent = item(cursor)
+        let direct = Onig.word(3u32, parent) != 0u32
+        if direct { cursor += 1u32; parent = item(cursor) }
+        while i > 0 && Onig.prefix(scopes[i - 1].name, parent) == 0u32 {
+            if direct { return false }
+            i -= 1
+        }
+        if i == 0 { return false }
+        i -= 1
+        cursor += 1u32
+    }
+    true
+}
+
+priv fn resolve(scopes: Vec<Scope>, offset: u32) -> u32 needs { Onig } {
+    let i = Onig.word(2u32, offset)
+    while item(i) != 0u32 {
+        if parents_match(scopes, item(i + 1u32)) { return item(i) }
+        i += 2u32
+    }
+    0u32
+}
+
+priv fn current(scopes: Vec<Scope>) -> Scope {
+    if scopes.is_empty() { return Scope { name: 0, dark: 0xBBBEBFu32, light: 0x202020u32, font: 0u32, path: 0u32 } }
+    scopes[scopes.len() - 1].clone()
+}
+
+priv fn piece(words: [str], at: u64) -> str {
+    if at < words.len() { words[at].clone() } else { "".clone() }
+}
+
+/// Push every scope segment of a grammar scope name onto the line's chain. `paths` keeps one
+/// node per pushed segment so the runtime theme matcher can recolour later without re-lexing.
+priv fn push_name(mut scopes: Vec<Scope>, mut paths: Vec<ScopePath>, name: u32, dynamic: str) needs { Onig } {
+    let parts: Vec<str> = []
+    if !dynamic.is_empty() {
+        for raw in dynamic.split(" ") {
+            let t = raw.trim()
+            if t.len() > 0 { parts.push(t.clone()) }
+        }
+    }
+    let i = Onig.word(2u32, name * 3u32)
+    let seg: u64 = 0
+    while item(i) != 0u32 {
+        let key = item(i)
+        let parent = current(scopes)
+        let d = resolve(scopes, key * 3u32 + 1u32)
+        let l = resolve(scopes, key * 3u32 + 2u32)
+        let dc = d & 0xFFFFFFu32
+        let lc = l & 0xFFFFFFu32
+        let style = (d >> 24u32) & 31u32
+        let font = if style == 0u32 { parent.font } else { (style - 1u32) & 15u32 }
+        let dyn_part = if dynamic.is_empty() { "".clone() } else { piece(parts.view_of(), seg) }
+        paths.push(ScopePath { parent: parent.path, name: key, dyn: dyn_part, name_text: label(key) })
+        let path = paths.len().to_u32()
+        scopes.push(Scope {
+            name: key
+            dark: if dc == 0u32 { parent.dark } else { dc }
+            light: if lc == 0u32 { parent.light } else { lc }
+            font
+            dyn: dynamic.clone()
+            path
+        })
+        seg += 1u64
+        i += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Runtime theme matcher: vscode-textmate ThemeTrie for any theme or imported theme JSON
+// ---------------------------------------------------------------------------------------------
+
+/// Foreground sentinel: this theme/rule sets no foreground (inherit outer scope/default).
+pub const STYLE_NONE: u32 = 0xFFFFFFFFu32
+/// Font-style sentinel: this theme/rule sets no fontStyle (inherit outer scope).
+pub const FONT_NONE: u32 = 0xFFFFFFFFu32
+
+priv struct ParentStyle {
+    parents: Vec<str> = []
+    depth: u32 = 0
+    fg: u32 = STYLE_NONE
+    font: u32 = FONT_NONE
+}
+
+priv struct ThemeNode {
+    main_depth: u32 = 0
+    main_fg: u32 = STYLE_NONE
+    main_font: u32 = FONT_NONE
+    parents: Vec<ParentStyle> = []
+    children: Vec<(str, u32)> = []
+}
+
+priv struct ParsedRule {
+    scope: str = ""
+    parents: Vec<str> = []
+    has_parents: bool = false
+    depth: u32 = 0
+    fg: u32 = STYLE_NONE
+    font: u32 = FONT_NONE
+    index: u64 = 0
+}
+
+priv struct Candidate {
+    parents: Vec<str> = []
+    depth: u32 = 0
+    fg: u32 = STYLE_NONE
+    font: u32 = FONT_NONE
+    order: u64 = 0
+}
+
+pub struct ResolvedStyle {
+    pub fg: u32 = STYLE_NONE
+    pub font: u32 = FONT_NONE
+}
+
+priv struct SemanticStyle {
+    token_type: str = "*"
+    modifiers: Vec<str> = []
+    language: str = ""
+    fg: u32 = STYLE_NONE
+    font: u32 = FONT_NONE
+    order: u64 = 0
+}
+
+/// Parsed-theme matcher kept loaded by the app: tokenColors trie, semanticTokenColors rules,
+/// default foreground and bracket colour pool. No JSON or rule parsing happens per line/frame.
+pub struct ThemeMatcher {
+    pub valid: bool = false
+    pub name: str = ""
+    nodes: Vec<ThemeNode> = []
+    semantic: Vec<SemanticStyle> = []
+    pub default_fg: u32 = 0xBBBEBFu32
+    pub bracket_pool: Vec<u32> = []
+    pub unexpected: u32 = 0xFF1212u32
+}
+
+pub fn ThemeMatcher.empty() -> ThemeMatcher { ThemeMatcher {} }
+
+pub fn pack_color(c: aorta.vscode.Color) -> u32 {
+    (c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32()
+}
+
+pub fn font_bits(text: str) -> u32 {
+    let f = aorta.vscode.parse_font_style(text)
+    let out: u32 = 0u32
+    if f.italic { out |= 1u32 }
+    if f.bold { out |= 2u32 }
+    if f.underline { out |= 4u32 }
+    if f.strikethrough { out |= 8u32 }
+    out
+}
+
+priv fn cmp_parents(a: Vec<str>, b: Vec<str>, a_none: bool, b_none: bool) -> std.Ordering {
+    if a_none && b_none { return .Equal }
+    if a_none { return .Less }
+    if b_none { return .Greater }
+    if a.len() != b.len() { if a.len() < b.len() { return .Less } else { return .Greater } }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+        i += 1u64
+    }
+    .Equal
+}
+
+priv fn cmp_parsed(a: ParsedRule, b: ParsedRule) -> std.Ordering {
+    if a.scope != b.scope { return a.scope.cmp(b.scope) }
+    let c = cmp_parents(a.parents.clone(), b.parents.clone(), !a.has_parents, !b.has_parents)
+    if c is .Less { return .Less }
+    if c is .Greater { return .Greater }
+    if a.index < b.index { return .Less }
+    if a.index > b.index { return .Greater }
+    .Equal
+}
+
+priv fn clone_strs(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in v { out.push(s.clone()) }
+    out
+}
+
+priv fn clone_parent_style(p: ParentStyle) -> ParentStyle {
+    ParentStyle { parents: clone_strs(p.parents), depth: p.depth, fg: p.fg, font: p.font }
+}
+
+priv fn clone_node(n: ThemeNode) -> ThemeNode {
+    let ps: Vec<ParentStyle> = []
+    for p in n.parents { ps.push(clone_parent_style(p)) }
+    let cs: Vec<(str, u32)> = []
+    for c in n.children { cs.push((c.0.clone(), c.1)) }
+    ThemeNode { main_depth: n.main_depth, main_fg: n.main_fg, main_font: n.main_font, parents: ps, children: cs }
+}
+
+priv fn overwrite_main(n: ThemeNode, depth: u32, fg: u32, font: u32) -> ThemeNode {
+    let out = clone_node(n)
+    if depth > out.main_depth { out.main_depth = depth }
+    if fg != STYLE_NONE { out.main_fg = fg }
+    if font != FONT_NONE { out.main_font = font }
+    out
+}
+
+priv fn overwrite_parent(p: ParentStyle, depth: u32, fg: u32, font: u32) -> ParentStyle {
+    let out = clone_parent_style(p)
+    if depth > out.depth { out.depth = depth }
+    if fg != STYLE_NONE { out.fg = fg }
+    if font != FONT_NONE { out.font = font }
+    out
+}
+
+priv fn theme_insert(mut m: ThemeMatcher, node: u64, depth: u32, scope: str, parents: Vec<str>, has_parents: bool, fg: u32, font: u32) {
+    if scope.is_empty() {
+        if !has_parents {
+            m.nodes[node] = overwrite_main(m.nodes[node].clone(), depth, fg, font)
+            return
+        }
+        let existing: Option<u64> = .None
+        let i: u64 = 0
+        while i < m.nodes[node].parents.len() {
+            let ps = m.nodes[node].parents[i].clone()
+            if cmp_parents(ps.parents.clone(), parents.clone(), false, false) is .Equal { existing = .Some(i); break }
+            i += 1u64
+        }
+        if existing is .Some(ix) {
+            m.nodes[node].parents[ix] = overwrite_parent(m.nodes[node].parents[ix].clone(), depth, fg, font)
+        } else {
+            let n = m.nodes[node].clone()
+            let p_fg = if fg != STYLE_NONE { fg } else { n.main_fg }
+            let p_font = if font != FONT_NONE { font } else { n.main_font }
+            m.nodes[node].parents.push(ParentStyle { parents: clone_strs(parents), depth, fg: p_fg, font: p_font })
+        }
+        return
+    }
+    let dot: Option<u64> = .None
+    let k: u64 = 0
+    while k < scope.len() {
+        if scope.byte(k) == 46u8 { dot = .Some(k); break }
+        k += 1u64
+    }
+    let head = match dot { .Some(ix) => scope[0..ix].clone(), .None => scope.clone() }
+    let tail = match dot { .Some(ix) => scope[ix + 1u64..scope.len()].clone(), .None => "".clone() }
+    let child: u64 = 0
+    let i: u64 = 0
+    while i < m.nodes[node].children.len() {
+        let c = m.nodes[node].children[i]
+        if c.0 == head { child = c.1.to_u64(); break }
+        i += 1u64
+    }
+    if child == 0 {
+        let copied = clone_node(m.nodes[node].clone())
+        m.nodes.push(ThemeNode { main_depth: copied.main_depth, main_fg: copied.main_fg, main_font: copied.main_font, parents: copied.parents, children: [] })
+        child = m.nodes.len() - 1u64
+        m.nodes[node].children.push((head.clone(), child.to_u32()))
+    }
+    theme_insert(mut m, child, depth + 1u32, tail, parents, has_parents, fg, font)
+}
+
+priv fn split_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            if i > start { out.push(text[start..i].clone()) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if i > start { out.push(text[start..i].clone()) }
+    out
+}
+
+priv fn parse_theme_selector(raw: str, fg: u32, font: u32, index: u64, mut out: Vec<ParsedRule>) {
+    let words = split_words(raw.trim())
+    if words.is_empty() {
+        out.push(ParsedRule { scope: "".clone(), parents: [], has_parents: false, fg, font, index })
+        return
+    }
+    let last = words.len() - 1u64
+    let scope = words[last].clone()
+    let parents: Vec<str> = []
+    let k = last
+    while k > 0u64 {
+        k -= 1u64
+        parents.push(words[k].clone())
+    }
+    out.push(ParsedRule { scope, parents, has_parents: last > 0u64, fg, font, index })
+}
+
+priv fn parse_semantic_key(raw: str) -> (str, Vec<str>, str) {
+    let text = raw.trim()
+    let lang = "".clone()
+    let rest = text.clone()
+    if rest.starts_with("[") {
+        let close: Option<u64> = try { .Some(std.text.find(rest.clone(), "]")?) } catch { _ => .None }
+        if close is .Some(at) {
+            if at > 1u64 {
+                lang = rest[1..at].trim().clone()
+                rest = rest[at + 1u64..rest.len()].trim().clone()
+            }
+        }
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < rest.len() {
+        let c = rest.byte(i)
+        if c == 46u8 || c == 58u8 {
+            if i > start { parts.push(rest[start..i].clone()) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if i > start { parts.push(rest[start..i].clone()) }
+    if parts.is_empty() { return ("*".clone(), [], lang) }
+    let ttype = parts[0].clone()
+    let mods: Vec<str> = []
+    let k: u64 = 1
+    while k < parts.len() { mods.push(parts[k].clone()); k += 1u64 }
+    (ttype, mods, lang)
+}
+
+/// Compile a theme's tokenColors, semanticTokenColors and default foreground once.
+pub fn ThemeMatcher.from_parts(rules: Vec<aorta.vscode.TokenRule>, semantic: Vec<aorta.vscode.SemanticRule>, name: str, default_fg: u32) -> ThemeMatcher {
+    let m = ThemeMatcher { valid: true, name: name.clone(), default_fg }
+    m.nodes.push(ThemeNode {})
+    let parsed: Vec<ParsedRule> = []
+    let index: u64 = 0
+    for r in rules {
+        let fg = match r.foreground { .Some(c) => pack_color(c), .None => STYLE_NONE }
+        let font = match r.font_style { .Some(fs) => font_bits(fs), .None => FONT_NONE }
+        if r.scopes.is_empty() {
+            parse_theme_selector("", fg, font, index, mut parsed)
+        } else {
+            for raw in r.scopes { parse_theme_selector(raw, fg, font, index, mut parsed) }
+        }
+        index += 1u64
+    }
+    parsed.sort_by(|a: ParsedRule, b: ParsedRule| -> std.Ordering { cmp_parsed(a, b) })
+    for pr in parsed {
+        theme_insert(mut m, 0u64, 0u32, pr.scope.clone(), pr.parents.clone(), pr.has_parents, pr.fg, pr.font)
+    }
+    let sindex: u64 = 0
+    for sr in semantic {
+        let (ty, mods, lang) = parse_semantic_key(sr.selector.clone())
+        let fg = match sr.foreground { .Some(c) => pack_color(c), .None => STYLE_NONE }
+        let font = match sr.font_style { .Some(fs) => font_bits(fs), .None => FONT_NONE }
+        m.semantic.push(SemanticStyle { token_type: ty, modifiers: mods, language: lang, fg, font, order: sindex })
+        sindex += 1u64
+    }
+    m
+}
+
+pub fn clone_matcher(m: ThemeMatcher) -> ThemeMatcher {
+    let nodes: Vec<ThemeNode> = []
+    for n in m.nodes { nodes.push(clone_node(n)) }
+    let sem: Vec<SemanticStyle> = []
+    for s in m.semantic { sem.push(s.clone()) }
+    ThemeMatcher {
+        valid: m.valid, name: m.name.clone(), nodes, semantic: sem,
+        default_fg: m.default_fg, bracket_pool: m.bracket_pool.clone(), unexpected: m.unexpected
+    }
+}
+
+pub fn ThemeMatcher.set_brackets(mut m: ThemeMatcher, move pool: Vec<u32>, unexpected: u32) {
+    m.bracket_pool = move pool
+    m.unexpected = unexpected
+}
+
+/// Ported from VS Code editorColorRegistry.ts (`editorBracketHighlight.foreground1..6` and
+/// `editorBracketHighlight.unexpectedBracket.foreground` defaults for the theme kind).
+pub fn bracket_defaults(dark: bool, high_contrast: bool) -> (Vec<u32>, u32) {
+    let pool: Vec<u32> = []
+    let unexpected: u32 = 0xFF1212u32
+    if high_contrast {
+        if dark {
+            pool.push(0xFFD700u32); pool.push(0xDA70D6u32); pool.push(0x87CEFAu32)
+        } else {
+            pool.push(0x0431FAu32); pool.push(0x319331u32); pool.push(0x7B3814u32)
+        }
+    } else if dark {
+        pool.push(0xFFD700u32); pool.push(0xDA70D6u32); pool.push(0x179FFFu32)
+    } else {
+        pool.push(0x0431FAu32); pool.push(0x319331u32); pool.push(0x7B3814u32)
+    }
+    (pool, unexpected)
+}
+
+priv fn atom_match(parent: view str, scope: view str) -> bool {
+    if parent == "*" || parent == scope { return true }
+    parent.len() < scope.len() && scope.starts_with(parent) && scope.byte(parent.len()) == 46u8
+}
+
+priv fn parents_ok(parents: [str], scopes: [str]) -> bool {
+    if parents.is_empty() { return true }
+    let si: u64 = scopes.len()
+    let ci: u64 = 0
+    while ci < parents.len() {
+        let direct = parents[ci] == ">"
+        if direct {
+            ci += 1u64
+            if ci >= parents.len() { return false }
+        }
+        while si > 0u64 && !atom_match(parents[ci][0..parents[ci].len()], scopes[si - 1u64][0..scopes[si - 1u64].len()]) {
+            if direct { return false }
+            si -= 1u64
+        }
+        if si == 0u64 { return false }
+        si -= 1u64
+        ci += 1u64
+    }
+    true
+}
+
+priv fn find_child_at(nodes: [ThemeNode], node: u64, head: view str) -> u64 {
+    let i: u64 = 0
+    let len = nodes[node].children.len()
+    while i < len {
+        if nodes[node].children[i].0 == head { return nodes[node].children[i].1.to_u64() }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn match_node(m: ThemeMatcher, scope_name: str) -> u64 {
+    let node: u64 = 0
+    let start: u64 = 0
+    let n = scope_name.len()
+    while start < n {
+        let dot: u64 = n
+        let k: u64 = start
+        while k < n {
+            if scope_name.byte(k) == 46u8 { dot = k; break }
+            k += 1u64
+        }
+        let child = find_child_at(m.nodes.view_of(), node, scope_name[start..dot])
+        if child == 0u64 { break }
+        node = child
+        if dot >= n { break }
+        start = dot + 1u64
+    }
+    node
+}
+
+priv fn cmp_cand_fields(a_parents: [str], a_depth: u32, a_order: u64, b_parents: [str], b_depth: u32, b_order: u64) -> std.Ordering {
+    if a_depth != b_depth { if a_depth > b_depth { return .Less } else { return .Greater } }
+    let ai: u64 = 0
+    let bi: u64 = 0
+    loop {
+        if ai < a_parents.len() && a_parents[ai] == ">" { ai += 1u64 }
+        if bi < b_parents.len() && b_parents[bi] == ">" { bi += 1u64 }
+        if ai >= a_parents.len() || bi >= b_parents.len() { break }
+        let al = a_parents[ai].len()
+        let bl = b_parents[bi].len()
+        if bl != al { if bl > al { return .Less } else { return .Greater } }
+        ai += 1u64
+        bi += 1u64
+    }
+    if b_parents.len() != a_parents.len() {
+        if b_parents.len() > a_parents.len() { return .Greater } else { return .Less }
+    }
+    if a_order < b_order { return .Less }
+    if a_order > b_order { return .Greater }
+    .Equal
+}
+
+priv fn match_candidates(m: ThemeMatcher, scope_name: str, scopes: [str], inherited_fg: u32, inherited_font: u32) -> ResolvedStyle {
+    let node = match_node(m, scope_name)
+    let plen = m.nodes[node].parents.len()
+    if plen == 0u64 {
+        let fg = if m.nodes[node].main_fg != STYLE_NONE { m.nodes[node].main_fg } else { inherited_fg }
+        let font = if m.nodes[node].main_font != FONT_NONE { m.nodes[node].main_font } else { inherited_font }
+        return ResolvedStyle { fg, font }
+    }
+    // Single-pass best match without allocating or sorting a Candidate Vec.
+    let best_idx: u64 = plen // sentinel: plen means main rule
+    let best_depth: u32 = m.nodes[node].main_depth
+    let best_fg: u32 = m.nodes[node].main_fg
+    let best_font: u32 = m.nodes[node].main_font
+    let empty_parents: [str] = []
+    let i: u64 = 0u64
+    while i < plen {
+        let better = if best_idx == plen {
+            cmp_cand_fields(m.nodes[node].parents[i].parents.view_of(), m.nodes[node].parents[i].depth, i, empty_parents, best_depth, plen) is .Less
+        } else {
+            cmp_cand_fields(m.nodes[node].parents[i].parents.view_of(), m.nodes[node].parents[i].depth, i, m.nodes[node].parents[best_idx].parents.view_of(), best_depth, best_idx) is .Less
+        }
+        if better && parents_ok(m.nodes[node].parents[i].parents.view_of(), scopes) {
+            best_idx = i
+            best_depth = m.nodes[node].parents[i].depth
+            best_fg = m.nodes[node].parents[i].fg
+            best_font = m.nodes[node].parents[i].font
+        }
+        i += 1u64
+    }
+    let fg = if best_fg != STYLE_NONE { best_fg } else { inherited_fg }
+    let font = if best_font != FONT_NONE { best_font } else { inherited_font }
+    ResolvedStyle { fg, font }
+}
+
+/// Resolve a full TextMate scope stack (outermost first) against this theme.
+pub fn ThemeMatcher.resolve_scopes(m: ThemeMatcher, scopes: Vec<str>) -> ResolvedStyle {
+    let fg = m.default_fg
+    let font: u32 = 0u32
+    let stack: Vec<str> = []
+    for scope in scopes {
+        let st = match_candidates(m, scope, stack.view_of(), fg, font)
+        fg = st.fg
+        font = st.font
+        stack.push(scope.clone())
+    }
+    ResolvedStyle { fg, font }
+}
+
+/// Resolve one semantic token (`token_type` + modifiers, optional language) against
+/// `semanticTokenColors`. Returns `(foreground, fontStyle)` with STYLE_NONE/FONT_NONE when the
+/// theme does not style it.
+pub fn ThemeMatcher.semantic_style(m: ThemeMatcher, token_type: str, modifiers: Vec<str>, language: str) -> ResolvedStyle {
+    let matched: Vec<SemanticStyle> = []
+    for r in m.semantic {
+        if r.language.len() > 0 && r.language != language { continue }
+        if r.token_type != "*" && r.token_type != token_type { continue }
+        let ok = true
+        for mod in r.modifiers.clone() {
+            let found = false
+            for have in modifiers.clone() { if have == mod { found = true; break } }
+            if !found { ok = false; break }
+        }
+        if !ok { continue }
+        matched.push(r.clone())
+    }
+    matched.sort_by(|a: SemanticStyle, b: SemanticStyle| -> std.Ordering {
+        let sa = a.modifiers.len() * 2u64 + if a.token_type != "*" { 1u64 } else { 0u64 }
+        let sb = b.modifiers.len() * 2u64 + if b.token_type != "*" { 1u64 } else { 0u64 }
+        if sa != sb { if sa < sb { return .Less } else { return .Greater } }
+        if a.order < b.order { .Less } else if a.order > b.order { .Greater } else { .Equal }
+    })
+    let fg = STYLE_NONE
+    let font = FONT_NONE
+    for r in matched {
+        if r.fg != STYLE_NONE { fg = r.fg }
+        if r.font != FONT_NONE { font = r.font }
+    }
+    ResolvedStyle { fg, font }
+}
+
+priv fn clone_line(row: Line) -> Line {
+    let spans: Vec<Span> = Vec.with_capacity<Span>(row.spans.len())
+    for s in row.spans { spans.push(s) }
+    let names: Vec<str> = Vec.with_capacity<str>(row.names.len())
+    for n in row.names { names.push(n.clone()) }
+    let paths: Vec<ScopePath> = Vec.with_capacity<ScopePath>(row.paths.len())
+    for p in row.paths { paths.push(ScopePath { parent: p.parent, name: p.name, dyn: p.dyn.clone(), name_text: p.name_text.clone() }) }
+    Line { state: row.state.clone(), spans, stopped: row.stopped, names, paths }
+}
+
+/// Recolour every span of one parsed line from its scope chain + bracket markers using the
+/// current theme. Pure data transform: no lexing, no JSON, no native calls.
+pub fn ThemeMatcher.apply_line(m: ThemeMatcher, row: Line) -> Line {
+    let out = clone_line(row)
+    if !m.valid { return out }
+    let names: Vec<str> = []
+    let stack: Vec<str> = []
+    let cache_path: Vec<u32> = []
+    let cache_fg: Vec<u32> = []
+    let cache_font: Vec<u32> = []
+    let i: u64 = 0
+    while i < out.spans.len() {
+        let s = out.spans[i]
+        if s.bracket == BRACKET_UNEXPECTED {
+            out.spans[i].dark = m.unexpected
+            out.spans[i].light = m.unexpected
+            out.spans[i].font = 0u32
+        } else if s.bracket > 0u32 {
+            let n = m.bracket_pool.len()
+            if n > 0u64 {
+                let slot = (s.bracket - 1u32).to_u64() % n
+                let c = m.bracket_pool[slot]
+                out.spans[i].dark = c
+                out.spans[i].light = c
+            } else {
+                out.spans[i].dark = m.default_fg
+                out.spans[i].light = m.default_fg
+            }
+            out.spans[i].font = 0u32
+        } else {
+            let hit = false
+            let ci: u64 = 0u64
+            while ci < cache_path.len() {
+                if cache_path[ci] == s.path {
+                    out.spans[i].dark = cache_fg[ci]
+                    out.spans[i].light = cache_fg[ci]
+                    out.spans[i].font = cache_font[ci]
+                    hit = true
+                    break
+                }
+                ci += 1u64
+            }
+            if !hit {
+                names.clear()
+                stack.clear()
+                let p = s.path
+                while p > 0u32 && p.to_u64() <= out.paths.len() {
+                    let ix = p.to_u64() - 1u64
+                    let nm = if out.paths[ix].dyn.len() > 0 { out.paths[ix].dyn.clone() } else if out.paths[ix].name_text.len() > 0 { out.paths[ix].name_text.clone() } else { "".clone() }
+                    names.push(nm)
+                    p = out.paths[ix].parent
+                }
+                let fg = m.default_fg
+                let font: u32 = 0u32
+                let k = names.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    let nm = names[k].clone()
+                    let st = match_candidates(m, nm, stack.view_of(), fg, font)
+                    fg = st.fg
+                    font = st.font
+                    stack.push(nm)
+                }
+                if cache_path.len() < 32u64 {
+                    cache_path.push(s.path)
+                    cache_fg.push(fg)
+                    cache_font.push(font)
+                }
+                out.spans[i].dark = fg
+                out.spans[i].light = fg
+                out.spans[i].font = font
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Approximate live heap bytes of one loaded matcher (vectors + strings), for the memory probe.
+pub fn ThemeMatcher.memory_bytes(m: ThemeMatcher) -> u64 {
+    let total: u64 = 64u64 + m.name.len()
+    let i: u64 = 0
+    while i < m.nodes.len() {
+        let n = m.nodes[i]
+        total += 64u64 + n.children.len() * 32u64
+        let j: u64 = 0
+        while j < n.children.len() { total += n.children[j].0.len() + 16u64; j += 1u64 }
+        let k: u64 = 0
+        while k < n.parents.len() {
+            let p = n.parents[k]
+            total += 48u64 + p.parents.len() * 24u64
+            let q: u64 = 0
+            while q < p.parents.len() { total += p.parents[q].len(); q += 1u64 }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    let s: u64 = 0
+    while s < m.semantic.len() {
+        let r = m.semantic[s]
+        total += 64u64 + r.token_type.len() + r.language.len() + r.modifiers.len() * 24u64
+        let q: u64 = 0
+        while q < r.modifiers.len() { total += r.modifiers[q].len(); q += 1u64 }
+        s += 1u64
+    }
+    total + m.bracket_pool.len() * 4u64
+}
+
+test "Go package declaration scans in grammar order and inherits 2026 colours" {
+    provide { Onig } {
+        let root = grammar("go")
+        let indices: Vec<i32> = [0, 0, 0, 0]
+        let id = Onig.scan(root, 0u32, "package fd\n", 0, 1u32, "", mut indices, micros() + 500000)
+        assert id > 0
+        assert indices[2] == 0 && indices[3] == 7
+        let captures = field(id.to_u32(), 5u32)
+        assert item(captures) == 2u32
+        let name = field(item(captures + 1u32), 2u32)
+        assert label(name) == "keyword.package.go"
+        let scopes: Vec<Scope> = []
+        let paths: Vec<ScopePath> = []
+        push_name(mut scopes, mut paths, name, "")
+        assert current(scopes).dark == 0xff7b72u32
+    }
+}
+
+test "runtime ThemeMatcher handles parent selectors, scope lists, fontStyle and semanticTokenColors" {
+    let text = "{\n  \"name\": \"Matcher Fixture\",\n  \"type\": \"dark\",\n  \"tokenColors\": [\n    { \"scope\": [\"keyword\", \"storage\"], \"settings\": { \"foreground\": \"#112233\", \"fontStyle\": \"bold\" } },\n    { \"scope\": \"source.css variable\", \"settings\": { \"foreground\": \"#445566\" } },\n    { \"scope\": \"markup.heading entity.name\", \"settings\": { \"foreground\": \"#778899\", \"fontStyle\": \"italic underline\" } },\n    { \"scope\": \"constant.numeric\", \"settings\": { \"foreground\": \"#AABBCC\" } },\n    { \"scope\": \"comment\", \"settings\": { \"foreground\": \"#DDEEFF\", \"fontStyle\": \"\" } }\n  ],\n  \"semanticTokenColors\": {\n    \"variable.readonly\": \"#102030\",\n    \"class\": { \"foreground\": \"#405060\", \"bold\": true },\n    \"*.deprecated\": { \"foreground\": \"#708090\", \"strikethrough\": true }\n  }\n}"
+    let th = aorta.vscode.parse_theme(text)?
+    let m = ThemeMatcher.from_parts(th.token_colors, th.semantic_token_colors, th.name.clone(), 0xEEEEEEu32)
+    // Scope list: keyword gets #112233 bold; storage likewise.
+    let kw = m.resolve_scopes(["source.go".clone(), "keyword.package.go".clone()])
+    assert kw.fg == 0x112233u32 && kw.font == 2u32
+    // Parent selector only matches with the parent on the stack.
+    let var_hit = m.resolve_scopes(["source.css".clone(), "variable.css".clone()])
+    assert var_hit.fg == 0x445566u32
+    let var_miss = m.resolve_scopes(["source.go".clone(), "variable.css".clone()])
+    assert var_miss.fg == 0xEEEEEEu32
+    // Parent selector on a nested scope + multiple fontStyle bits (italic 1 | underline 4 = 5).
+    let heading = m.resolve_scopes(["text.html.markdown".clone(), "markup.heading.markdown".clone(), "entity.name.section.markdown".clone()])
+    assert heading.fg == 0x778899u32 && heading.font == 5u32
+    // Plain constant vs numeric specialisation: longer dotted scope wins.
+    let num = m.resolve_scopes(["source.js".clone(), "constant.numeric.decimal.js".clone()])
+    assert num.fg == 0xAABBCCu32
+    // Empty fontStyle clears italics inherited from a parent scope.
+    let cm = m.resolve_scopes(["comment.block".clone(), "comment.line.double-slash".clone()])
+    assert cm.fg == 0xDDEEFFu32 && cm.font == 0u32
+    // semanticTokenColors: type + modifier, type style with bold, wildcard modifier with strike.
+    let sem = m.semantic_style("variable".clone(), ["readonly".clone()], "go".clone())
+    assert sem.fg == 0x102030u32
+    let cls = m.semantic_style("class".clone(), [], "go".clone())
+    assert cls.fg == 0x405060u32 && cls.font == 2u32
+    let dep = m.semantic_style("function".clone(), ["deprecated".clone()], "go".clone())
+    assert dep.fg == 0x708090u32 && dep.font == 8u32
+    let none = m.semantic_style("function".clone(), [], "go".clone())
+    assert none.fg == STYLE_NONE && none.font == FONT_NONE
+}

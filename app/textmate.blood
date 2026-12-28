@@ -1,0 +1,651 @@
+/// Only the worker calls the native scanner. UI state holds owned byte spans
+/// and resumable end states, never regex pointers or borrowed document text.
+namespace aorta.app
+
+pub struct SyntaxCache {
+    buffer: u64 = 0
+    rev: u64 = 0
+    grammar: u32 = 0
+    epoch: u64 = 0
+    busy: bool = false
+    base: u64 = 0
+    next: u64 = 0
+    dirty_end: u64 = 0
+    rows: Vec<aorta.textmate.Line> = []
+    /// Background theme recolour cursor: rows [0..recolor_next) already use the active matcher.
+    recolor_next: u64 = 0
+    recolor_all: bool = false
+    /// Theme revision (`App.theme_rev`) this cache last absorbed or recoloured against.
+    theme_rev: u64 = 0
+    /// Generation/first row of the job submitted to the worker while `busy`. A reply only clears
+    /// `busy` when both match; cancelling also bumps `epoch` so an in-flight reply cannot land.
+    sent_epoch: u64 = 0
+    sent_first: u64 = 0
+}
+
+pub struct SyntaxJob {
+    epoch: u64
+    first: u64
+    state: aorta.textmate.State
+    lines: Vec<str> = []
+    long: Vec<bool> = []
+    old: Vec<aorta.textmate.State> = []
+    dirty_end: u64
+    /// A marker sent when the UI abandons an in-flight chunk for this lane.
+    cancel: bool = false
+}
+
+pub struct SyntaxReply {
+    epoch: u64
+    first: u64
+    rows: Vec<aorta.textmate.Line> = []
+    stable: bool = false
+}
+
+priv fn syntax_lane(epoch: u64) -> u64 {
+    if epoch >= TM_SNAPSHOT_EPOCH { 1u64 } else { 0u64 }
+}
+
+/// Move everything already queued into `backlog` without blocking the worker.
+priv fn syntax_worker_drain(jobs: std.sync.Channel<SyntaxJob>, mut backlog: Vec<SyntaxJob>) {
+    loop {
+        match jobs.try_recv() {
+            .Ok(job) => backlog.push(move job),
+            .Err(_) => return,
+        }
+    }
+}
+
+/// Keep only the newest pending job per lane (active document vs diff snapshot); a newer cancel
+/// marker removes that lane entirely so canceled chunks are never lexed.
+priv fn syntax_worker_coalesce(move backlog: Vec<SyntaxJob>) -> Vec<SyntaxJob> {
+    let out: Vec<SyntaxJob> = []
+    for job in move backlog {
+        let lane = syntax_lane(job.epoch)
+        let i: u64 = 0u64
+        while i < out.len() {
+            if syntax_lane(out[i].epoch) == lane {
+                try { let _ = out.remove(i)? } catch { _ => () }
+                break
+            }
+            i += 1u64
+        }
+        if !job.cancel { out.push(move job) }
+    }
+    out
+}
+
+pub fn syntax_worker(jobs: std.sync.Channel<SyntaxJob>, replies: std.sync.Channel<SyntaxReply>) needs { aorta.textmate.Onig } {
+    let backlog: Vec<SyntaxJob> = []
+    loop {
+        if backlog.is_empty() {
+            let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+            if jobs.is_closed() { return }
+            backlog.push(move job)
+        }
+        syntax_worker_drain(jobs, mut backlog)
+        let ready = syntax_worker_coalesce(std.mem.replace(mut backlog, []))
+        let job = try { ready.pop()? } catch { _ => continue }
+        for rest in move ready { backlog.push(move rest) }
+        let lane = syntax_lane(job.epoch)
+        let reply = SyntaxReply { epoch: job.epoch, first: job.first }
+        let state = job.state.clone()
+        let deadline = aorta.textmate.micros() + 5000
+        let stable = false
+        let aborted = false
+        for i in 0..job.lines.len() {
+            // A newer chunk or cancel marker for this lane supersedes the running one; keep
+            // queued work for the other lane and let the outer loop coalesce the backlog.
+            let before = backlog.len()
+            syntax_worker_drain(jobs, mut backlog)
+            let k = before
+            while k < backlog.len() {
+                if syntax_lane(backlog[k].epoch) == lane { aborted = true; break }
+                k += 1u64
+            }
+            if aborted { break }
+            let row = job.first + i
+            let result = if job.long[i] {
+                aorta.textmate.Line { state: state.clone(), stopped: true }
+            } else {
+                aorta.textmate.lex_line(state, job.lines[i], row == 0, 5000)
+            }
+            state = result.state.clone()
+            if !result.stopped && row + 1 >= job.dirty_end && i < job.old.len() && state == job.old[i] {
+                stable = true
+            }
+            reply.rows.push(move result)
+            if stable || aorta.textmate.micros() >= deadline { break }
+        }
+        if aborted { continue }
+        reply.stable = stable
+        if replies.send(move reply) is .Err(_) { return }
+    }
+}
+
+priv fn SyntaxCache.reset(mut c: SyntaxCache, b: Buffer, base: u64) {
+    c.epoch += 1
+    c.buffer = b.id
+    c.rev = b.rev()
+    c.grammar = aorta.textmate.grammar(b.lang)
+    c.base = base
+    c.next = base
+    c.dirty_end = base
+    c.rows.clear()
+    c.recolor_next = 0u64
+    c.recolor_all = false
+}
+
+/// Consume the same edit range as the breakpoint tracker before it is cleared.
+/// Align surviving rows once so equality of the end state can stop the worker.
+pub fn SyntaxCache.edit(mut c: SyntaxCache, b: Buffer) {
+    if c.buffer != b.id || c.rev == b.rev() { return }
+    if !b.bp_edit || b.rev() != c.rev + 1 || b.bp_first < c.base {
+        c.reset(b, 0)
+        return
+    }
+    c.rev = b.rev()
+    c.epoch += 1
+    let index = b.bp_first - c.base
+    if index > c.rows.len() { return }
+    if b.bp_first < c.next { c.next = b.bp_first }
+    let end = b.bp_first + b.bp_added + 1
+    if c.dirty_end < end { c.dirty_end = end }
+    if b.bp_added == b.bp_removed { return }
+    if index == c.rows.len() { return }
+    // Reuse the last changed row as the comparison point for the suffix.
+    if b.bp_added + b.bp_removed > 32 || index + b.bp_removed >= c.rows.len() || c.dirty_end > end {
+        c.rows.truncate(index)
+        return
+    }
+    if b.bp_removed > b.bp_added {
+        for _ in 0..b.bp_removed - b.bp_added {
+            try { let _ = c.rows.remove(index)? } catch { std.NotFound { .. } => () }
+        }
+    } else {
+        for _ in 0..b.bp_added - b.bp_removed {
+            let empty = aorta.textmate.Line { state: aorta.textmate.start(b.lang) }
+            try { c.rows.insert(index, move empty)? } catch { std.NotFound { .. } => () }
+        }
+    }
+}
+
+/// Epoch range reserved for the read-only original snapshot of the diff editor, so replies for
+/// the two caches can share the single syntax worker channel and still be told apart.
+pub const TM_SNAPSHOT_EPOCH: u64 = 0x4000_0000_0000_0000u64
+
+/// Start (or restart) a cache for a diff-editor snapshot buffer. The snapshot is always buffer
+/// id 0, so it gets its own epoch range and is reset every time a diff tab opens.
+pub fn SyntaxCache.begin_snapshot(mut c: SyntaxCache, b: Buffer) {
+    c.epoch = TM_SNAPSHOT_EPOCH
+    // Keep `busy` so a still-in-flight snapshot job is canceled on the next poll instead of
+    // continuing to lex offscreen rows into a discarded epoch.
+    c.reset(b, 0)
+}
+
+/// Reset the cache if the buffer, grammar or visible/mapped window moved out of its range;
+/// returns the clamped last line to tokenize.
+priv fn SyntaxCache.prepare(mut c: SyntaxCache, b: Buffer, first: u64, stop: u64, want_first: u64, want_stop: u64) -> u64 {
+    let grammar = aorta.textmate.grammar(b.lang)
+    let end = stop
+    if end > b.rows() { end = b.rows() }
+    if c.buffer != b.id || c.rev != b.rev() || c.grammar != grammar || want_first < c.base || end > c.base + 4096u64 || want_stop > c.base + 4096u64 {
+        let base = if want_first > 32u64 { want_first - 32u64 } else { 0u64 }
+        c.reset(b, base)
+    }
+    end
+}
+
+/// True when there is pending worker output to absorb or an active background recolour sweep.
+pub fn SyntaxCache.needs_absorb(c: SyntaxCache, batch_len: u64) -> bool {
+    batch_len > 0u64 || (c.recolor_all && c.recolor_next < c.rows.len())
+}
+
+/// Take the replies routed to this cache, recolour them with the active theme matcher, append
+/// them and report whether any visible line changed. A reply from an older epoch or another
+/// chunk is ignored. Also sweeps 64 cached rows per call after a theme change.
+priv fn SyntaxCache.absorb(mut c: SyntaxCache, move batch: Vec<SyntaxReply>, first: u64, end: u64, m: aorta.textmate.ThemeMatcher, theme_rev: u64) -> bool {
+    let changed = false
+    for reply in move batch {
+        if !c.busy || reply.epoch != c.epoch || reply.epoch != c.sent_epoch || reply.first != c.next { continue }
+        c.busy = false
+        c.sent_epoch = 0u64
+        c.sent_first = 0u64
+        let rows = std.mem.replace(mut reply.rows, [])
+        for result in move rows {
+            let themed = m.apply_line(result)
+            let i = c.next - c.base
+            if i == c.rows.len() { c.rows.push(move themed) } else if i < c.rows.len() { c.rows[i] = move themed } else { continue }
+            if c.next >= first && c.next < end { changed = true }
+            c.next += 1u64
+        }
+        if reply.stable { c.next = c.base + c.rows.len() }
+    }
+    if c.recolor_all && c.recolor_next < c.rows.len() {
+        let stop_at = if c.recolor_next + 64u64 < c.rows.len() { c.recolor_next + 64u64 } else { c.rows.len() }
+        while c.recolor_next < stop_at {
+            let idx = c.recolor_next
+            let row_no = c.base + idx
+            if row_no >= first && row_no < end { changed = true }
+            c.rows[idx] = m.apply_line(c.rows[idx].clone())
+            c.recolor_next += 1u64
+        }
+        if c.recolor_next >= c.rows.len() { c.recolor_all = false }
+    }
+    c.theme_rev = theme_rev
+    changed
+}
+
+/// Abandon the single in-flight chunk for this cache and tell the worker to drop it. The epoch is
+/// bumped when it still names the live generation so a late reply cannot be mistaken for new work.
+priv fn SyntaxCache.cancel_inflight(mut c: SyntaxCache, jobs: std.sync.Channel<SyntaxJob>) {
+    if !c.busy { return }
+    if c.sent_epoch == c.epoch { c.epoch += 1u64 }
+    let cancel = SyntaxJob { epoch: c.sent_epoch, first: c.sent_first, state: aorta.textmate.start(""), dirty_end: c.dirty_end, cancel: true }
+    let _ = jobs.try_send(move cancel)
+    c.busy = false
+    c.sent_epoch = 0u64
+    c.sent_first = 0u64
+}
+
+/// Cancel work whose revision is stale or whose range now starts at/after the desired window.
+priv fn SyntaxCache.cancel_stale(mut c: SyntaxCache, end: u64, jobs: std.sync.Channel<SyntaxJob>) {
+    if !c.busy { return }
+    if c.sent_epoch != c.epoch || c.sent_first >= end {
+        c.cancel_inflight(jobs)
+    }
+}
+
+priv fn SyntaxCache.discard(mut c: SyntaxCache, batch: Vec<SyntaxReply>, jobs: std.sync.Channel<SyntaxJob>) {
+    let _ = batch
+    c.cancel_inflight(jobs)
+}
+
+/// Submit the next chunk of lines when the cache is idle and a grammar is available.
+priv fn SyntaxCache.request(mut c: SyntaxCache, b: Buffer, end: u64, jobs: std.sync.Channel<SyntaxJob>) {
+    if c.busy || c.grammar == 0u32 || c.next >= end { return }
+    let start = c.next - c.base
+    let state = if start == 0 {
+        aorta.textmate.start(b.lang)
+    } else {
+        c.rows[start - 1].state.clone()
+    }
+    let job = SyntaxJob { epoch: c.epoch, first: c.next, state: move state, dirty_end: c.dirty_end }
+    let bytes: u64 = 0
+    for row in c.next..end {
+        let (lo, hi) = b.row_span(row)
+        let width = hi - lo
+        if width >= 20000 {
+            job.lines.push("")
+            job.long.push(true)
+        } else {
+            job.lines.push(b.slice(lo, hi))
+            job.long.push(false)
+            bytes += width
+        }
+        let index = row - c.base
+        if index < c.rows.len() { job.old.push(c.rows[index].state.clone()) }
+        if bytes >= 65536 || job.lines.len() >= 64 { break }
+    }
+    let first = c.next
+    let epoch = c.epoch
+    if jobs.send(move job) is .Ok(_) {
+        c.busy = true
+        c.sent_epoch = epoch
+        c.sent_first = first
+    }
+}
+
+/// First line number of the side's text visible in the diff editor's aligned item list.
+priv fn diff_visible_first(s: App, left: bool) -> u64 {
+    let view = s.diff.view
+    let n = (s.code_h() / s.row_h()).to_u64() + 4u64
+    let lim = std.num.min<u64>(view.items.len(), view.top + n + 8u64)
+    let i = view.top
+    while i < lim {
+        let item = view.items[i]
+        if item.kind is .Row {
+            let r = view.rows[item.index]
+            let opt: Option<u64> = if left { r.original } else { r.modified }
+            if opt is .Some(ln) { return ln }
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn SyntaxCache.retheme_rows(mut c: SyntaxCache, b: Buffer, m: aorta.textmate.ThemeMatcher, theme_rev: u64, h: f32, code_h: f32, minimap_on: bool) {
+    let rows = b.rows()
+    let base = c.base
+    let cached = c.rows.len()
+    let first0 = (b.top / h).to_u64()
+    let stop0 = first0 + (code_h / h).to_u64() + 2
+    let first = if first0 > rows { rows } else { first0 }
+    let stop = if stop0 > rows { rows } else { stop0 }
+    let mut_first = first
+    let mut_stop = stop
+    if mut_first < base { mut_first = base }
+    if mut_stop > base + cached { mut_stop = base + cached }
+    let row = mut_first
+    while row < mut_stop {
+        let idx = row - base
+        if idx < cached { c.rows[idx] = m.apply_line(c.rows[idx].clone()) }
+        row += 1u64
+    }
+    if minimap_on {
+        let layout = aorta.minimap.layout(rows, b.top, code_h, h)
+        let count0 = (code_h / 2.0).to_u64()
+        if count0 > 0u64 && layout.first < rows {
+            let count = if count0 > rows - layout.first { rows - layout.first } else { count0 }
+            let lo = if layout.first < base { base } else { layout.first }
+            let hi0 = layout.first + count
+            let hi = if hi0 > base + cached { base + cached } else { hi0 }
+            let r = lo
+            while r < hi {
+                let idx = r - base
+                if idx < cached { c.rows[idx] = m.apply_line(c.rows[idx].clone()) }
+                r += 1u64
+            }
+        }
+    }
+    c.recolor_next = 0u64
+    c.recolor_all = cached > 0u64
+    c.theme_rev = theme_rev
+}
+
+/// Recolour the visible rows (and minimap range) immediately when the active theme changes; the
+/// rest of the cache is swept in bounded background slices by `syntax_poll`.
+pub fn App.syntax_retheme_visible(mut s: App) {
+    if !s.syntax_theme.valid { return }
+    if s.syntax_cache.rows.is_empty() || !s.has_file() {
+        s.syntax_cache.recolor_next = 0u64
+        s.syntax_cache.recolor_all = false
+        s.syntax_cache.theme_rev = s.theme_rev
+        return
+    }
+    let b = s.bufs[s.active]
+    if s.syntax_cache.buffer != b.id || s.syntax_cache.rev != b.rev() {
+        s.syntax_cache.recolor_next = 0u64
+        s.syntax_cache.recolor_all = false
+        s.syntax_cache.theme_rev = s.theme_rev
+        return
+    }
+    if s.theme_rev > 0u64 && s.syntax_cache.theme_rev == s.theme_rev && !s.syntax_cache.recolor_all { return }
+    let h = s.row_h()
+    let code_h = s.code_h()
+    let minimap_on = s.minimap_on
+    let theme_rev = s.theme_rev
+    s.syntax_cache.retheme_rows(b, s.syntax_theme, theme_rev, h, code_h, minimap_on)
+}
+
+pub fn App.syntax_poll(mut s: App, jobs: std.sync.Channel<SyntaxJob>, replies: std.sync.Channel<SyntaxReply>) -> bool {
+    if !s.has_file() { return false }
+    s.theme_sync_current()
+    let ready: Vec<SyntaxReply> = []
+    let _ = replies.drain(mut ready)
+    let right_batch: Vec<SyntaxReply> = []
+    let left_batch: Vec<SyntaxReply> = []
+    for reply in move ready {
+        if reply.epoch >= TM_SNAPSHOT_EPOCH { left_batch.push(move reply) } else { right_batch.push(move reply) }
+    }
+    let changed = false
+    let b = s.bufs[s.active]
+    let diff_on = s.diff_active()
+    let h = s.row_h()
+    let rows_total = b.rows()
+    let count = (s.code_h() / h).to_u64() + 4u64
+    let first0 = if diff_on { diff_visible_first(s, false) } else if b.top > 0.0 { (b.top / h).to_u64() } else { 0u64 }
+    let mut_first = first0
+    let mut_stop = first0 + count + 8u64
+    if s.word_wrap && !diff_on {
+        if s.wrap_cache is .Some(layout) {
+            let vfirst = (b.top / h).to_u64()
+            let vlast0 = vfirst + (s.code_h() / h).to_u64() + 3
+            let vlast = if vlast0 > aorta.wrap.Layout.len(layout) { aorta.wrap.Layout.len(layout) } else { vlast0 }
+            let lo_line: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let lo = lo_line
+            let hi: u64 = 0u64
+            let any = false
+            for vr in vfirst..vlast {
+                if aorta.wrap.Layout.get(layout, vr) is .Some(row) {
+                    if row.line < lo { lo = row.line }
+                    if row.line + 1 > hi { hi = row.line + 1 }
+                    any = true
+                }
+            }
+            if any {
+                mut_first = lo
+                mut_stop = hi
+            }
+        }
+    }
+    if mut_stop > rows_total { mut_stop = rows_total }
+    if mut_first > rows_total { mut_first = rows_total }
+    let map_first = mut_first
+    let map_stop = mut_stop
+    let mf = map_first
+    let ms = map_stop
+    if s.minimap_on {
+        let layout = aorta.minimap.layout(rows_total, b.top, s.code_h(), h)
+        let mcount0 = (s.code_h() / 2.0).to_u64()
+        if mcount0 > 0u64 && layout.first < rows_total {
+            let mcount = if mcount0 > rows_total - layout.first { rows_total - layout.first } else { mcount0 }
+            mf = layout.first
+            ms = layout.first + mcount
+        }
+    }
+    let want_first = if mf < mut_first { mf } else { mut_first }
+    let want_stop = if ms > mut_stop { ms } else { mut_stop }
+    let r_end = s.syntax_cache.prepare(b, mut_first, mut_stop, want_first, want_stop)
+    let theme_rev = s.theme_rev
+    if s.syntax_cache.needs_absorb(right_batch.len()) {
+        if s.syntax_cache.absorb(move right_batch, mut_first, mut_stop, s.syntax_theme, theme_rev) { changed = true }
+    }
+    s.syntax_cache.cancel_stale(r_end, jobs)
+    s.syntax_cache.request(b, r_end, jobs)
+    // The diff editor's original side is a read-only snapshot: same TextMate colours/theme as
+    // the modified side, tokenized by the same worker into its own cache.
+    if s.diff.open {
+        let lb = s.diff.left
+        if diff_on {
+            let l_first = diff_visible_first(s, true)
+            let l_end = s.diff.left_syntax.prepare(lb, l_first, l_first + count + 8u64, l_first, l_first + count + 8u64)
+            if s.diff.left_syntax.needs_absorb(left_batch.len()) {
+                if s.diff.left_syntax.absorb(move left_batch, l_first, l_end, s.syntax_theme, theme_rev) { changed = true }
+            }
+            s.diff.left_syntax.cancel_stale(l_end, jobs)
+            s.diff.left_syntax.request(lb, l_end, jobs)
+        } else {
+            s.diff.left_syntax.discard(left_batch, jobs)
+        }
+    }
+    changed
+}
+
+test "syntax_poll with no replies and no queued work does not allocate or clone the theme" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.new_file()
+        s.bufs[0].lang = "go"
+        s.bufs[0].insert("package main\n\nfunc main() {\n\tx := 1\n}\n")
+        s.theme_sync_current()
+        assert s.syntax_theme.valid
+        assert aorta.textmate.grammar(s.bufs[0].lang) != 0u32
+        let jobs = std.sync.Channel.new<SyntaxJob>(8u64)
+        let replies = std.sync.Channel.new<SyntaxReply>(8u64)
+        // The first poll submits one chunk; with no worker running it stays queued and the cache
+        // is busy, so later polls only poll the empty reply queue and borrow the active theme.
+        let _ = s.syntax_poll(jobs, replies)
+        assert s.syntax_cache.busy
+        let allocs0 = std.perf.heap_allocs()
+        let copies0 = std.perf.buffer_copies()
+        for _ in 0..1000u64 { let _ = s.syntax_poll(jobs, replies) }
+        assert std.perf.heap_allocs() - allocs0 == 0u64
+        assert std.perf.buffer_copies() - copies0 == 0u64
+        assert !s.syntax_poll(jobs, replies)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+    }
+}
+
+test "syntax cache gates matcher absorb and tracks theme revision" {
+    let c = SyntaxCache {}
+    assert !c.needs_absorb(0u64)
+    assert c.needs_absorb(1u64)
+    c.rows.push(aorta.textmate.Line { state: aorta.textmate.start("go") })
+    c.recolor_all = true
+    c.recolor_next = 0u64
+    assert c.needs_absorb(0u64)
+    c.recolor_next = 1u64
+    assert !c.needs_absorb(0u64)
+
+    let s = App {}
+    assert !s.theme_should_poll_system()
+    s.theme_setting.follow_system = true
+    assert s.theme_should_poll_system()
+    let rev0 = s.theme_rev
+    assert s.theme_use_name("Dark 2026")
+    assert s.theme_rev == rev0 + 1u64
+    let rev1 = s.theme_rev
+    assert s.theme_use_name("Light 2026")
+    assert s.theme_rev == rev1 + 1u64
+    assert s.syntax_cache.theme_rev == s.theme_rev
+}
+
+test "syntax worker coalescing keeps the newest job per lane and drops canceled lanes" {
+    let state = aorta.textmate.start("go")
+    let backlog: Vec<SyntaxJob> = []
+    backlog.push(SyntaxJob { epoch: 1u64, first: 0u64, state: state.clone(), dirty_end: 0u64 })
+    backlog.push(SyntaxJob { epoch: 2u64, first: 10u64, state: state.clone(), dirty_end: 0u64 })
+    backlog.push(SyntaxJob { epoch: TM_SNAPSHOT_EPOCH + 1u64, first: 4u64, state: state.clone(), dirty_end: 0u64 })
+    backlog.push(SyntaxJob { epoch: 3u64, first: 20u64, state: state.clone(), dirty_end: 0u64 })
+    let kept = syntax_worker_coalesce(std.mem.replace(mut backlog, []))
+    assert kept.len() == 2u64
+    assert syntax_lane(kept[0].epoch) == 1u64 && kept[0].epoch == TM_SNAPSHOT_EPOCH + 1u64 && kept[0].first == 4u64
+    assert syntax_lane(kept[1].epoch) == 0u64 && kept[1].epoch == 3u64 && kept[1].first == 20u64
+
+    // A cancel marker removes an older pending active chunk but leaves the snapshot lane alone.
+    backlog.push(SyntaxJob { epoch: 5u64, first: 0u64, state: state.clone(), dirty_end: 0u64 })
+    backlog.push(SyntaxJob { epoch: 5u64, first: 0u64, state: state.clone(), dirty_end: 0u64, cancel: true })
+    backlog.push(SyntaxJob { epoch: TM_SNAPSHOT_EPOCH + 2u64, first: 0u64, state: state.clone(), dirty_end: 0u64 })
+    let kept2 = syntax_worker_coalesce(std.mem.replace(mut backlog, []))
+    assert kept2.len() == 1u64 && syntax_lane(kept2[0].epoch) == 1u64 && kept2[0].epoch == TM_SNAPSHOT_EPOCH + 2u64
+
+    // A cancel on every lane leaves no runnable work.
+    backlog.push(SyntaxJob { epoch: 6u64, first: 0u64, state: state.clone(), dirty_end: 0u64 })
+    backlog.push(SyntaxJob { epoch: 6u64, first: 0u64, state: state.clone(), dirty_end: 0u64, cancel: true })
+    backlog.push(SyntaxJob { epoch: TM_SNAPSHOT_EPOCH + 3u64, first: 0u64, state: state.clone(), dirty_end: 0u64 })
+    backlog.push(SyntaxJob { epoch: TM_SNAPSHOT_EPOCH + 3u64, first: 0u64, state: state.clone(), dirty_end: 0u64, cancel: true })
+    let kept3 = syntax_worker_coalesce(std.mem.replace(mut backlog, []))
+    assert kept3.len() == 0u64
+}
+
+test "syntax worker coalesces queued chunks before lexing" {
+    provide { std.sys.Host, aorta.files.FilesShell, aorta.textmate.Onig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let jobs = std.sync.Channel.new<SyntaxJob>(8u64)
+        let replies = std.sync.Channel.new<SyntaxReply>(8u64)
+        let state = aorta.textmate.start("go")
+        // Queue a burst before the worker starts: older active chunks and a canceled generation
+        // must collapse to the newest active chunk, while the snapshot lane still runs.
+        let _ = jobs.send(SyntaxJob { epoch: 1u64, first: 0u64, state: state.clone(), lines: ["package main"], long: [false], dirty_end: 1u64 })
+        let _ = jobs.send(SyntaxJob { epoch: 2u64, first: 0u64, state: state.clone(), lines: ["package main"], long: [false], dirty_end: 1u64 })
+        let _ = jobs.send(SyntaxJob { epoch: 2u64, first: 0u64, state: state.clone(), lines: ["package main"], long: [false], dirty_end: 1u64, cancel: true })
+        let _ = jobs.send(SyntaxJob { epoch: 3u64, first: 0u64, state: state.clone(), lines: ["package main"], long: [false], dirty_end: 1u64 })
+        let _ = jobs.send(SyntaxJob { epoch: TM_SNAPSHOT_EPOCH + 1u64, first: 0u64, state: state.clone(), lines: ["package main"], long: [false], dirty_end: 1u64 })
+        scope {
+            let task = fork { syntax_worker(jobs, replies) }
+            let got: Vec<SyntaxReply> = []
+            let spins: u64 = 0
+            while spins < 5000u64 && got.len() < 2u64 {
+                let _ = replies.drain(mut got)
+                if got.len() < 2u64 {
+                    let pause = std.sync.WaitFlag.new()
+                    let _ = pause.wait_timeout(100000u64)
+                    pause.close()
+                }
+                spins += 1u64
+            }
+            assert got.len() == 2u64
+            let saw_active = false
+            let saw_snapshot = false
+            for reply in got {
+                if reply.epoch == 3u64 { saw_active = true }
+                if reply.epoch == TM_SNAPSHOT_EPOCH + 1u64 { saw_snapshot = true }
+                assert reply.epoch != 1u64 && reply.epoch != 2u64
+            }
+            assert saw_active && saw_snapshot
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+    }
+}
+
+test "syntax cache cancels superseded queued job and ignores its stale reply" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App {}
+        s.new_file()
+        s.bufs[0].lang = "go"
+        s.bufs[0].insert("package main\n\nfunc main() {\n\tx := 1\n}\n")
+        s.theme_sync_current()
+        assert aorta.textmate.grammar(s.bufs[0].lang) != 0u32
+        let jobs = std.sync.Channel.new<SyntaxJob>(8u64)
+        let replies = std.sync.Channel.new<SyntaxReply>(8u64)
+        let _ = s.syntax_poll(jobs, replies)
+        assert s.syntax_cache.busy
+        let old_epoch = s.syntax_cache.sent_epoch
+        let old_first = s.syntax_cache.sent_first
+        let submitted: Vec<SyntaxJob> = []
+        assert jobs.drain(mut submitted) == 1u64
+        assert submitted[0].epoch == old_epoch && !submitted[0].cancel
+
+        // A revision change supersedes the queued chunk: next poll queues a cancel marker plus
+        // the replacement chunk for the new generation, and stays busy for the replacement.
+        s.bufs[0].insert("// edited\n")
+        s.syntax_cache.edit(s.bufs[0])
+        assert s.syntax_cache.epoch != old_epoch
+        let _ = s.syntax_poll(jobs, replies)
+        assert s.syntax_cache.busy
+        let resubmitted: Vec<SyntaxJob> = []
+        assert jobs.drain(mut resubmitted) == 2u64
+        assert resubmitted[0].cancel && resubmitted[0].epoch == old_epoch && resubmitted[0].first == old_first
+        assert !resubmitted[1].cancel && resubmitted[1].epoch == s.syntax_cache.epoch && resubmitted[1].epoch != old_epoch
+
+        // A late reply from the canceled generation must neither mutate rows nor clear `busy`.
+        let _ = replies.send(SyntaxReply { epoch: old_epoch, first: old_first, stable: false })
+        assert !s.syntax_poll(jobs, replies)
+        assert s.syntax_cache.busy && s.syntax_cache.sent_epoch == resubmitted[1].epoch
+        let none: Vec<SyntaxJob> = []
+        assert jobs.drain(mut none) == 0u64
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+    }
+}
+
+test "background syntax recolor sweep offscreen does not request a redraw" {
+    let s = App {}
+    s.theme_sync_current()
+    s.syntax_cache.rows.clear()
+    let i: u64 = 0
+    while i < 128u64 {
+        s.syntax_cache.rows.push(aorta.textmate.Line { state: aorta.textmate.start("go") })
+        i += 1u64
+    }
+    s.syntax_cache.busy = false
+    s.syntax_cache.recolor_all = true
+    s.syntax_cache.recolor_next = 0u64
+    // Sweep [0,64) while the visible window is [100,120): no repaint is needed.
+    let e1: Vec<SyntaxReply> = []
+    assert !s.syntax_cache.absorb(move e1, 100u64, 120u64, s.syntax_theme, s.theme_rev)
+    assert s.syntax_cache.recolor_next == 64u64 && s.syntax_cache.recolor_all
+    // The next slice overlaps the visible window, so report the change once.
+    let e2: Vec<SyntaxReply> = []
+    assert s.syntax_cache.absorb(move e2, 100u64, 120u64, s.syntax_theme, s.theme_rev)
+    assert s.syntax_cache.recolor_next == 128u64 && !s.syntax_cache.recolor_all
+    // Completed sweep does not keep invalidating the frame.
+    let e3: Vec<SyntaxReply> = []
+    assert !s.syntax_cache.absorb(move e3, 100u64, 120u64, s.syntax_theme, s.theme_rev)
+}

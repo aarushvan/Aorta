@@ -1,0 +1,661 @@
+/// Tests for `call_hierarchy.blood` (VS Code 1.151.0 `workbench/contrib/callHierarchy`).
+///
+/// VS Code 1.151.0 has no dedicated callHierarchy unit test file under
+/// `src/vs/workbench/contrib/callHierarchy/test/`; these headless tests cover the ported
+/// `CallHierarchyModel`, registry ordering, incoming/outgoing resolution, the call-tree
+/// DataSource/Sorter/IdentityProvider behavior, cycle handling, session caching and
+/// ref-counted disposal.
+///
+/// Copyright (c) Microsoft Corporation. MIT License.
+namespace aorta.buildlog
+
+priv fn ch_rng(line: u64) -> CallHierarchyRange {
+    CallHierarchyRange.new(line, 1, line, 20)
+}
+
+priv fn ch_sym(session_id: str, id: str, name: str, uri: str, line: u64) -> CallHierarchyItem {
+    CallHierarchyItem.new(session_id, id, name, uri, ch_rng(line), ch_rng(line))
+}
+
+priv fn ch_names(tree: CallTree, indices: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < indices.len() {
+        out.push(tree.nodes[indices[i]].item.name.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn ch_strs(items: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { out.push(",") }
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Direction, range, item value behavior
+// ---------------------------------------------------------------------------------------------
+
+test "direction wire names, labels and inverse round-trip" {
+    assert CallHierarchyDirection.CallsTo.wire_name() == "incomingCalls"
+    assert CallHierarchyDirection.CallsFrom.wire_name() == "outgoingCalls"
+    assert CallHierarchyDirection.CallsTo.label() == "Callers"
+    assert CallHierarchyDirection.CallsFrom.label() == "Calls"
+    assert CallHierarchyDirection.CallsTo.opposite() == .CallsFrom
+    assert CallHierarchyDirection.CallsFrom.opposite() == .CallsTo
+    assert CallHierarchyDirection.from_wire_name("incomingCalls") == .Some(.CallsTo)
+    assert CallHierarchyDirection.from_wire_name("outgoingCalls") == .Some(.CallsFrom)
+    assert CallHierarchyDirection.from_wire_name("callsTo") == .None
+    assert CallHierarchyDirection.from_wire_name("") == .None
+}
+
+test "range compareRangesUsingStarts order, position containment and key" {
+    let a = CallHierarchyRange.new(2, 1, 2, 9)
+    let b = CallHierarchyRange.new(2, 5, 2, 9)
+    let c = CallHierarchyRange.new(2, 5, 3, 1)
+    assert a.compare_starts(b) < 0
+    assert b.compare_starts(a) > 0
+    assert b.compare_starts(c) < 0
+    assert a.compare_starts(a) == 0
+    assert CallHierarchyRange.new(1, 9, 1, 9).compare_starts(CallHierarchyRange.new(2, 1, 2, 1)) < 0
+    assert a.contains_position(2, 1)
+    assert a.contains_position(2, 5)
+    assert a.contains_position(2, 9)
+    assert !a.contains_position(2, 10)
+    assert !a.contains_position(1, 9)
+    assert a.to_key() == "2:1-2:9"
+    // Equal starts but different ends still compare by end.
+    assert CallHierarchyRange.new(1, 1, 1, 2).compare_starts(CallHierarchyRange.new(1, 1, 1, 3)) < 0
+}
+
+test "item key uses uri+range, tags mark deprecated, compare orders URI then range" {
+    let a = ch_sym("s", "id1", "alpha", "file:///a.ts", 10).with_kind(12).with_detail("fn alpha()")
+    let b = ch_sym("s", "id2", "alpha", "file:///a.ts", 5)
+    let c = ch_sym("s", "id3", "zeta", "file:///b.ts", 1)
+    assert a.kind == 12
+    assert a.detail == "fn alpha()"
+    assert a.key() == "file:///a.ts#10:1-10:20"
+    assert b.key() == "file:///a.ts#5:1-5:20"
+    assert a.key() != b.key()
+    // _itemId is not part of the tree identity, only uri and range.
+    assert ch_sym("s", "other", "renamed", "file:///a.ts", 10).key() == a.key()
+    assert compare_hierarchy_items(b.clone(), a.clone()) < 0
+    assert compare_hierarchy_items(a.clone(), c.clone()) < 0
+    assert compare_hierarchy_items(a.clone(), a.clone()) == 0
+
+    assert !a.is_deprecated()
+    let dep = a.clone().with_tags(["deprecated"])
+    assert dep.is_deprecated()
+    assert a.clone().with_tags(["1"]).is_deprecated()
+    assert !a.clone().with_tags(["other"]).is_deprecated()
+}
+
+test "sort_hierarchy_items sorts by URI and range and is stable on ties" {
+    let x1 = ch_sym("s", "x1", "x1", "file:///x.ts", 30)
+    let a2 = ch_sym("s", "a2", "a2", "file:///a.ts", 20)
+    let a1 = ch_sym("s", "a1", "a1", "file:///a.ts", 5)
+    let tie1 = ch_sym("s", "t1", "tie1", "file:///a.ts", 5)
+    // tie1 and a1 share URI and range; stable order keeps tie1 before a1.
+    let sorted = sort_hierarchy_items([x1, a2, tie1, a1])
+    assert ch_strs(ch_names_from_items(sorted)) == "tie1,a1,a2,x1"
+}
+
+priv fn ch_names_from_items(items: Vec<CallHierarchyItem>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i].name.clone())
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Provider registry, prepare, model creation
+// ---------------------------------------------------------------------------------------------
+
+test "registry ordering is priority-descending then registration order" {
+    let p_low = CallHierarchyProvider.new("low", 1, "s-low")
+        .add_prepared("file:///a.ts", 1, 1, [ch_sym("s-low", "l", "low", "file:///a.ts", 1)])
+    let p_high = CallHierarchyProvider.new("high", 10, "s-high")
+        .add_prepared("file:///a.ts", 1, 1, [ch_sym("s-high", "h", "high", "file:///a.ts", 1)])
+    let p_tie = CallHierarchyProvider.new("tie", 10, "s-tie")
+        .add_prepared("file:///a.ts", 1, 1, [ch_sym("s-tie", "t", "tie", "file:///a.ts", 1)])
+    let reg = CallHierarchyRegistry.new().add(p_low).add(p_high).add(p_tie)
+    let ids = reg.ordered_ids()
+    assert ch_strs(ids) == "high,tie,low"
+    let indices = reg.ordered_indices()
+    assert indices.len() == 3
+    assert indices[0] == 1u64 && indices[1] == 2u64 && indices[2] == 0u64
+}
+
+test "prepare respects range containment, priority and empty roots" {
+    let empty = CallHierarchyProvider.new("empty", 100, "s-empty")
+        .add_prepared("file:///a.ts", 1, 1, [])
+    let p = CallHierarchyProvider.new("p", 5, "s-p")
+        .add_prepared("file:///a.ts", 10, 2, [ch_sym("s-p", "a", "alpha", "file:///a.ts", 10)])
+        .add_prepared("file:///b.ts", 1, 1, [ch_sym("s-p", "b", "beta", "file:///b.ts", 1)])
+    let reg = CallHierarchyRegistry.new().add(empty).add(p)
+    // Empty higher-priority provider is skipped; position inside alpha's range prepares it.
+    let found = reg.prepare("file:///a.ts", 10, 5)
+    assert found is .Some(_)
+    match found {
+        .Some(f) => {
+            assert f.0 == 1u64
+            assert f.1.len() == 1 && f.1[0].name == "alpha"
+        }
+        .None => assert false
+    }
+    // Inside the other file's range gives beta.
+    match reg.prepare("file:///b.ts", 1, 20) {
+        .Some(f) => assert f.1[0].name == "beta"
+        .None => assert false
+    }
+    assert reg.prepare("file:///a.ts", 9, 1) is .None
+    assert reg.prepare("file:///a.ts", 10, 21) is .None
+    assert reg.prepare("file:///c.ts", 10, 5) is .None
+}
+
+test "create_model builds id from concatenated root session ids and caches the handle" {
+    let r1 = ch_sym("ses", "r1", "root1", "file:///a.ts", 1)
+    let r2 = ch_sym("ses", "r2", "root2", "file:///a.ts", 50)
+    let p = CallHierarchyProvider.new("p", 0, "ses")
+        .add_prepared("file:///a.ts", 1, 1, [r1, r2])
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let made = rt.create_model("file:///a.ts", 1, 1)
+    assert made is .Some(_)
+    match made {
+        .Some(m) => {
+            let model = rt.models[m].model.clone()
+            assert model.id == "sesses"
+            assert model.root.name == "root1"
+            assert model.roots.len() == 2
+            assert model.primary_provider == "p"
+            assert model.is_fork == false
+            assert rt.models[m].alive
+            assert rt.cache_len() == 1
+            assert rt.is_cached("sesses")
+            assert !rt.is_session_disposed(m)
+            assert rt.is_session_disposed(999u64)
+        }
+        .None => assert false
+    }
+    assert rt.create_model("file:///z.ts", 1, 1) is .None
+    assert rt.cache_len() == 1
+}
+
+// ---------------------------------------------------------------------------------------------
+// Incoming / outgoing resolution and multi-provider aggregation
+// ---------------------------------------------------------------------------------------------
+
+test "resolve incoming and outgoing calls for one provider" {
+    let main = ch_sym("s", "main", "main", "file:///main.ts", 1)
+    let helper = ch_sym("s", "helper", "helper", "file:///util.ts", 20)
+    let lib = ch_sym("s", "lib", "printf", "file:///lib.h", 4)
+    let p = CallHierarchyProvider.new("p", 0, "s")
+        .add_prepared("file:///main.ts", 1, 1, [main.clone()])
+        .add_incoming(main.clone(), IncomingCall {
+            from: helper.clone(),
+            from_ranges: [CallHierarchyRange.new(22, 5, 22, 11)],
+        })
+        .add_outgoing(main.clone(), OutgoingCall {
+            to: helper.clone(),
+            from_ranges: [CallHierarchyRange.new(3, 5, 3, 11)],
+        })
+        .add_outgoing(helper.clone(), OutgoingCall {
+            to: lib.clone(),
+            from_ranges: [CallHierarchyRange.new(25, 2, 25, 8)],
+        })
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let m = rt.create_model("file:///main.ts", 1, 1) ?? 999u64
+    let incoming = rt.resolve_incoming(m, main.clone())
+    assert incoming.len() == 1
+    assert incoming[0].from.name == "helper"
+    assert incoming[0].from_ranges.len() == 1
+    assert incoming[0].from_ranges[0].start_line == 22
+    let outgoing = rt.resolve_outgoing(m, main.clone())
+    assert outgoing.len() == 1
+    assert outgoing[0].to.name == "helper"
+    assert outgoing[0].from_ranges[0].start_line == 3
+    // Unknown item / unrelated item resolves to empty, not an error.
+    assert rt.resolve_incoming(m, lib.clone()).len() == 0
+    assert rt.resolve_outgoing(m, lib.clone()).len() == 0
+    // Outgoing from helper (not the root) works too; it is never prepared itself.
+    let helper_out = rt.resolve_outgoing(m, helper.clone())
+    assert helper_out.len() == 1 && helper_out[0].to.name == "printf"
+}
+
+test "multi-provider aggregation merges callers and callees in provider order" {
+    let target = ch_sym("s", "target", "target", "file:///t.ts", 10)
+    let b = ch_sym("s", "b", "bravo", "file:///b.ts", 3)
+    let c = ch_sym("s", "c", "charlie", "file:///c.ts", 7)
+    let d = ch_sym("s", "d", "delta", "file:///d.ts", 9)
+    let low = CallHierarchyProvider.new("low", 1, "s")
+        .add_incoming(target.clone(), IncomingCall {
+            from: c.clone(),
+            from_ranges: [CallHierarchyRange.new(8, 1, 8, 4)],
+        })
+        .add_outgoing(target.clone(), OutgoingCall {
+            to: d.clone(),
+            from_ranges: [CallHierarchyRange.new(12, 1, 12, 4)],
+        })
+    let high = CallHierarchyProvider.new("high", 10, "s")
+        .add_prepared("file:///t.ts", 10, 1, [target.clone()])
+        .add_incoming(target.clone(), IncomingCall {
+            from: b.clone(),
+            from_ranges: [CallHierarchyRange.new(4, 2, 4, 6)],
+        })
+        .add_outgoing(target.clone(), OutgoingCall {
+            to: c.clone(),
+            from_ranges: [CallHierarchyRange.new(13, 2, 13, 6)],
+        })
+    let mid = CallHierarchyProvider.new("mid", 5, "s")
+        .add_incoming(target.clone(), IncomingCall {
+            from: b.clone(),
+            from_ranges: [
+                CallHierarchyRange.new(4, 2, 4, 6),
+                CallHierarchyRange.new(5, 1, 5, 3),
+            ],
+        })
+        .add_incoming(target.clone(), IncomingCall {
+            from: b.clone(),
+            from_ranges: [CallHierarchyRange.new(6, 1, 6, 2)],
+        })
+        .add_outgoing(target.clone(), OutgoingCall {
+            to: c.clone(),
+            from_ranges: [CallHierarchyRange.new(6, 1, 6, 2)],
+        })
+        .add_outgoing(target.clone(), OutgoingCall {
+            to: d.clone(),
+            from_ranges: [CallHierarchyRange.new(7, 1, 7, 2)],
+        })
+    let reg = CallHierarchyRegistry.new().add(low).add(high).add(mid)
+    let rt = CallHierarchyRuntime.new(reg)
+    let m = rt.create_model("file:///t.ts", 10, 1) ?? 999u64
+    // Primary (highest-priority) provider prepared the model.
+    assert rt.models[m].model.primary_provider == "high"
+
+    let incoming = rt.resolve_incoming(m, target.clone())
+    // high: bravo(4:2), mid: bravo(4:2 dedup + 5:1 + 6:1), low: charlie(8:1)
+    assert incoming.len() == 2
+    assert incoming[0].from.name == "bravo"
+    assert incoming[0].from_ranges.len() == 3
+    assert incoming[0].from_ranges[0].start_line == 4
+    assert incoming[0].from_ranges[1].start_line == 5
+    assert incoming[0].from_ranges[2].start_line == 6
+    assert incoming[1].from.name == "charlie"
+    assert incoming[1].from_ranges.len() == 1
+
+    let outgoing = rt.resolve_outgoing(m, target.clone())
+    // high: charlie(13:2), mid: charlie(6:1) merged + delta(7:1), low: delta(12:1) merged
+    assert outgoing.len() == 2
+    assert outgoing[0].to.name == "charlie"
+    assert outgoing[0].from_ranges.len() == 2
+    assert outgoing[0].from_ranges[0].start_line == 13
+    assert outgoing[0].from_ranges[1].start_line == 6
+    assert outgoing[1].to.name == "delta"
+    assert outgoing[1].from_ranges.len() == 2
+    assert outgoing[1].from_ranges[0].start_line == 7
+    assert outgoing[1].from_ranges[1].start_line == 12
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tree traversal: incoming/outgoing, locations, sorting, cycles, depth, identity
+// ---------------------------------------------------------------------------------------------
+
+test "CallsTo traversal expands incoming callers with sorted siblings and locations" {
+    let root = ch_sym("s", "root", "target", "file:///z.ts", 50)
+    let b = ch_sym("s", "b", "bravo", "file:///b.ts", 10)
+    let a2 = ch_sym("s", "a2", "alpha2", "file:///a.ts", 20)
+    let a1 = ch_sym("s", "a1", "alpha1", "file:///a.ts", 5)
+    let top = ch_sym("s", "top", "top", "file:///top.ts", 1)
+    let p = CallHierarchyProvider.new("p", 0, "s")
+        .add_prepared("file:///z.ts", 50, 1, [root.clone()])
+        .add_incoming(root.clone(), IncomingCall { from: b.clone(), from_ranges: [CallHierarchyRange.new(11, 1, 11, 4)] })
+        .add_incoming(root.clone(), IncomingCall { from: a2.clone(), from_ranges: [CallHierarchyRange.new(22, 1, 22, 4)] })
+        .add_incoming(root.clone(), IncomingCall { from: a1.clone(), from_ranges: [CallHierarchyRange.new(7, 1, 7, 4)] })
+        .add_incoming(a1.clone(), IncomingCall { from: top.clone(), from_ranges: [CallHierarchyRange.new(2, 1, 2, 4)] })
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let m = rt.create_model("file:///z.ts", 50, 1) ?? 999u64
+    let tree = rt.traverse(m, .CallsTo, .None) ?? CallTree {}
+    assert tree.direction == .CallsTo
+    assert tree.roots.len() == 1
+    assert tree.nodes[tree.roots[0]].item.name == "target"
+    assert tree.nodes[tree.roots[0]].parent is .None
+    assert tree.nodes[tree.roots[0]].depth == 0
+    assert tree.nodes[tree.roots[0]].locations.len() == 0
+    // Siblings sorted by URI then range start: alpha1, alpha2, bravo.
+    let kids = tree.nodes[tree.roots[0]].children.clone()
+    assert ch_strs(ch_names(tree.clone(), kids.clone())) == "alpha1,alpha2,bravo"
+    let first = kids[0]
+    assert tree.nodes[first].depth == 1
+    // Incoming child preview locations use the caller's URI and the caller's fromRanges.
+    assert tree.nodes[first].locations.len() == 1
+    assert tree.nodes[first].locations[0].uri == "file:///a.ts"
+    assert tree.nodes[first].locations[0].range.start_line == 7
+    let grand = tree.nodes[first].children.clone()
+    assert grand.len() == 1
+    assert tree.nodes[grand[0]].item.name == "top"
+    assert tree.nodes[grand[0]].depth == 2
+    assert tree.cycles_blocked == 0
+    assert tree.resolutions == 5
+    let order = tree.depth_first()
+    assert ch_strs(ch_names(tree.clone(), order)) == "target,alpha1,top,alpha2,bravo"
+}
+
+test "CallsFrom traversal follows outgoing callees and tags locations with caller URI" {
+    let root = ch_sym("s", "root", "main", "file:///main.ts", 1)
+    let f1 = ch_sym("s", "f1", "helper", "file:///util.ts", 20)
+    let f2 = ch_sym("s", "f2", "log", "file:///log.ts", 3)
+    let leaf = ch_sym("s", "leaf", "write", "file:///io.ts", 99)
+    let p = CallHierarchyProvider.new("p", 0, "s")
+        .add_prepared("file:///main.ts", 1, 1, [root.clone()])
+        .add_outgoing(root.clone(), OutgoingCall { to: f2.clone(), from_ranges: [CallHierarchyRange.new(5, 1, 5, 5)] })
+        .add_outgoing(root.clone(), OutgoingCall { to: f1.clone(), from_ranges: [CallHierarchyRange.new(3, 1, 3, 5)] })
+        .add_outgoing(f1.clone(), OutgoingCall { to: leaf.clone(), from_ranges: [CallHierarchyRange.new(25, 2, 25, 6)] })
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let m = rt.create_model("file:///main.ts", 1, 1) ?? 999u64
+    let tree = rt.traverse(m, .CallsFrom, .None) ?? CallTree {}
+    let kids = tree.nodes[tree.roots[0]].children.clone()
+    assert ch_strs(ch_names(tree.clone(), kids.clone())) == "log,helper"
+    // Preview location for an outgoing child points into the parent caller's URI.
+    assert tree.nodes[kids[0]].locations[0].uri == "file:///main.ts"
+    assert tree.nodes[kids[0]].locations[0].range.start_line == 5
+    assert tree.nodes[kids[1]].locations[0].uri == "file:///main.ts"
+    assert tree.nodes[kids[1]].locations[0].range.start_line == 3
+    let grand = tree.nodes[kids[1]].children.clone()
+    assert grand.len() == 1 && tree.nodes[grand[0]].item.name == "write"
+    assert tree.nodes[grand[0]].locations[0].uri == "file:///util.ts"
+    assert tree.nodes[grand[0]].locations[0].range.start_line == 25
+    assert tree.cycles_blocked == 0
+}
+
+test "CallsTo cycle terminates at ancestor including root and self-call" {
+    let a = ch_sym("s", "a", "a", "file:///a.ts", 10)
+    let b = ch_sym("s", "b", "b", "file:///b.ts", 20)
+    let selfy = ch_sym("s", "self", "recursive", "file:///r.ts", 5)
+    let p = CallHierarchyProvider.new("p", 0, "s")
+        .add_prepared("file:///a.ts", 10, 1, [a.clone()])
+        .add_incoming(a.clone(), IncomingCall { from: b.clone(), from_ranges: [ch_rng(21)] })
+        .add_incoming(b.clone(), IncomingCall { from: a.clone(), from_ranges: [ch_rng(11)] })
+        .add_incoming(selfy.clone(), IncomingCall { from: selfy.clone(), from_ranges: [ch_rng(6)] })
+        .add_prepared("file:///r.ts", 5, 1, [selfy.clone()])
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let m = rt.create_model("file:///a.ts", 10, 1) ?? 999u64
+    let tree = rt.traverse(m, .CallsTo, .None) ?? CallTree {}
+    assert tree.nodes.len() == 2
+    assert tree.nodes[tree.roots[0]].children.len() == 1
+    let b_idx = tree.nodes[tree.roots[0]].children[0]
+    assert tree.nodes[b_idx].item.name == "b"
+    // b's caller a equals the root ancestor, so it is skipped.
+    assert tree.nodes[b_idx].children.len() == 0
+    assert tree.cycles_blocked == 1
+
+    let rec_model = rt.create_model("file:///r.ts", 5, 1) ?? 999u64
+    let self_tree = rt.traverse(rec_model, .CallsTo, .None) ?? CallTree {}
+    assert self_tree.nodes.len() == 1
+    assert self_tree.cycles_blocked == 1
+}
+
+test "CallsFrom cycle and diamond: cycles stop, shared descendants are not treated as cycles" {
+    let a = ch_sym("s", "a", "a", "file:///a.ts", 1)
+    let b = ch_sym("s", "b", "b", "file:///b.ts", 2)
+    let c = ch_sym("s", "c", "c", "file:///c.ts", 3)
+    let d = ch_sym("s", "d", "d", "file:///d.ts", 4)
+    let p = CallHierarchyProvider.new("p", 0, "s")
+        .add_prepared("file:///a.ts", 1, 1, [a.clone()])
+        .add_outgoing(a.clone(), OutgoingCall { to: b.clone(), from_ranges: [ch_rng(11)] })
+        .add_outgoing(a.clone(), OutgoingCall { to: c.clone(), from_ranges: [ch_rng(12)] })
+        .add_outgoing(b.clone(), OutgoingCall { to: d.clone(), from_ranges: [ch_rng(21)] })
+        .add_outgoing(c.clone(), OutgoingCall { to: d.clone(), from_ranges: [ch_rng(31)] })
+        .add_outgoing(d.clone(), OutgoingCall { to: a.clone(), from_ranges: [ch_rng(41)] })
+        .add_outgoing(d.clone(), OutgoingCall { to: b.clone(), from_ranges: [ch_rng(42)] })
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let m = rt.create_model("file:///a.ts", 1, 1) ?? 999u64
+    let tree = rt.traverse(m, .CallsFrom, .None) ?? CallTree {}
+    // a -> {b, c}; each -> d. On a->b->d both d edges (a, b) are ancestor cycles. On
+    // a->c->d, d->a is a cycle but d->b expands b (b is not on that path), and b->d then
+    // closes the cycle. So 6 nodes and 4 blocked edges, yet traversal terminates.
+    assert tree.nodes.len() == 6
+    assert tree.cycles_blocked == 4
+    let root_kids = tree.nodes[tree.roots[0]].children.clone()
+    assert ch_strs(ch_names(tree.clone(), root_kids.clone())) == "b,c"
+    let b_idx = root_kids[0]
+    let c_idx = root_kids[1]
+    let db = tree.nodes[b_idx].children.clone()
+    let dc = tree.nodes[c_idx].children.clone()
+    assert db.len() == 1 && dc.len() == 1
+    assert tree.nodes[db[0]].item.name == "d"
+    assert tree.nodes[dc[0]].item.name == "d"
+    assert tree.nodes[db[0]].children.len() == 0
+    let dcb = tree.nodes[dc[0]].children.clone()
+    assert dcb.len() == 1 && tree.nodes[dcb[0]].item.name == "b"
+    assert tree.nodes[dcb[0]].children.len() == 0
+}
+
+test "max_depth bounds expansion while still sorting roots" {
+    let root = ch_sym("s", "root", "root", "file:///r.ts", 1)
+    let a = ch_sym("s", "a", "a", "file:///a.ts", 1)
+    let b = ch_sym("s", "b", "b", "file:///b.ts", 1)
+    let leaf = ch_sym("s", "leaf", "leaf", "file:///l.ts", 1)
+    let p = CallHierarchyProvider.new("p", 0, "s")
+        .add_prepared("file:///r.ts", 1, 1, [root.clone()])
+        .add_outgoing(root.clone(), OutgoingCall { to: a.clone(), from_ranges: [ch_rng(2)] })
+        .add_outgoing(a.clone(), OutgoingCall { to: b.clone(), from_ranges: [ch_rng(3)] })
+        .add_outgoing(b.clone(), OutgoingCall { to: leaf.clone(), from_ranges: [ch_rng(4)] })
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let m = rt.create_model("file:///r.ts", 1, 1) ?? 999u64
+
+    let zero = rt.traverse(m, .CallsFrom, .Some(0)) ?? CallTree {}
+    assert zero.nodes.len() == 1 && zero.resolutions == 0
+    let one = rt.traverse(m, .CallsFrom, .Some(1)) ?? CallTree {}
+    assert one.nodes.len() == 2
+    assert one.nodes[one.roots[0]].children.len() == 1
+    assert one.resolutions == 1
+    let two = rt.traverse(m, .CallsFrom, .Some(2)) ?? CallTree {}
+    assert two.nodes.len() == 3
+    assert two.resolutions == 2
+    let all = rt.traverse(m, .CallsFrom, .None) ?? CallTree {}
+    assert all.nodes.len() == 4
+    assert all.resolutions == 4
+
+    // Multiple roots are sorted by URI/range like children.
+    let r_b = ch_sym("s", "rb", "root-b", "file:///z.ts", 1)
+    let r_a = ch_sym("s", "ra", "root-a", "file:///a.ts", 1)
+    let p2 = CallHierarchyProvider.new("p", 0, "s")
+        .add_prepared("file:///m.ts", 1, 1, [r_b.clone(), r_a.clone()])
+    let rt2 = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p2))
+    let m2 = rt2.create_model("file:///m.ts", 1, 1) ?? 999u64
+    let roots_tree = rt2.traverse(m2, .CallsTo, .Some(0)) ?? CallTree {}
+    assert roots_tree.roots.len() == 2
+    assert ch_strs(ch_names(roots_tree.clone(), roots_tree.roots.clone())) == "root-a,root-b"
+}
+
+test "node_identity includes direction and full ancestor chain" {
+    let a = ch_sym("s", "a", "a", "file:///a.ts", 1)
+    let b = ch_sym("s", "b", "b", "file:///b.ts", 2)
+    let c = ch_sym("s", "c", "c", "file:///c.ts", 3)
+    let p = CallHierarchyProvider.new("p", 0, "s")
+        .add_prepared("file:///a.ts", 1, 1, [a.clone()])
+        .add_outgoing(a.clone(), OutgoingCall { to: b.clone(), from_ranges: [ch_rng(10)] })
+        .add_outgoing(b.clone(), OutgoingCall { to: c.clone(), from_ranges: [ch_rng(20)] })
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let m = rt.create_model("file:///a.ts", 1, 1) ?? 999u64
+    let tree = rt.traverse(m, .CallsFrom, .None) ?? CallTree {}
+    let c_idx = tree.nodes[tree.roots[0]].children[0]
+    c_idx = tree.nodes[c_idx].children[0]
+    let id_c = tree.node_identity(.CallsFrom, c_idx)
+    assert id_c == "outgoingCalls|file:///a.ts#1:1-1:20|file:///b.ts#2:1-2:20|file:///c.ts#3:1-3:20"
+    let id_c_incoming = tree.node_identity(.CallsTo, c_idx)
+    assert id_c_incoming != id_c
+    assert id_c_incoming.starts_with("incomingCalls|")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fork, disposal, session cache
+// ---------------------------------------------------------------------------------------------
+
+test "fork shares session lease, roots at the forked item, and disposal releases exactly once" {
+    let root = ch_sym("s", "root", "root", "file:///r.ts", 1)
+    let callee = ch_sym("s", "callee", "callee", "file:///c.ts", 2)
+    let p = CallHierarchyProvider.new("p", 0, "s")
+        .add_prepared("file:///r.ts", 1, 1, [root.clone()])
+        .add_outgoing(root.clone(), OutgoingCall { to: callee.clone(), from_ranges: [ch_rng(5)] })
+        .add_outgoing(callee.clone(), OutgoingCall { to: root.clone(), from_ranges: [ch_rng(6)] })
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let m = rt.create_model("file:///r.ts", 1, 1) ?? 999u64
+    let f = rt.fork_model(m, callee.clone()) ?? 999u64
+    assert f != m
+    let fork_model = rt.models[f].model.clone()
+    assert fork_model.is_fork
+    assert fork_model.id == rt.models[m].model.id
+    assert fork_model.root.name == "callee"
+    assert fork_model.roots.len() == 1 && fork_model.roots[0].name == "callee"
+    let slot = fork_model.session_slot
+    assert rt.sessions[slot].ref_count == 2
+    // Fork can expand from its own root even after the original handle is disposed.
+    assert rt.dispose_model(m)
+    assert !rt.dispose_model(m)
+    assert rt.sessions[slot].ref_count == 1
+    assert !rt.is_session_disposed(f)
+    let tree = rt.traverse(f, .CallsFrom, .None) ?? CallTree {}
+    assert tree.nodes.len() == 2
+    // Forked traversal sees callee -> root; root's outgoing callee is an ancestor cycle.
+    assert tree.nodes[tree.nodes[tree.roots[0]].children[0]].item.name == "root"
+    assert tree.cycles_blocked == 1
+    assert rt.resolve_outgoing(f, callee.clone()).len() == 1
+    // Disposing the fork drops the last ref and calls session.dispose() once.
+    assert rt.dispose_model(f)
+    assert rt.sessions[slot].disposed
+    assert rt.sessions[slot].ref_count == 0
+    assert rt.sessions[slot].dispose_calls == 1
+    assert !rt.dispose_model(f)
+    assert rt.sessions[slot].dispose_calls == 1
+    // Disposed handles resolve to empty / do not traverse.
+    assert rt.resolve_outgoing(m, root.clone()).len() == 0
+    assert rt.resolve_incoming(m, root.clone()).len() == 0
+    assert rt.traverse(f, .CallsFrom, .None) is .None
+    assert rt.fork_model(f, root.clone()) is .None
+}
+
+test "session cache keeps the newest 10 models and disposes evicted sessions" {
+    let p = CallHierarchyProvider.new("p", 0, "s")
+    let i: u64 = 1
+    while i <= 12 {
+        let id = "s${i}"
+        p = p.add_prepared("file:///m.ts", i, 1, [ch_sym(id, "r${i}", "root${i}", "file:///m.ts", i)])
+        i += 1
+    }
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let handles: Vec<u64> = []
+    let n: u64 = 1
+    while n <= 11 {
+        let made = rt.create_model("file:///m.ts", n, 1) ?? 999u64
+        handles.push(made)
+        n += 1
+    }
+    // Upstream evicts while map.size > 10; s1 (oldest) is gone, s2..s11 remain.
+    assert rt.cache_len() == 10
+    assert !rt.is_cached("s1")
+    assert rt.is_cached("s2")
+    assert rt.is_cached("s11")
+    assert rt.is_session_disposed(handles[0])
+    assert rt.sessions[0].dispose_calls == 1
+    assert !rt.is_session_disposed(handles[1])
+    assert rt.traverse(handles[0], .CallsFrom, .None) is .None
+
+    let twelfth = rt.create_model("file:///m.ts", 12, 1) ?? 999u64
+    assert rt.cache_len() == 10
+    assert !rt.is_cached("s2")
+    assert rt.is_cached("s3")
+    assert rt.is_cached("s12")
+    assert rt.is_session_disposed(handles[1])
+    assert !rt.is_session_disposed(twelfth)
+    assert rt.sessions[handles[1]].dispose_calls == 1
+}
+
+test "cache replacement of the same model id disposes the replaced model" {
+    let root = ch_sym("same", "r", "root", "file:///r.ts", 1)
+    let p = CallHierarchyProvider.new("p", 0, "same")
+        .add_prepared("file:///r.ts", 1, 1, [root.clone()])
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let first = rt.create_model("file:///r.ts", 1, 1) ?? 999u64
+    let second = rt.create_model("file:///r.ts", 1, 1) ?? 999u64
+    assert first != second
+    assert rt.cache_len() == 1
+    assert rt.is_cached("same")
+    assert rt.is_session_disposed(first)
+    assert !rt.is_session_disposed(second)
+    assert rt.sessions[0].dispose_calls == 1
+    assert rt.sessions[1].dispose_calls == 0
+    assert rt.traverse(first, .CallsTo, .None) is .None
+    assert rt.traverse(second, .CallsTo, .None) is .Some(_)
+}
+
+test "eviction with an outstanding fork keeps the session alive until the fork is disposed" {
+    let root = ch_sym("s1", "r1", "root1", "file:///m.ts", 1)
+    let callee = ch_sym("s1", "c1", "callee", "file:///c.ts", 2)
+    let p = CallHierarchyProvider.new("p", 0, "s")
+        .add_prepared("file:///m.ts", 1, 1, [root.clone()])
+        .add_outgoing(root.clone(), OutgoingCall { to: callee.clone(), from_ranges: [ch_rng(2)] })
+    let i: u64 = 2
+    while i <= 11 {
+        let id = "s${i}"
+        p = p.add_prepared("file:///m.ts", i, 1, [ch_sym(id, "r${i}", "root${i}", "file:///m.ts", i)])
+        i += 1
+    }
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let first = rt.create_model("file:///m.ts", 1, 1) ?? 999u64
+    let fork = rt.fork_model(first, callee.clone()) ?? 999u64
+    let slot = rt.models[fork].model.session_slot
+    assert rt.sessions[slot].ref_count == 2
+    let n: u64 = 2
+    while n <= 11 {
+        let _ = rt.create_model("file:///m.ts", n, 1)
+        n += 1
+    }
+    // Root handle was evicted and disposed, but the fork still holds one ref.
+    assert !rt.models[first].alive
+    assert rt.sessions[slot].ref_count == 1
+    assert !rt.sessions[slot].disposed
+    assert rt.traverse(fork, .CallsFrom, .None) is .Some(_)
+    assert rt.dispose_model(fork)
+    assert rt.sessions[slot].disposed
+    assert rt.sessions[slot].dispose_calls == 1
+}
+
+test "empty call graph yields only sorted roots and unknown handles are inert" {
+    let r2 = ch_sym("s", "r2", "r2", "file:///b.ts", 2)
+    let r1 = ch_sym("s", "r1", "r1", "file:///a.ts", 1)
+    let p = CallHierarchyProvider.new("p", 0, "s")
+        .add_prepared("file:///a.ts", 1, 1, [r2.clone(), r1.clone()])
+    let rt = CallHierarchyRuntime.new(CallHierarchyRegistry.new().add(p))
+    let m = rt.create_model("file:///a.ts", 1, 1) ?? 999u64
+    let incoming = rt.traverse(m, .CallsTo, .None) ?? CallTree {}
+    assert incoming.roots.len() == 2
+    assert incoming.nodes.len() == 2
+    assert incoming.cycles_blocked == 0
+    assert inbound(incoming.clone(), .CallsTo)
+    let outgoing = rt.traverse(m, .CallsFrom, .None) ?? CallTree {}
+    assert outgoing.nodes.len() == 2
+    assert outgoing.nodes[0].children.len() == 0 && outgoing.nodes[1].children.len() == 0
+    let len = incoming.depth_first().len()
+    assert len == 2
+    assert rt.resolve_incoming(999u64, r1.clone()).len() == 0
+    assert rt.resolve_outgoing(999u64, r1.clone()).len() == 0
+    assert rt.traverse(999u64, .CallsTo, .None) is .None
+    assert rt.fork_model(999u64, r1.clone()) is .None
+    assert !rt.dispose_model(999u64)
+    assert rt.dispose_model(m)
+    assert !rt.dispose_model(m)
+}
+
+priv fn inbound(tree: CallTree, dir: CallHierarchyDirection) -> bool {
+    tree.direction == dir
+}

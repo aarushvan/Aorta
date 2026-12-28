@@ -1,0 +1,725 @@
+/// Side-by-side compare model: aligned left/right rows, byte ranges changed inside a line, and
+/// wrapping next/previous navigation over change hunks. Pure owned data with no UI or IO.
+namespace aorta.compare
+
+/// A half-open changed byte range `[start, end)` inside one line. Ends always land on UTF-8
+/// character boundaries and exclude the line ending.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Span.len(s: Span) -> u64 { s.end - s.start }
+
+/// One aligned side-by-side row.
+@derive(Copy, Eq, Show)
+pub enum RowKind {
+    /// Both sides have the same line.
+    Same
+    /// Both sides have a line and they differ; `left_spans`/`right_spans` hold what changed.
+    Changed
+    /// Only the right side has this line (an insertion).
+    Added
+    /// Only the left side has this line (a deletion).
+    Removed
+}
+
+/// One aligned row. `left` and `right` are zero-based line numbers in the original texts, or
+/// `.None` when that side has no line on this row. For `Same` the spans are empty. For `Changed`
+/// they are the intra-line changed ranges (a side may have no span when its line is a pure
+/// insertion or deletion of text). For `Added`/`Removed` the present side's span covers the whole
+/// line when it is non-empty.
+@derive(Eq, Show)
+pub struct Row {
+    pub kind: RowKind
+    pub left: Option<u64>
+    pub right: Option<u64>
+    pub left_spans: Vec<Span>
+    pub right_spans: Vec<Span>
+}
+
+/// A change hunk: `first_row..end_row` are row indices (end exclusive) spanning the changed rows
+/// and any unchanged rows between them that were close enough to merge. `left_start`/`left_count`
+/// and `right_start`/`right_count` describe the lines covered by that range; an insertion hunk
+/// has a zero count and `left_start` is the line before which it sits.
+@derive(Copy, Eq, Show)
+pub struct Hunk {
+    pub first_row: u64
+    pub end_row: u64
+    pub left_start: u64
+    pub left_count: u64
+    pub right_start: u64
+    pub right_count: u64
+}
+
+/// Limits that keep compare cost bounded on large or very different files.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// Maximum Myers edit distance searched for one aligned line region. Regions that need more
+    /// edits are paired row-for-row as changed instead of searched further.
+    pub max_edits: u64 = 600
+    /// Maximum Myers edit distance searched for one changed line's intra-line ranges.
+    pub max_inline_edits: u64 = 160
+    /// Lines longer than this many bytes skip intra-line matching and mark the changed middle.
+    pub max_inline_bytes: u64 = 8192
+    /// Unchanged rows between two changes at or below this count keep them in one hunk.
+    pub hunk_gap: u64 = 3
+}
+
+/// Default limits: see `Options`.
+pub fn Options.standard() -> Options { Options {} }
+
+/// Result of comparing two texts. Plain owned data (`Vec`, numbers, enums and `Option`), so it
+/// fits in the app state `S` of `ui.app.Runner.next` (`std.Storable`) with no handles or views.
+pub struct Compare {
+    pub rows: Vec<Row> = []
+    pub hunks: Vec<Hunk> = []
+    /// True when a line region exceeded `Options.max_edits` and was aligned as one changed block.
+    /// Rows and hunks are still complete and bounded; the alignment inside that region may pair
+    /// unrelated lines rather than find the shortest edit script.
+    pub budget_hit: bool = false
+    priv active: Option<u64> = .None
+}
+
+/// Compare `left` and `right` with `Options.standard()`.
+pub fn compare(left: str, right: str) -> Compare {
+    compare_with(left, right, Options.standard())
+}
+
+/// Compare `left` and `right` with explicit limits. Lines end at LF, CRLF or lone CR. A leading UTF-8 byte
+/// order mark is treated as encoding, so differing line endings alone produce no rows of change. A final newline does not add an empty row.
+/// A missing final newline is not reported as a difference.
+pub fn compare_with(left: str, right: str, opt: Options) -> Compare {
+    let was = split_lines(left)
+    let fresh = split_lines(right)
+    let ids: Map<str, u64> = Map.new()
+    let a = number(mut ids, left, was)
+    let b = number(mut ids, right, fresh)
+    let (e, exact) = align(a, b, ids.len(), opt.max_edits)
+    let rows = build_rows(left, right, was, fresh, e, opt)
+    let hunks = build_hunks(rows, opt.hunk_gap)
+    Compare { rows, hunks, budget_hit: !exact, active: .None }
+}
+
+pub fn Compare.row_count(c: Compare) -> u64 { c.rows.len() }
+
+pub fn Compare.hunk_count(c: Compare) -> u64 { c.hunks.len() }
+
+/// Index of the selected hunk, if any.
+pub fn Compare.active_hunk(c: Compare) -> Option<u64> { c.active }
+
+/// The selected hunk, if the selection still exists.
+pub fn Compare.current(c: Compare) -> Option<Hunk> {
+    match c.active {
+        .Some(i) => if i < c.hunks.len() { .Some(c.hunks[i]) } else { .None }
+        .None => .None
+    }
+}
+
+/// The hunk at `index`, if it exists.
+pub fn Compare.hunk(c: Compare, index: u64) -> Option<Hunk> {
+    if index < c.hunks.len() { .Some(c.hunks[index]) } else { .None }
+}
+
+/// Select the hunk at `index`. Returns false (and keeps the previous selection) when out of range.
+pub fn Compare.focus(mut c: Compare, index: u64) -> bool {
+    if index < c.hunks.len() {
+        c.active = .Some(index)
+        true
+    } else {
+        false
+    }
+}
+
+/// Clear the hunk selection.
+pub fn Compare.blur(mut c: Compare) {
+    c.active = .None
+}
+
+/// Select and return the next hunk index, wrapping from last to first. With no selection, or a
+/// stale selection, this selects the first hunk. Returns `.None` (and clears the selection) when
+/// there are no hunks.
+pub fn Compare.next_hunk(mut c: Compare) -> Option<u64> {
+    if c.hunks.is_empty() {
+        c.active = .None
+        return .None
+    }
+    let pick = match c.active {
+        .Some(i) => if i + 1 < c.hunks.len() { i + 1 } else { 0 }
+        .None => 0
+    }
+    c.active = .Some(pick)
+    .Some(pick)
+}
+
+/// Select and return the previous hunk index, wrapping from first to last. With no selection, or
+/// a stale selection, this selects the last hunk. Returns `.None` (and clears the selection) when
+/// there are no hunks.
+pub fn Compare.prev_hunk(mut c: Compare) -> Option<u64> {
+    if c.hunks.is_empty() {
+        c.active = .None
+        return .None
+    }
+    let pick = match c.active {
+        .Some(i) => if i > 0 && i < c.hunks.len() { i - 1 } else { c.hunks.len() - 1 }
+        .None => c.hunks.len() - 1
+    }
+    c.active = .Some(pick)
+    .Some(pick)
+}
+
+@derive(Copy)
+priv struct Line { lo: u64, hi: u64 }
+
+priv fn split_lines(s: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let lo: u64 = if s.starts_with("\u{feff}") { 3 } else { 0 }
+    let n = s.len()
+    while lo < n {
+        let hi = std.bytes.find_byte2(s, lo, n, 13u8, 10u8)
+        out.push(Line { lo, hi })
+        if hi == n { break }
+        lo = hi + 1
+        if s.byte(hi) == 13u8 && lo < n && s.byte(lo) == 10u8 { lo += 1 }
+    }
+    out
+}
+
+/// Give equal lines equal numbers.
+priv fn number(mut ids: Map<str, u64>, s: str, lines: Vec<Line>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(lines.len())
+    for i in 0..lines.len() {
+        let key: view str = s[lines[i].lo..lines[i].hi]
+        if ids.lookup_str(key) is .Some(id) { out.push(id) }
+        else {
+            let id = ids.len()
+            ids.insert(key.to_owned(), id)
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv struct Edits { old: Vec<bool>, new: Vec<bool> }
+
+/// Split at lines that occur once on each side, then find the shortest edit between those points.
+/// Returns the edits and whether every region stayed within `max_edits`.
+priv fn align(a: Vec<u64>, b: Vec<u64>, kinds: u64, max_edits: u64) -> (Edits, bool) {
+    let e = Edits { old: Vec.filled<bool>(a.len(), false), new: Vec.filled<bool>(b.len(), false) }
+    let exact = true
+    let in_a: Vec<u64> = Vec.filled<u64>(kinds, 0)
+    let in_b: Vec<u64> = Vec.filled<u64>(kinds, 0)
+    let at_b: Vec<u64> = Vec.filled<u64>(kinds, 0)
+    for x in a { in_a[x] += 1 }
+    for j in 0..b.len() { in_b[b[j]] += 1; at_b[b[j]] = j }
+    let olds: Vec<u64> = []
+    let news: Vec<u64> = []
+    let prev: Vec<u64> = []
+    let piles: Vec<u64> = []
+    for i in 0..a.len() {
+        if in_a[a[i]] != 1 || in_b[a[i]] != 1 { continue }
+        let j = at_b[a[i]]
+        let lo: u64 = 0
+        let hi: u64 = piles.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if news[piles[mid]] < j { lo = mid + 1 } else { hi = mid }
+        }
+        let me = olds.len()
+        let k = if lo > 0 { piles[lo - 1] } else { me }
+        olds.push(i)
+        news.push(j)
+        prev.push(k)
+        if lo == piles.len() { piles.push(me) } else { piles[lo] = me }
+    }
+    let chain: Vec<u64> = []
+    if !piles.is_empty() {
+        let k = piles[piles.len() - 1]
+        loop {
+            chain.push(k)
+            if prev[k] == k { break }
+            k = prev[k]
+        }
+        chain.reverse()
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    for k in chain {
+        if !shortest(a, i, olds[k], b, j, news[k], max_edits, mut e) { exact = false }
+        i = olds[k] + 1
+        j = news[k] + 1
+    }
+    if !shortest(a, i, a.len(), b, j, b.len(), max_edits, mut e) { exact = false }
+    (e, exact)
+}
+
+/// Myers' shortest edit over `a[a0..a1]` and `b[b0..b1]`. Row `d` of the trace starts at `d * d`
+/// and holds the furthest point on diagonals `-d..=d`. If the distance would exceed `max_edits`,
+/// marks the whole remaining range as replaced and returns false, so time and trace memory stay
+/// bounded by `max_edits`.
+priv fn shortest(a: Vec<u64>, a_lo: u64, a_hi: u64, b: Vec<u64>, b_lo: u64, b_hi: u64, max_edits: u64, mut e: Edits) -> bool {
+    let a0 = a_lo
+    let b0 = b_lo
+    let a1 = a_hi
+    let b1 = b_hi
+    while a0 < a1 && b0 < b1 && a[a0] == b[b0] { a0 += 1; b0 += 1 }
+    while a0 < a1 && b0 < b1 && a[a1 - 1] == b[b1 - 1] { a1 -= 1; b1 -= 1 }
+    if a0 < a1 && b0 < b1 {
+        let n = (a1 - a0).to_i64()
+        let m = (b1 - b0).to_i64()
+        let trace: Vec<i64> = []
+        for step in 0..max_edits + 1 {
+            let d = step.to_i64()
+            for slot in 0..2 * step + 1 {
+                let k = slot.to_i64() - d
+                // Diagonals of the other parity are never read.
+                if slot % 2 == 1 { trace.push(-1); continue }
+                let x: i64 = if d == 0 { 0 } else {
+                    let (_, px, down) = came_from(trace, d, k)
+                    if down { px } else { px + 1 }
+                }
+                while x < n && x - k < m && x - k >= 0 && a[a0 + x.to_u64()] == b[b0 + (x - k).to_u64()] { x += 1 }
+                trace.push(x)
+                if x >= n && x - k >= m {
+                    walk_back(trace, d, k, a0, b0, mut e)
+                    return true
+                }
+            }
+        }
+        // Budget exhausted: the remaining middle is one changed block.
+        for i in a0..a1 { e.old[i] = true }
+        for j in b0..b1 { e.new[j] = true }
+        return false
+    }
+    for i in a0..a1 { e.old[i] = true }
+    for j in b0..b1 { e.new[j] = true }
+    true
+}
+
+/// The diagonal and x that step `d` reached `k` from, and whether that step was an insertion.
+priv fn came_from(trace: Vec<i64>, d: i64, k: i64) -> (i64, i64, bool) {
+    let row = (d - 1) * (d - 1) + d - 1
+    if k == -d { return (k + 1, trace[(row + k + 1).to_u64()], true) }
+    if k == d { return (k - 1, trace[(row + k - 1).to_u64()], false) }
+    let left = trace[(row + k - 1).to_u64()]
+    let right = trace[(row + k + 1).to_u64()]
+    if left < right { (k + 1, right, true) } else { (k - 1, left, false) }
+}
+
+priv fn walk_back(trace: Vec<i64>, steps: i64, diagonal: i64, a0: u64, b0: u64, mut e: Edits) {
+    let d = steps
+    let k = diagonal
+    while d > 0 {
+        let (pk, px, down) = came_from(trace, d, k)
+        if down { e.new[b0 + (px - pk).to_u64()] = true } else { e.old[a0 + px.to_u64()] = true }
+        k = pk
+        d -= 1
+    }
+}
+
+/// Character ids and the byte start of each character plus one past the end.
+priv struct Chars { ids: Vec<u64>, starts: Vec<u64> }
+
+priv fn chars_of(s: str) -> Chars {
+    let ids: Vec<u64> = []
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        starts.push(i)
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        ids.push(d.c.to_u64())
+        if d.len == 0 { break }
+        i += d.len
+    }
+    starts.push(s.len())
+    Chars { ids, starts }
+}
+
+priv fn token_spans(marked: Vec<bool>, starts: Vec<u64>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i: u64 = 0
+    while i < marked.len() {
+        if !marked[i] { i += 1; continue }
+        let from = starts[i]
+        let j = i
+        while j < marked.len() && marked[j] { j += 1 }
+        out.push(Span { start: from, end: starts[j] })
+        i = j
+    }
+    out
+}
+
+priv fn whole(len: u64) -> Vec<Span> {
+    if len == 0 { [] } else { [Span { start: 0, end: len }] }
+}
+
+/// Changed character ranges of two unequal lines. When either line exceeds the inline byte limit
+/// or matching exceeds the inline edit limit, the unmatched middle is reported as whole.
+priv fn inline_changes(a: str, b: str, opt: Options) -> (Vec<Span>, Vec<Span>) {
+    if a == b { return ([], []) }
+    if a.len() > opt.max_inline_bytes || b.len() > opt.max_inline_bytes || opt.max_inline_edits == 0 {
+        let start = a.floor_char_boundary(std.bytes.common_prefix_len(a, b))
+        let ae = a.len()
+        let be = b.len()
+        while ae > start && be > start && a.byte(ae - 1) == b.byte(be - 1) {
+            ae -= 1
+            be -= 1
+        }
+        // A shared suffix can begin with the continuation byte of two different scalars.
+        while !a.is_char_boundary(ae) || !b.is_char_boundary(be) { ae += 1; be += 1 }
+        let left: Vec<Span> = if ae == start { [] } else { [Span { start, end: ae }] }
+        let right: Vec<Span> = if be == start { [] } else { [Span { start, end: be }] }
+        return (left, right)
+    }
+    let ca = chars_of(a)
+    let cb = chars_of(b)
+    let e = Edits { old: Vec.filled<bool>(ca.ids.len(), false), new: Vec.filled<bool>(cb.ids.len(), false) }
+    shortest(ca.ids, 0, ca.ids.len(), cb.ids, 0, cb.ids.len(), opt.max_inline_edits, mut e)
+    (token_spans(e.old, ca.starts), token_spans(e.new, cb.starts))
+}
+
+priv fn build_rows(left: str, right: str, was: Vec<Line>, fresh: Vec<Line>, e: Edits, opt: Options) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let n = was.len()
+    let m = fresh.len()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n || j < m {
+        if i < n && j < m && !e.old[i] && !e.new[j] {
+            rows.push(Row { kind: .Same, left: .Some(i), right: .Some(j), left_spans: [], right_spans: [] })
+            i += 1
+            j += 1
+            continue
+        }
+        let old_at = i
+        let new_at = j
+        while i < n && e.old[i] { i += 1 }
+        while j < m && e.new[j] { j += 1 }
+        let paired = std.num.min(i - old_at, j - new_at)
+        for k in 0..paired {
+            let li = old_at + k
+            let ri = new_at + k
+            let lt = left[was[li].lo..was[li].hi]
+            let rt = right[fresh[ri].lo..fresh[ri].hi]
+            let (ls, rs) = inline_changes(lt, rt, opt)
+            rows.push(Row { kind: .Changed, left: .Some(li), right: .Some(ri), left_spans: ls, right_spans: rs })
+        }
+        for li in old_at + paired..i {
+            rows.push(Row { kind: .Removed, left: .Some(li), right: .None, left_spans: whole(was[li].hi - was[li].lo), right_spans: [] })
+        }
+        for ri in new_at + paired..j {
+            rows.push(Row { kind: .Added, left: .None, right: .Some(ri), left_spans: [], right_spans: whole(fresh[ri].hi - fresh[ri].lo) })
+        }
+    }
+    rows
+}
+
+priv fn build_hunks(rows: Vec<Row>, gap: u64) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    let n = rows.len()
+    let changed: Vec<u64> = []
+    for i in 0..n {
+        if rows[i].kind != .Same { changed.push(i) }
+    }
+    let at: u64 = 0
+    let scanned: u64 = 0
+    let left_before: u64 = 0
+    let right_before: u64 = 0
+    while at < changed.len() {
+        let first = changed[at]
+        let last = first
+        at += 1
+        while at < changed.len() {
+            let next = changed[at]
+            // Unchanged rows strictly between the two changed rows.
+            let between = next - last - 1
+            if between <= gap {
+                last = next
+                at += 1
+            } else {
+                break
+            }
+        }
+        let end = last + 1
+        // Counts before `first` only grow across hunks; scan each row once.
+        while scanned < first {
+            if rows[scanned].left.is_some() { left_before += 1 }
+            if rows[scanned].right.is_some() { right_before += 1 }
+            scanned += 1
+        }
+        let left_count: u64 = 0
+        let right_count: u64 = 0
+        for r in first..end {
+            if rows[r].left.is_some() { left_count += 1 }
+            if rows[r].right.is_some() { right_count += 1 }
+        }
+        out.push(Hunk { first_row: first, end_row: end, left_start: left_before, left_count, right_start: right_before, right_count })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+
+test "identical texts have aligned rows and no hunks" {
+    let c = compare("a\nb\nc\n", "a\nb\nc\n")
+    assert c.rows.len() == 3
+    assert c.hunks.is_empty()
+    assert !c.budget_hit
+    for i in 0..3 {
+        assert c.rows[i].kind is .Same
+        assert c.rows[i].left == .Some(i)
+        assert c.rows[i].right == .Some(i)
+        assert c.rows[i].left_spans.is_empty() && c.rows[i].right_spans.is_empty()
+    }
+    assert Compare.next_hunk(mut c) is .None
+    assert Compare.prev_hunk(mut c) is .None
+    assert c.active_hunk() is .None
+}
+
+test "changed line reports intra-line spans on the right side" {
+    let c = compare("hello world\n", "hello brave world\n")
+    assert c.rows.len() == 1
+    assert c.rows[0].kind is .Changed
+    assert c.rows[0].left_spans.is_empty()
+    assert c.rows[0].right_spans == [Span { start: 6, end: 12 }]
+    assert Compare.row_count(c) == 1
+    assert Compare.hunk_count(c) == 1
+    let h = Compare.current(c)
+    assert h is .None
+}
+
+test "replaced word reports spans on both sides" {
+    let c = compare("abc def ghi\n", "abc XYZ ghi\n")
+    assert c.rows[0].kind is .Changed
+    assert c.rows[0].left_spans == [Span { start: 4, end: 7 }]
+    assert c.rows[0].right_spans == [Span { start: 4, end: 7 }]
+    let s = c.rows[0].left_spans[0]
+    assert Span.len(s) == 3
+}
+
+test "inserted and removed lines align with line numbers" {
+    let c = compare("a\ngone\nb\n", "a\nb\nnew1\nnew2\n")
+    let kinds: Vec<RowKind> = []
+    for r in c.rows { kinds.push(r.kind) }
+    assert kinds == [.Same, .Removed, .Same, .Added, .Added]
+    assert c.rows[0].left == .Some(0) && c.rows[0].right == .Some(0)
+    assert c.rows[1].left == .Some(1) && c.rows[1].right is .None
+    assert c.rows[2].left == .Some(2) && c.rows[2].right == .Some(1)
+    assert c.rows[3].left is .None && c.rows[3].right == .Some(2)
+    assert c.rows[4].left is .None && c.rows[4].right == .Some(3)
+    assert c.rows[1].left_spans == [Span { start: 0, end: 4 }]
+    assert c.rows[4].right_spans == [Span { start: 0, end: 4 }]
+}
+
+test "replace block pairs lines then leaves extras" {
+    let c = compare("a\nx1\nx2\ny\n", "a\nz1\nz2\nz3\nz4\ny\n")
+    let kinds: Vec<RowKind> = []
+    for r in c.rows { kinds.push(r.kind) }
+    assert kinds == [.Same, .Changed, .Changed, .Added, .Added, .Same]
+    assert c.rows[2].right == .Some(2)
+    assert c.rows[3].right == .Some(3)
+    assert c.rows[4].right == .Some(4)
+}
+
+test "empty texts and one-sided texts" {
+    let c = compare("", "a\nb\n")
+    assert c.rows.len() == 2
+    assert c.rows[0].kind is .Added && c.rows[0].left is .None
+    assert c.rows[1].right == .Some(1)
+    let d = compare("a\nb\n", "")
+    assert d.rows.len() == 2 && d.rows[0].kind is .Removed
+    let e = compare("", "")
+    assert e.rows.is_empty() && e.hunks.is_empty()
+    let f = compare("\n", "x\n")
+    assert f.rows[0].kind is .Changed
+    assert f.rows[0].left_spans.is_empty()
+    assert f.rows[0].right_spans == [Span { start: 0, end: 1 }]
+}
+
+test "line endings, BOM and final newline do not change content" {
+    let c = compare("\u{feff}a\r\nb\r\n", "a\nb")
+    assert c.rows.len() == 2
+    assert c.rows[0].kind is .Same && c.rows[1].kind is .Same
+    assert c.hunks.is_empty()
+}
+
+test "Unicode spans stay on character boundaries" {
+    let a = "héllo wörld"
+    let b = "héllo brave wörld"
+    let c = compare("${a}\n", "${b}\n")
+    let ls = c.rows[0].left_spans
+    let rs = c.rows[0].right_spans
+    assert ls.is_empty()
+    assert rs.len() == 1
+    for s in rs {
+        assert std.text.is_char_boundary(b, s.start)
+        assert std.text.is_char_boundary(b, s.end)
+        assert b[s.start..s.end] == "brave "
+    }
+    // A whole-character substitution in non-ASCII text.
+    let d = compare("café au lait\n", "cafè au lait\n")
+    let dl = d.rows[0].left_spans
+    let dr = d.rows[0].right_spans
+    assert dl.len() == 1 && dr.len() == 1
+    assert "café au lait"[dl[0].start..dl[0].end] == "é"
+    assert "cafè au lait"[dr[0].start..dr[0].end] == "è"
+}
+
+test "hunks merge nearby changes and split distant ones" {
+    let a = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n"
+    let b = "0\nX\n2\n3\n4\n5\n6\nY\n8\n9\n10\n11\n"
+    let c = compare(a, b)
+    // Rows 1 and 7 have six unchanged rows between them, so with gap 3 they are separate.
+    assert c.hunks.len() == 2
+    assert c.hunks[0].first_row == 1 && c.hunks[0].end_row == 2
+    assert c.hunks[0].left_start == 1 && c.hunks[0].left_count == 1
+    assert c.hunks[0].right_start == 1 && c.hunks[0].right_count == 1
+    assert c.hunks[1].first_row == 7 && c.hunks[1].end_row == 8
+    // Merging with a larger gap joins them into one hunk that includes the unchanged rows.
+    let opt = Options { hunk_gap: 6, ..Options.standard() }
+    let d = compare_with(a, b, opt)
+    assert d.hunks.len() == 1
+    assert d.hunks[0].first_row == 1 && d.hunks[0].end_row == 8
+    assert d.hunks[0].left_count == 7 && d.hunks[0].right_count == 7
+}
+
+test "insertion hunk has zero left count at the insertion point" {
+    let c = compare("a\nb\n", "a\nx\nb\n")
+    assert c.hunks.len() == 1
+    let h = c.hunks[0]
+    assert h.left_start == 1 && h.left_count == 0
+    assert h.right_start == 1 && h.right_count == 1
+    assert h.first_row == 1 && h.end_row == 2
+}
+
+test "next and previous hunk wrap, focus and blur" {
+    let a = "0\n1\n2\n3\n4\n5\n6\n7\n8\n"
+    let b = "0\nX\n2\n3\n4\n5\n6\nY\n8\n"
+    let c = compare(a, b)
+    assert c.hunks.len() == 2
+    assert Compare.active_hunk(c) is .None
+    assert Compare.next_hunk(mut c) == .Some(0)
+    assert Compare.current(c) == .Some(c.hunks[0])
+    assert Compare.next_hunk(mut c) == .Some(1)
+    assert Compare.next_hunk(mut c) == .Some(0)
+    assert Compare.prev_hunk(mut c) == .Some(1)
+    assert Compare.prev_hunk(mut c) == .Some(0)
+    assert Compare.prev_hunk(mut c) == .Some(1)
+    assert Compare.focus(mut c, 0)
+    assert c.active_hunk() == .Some(0)
+    assert !Compare.focus(mut c, 2)
+    assert c.active_hunk() == .Some(0)
+    assert Compare.hunk(c, 1) == .Some(c.hunks[1])
+    assert Compare.hunk(c, 2) is .None
+    Compare.blur(mut c)
+    assert c.active_hunk() is .None
+    assert Compare.prev_hunk(mut c) == .Some(1)
+}
+
+test "large mostly equal files keep exact alignment within budget" {
+    let a = ""
+    let b = ""
+    for i in 0..4000 {
+        let line = "line ${std.text.show(i)}\n"
+        a.push(line)
+        if i == 1200 { b.push("changed one\n") }
+        else if i == 3100 { b.push("changed two\n") }
+        else { b.push(line) }
+    }
+    let c = compare(a, b)
+    assert !c.budget_hit
+    assert c.rows.len() == 4000
+    assert c.hunks.len() == 2
+    assert c.rows[1200].kind is .Changed
+    assert c.rows[3100].kind is .Changed
+    assert c.rows[0].kind is .Same && c.rows[3999].kind is .Same
+}
+
+test "very different large files fall back with bounded rows" {
+    let a = ""
+    let b = ""
+    for i in 0..12000 {
+        a.push("left ${std.text.show(i)}\n")
+        b.push("right ${std.text.show(i)}\n")
+    }
+    let c = compare(a, b)
+    assert c.budget_hit
+    assert c.rows.len() == 12000
+    assert c.rows[0].kind is .Changed && c.rows[11999].kind is .Changed
+    assert c.hunks.len() == 1
+    assert c.hunks[0].left_count == 12000 && c.hunks[0].right_count == 12000
+}
+
+test "long lines and inline budget fall back to whole changed ranges" {
+    let opt = Options { max_inline_edits: 0, ..Options.standard() }
+    let c = compare_with("aa bb cc\n", "aa XX cc\n", opt)
+    assert c.rows[0].kind is .Changed
+    assert c.rows[0].left_spans == [Span { start: 3, end: 5 }]
+    assert c.rows[0].right_spans == [Span { start: 3, end: 5 }]
+    let big = "x"
+    for _ in 0..40 { big.push("y") }
+    let d = compare("${big}A\n", "${big}B\n")
+    assert d.rows[0].left_spans.len() == 1 && d.rows[0].right_spans.len() == 1
+}
+
+test "alignment keeps unmarked lines identical on random edits" {
+    let seed: u64 = 11
+    for round in 0..120 {
+        let a = ""
+        let b = ""
+        for _ in 0..round % 29 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            a.push("${std.text.show(seed / 65536 % (3 + round % 7))}\n")
+        }
+        for _ in 0..round % 23 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            b.push("${std.text.show(seed / 65536 % (3 + round % 7))}\n")
+        }
+        let c = compare(a, b)
+        // Every left and right line appears exactly once, in order.
+        let li: u64 = 0
+        let ri: u64 = 0
+        for r in c.rows {
+            if r.left is .Some(l) {
+                assert l == li
+                li += 1
+            }
+            if r.right is .Some(x) {
+                assert x == ri
+                ri += 1
+            }
+            if r.kind is .Same {
+                assert r.left.is_some() && r.right.is_some()
+                assert r.left_spans.is_empty() && r.right_spans.is_empty()
+            }
+        }
+        // Same rows match byte for byte.
+        let alines = a.lines()
+        let blines = b.lines()
+        for r in c.rows {
+            if r.kind is .Same {
+                if r.left is .Some(l) && r.right is .Some(x) {
+                    assert alines[l] == blines[x]
+                }
+            }
+        }
+    }
+}
+
+
+test "lone CR and CRLF compare with LF as logical line endings" {
+    let c = compare("first\rsecond\r\nlast\r", "first\nsecond\nlast")
+    assert c.rows.len() == 3 && c.hunks.is_empty()
+}
+
+test "capped inline diff widens shared UTF-8 continuation bytes to whole scalars" {
+    let opt = Options { max_inline_bytes: 3, ..Options.standard() }
+    let c = compare_with("前©tail", "前étail", opt)
+    assert c.rows[0].left_spans == [Span { start: 3, end: 5 }]
+    assert c.rows[0].right_spans == [Span { start: 3, end: 5 }]
+    let ins = compare_with("前tail", "前éxtail", opt)
+    assert ins.rows[0].left_spans.is_empty()
+    assert ins.rows[0].right_spans == [Span { start: 3, end: 6 }]
+}

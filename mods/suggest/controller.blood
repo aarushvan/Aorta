@@ -1,0 +1,911 @@
+/// The suggest controller and model state machine: when typing opens, refilters or closes the
+/// list, trigger characters, Ctrl+Space, keys, commit characters and acceptance.
+///
+/// Ported from VS Code 1.151.0 src/vs/editor/contrib/suggest/browser/suggestModel.ts,
+/// suggestController.ts, suggestCommitCharacters.ts and the widget key handlers of
+/// suggestWidget.ts. Copyright (c) Microsoft Corporation. MIT License.
+///
+/// The provider registry is not part of this module: the app (or a test) asks the
+/// controller what to do (`on_edit` -> [[Step]]) and gathers items from whatever sources it
+/// has (mods/complete, language servers, words, snippets). Typing never waits for a source:
+/// `begin_trigger` returns a request id, and `complete_request` drops any answer whose id is
+/// no longer current (a late answer for an old position).
+namespace aorta.suggest
+
+/// Widget states of suggestWidget.ts `State` (plus Loading).
+pub const WIDGET_HIDDEN: u8 = 0u8
+pub const WIDGET_LOADING: u8 = 1u8
+pub const WIDGET_EMPTY: u8 = 2u8
+pub const WIDGET_OPEN: u8 = 3u8
+pub const WIDGET_FROZEN: u8 = 4u8
+
+/// Model states of suggestModel.ts `State`.
+pub const STATE_IDLE: u8 = 0u8
+pub const STATE_MANUAL: u8 = 1u8
+pub const STATE_AUTO: u8 = 2u8
+
+/// CompletionTriggerKind values.
+pub const TRIGGER_INVOKE: u8 = 0u8
+pub const TRIGGER_CHARACTER: u8 = 1u8
+pub const TRIGGER_FOR_INCOMPLETE: u8 = 2u8
+
+/// Settings the controller and widget read (defaults follow editorOptions.ts).
+pub struct Config {
+    pub options: SuggestOptions = SuggestOptions {}
+    pub snippet_suggestions: str = "inline"
+    pub trigger_characters: Vec<str> = []
+    pub quick_suggestions: bool = true
+    pub memory_mode: str = "first"
+    pub accept_on_commit_char: bool = true
+    pub docs_open: bool = false
+    /// Suggest widget font size and line height (`editor.suggestFontSize/LineHeight`, 0 -> editor).
+    pub font_size: f32 = 14.0
+    pub line_height: f32 = 19.0
+    /// Number of rows a page key moves when the widget is not laid out.
+    pub page_rows: u64 = 12u64
+}
+
+/// Default config: VS Code defaults, no trigger characters until the app supplies them.
+pub fn default_config() -> Config {
+    Config {}
+}
+
+/// Everything the controller needs to know about the cursor's line.
+pub struct LineInfo {
+    pub line: u64 = 1u64
+    pub col: u64 = 1u64
+    pub leading: str = ""
+    pub leading_ws: str = ""
+    /// Start column of the current word (getWordUntilPosition).
+    pub word_start_col: u64 = 1u64
+    /// End column of the leading word (always the cursor column, as getWordUntilPosition).
+    pub word_end_col: u64 = 1u64
+    /// The word before the cursor (may be empty).
+    pub leading_word: str = ""
+}
+
+pub fn line_info(text: str, caret: u64) -> LineInfo {
+    let pos = pos_of(text, caret)
+    let leading = leading_at(text, pos)
+    let ws = leading_whitespace(leading)
+    let wu = word_until_position(text, pos)
+    let word = word_text_until(text, pos)
+    LineInfo {
+        line: pos.line, col: pos.col, leading: leading, leading_ws: ws
+        word_start_col: wu.word_start_col, word_end_col: wu.word_end_col, leading_word: word
+    }
+}
+
+/// `LineContext.shouldAutoTrigger`: the cursor is at the end of a word or right after a
+/// single typed character at the word start, and the word is not a number.
+pub fn should_auto_trigger(text: str, caret: u64) -> bool {
+    let pos = pos_of(text, caret)
+    let w = word_at_position(text, pos)
+    if !w.found { return false }
+    if w.end_col != pos.col && w.start_col + 1u64 != pos.col { return false }
+    let line = line_content(text, pos.line)
+    let a = w.start_col - 1u64
+    let b = w.end_col - 1u64
+    if b > line.len() { b = line.len() }
+    if a >= b { return false }
+    let word = line[a..b].clone()
+    !is_number_word(word)
+}
+
+fn last_scalar(s: str) -> str {
+    if s.is_empty() { return "".clone() }
+    let i = s.len() - 1u64
+    while i > 0u64 && !s.is_char_boundary(i) { i -= 1u64 }
+    s[i..s.len()].clone()
+}
+
+/// True when `ch` is one of the configured trigger characters.
+pub fn is_trigger_character(cfg: Config, ch: str) -> bool {
+    for t in cfg.trigger_characters {
+        if t == ch { return true }
+    }
+    false
+}
+
+fn has_whitespace(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Closing prefix remembered for `reopenOnDelete`: `leadingLineContent.slice(0, search(/\S*\s*$/))`.
+pub fn closing_prefix(leading: str) -> str {
+    // Find the start of the trailing run of non-whitespace followed by whitespace.
+    let i = leading.len()
+    while i > 0u64 && (leading.byte(i - 1u64) == 32u8 || leading.byte(i - 1u64) == 9u8) { i -= 1u64 }
+    let end_ws = i
+    while i > 0u64 && !(leading.byte(i - 1u64) == 32u8 || leading.byte(i - 1u64) == 9u8) { i -= 1u64 }
+    let _ = end_ws
+    leading[0..i].clone()
+}
+
+/// What `on_edit` asks the app to do next.
+pub enum Step {
+    /// Nothing changed.
+    Idle
+    /// The list was cancelled or closed without a new trigger.
+    Cancel
+    /// The completion model was refiltered; the widget shows the new list (or is frozen).
+    Refilter
+    /// Start a request: call [[Session.begin_trigger]] then gather items and deliver them
+    /// with [[Session.complete_request]].
+    Trigger { auto: bool, kind: u8, trigger_character: str, retrigger: bool }
+}
+
+/// What accepting an item inserts. Columns are 1-based byte columns on the request line.
+pub struct Insertion {
+    pub start_line: u64 = 1u64
+    pub start_col: u64 = 1u64
+    pub end_line: u64 = 1u64
+    pub end_col: u64 = 1u64
+    /// Raw insert text (snippet body when `snippet` is true).
+    pub text: str = ""
+    pub snippet: bool = false
+    pub label: str = ""
+    /// Absolute document byte range when the item carried server ranges (`-1` = use columns).
+    pub start_off: i64 = -1i64
+    pub end_off: i64 = -1i64
+    pub req_caret_off: i64 = -1i64
+    /// Extra edits to apply in the same undo step as the main edit.
+    pub extra_edits: Vec<TextChange> = []
+    pub lazy_docs: bool = false
+    pub resolve_id: u64 = 0u64
+}
+
+/// The controller/model session. Plain owned data: fits in the app's `S`.
+pub struct Session {
+    pub config: Config = Config {}
+    pub language: str = ""
+    pub state: u8 = STATE_IDLE
+    pub auto: bool = false
+    pub trigger_kind: u8 = TRIGGER_INVOKE
+    pub trigger_character: str = ""
+    // Request context (suggestModel `_context`).
+    pub line: u64 = 1u64
+    pub col: u64 = 1u64
+    pub leading: str = ""
+    pub leading_ws: str = ""
+    pub word_start_col: u64 = 1u64
+    pub word_end_col: u64 = 1u64
+    pub leading_word: str = ""
+    // Completion state.
+    pub model: CompletionModel = CompletionModel {}
+    pub has_model: bool = false
+    pub frozen: bool = false
+    pub showed_items: bool = false
+    // Widget state.
+    pub widget: u8 = WIDGET_HIDDEN
+    pub focused: u64 = 0u64
+    pub top: u64 = 0u64
+    pub details_open: bool = false
+    pub page_rows: u64 = 12u64
+    // reopenOnDelete memory.
+    pub closed_without_match: bool = false
+    pub closed_line: u64 = 1u64
+    pub closed_prefix: str = ""
+    // Request token: every begin_trigger/cancel bumps it; stale answers are dropped.
+    pub request_seq: u64 = 0u64
+    pub req_line: u64 = 1u64
+    pub req_col: u64 = 1u64
+    pub memory: SuggestMemory = SuggestMemory.new()
+    /// Filtered row count kept current by every refilter (the view reads it without copying).
+    pub cached_len: u64 = 0u64
+    /// Resolve ids already asked for lazy documentation.
+    pub resolve_requested: Vec<u64> = []
+}
+
+pub fn Session.new() -> Session {
+    Session {
+        config: default_config(), memory: SuggestMemory.new()
+        details_open: false, request_seq: 0u64
+    }
+}
+
+pub fn Session.new_cfg(cfg: Config) -> Session {
+    let details = cfg.docs_open
+    Session { config: cfg.clone(), memory: SuggestMemory.new(), details_open: details }
+}
+
+/// `state`: Idle / Manual / Auto.
+pub fn Session.state(s: Session) -> u8 { s.state }
+
+/// True while the widget is showing (Open, Frozen, Empty or Loading).
+pub fn Session.visible(s: Session) -> bool { s.widget != WIDGET_HIDDEN }
+
+/// True while the list rows are showing (Open or Frozen).
+pub fn Session.has_list(s: Session) -> bool { s.widget == WIDGET_OPEN || s.widget == WIDGET_FROZEN }
+
+/// Filtered items of the current model (empty when there is none).
+pub fn Session.items(mut s: Session) -> Vec<Item> {
+    if !s.has_model { return [] }
+    s.model.items()
+}
+
+pub fn Session.len(s: Session) -> u64 {
+    if !s.has_model { return 0u64 }
+    s.cached_len
+}
+
+/// The focused item (when the widget shows rows), with highlight positions ready.
+pub fn Session.focused_item(mut s: Session) -> Option<Item> {
+    if !s.has_list() { return .None }
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let idx = if s.focused >= n { n - 1u64 } else { s.focused }
+    let got = s.model.item(idx)
+    s.cached_len = s.model.count_ready()
+    got
+}
+
+/// Read-only row access for the view (the controller prepares the visible rows).
+pub fn Session.row_item(s: Session, index: u64) -> Option<Item> {
+    if !s.has_model { return .None }
+    s.model.row_ready(index)
+}
+
+/// Read-only focused row for the view's details box and status bar.
+pub fn Session.focused_ready(s: Session) -> Option<Item> {
+    if !s.has_list() { return .None }
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let idx = if s.focused >= n { n - 1u64 } else { s.focused }
+    s.model.row_ready(idx)
+}
+
+/// "Loading..." or "No suggestions." when the widget shows a message.
+pub fn Session.message(s: Session) -> str {
+    if s.widget == WIDGET_LOADING { return "Loading...".clone() }
+    if s.widget == WIDGET_EMPTY { return "No suggestions.".clone() }
+    "".clone()
+}
+
+priv fn reset_context(mut s: Session) {
+    s.has_model = false
+    s.frozen = false
+}
+
+/// `cancel(retrigger)`: close the list and invalidate any pending request.
+pub fn Session.cancel(mut s: Session) {
+    s.request_seq += 1u64
+    s.closed_without_match = false
+    if s.state != STATE_IDLE {
+        s.state = STATE_IDLE
+        reset_context(mut s)
+        s.widget = WIDGET_HIDDEN
+        s.focused = 0u64
+        s.leading = "".clone()
+    }
+}
+
+priv fn remember_line_context(mut s: Session, info: LineInfo) {
+    s.line = info.line
+    s.col = info.col
+    s.leading = info.leading.clone()
+    s.leading_ws = info.leading_ws.clone()
+    s.word_start_col = info.word_start_col
+    s.word_end_col = info.word_end_col
+    s.leading_word = info.leading_word.clone()
+}
+
+/// `trigger(options)`: begin a request. Returns its request id; state becomes Manual/Auto.
+pub fn Session.begin_trigger(mut s: Session, text: str, caret: u64, auto: bool, kind: u8,
+    trigger_character: str, retrigger: bool) -> u64 {
+    let _ = retrigger
+    // Cancel previous requests, change state and update UI.
+    s.request_seq += 1u64
+    s.closed_without_match = false
+    reset_context(mut s)
+    let info = line_info(text, caret)
+    remember_line_context(mut s, info)
+    s.auto = auto
+    s.state = if auto { STATE_AUTO } else { STATE_MANUAL }
+    s.trigger_kind = kind
+    s.trigger_character = trigger_character.clone()
+    s.frozen = false
+    s.focused = 0u64
+    s.top = 0u64
+    s.widget = if auto { WIDGET_HIDDEN } else { WIDGET_LOADING }
+    s.req_line = s.line
+    s.req_col = s.col
+    s.request_seq
+}
+
+/// Deliver provider items for request `req`. Returns false (and drops them) when the
+/// request is stale: cancelled, retriggered, or a different position.
+pub fn Session.complete_request(mut s: Session, req: u64, text: str, caret: u64,
+    language: str, move items: Vec<Item>) -> bool {
+    if req != s.request_seq || s.state == STATE_IDLE { return false }
+    let ctx = line_info(text, caret)
+    if ctx.line != s.line { s.cancel(); return false }
+    if ctx.leading_ws != s.leading_ws { s.cancel(); return false }
+    let delta = ctx.col.to_i64() - s.col.to_i64()
+    let dist = distance_none()
+    if s.config.options.locality_bonus {
+        dist = word_distance_create(text.clone(), caret, true)
+    }
+    let fuzzy = FuzzyOptions {
+        first_match_can_be_weak: !s.config.options.match_on_word_start_only
+        boost_full_match: true
+    }
+    s.language = language.clone()
+    s.model = CompletionModel.new(move items, s.col, ctx.leading.clone(), delta, dist,
+        s.config.options, s.config.snippet_suggestions.clone(), fuzzy, "")
+    s.has_model = true
+    s.frozen = false
+    s.page_rows = if s.config.page_rows == 0u64 { 1u64 } else { s.config.page_rows }
+    let n = s.model.len()
+    s.cached_len = n
+    if n == 0u64 {
+        if !s.auto {
+            // Manual request with no matches: show the "No suggestions." message.
+            s.widget = WIDGET_EMPTY
+            s.focused = 0u64
+            return true
+        }
+        // Nothing left: close and remember the text for reopenOnDelete.
+        s.cancel()
+        if s.showed_items && s.config.options.reopen_on_delete {
+            s.closed_without_match = true
+            s.closed_line = ctx.line
+            s.closed_prefix = closing_prefix(ctx.leading.clone())
+        }
+        return false
+    }
+    s.showed_items = true
+    s.widget = WIDGET_OPEN
+    s.cached_len = n
+    let pos = Pos { line: ctx.line, col: ctx.col }
+    s.focused = s.select_memory(text, language, pos)
+    if s.focused >= n { s.focused = 0u64 }
+    s.model.prepare_rows(0u64, 12u64)
+    let prep = if s.focused >= 12u64 { s.focused } else { 0u64 }
+    if prep > 0u64 { s.model.prepare_rows(prep, 1u64) }
+    true
+}
+
+/// Chooses the focused row through suggest memory. The default "first" strategy reads the
+/// model rows directly (no item clones); recent strategies inspect only the top score group.
+priv fn Session.select_memory(mut s: Session, text: str, language: str, pos: Pos) -> u64 {
+    let n = s.model.count_ready()
+    if n == 0u64 { return 0u64 }
+    if s.memory.mode == MEM_FIRST {
+        let top = s.model.row_score_ready(0u64)
+        let i = 0u64
+        while i < n {
+            if s.model.row_score_ready(i) != top { break }
+            if s.model.row_preselect_ready(i) { return i }
+            i += 1u64
+        }
+        return 0u64
+    }
+    let top_score = s.model.row_score_ready(0u64)
+    let top_items: Vec<Item> = []
+    let i = 0u64
+    while i < n {
+        if s.model.row_score_ready(i) != top_score { break }
+        if s.model.row_item(i) is .Some(it) { top_items.push(it) }
+        i += 1u64
+    }
+    s.memory.select(text, language, pos, top_items)
+}
+
+priv fn deliver_focus(mut s: Session, text: str, caret: u64) {
+    let n = s.model.count_ready()
+    if n == 0u64 { return }
+    let pos = pos_of(text, caret)
+    let lang = s.language.clone()
+    s.focused = s.select_memory(text, lang, pos)
+    if s.focused >= n { s.focused = 0u64 }
+}
+
+/// Cursor/content change after an edit at the current `caret`. `inserted_text` is the text
+/// just inserted (empty for Backspace/Delete). Applies the rules of `_onCursorChange`,
+/// `_refilterCompletionItems`, `_onNewContext`, `_triggerOnLastCharacter` and
+/// `_doTriggerQuickSuggest`, returning the next [[Step]].
+pub fn Session.on_edit(mut s: Session, text: str, caret: u64, inserted_text: str, removed: u64) -> Step {
+    let ctx = line_info(text, caret)
+    let inserted = !inserted_text.is_empty()
+    let last_ch = if inserted { last_scalar(inserted_text.clone()) } else { "".clone() }
+    if s.state == STATE_IDLE {
+        // Backspace brings back suggestions that closed because nothing matched
+        // (`reopenOnDelete`), while the cursor stays in the text that failed to match.
+        if !inserted && removed > 0u64 && s.closed_without_match && s.config.options.reopen_on_delete {
+            let prefix = s.closed_prefix.clone()
+            if ctx.line == s.closed_line && ctx.leading.starts_with(prefix.clone()) && ctx.leading.len() > prefix.len() {
+                s.closed_without_match = false
+                let rest = ctx.leading[prefix.len()..ctx.leading.len()].clone()
+                if !has_whitespace(rest) {
+                    if !ctx.leading_word.is_empty() {
+                        return Step.Trigger { auto: true, kind: TRIGGER_INVOKE, trigger_character: "".clone(), retrigger: true }
+                    }
+                    if !ctx.leading.is_empty() {
+                        let ch = last_scalar(ctx.leading.clone())
+                        if is_trigger_character(s.config, ch.clone()) {
+                            return Step.Trigger { auto: true, kind: TRIGGER_CHARACTER, trigger_character: ch, retrigger: true }
+                        }
+                    }
+                }
+            }
+        }
+        // Typing a trigger character (unless this is a quick-suggest word position).
+        if inserted && is_trigger_character(s.config, last_ch.clone()) && !should_auto_trigger(text, caret) {
+            return Step.Trigger { auto: true, kind: TRIGGER_CHARACTER, trigger_character: last_ch, retrigger: false }
+        }
+        if inserted && s.config.quick_suggestions && should_auto_trigger(text, caret)
+            && !s.config.options.snippets_prevent_quick_suggestions {
+            return Step.Trigger { auto: true, kind: TRIGGER_INVOKE, trigger_character: "".clone(), retrigger: false }
+        }
+        return Step.Idle
+    }
+    // Active session.
+    if ctx.line != s.line || ctx.leading_ws != s.leading_ws {
+        s.cancel()
+        return Step.Cancel
+    }
+    // Trigger character forces a new completion session (unless quick suggest position).
+    if inserted && is_trigger_character(s.config, last_ch.clone()) && !should_auto_trigger(text, caret) {
+        return Step.Trigger { auto: true, kind: TRIGGER_CHARACTER, trigger_character: last_ch, retrigger: s.has_model }
+    }
+    if ctx.col < s.col {
+        // Moved cursor LEFT (Backspace/Delete): retrigger if still on a word, or on a
+        // trigger character before the cursor when reopenOnDelete is on.
+        if !ctx.leading_word.is_empty() {
+            return Step.Trigger { auto: s.auto, kind: TRIGGER_INVOKE, trigger_character: "".clone(), retrigger: true }
+        }
+        if removed > 0u64 && s.config.options.reopen_on_delete && !ctx.leading.is_empty() {
+            let ch = last_scalar(ctx.leading.clone())
+            if is_trigger_character(s.config, ch.clone()) {
+                return Step.Trigger { auto: true, kind: TRIGGER_CHARACTER, trigger_character: ch, retrigger: true }
+            }
+        }
+        s.cancel()
+        return Step.Cancel
+    }
+    if !s.has_model {
+        // IntelliSense not computed yet; the answer will use the current cursor.
+        return Step.Idle
+    }
+    // Started a new word while showing -> retrigger.
+    if !ctx.leading_word.is_empty() && ctx.word_start_col > s.word_start_col {
+        if should_auto_trigger(text, caret) {
+            return Step.Trigger { auto: s.auto, kind: TRIGGER_INVOKE, trigger_character: "".clone(), retrigger: true }
+        }
+        return Step.Idle
+    }
+    // Incomplete list and typing right on a word -> retrigger only incomplete providers.
+    if ctx.col > s.col && !ctx.leading_word.is_empty() && s.model.incomplete_provider_count() > 0u64 {
+        return Step.Trigger { auto: s.auto, kind: TRIGGER_FOR_INCOMPLETE, trigger_character: "".clone(), retrigger: true }
+    }
+    // Refilter in place.
+    let old_leading = s.model.get_line_context().leading_line_content.clone()
+    let old_delta = s.model.get_line_context().character_count_delta
+    let delta = ctx.col.to_i64() - s.col.to_i64()
+    s.model.set_line_context(ctx.leading.clone(), delta)
+    let n = s.model.len()
+    s.cached_len = n
+    if n == 0u64 {
+        let auto_trigger = should_auto_trigger(text, caret)
+        if auto_trigger && s.word_end_col < ctx.word_start_col {
+            return Step.Trigger { auto: s.auto, kind: TRIGGER_INVOKE, trigger_character: "".clone(), retrigger: true }
+        }
+        if !s.auto {
+            // Freeze when IntelliSense was manually requested.
+            s.model.set_line_context(old_leading, old_delta)
+            n = s.model.len()
+            s.frozen = n > 0u64
+            if s.frozen && ctx.leading_word.is_empty() {
+                s.cancel()
+                return Step.Cancel
+            }
+            if s.frozen {
+                s.widget = WIDGET_FROZEN
+                s.cached_len = n
+                s.model.prepare_rows(0u64, 12u64)
+                return Step.Refilter
+            }
+        } else {
+            s.cancel()
+            if s.showed_items && s.config.options.reopen_on_delete {
+                s.closed_without_match = true
+                s.closed_line = ctx.line
+                s.closed_prefix = closing_prefix(ctx.leading.clone())
+            }
+            return Step.Cancel
+        }
+    }
+    if n > 0u64 {
+        s.showed_items = true
+        s.frozen = false
+        s.widget = WIDGET_OPEN
+        s.cached_len = n
+        deliver_focus(mut s, text, caret)
+        let n2 = s.model.count_ready()
+        s.cached_len = n2
+        if s.focused >= n2 { s.focused = 0u64 }
+        s.model.prepare_rows(0u64, 12u64)
+        if s.focused >= 12u64 { s.model.prepare_rows(s.focused, 1u64) }
+    }
+    Step.Refilter
+}
+
+// ---- Selection movement (suggestWidget.ts selectNext/Previous/Page/First/Last) ----
+
+/// Makes sure the focused row (and the page it sits on) has highlight positions.
+pub fn Session.prepare_focused(mut s: Session) {
+    if s.focused >= s.cached_len && s.cached_len > 0u64 { s.focused = s.cached_len - 1u64 }
+    let _ = s.model.row_item(s.focused)
+    let first = if s.focused >= 12u64 { s.focused - 12u64 } else { 0u64 }
+    s.model.prepare_rows(first, 25u64)
+}
+
+pub fn Session.select_next(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    let n = s.len()
+    if n == 0u64 { return true }
+    s.focused = if s.focused + 1u64 >= n { 0u64 } else { s.focused + 1u64 }
+    s.prepare_focused()
+    true
+}
+
+pub fn Session.select_prev(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    let n = s.len()
+    if n == 0u64 { return true }
+    s.focused = if s.focused == 0u64 { n - 1u64 } else { s.focused - 1u64 }
+    s.prepare_focused()
+    true
+}
+
+pub fn Session.select_first(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    s.focused = 0u64
+    s.prepare_focused()
+    true
+}
+
+pub fn Session.select_last(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    let n = s.len()
+    if n > 0u64 { s.focused = n - 1u64 }
+    s.prepare_focused()
+    true
+}
+
+/// `list.focusNextPage` as RSCode's selectNextPageSuggestion: if the focused row is the
+/// last visible row, move a page further; otherwise go to the last visible row.
+pub fn Session.select_next_page(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    let n = s.len()
+    if n == 0u64 { return true }
+    let visible = if s.page_rows == 0u64 { 1u64 } else { s.page_rows }
+    let top = if s.top > n { n } else { s.top }
+    let last = if top + visible < n { top + visible - 1u64 } else { n - 1u64 }
+    if s.focused >= last {
+        let max_top = if n > visible { n - visible } else { 0u64 }
+        let next_top = if top + visible < max_top { top + visible } else { max_top }
+        s.top = next_top
+        let next_focus = next_top + visible - 1u64
+        s.focused = if next_focus < n { next_focus } else { n - 1u64 }
+    } else {
+        s.focused = last
+    }
+    true
+}
+
+pub fn Session.select_prev_page(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    let n = s.len()
+    if n == 0u64 { return true }
+    let visible = if s.page_rows == 0u64 { 1u64 } else { s.page_rows }
+    if s.focused <= s.top {
+        if s.top >= visible { s.top -= visible } else { s.top = 0u64 }
+        s.focused = s.top
+    } else {
+        s.focused = s.top
+    }
+    true
+}
+
+/// Recomputes `top` so the focused row is visible in `visible` rows.
+pub fn Session.ensure_visible(mut s: Session, visible: u64) {
+    if visible == 0u64 { return }
+    let n = s.len()
+    if n == 0u64 { s.top = 0u64; return }
+    let max_top = if n > visible { n - visible } else { 0u64 }
+    if s.top > max_top { s.top = max_top }
+    if s.focused < s.top { s.top = s.focused }
+    if s.focused >= s.top + visible { s.top = s.focused + 1u64 - visible }
+    if s.top > max_top { s.top = max_top }
+}
+
+/// Wheel scroll by `dy` points at `row_h` pixels per row.
+pub fn Session.wheel(mut s: Session, dy: f32, row_h: f32, visible: u64) -> bool {
+    if !s.has_list() { return false }
+    let row = if row_h > 0.0 { row_h } else { 19.0 }
+    let delta = (dy / row).to_i64()
+    if delta == 0i64 { delta = if dy > 0.0 { 1i64 } else if dy < 0.0 { -1i64 } else { 0i64 } }
+    let n = s.len()
+    let max_top = if n > visible { n - visible } else { 0u64 }
+    let next = s.top.to_i64() + delta
+    if next < 0i64 { s.top = 0u64 } else if next > max_top.to_i64() { s.top = max_top } else { s.top = next.to_u64() }
+    true
+}
+
+/// Click on a row: focus it and accept it.
+pub fn Session.click(mut s: Session, index: u64, text: str, caret: u64) -> Option<Insertion> {
+    if !s.has_list() { return .None }
+    let n = s.len()
+    if index >= n { return .None }
+    s.focused = index
+    s.accept(text, caret)
+}
+
+/// `toggleSuggestionDetails`: show/hide the documentation box for the focused item.
+pub fn Session.toggle_details(mut s: Session) -> bool {
+    if !s.has_list() { return false }
+    let can_expand = match s.focused_item() {
+        .Some(it) => !it.detail.is_empty() || !it.documentation.is_empty() || !it.label_description.is_empty() || it.lazy_docs
+        .None => false
+    }
+    if s.details_open || can_expand {
+        s.details_open = !s.details_open
+        return true
+    }
+    false
+}
+
+/// `acceptSelectedSuggestion`: remembers the pick, closes the list and returns what to
+/// insert. `alternative` toggles insert/replace mode.
+pub fn Session.accept(mut s: Session, text: str, caret: u64) -> Option<Insertion> {
+    let item = match s.focused_item() {
+        .Some(it) => it
+        .None => {
+            s.cancel()
+            return .None
+        }
+    }
+    let ctx = line_info(text, caret)
+    let pos = Pos { line: ctx.line, col: ctx.col }
+    // Keep the item in memory before closing.
+    s.memory.memorize(text, s.language.clone(), pos, item.clone())
+    let replace = s.config.options.insert_mode_replace
+    let end_col_item = if replace { item.edit_replace_end_col } else { item.edit_insert_end_col }
+    let extra_after = end_col_item - item.position_col.to_i64()
+    let end_col = ctx.col.to_i64() + extra_after
+    if end_col < ctx.col.to_i64() { end_col = ctx.col.to_i64() }
+    let snippet = item.kind == KIND_SNIPPET || item.is_snippet
+    let text_out = if item.insert_text.is_empty() { item.text_label.clone() } else { item.insert_text.clone() }
+    let start_off = item.edit_start_off
+    let end_off = if start_off >= 0i64 {
+        if replace { item.edit_replace_end_off } else { item.edit_insert_end_off }
+    } else { -1i64 }
+    let ins = Insertion {
+        start_line: ctx.line, start_col: if item.edit_start_col > 1i64 { item.edit_start_col.to_u64() } else { 1u64 }
+        end_line: ctx.line, end_col: end_col.to_u64()
+        text: text_out, snippet: snippet, label: item.text_label.clone()
+        start_off: start_off, end_off: end_off, req_caret_off: item.req_caret_off, extra_edits: item.extra_edits.clone()
+        lazy_docs: item.lazy_docs, resolve_id: item.resolve_id
+    }
+    s.cancel()
+    .Some(ins)
+}
+
+/// `CommitCharacterController` + `onWillType`: when the typed text's last character is one
+/// of the focused item's commit characters and the list is open (not frozen), accept the
+/// item. Returns the insertion for the item; the caller still inserts the typed character
+/// after the accepted text.
+pub fn Session.on_commit_character(mut s: Session, text: str, caret: u64, typed: str) -> Option<Insertion> {
+    if s.state == STATE_IDLE || !s.config.accept_on_commit_char || !s.config.options.accept_suggestion_on_commit_char {
+        return .None
+    }
+    if !s.has_list() || s.frozen { return .None }
+    let ch = last_scalar(typed.clone())
+    if ch.is_empty() { return .None }
+    let item = match s.focused_item() {
+        .Some(it) => it
+        .None => return .None
+    }
+    let matched = false
+    let ci = 0u64
+    while ci < item.commit_chars.len() {
+        let c = item.commit_chars[ci].clone()
+        if !c.is_empty() && last_scalar(c.clone()) == ch { matched = true }
+        ci += 1u64
+    }
+    if !matched { return .None }
+    s.accept(text, caret)
+}
+
+fn scalar_end(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i >= n { return n }
+    let j = i + 1u64
+    while j < n && !s.is_char_boundary(j) { j += 1u64 }
+    j
+}
+
+/// Applies a widget message by the app's own key map; mirrors the controller commands:
+/// `Accept`, `Cancel`, `Move`, `Page`, `Wheel`, `Pick`, `First`, `Last`, `ToggleDetails`.
+pub enum Msg {
+    Accept
+    Cancel
+    Move { delta: i64 }
+    Page { delta: i64 }
+    Wheel { dy: f32 }
+    Pick { index: u64 }
+    First
+    Last
+    ToggleDetails
+}
+
+/// Result of applying a [[Msg]].
+pub enum Outcome {
+    None
+    Insert { ins: Insertion }
+    Closed
+}
+
+pub fn Session.apply(mut s: Session, move m: Msg, text: str, caret: u64, row_h: f32) -> Outcome {
+    match move m {
+        Msg.Accept => if s.accept(text, caret) is .Some(ins) { Outcome.Insert { ins: ins } } else { Outcome.Closed }
+        Msg.Cancel => { s.cancel(); Outcome.Closed }
+        Msg.Move { delta } => {
+            if delta > 0i64 {
+                let k = 0u64
+                while k < delta.to_u64() { let _ = s.select_next(); k += 1u64 }
+            } else {
+                let k = 0u64
+                while k < (-delta).to_u64() { let _ = s.select_prev(); k += 1u64 }
+            }
+            Outcome.None
+        }
+        Msg.Page { delta } => {
+            if delta > 0i64 { let _ = s.select_next_page() } else if delta < 0i64 { let _ = s.select_prev_page() }
+            Outcome.None
+        }
+        Msg.Wheel { dy } => {
+            let rows = if s.page_rows == 0u64 { 1u64 } else { s.page_rows }
+            let _ = s.wheel(dy, row_h, rows)
+            Outcome.None
+        }
+        Msg.Pick { index } => if s.click(index, text, caret) is .Some(ins) { Outcome.Insert { ins: ins } } else { Outcome.None }
+        Msg.First => { let _ = s.select_first(); Outcome.None }
+        Msg.Last => { let _ = s.select_last(); Outcome.None }
+        Msg.ToggleDetails => { let _ = s.toggle_details(); Outcome.None }
+    }
+}
+
+/// Applies an old `aorta.complete.Msg` to the new session (the app keeps the old popup
+/// message type for compatibility: accept, close, move, page, wheel, pick).
+pub fn Session.accept_legacy(mut s: Session, kind: u8, a: i64, b: i64, text: str, caret: u64) -> Option<Insertion> {
+    match kind {
+        0u8 => { // Move { delta }
+            let _ = s.apply(Msg.Move { delta: a }, text, caret, 19.0)
+            .None
+        }
+        1u8 => { // Page { delta, rows }
+            let _ = s.apply(Msg.Page { delta: a }, text, caret, 19.0)
+            .None
+        }
+        2u8 => { // Wheel { dy*1000, rows }
+            let _ = s.apply(Msg.Wheel { dy: a.to_f32() / 1000.0 }, text, caret, 19.0)
+            .None
+        }
+        3u8 => s.click(b.to_u64(), text, caret), // Pick { index in b }
+        4u8 => s.accept(text, caret), // Accept
+        _ => { s.cancel(); .None } // Close
+    }
+}
+
+/// Converts one source-neutral item into the model item shape at request position
+/// `request_col` (1-based byte column) on the line starting at document byte `base`.
+pub fn source_to_item(src: SourceItem, base: u64, request_col: u64, req_caret_off: u64) -> Item {
+    let start_col = if src.edit_lo >= base { src.edit_lo - base + 1u64 } else { 1u64 }
+    let ins_end_col = if src.edit_hi >= base { src.edit_hi - base + 1u64 } else { 1u64 }
+    let rep_lo = if src.has_replace { src.replace_lo } else { src.edit_lo }
+    let rep_hi = if src.has_replace { src.replace_hi } else { src.edit_hi }
+    let rep_start_col = if rep_lo >= base { rep_lo - base + 1u64 } else { 1u64 }
+    let rep_end_col = if rep_hi >= base { rep_hi - base + 1u64 } else { 1u64 }
+    let it = Item {
+        label: src.label.clone()
+        detail: src.detail.clone()
+        documentation: src.documentation.clone()
+        insert_text: if src.insert_text.is_empty() { src.label.clone() } else { src.insert_text.clone() }
+        filter_text: src.filter_text.clone(), has_filter_text: !src.filter_text.is_empty()
+        sort_text: src.sort_text.clone(), has_sort_text: !src.sort_text.is_empty()
+        kind: src.kind, provider: src.provider
+        position_line: 1u64, position_col: request_col
+        edit_start_line: 1u64, edit_start_col: start_col.to_i64()
+        edit_insert_end_line: 1u64, edit_insert_end_col: ins_end_col.to_i64()
+        edit_replace_start_line: 1u64, edit_replace_start_col: rep_start_col.to_i64()
+        edit_replace_end_line: 1u64, edit_replace_end_col: rep_end_col.to_i64()
+        has_insert_replace: src.has_replace
+        edit_start_off: src.edit_lo.to_i64()
+        edit_insert_end_off: src.edit_hi.to_i64()
+        edit_replace_end_off: rep_hi.to_i64()
+        req_caret_off: req_caret_off.to_i64()
+        extra_edits: src.extra_edits.clone()
+        lazy_docs: src.lazy_docs, resolve_id: src.resolve_id
+        commit_chars: src.commit_chars.clone(), trigger_chars: src.trigger_chars.clone()
+        is_snippet: src.is_snippet, preselect: src.preselect, deprecated: src.deprecated
+        incomplete: src.incomplete
+    }
+    validate(mut it)
+}
+
+/// Adds trigger characters from a source/server (deduplicated).
+pub fn Session.add_trigger_characters(mut s: Session, chars: Vec<str>) {
+    for c in chars {
+        if !c.is_empty() {
+            let have = false
+            for t0 in s.config.trigger_characters {
+                if t0 == c { have = true }
+            }
+            if !have { s.config.trigger_characters.push(c.clone()) }
+        }
+    }
+}
+
+/// Delivers source-neutral items for request `req`; absolute ranges are relative to the
+/// document whose request line starts at `base` and whose text is `text` (caret `caret`).
+pub fn Session.complete_source_request(mut s: Session, req: u64, base: u64, text: str, caret: u64,
+    language: str, items: Vec<SourceItem>) -> bool {
+    let request_col = caret + 1u64
+    let converted: Vec<Item> = []
+    let triggers: Vec<str> = []
+    for src in items {
+        for ch in src.trigger_chars { triggers.push(ch.clone()) }
+        converted.push(source_to_item(src, base, request_col, base + caret))
+    }
+    s.add_trigger_characters(triggers)
+    s.complete_request(req, text, caret, language, move converted)
+}
+
+/// Applies lazily resolved documentation to every item carrying `resolve_id`.
+pub fn Session.apply_resolved_docs(mut s: Session, resolve_id: u64, docs: str) -> bool {
+    if resolve_id == 0u64 || !s.has_model { return false }
+    let found = false
+    let i = 0u64
+    while i < s.model.raw.len() {
+        if s.model.raw[i].resolve_id == resolve_id {
+            s.model.raw[i].documentation = docs.clone()
+            s.model.raw[i].lazy_docs = false
+            found = true
+        }
+        i += 1u64
+    }
+    found
+}
+
+/// Returns the focused item's resolve id when its documentation should be requested now
+/// (details box opened, lazy docs still empty), once per id.
+pub fn Session.take_resolve_request(mut s: Session) -> Option<u64> {
+    if !s.has_list() { return .None }
+    if s.focused_item() is .Some(it) {
+        if it.lazy_docs && it.documentation.is_empty() && it.resolve_id > 0u64 {
+            let seen = false
+            for id in s.resolve_requested { if id == it.resolve_id { seen = true } }
+            if !seen {
+                s.resolve_requested.push(it.resolve_id)
+                return .Some(it.resolve_id)
+            }
+        }
+    }
+    .None
+}
+/// Convenience for the controller tests: start a manual/auto request and deliver `items`
+/// synchronously.
+pub fn Session.request_sync(mut s: Session, text: str, caret: u64, language: str,
+    auto: bool, kind: u8, trigger_character: str, move items: Vec<Item>) -> bool {
+    let id = s.begin_trigger(text, caret, auto, kind, trigger_character, false)
+    s.complete_request(id, text, caret, language, move items)
+}

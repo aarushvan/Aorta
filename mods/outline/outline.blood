@@ -1,0 +1,1500 @@
+/// Hierarchical symbol outline from source text. Pure logic: extract, flatten, filter, navigate.
+///
+/// Supported syntaxes (`Lang`):
+/// - `.Brace`: C-like/brace-delimited sources. Keyword declarations: `fn`, `func`, `function`,
+///   `def`, `class`, `struct`, `enum`, `trait`, `interface`, `impl`, `type`, `namespace`, `mod`,
+///   `module`, `const`, `static`, `let`, `var`, `#define`. Also C/Java/C#-style lines with a
+///   return type before a name and `(` (`int add(int a) {`), and methods in a type body written as
+///   `name(...) {` (JS/TS class methods, constructors). Strings, comments and char literals are
+///   ignored for brace counting and keyword matching.
+/// - `.Indent`: Python-like indentation. `def`, `async def`, `class`, and module-level ALL_CAPS
+///   assignments as constants.
+/// - `.Markdown`: ATX headings `#`..`######`; fenced code blocks are ignored.
+/// - `.Auto`: chosen by `detect(text)`; `extract_path` first uses the file extension.
+namespace aorta.outline
+
+/// Source syntax the extractor should use.
+@derive(Copy, Eq)
+pub enum Lang {
+    Auto
+    Brace
+    Indent
+    Markdown
+}
+
+/// What a symbol is. Panel rows use `kind_name` for a short label.
+@derive(Copy, Eq)
+pub enum Kind {
+    Function
+    Method
+    Class
+    Struct
+    Enum
+    Trait
+    Interface
+    Impl
+    Namespace
+    Module
+    Variable
+    Constant
+    Type
+    Heading
+}
+
+/// One extracted symbol. `line`, `col`, `end_line`, `end_col` are 0-based; `col` is the byte
+/// column of the name on its line, `end_col` is the byte length of `end_line`.
+@derive(Eq)
+pub struct Symbol {
+    pub name: str
+    pub detail: str
+    pub kind: Kind
+    pub line: u64
+    pub col: u64
+    pub end_line: u64
+    pub end_col: u64
+    pub depth: u64
+    pub parent: Option<u64>
+}
+
+/// An outline: symbols in pre-order (every parent precedes its children, lines ascend). Plain
+/// owned data (`std.Storable`).
+pub struct Outline {
+    pub symbols: Vec<Symbol> = []
+}
+
+/// Where the app should move the caret / selection for a symbol.
+@derive(Copy, Eq)
+pub struct Jump {
+    pub line: u64
+    pub col: u64
+    pub end_line: u64
+    pub end_col: u64
+}
+
+/// One flattened panel row.
+@derive(Eq)
+pub struct Row {
+    pub index: u64
+    pub depth: u64
+    pub kind: Kind
+    pub line: u64
+    pub name: str
+    pub matched: bool
+}
+
+// =============================================================================================
+// Byte helpers
+
+priv fn is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 13u8
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c >= 128u8
+}
+
+/// First byte of an identifier word (letters, `_`, non-ASCII).
+priv fn is_word_start(c: u8) -> bool {
+    is_alpha(c) || c == 95u8
+}
+
+/// Identifier word byte (no dots).
+priv fn is_word(c: u8) -> bool {
+    is_word_start(c) || is_digit(c)
+}
+
+/// First byte of a symbol name (`Bookmarks.new`, namespaces, identifiers).
+priv fn is_name_start(c: u8) -> bool {
+    is_word_start(c) || c == 36u8
+}
+
+/// Symbol-name byte: identifier plus `.` and `$`.
+priv fn is_name(c: u8) -> bool {
+    is_word(c) || c == 46u8 || c == 36u8
+}
+
+priv fn first_non_space(bs: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < bs.len {
+        if !is_space(bs[i]) { return i }
+        i += 1u64
+    }
+    bs.len
+}
+
+priv fn skip_spaces(bs: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bs.len {
+        if !is_space(bs[i]) { return i }
+        i += 1u64
+    }
+    bs.len
+}
+
+priv fn word_end(bs: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bs.len && is_word(bs[i]) { i += 1u64 }
+    i
+}
+
+priv fn name_end(bs: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bs.len && is_name(bs[i]) { i += 1u64 }
+    i
+}
+
+/// First `c` at or after `from`, or `bs.len`.
+priv fn find_byte(bs: [u8], from: u64, c: u8) -> u64 {
+    let i = from
+    while i < bs.len {
+        if bs[i] == c { return i }
+        i += 1u64
+    }
+    bs.len
+}
+
+priv fn token_is(bs: [u8], p: u64, e: u64, w: str) -> bool {
+    let wb: [u8] = w
+    if e < p || e - p != wb.len { return false }
+    let i: u64 = 0
+    while i < wb.len {
+        if bs[p + i] != wb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_modifier(bs: [u8], p: u64, e: u64) -> bool {
+    token_is(bs, p, e, "pub") || token_is(bs, p, e, "public") || token_is(bs, p, e, "private")
+        || token_is(bs, p, e, "protected") || token_is(bs, p, e, "internal")
+        || token_is(bs, p, e, "async") || token_is(bs, p, e, "export")
+        || token_is(bs, p, e, "default") || token_is(bs, p, e, "final")
+        || token_is(bs, p, e, "abstract") || token_is(bs, p, e, "virtual")
+        || token_is(bs, p, e, "override") || token_is(bs, p, e, "sealed")
+        || token_is(bs, p, e, "extern") || token_is(bs, p, e, "unsafe")
+        || token_is(bs, p, e, "inline") || token_is(bs, p, e, "constexpr")
+        || token_is(bs, p, e, "readonly") || token_is(bs, p, e, "declare")
+        || token_is(bs, p, e, "synchronized") || token_is(bs, p, e, "native")
+        || token_is(bs, p, e, "transient") || token_is(bs, p, e, "volatile")
+        || token_is(bs, p, e, "open") || token_is(bs, p, e, "partial")
+}
+
+priv fn is_control(bs: [u8], p: u64, e: u64) -> bool {
+    token_is(bs, p, e, "if") || token_is(bs, p, e, "else") || token_is(bs, p, e, "for")
+        || token_is(bs, p, e, "while") || token_is(bs, p, e, "switch")
+        || token_is(bs, p, e, "catch") || token_is(bs, p, e, "return")
+        || token_is(bs, p, e, "do") || token_is(bs, p, e, "try")
+        || token_is(bs, p, e, "throw") || token_is(bs, p, e, "new")
+        || token_is(bs, p, e, "delete") || token_is(bs, p, e, "case")
+        || token_is(bs, p, e, "sizeof") || token_is(bs, p, e, "typedef")
+        || token_is(bs, p, e, "using") || token_is(bs, p, e, "import")
+        || token_is(bs, p, e, "goto") || token_is(bs, p, e, "break")
+        || token_is(bs, p, e, "continue") || token_is(bs, p, e, "yield")
+        || token_is(bs, p, e, "await") || token_is(bs, p, e, "match")
+        || token_is(bs, p, e, "loop") || token_is(bs, p, e, "assert")
+        || token_is(bs, p, e, "include") || token_is(bs, p, e, "operator")
+        || token_is(bs, p, e, "template") || token_is(bs, p, e, "friend")
+}
+
+priv fn is_method_prefix_word(bs: [u8], p: u64, e: u64) -> bool {
+    token_is(bs, p, e, "async") || token_is(bs, p, e, "static")
+        || token_is(bs, p, e, "get") || token_is(bs, p, e, "set")
+        || token_is(bs, p, e, "public") || token_is(bs, p, e, "private")
+        || token_is(bs, p, e, "protected") || token_is(bs, p, e, "override")
+        || token_is(bs, p, e, "virtual") || token_is(bs, p, e, "abstract")
+        || token_is(bs, p, e, "final") || token_is(bs, p, e, "sealed")
+        || token_is(bs, p, e, "extern") || token_is(bs, p, e, "unsafe")
+        || token_is(bs, p, e, "readonly") || token_is(bs, p, e, "internal")
+        || token_is(bs, p, e, "new")
+}
+
+/// Skip leading modifiers and `pub(...)`; returns the position of the declaration keyword.
+priv fn skip_modifiers(bs: [u8], start: u64) -> u64 {
+    let p = skip_spaces(bs, start)
+    let n = bs.len
+    while p < n {
+        let e = word_end(bs, p)
+        if e == p { return p }
+        if token_is(bs, p, e, "pub") {
+            let after = skip_spaces(bs, e)
+            if after < n && bs[after] == 40u8 {
+                let close = find_byte(bs, after, 41u8)
+                if close < n {
+                    p = skip_spaces(bs, close + 1u64)
+                    // loop again
+                } else { return p }
+            } else { p = after }
+        } else if is_modifier(bs, p, e) {
+            p = skip_spaces(bs, e)
+        } else {
+            return p
+        }
+    }
+    p
+}
+
+/// The identifier word immediately before `open` (skipping spaces), or `(0, 0)`.
+priv fn name_before(bs: [u8], open: u64) -> (u64, u64) {
+    if open == 0u64 { return (0u64, 0u64) }
+    let e = if is_space(bs[open - 1u64]) { trim_space_back(bs, open) } else { open }
+    if e == 0u64 || !is_word(bs[e - 1u64]) { return (0u64, 0u64) }
+    let s = trim_word_back(bs, e)
+    (s, e)
+}
+
+priv fn trim_space_back(bs: [u8], from: u64) -> u64 {
+    let i = from
+    while i > 0u64 && is_space(bs[i - 1u64]) { i -= 1u64 }
+    i
+}
+
+priv fn trim_word_back(bs: [u8], from: u64) -> u64 {
+    let i = from
+    while i > 0u64 && is_word(bs[i - 1u64]) { i -= 1u64 }
+    i
+}
+
+priv fn trim_space_end(bs: [u8], from: u64) -> u64 {
+    let i = from
+    while i > 0u64 && is_space(bs[i - 1u64]) { i -= 1u64 }
+    i
+}
+
+/// True when `bs[from..to]` holds only method prefix words (possibly none).
+priv fn only_method_prefix(bs: [u8], from: u64, to: u64) -> bool {
+    let p = skip_spaces(bs, from)
+    while p < to {
+        let e = word_end(bs, p)
+        if e == p || e > to { return false }
+        if !is_method_prefix_word(bs, p, e) { return false }
+        p = skip_spaces(bs, e)
+    }
+    true
+}
+
+/// Byte range `bs[from..to]` contains any of `= . , ( : ?`.
+priv fn has_expr_byte(bs: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to && i < bs.len {
+        let c = bs[i]
+        if c == 61u8 || c == 46u8 || c == 44u8 || c == 40u8 || c == 58u8 || c == 63u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ends_with_semi(bs: [u8]) -> bool {
+    let e = trim_space_back(bs, bs.len)
+    e > 0u64 && bs[e - 1u64] == 59u8
+}
+
+priv fn all_caps_name(bs: [u8], from: u64, to: u64) -> bool {
+    if to <= from + 1u64 { return false }
+    let i = from
+    while i < to {
+        let c = bs[i]
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+// =============================================================================================
+// C-like line stripping (comments and string/char literals become spaces, offsets preserved)
+
+struct Stripped {
+    text: str
+    in_block: bool
+}
+
+priv fn has_closing_single(bs: [u8], from: u64) -> bool {
+    let n = bs.len
+    let j = from + 1u64
+    while j < n {
+        let c = bs[j]
+        if c == 92u8 { j += 2u64 }
+        else if c == 39u8 { return true }
+        else { j += 1u64 }
+    }
+    false
+}
+
+priv fn needs_strip_c(raw: str) -> bool {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let c = raw.byte(i)
+        if c == 47u8 || c == 34u8 || c == 39u8 || c == 96u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn strip_c(raw: str, start_block: bool) -> Stripped {
+    let bs: [u8] = raw
+    let n = bs.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let block = start_block
+    let quote: u8 = 0u8
+    let escaped = false
+    while i < n {
+        let c = bs[i]
+        let next: u8 = if i + 1u64 < n { bs[i + 1u64] } else { 0u8 }
+        if quote != 0u8 {
+            out.push_byte(32u8)
+            if escaped { escaped = false }
+            else if c == 92u8 { escaped = true }
+            else if c == quote { quote = 0u8 }
+            i += 1u64
+        } else if block {
+            out.push_byte(32u8)
+            if c == 42u8 && next == 47u8 {
+                out.push_byte(32u8)
+                i += 2u64
+                block = false
+            } else {
+                i += 1u64
+            }
+        } else if c == 47u8 && next == 47u8 {
+            while i < n {
+                out.push_byte(32u8)
+                i += 1u64
+            }
+        } else if c == 47u8 && next == 42u8 {
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            i += 2u64
+            block = true
+        } else if c == 34u8 || c == 96u8 {
+            // Double-quoted or backtick string: blank to the closing quote on this line.
+            quote = c
+            out.push_byte(32u8)
+            i += 1u64
+        } else if c == 39u8 && has_closing_single(bs, i) {
+            // Single-quoted string or char literal. A lone `'` (Rust lifetime) stays as code.
+            quote = 39u8
+            out.push_byte(32u8)
+            i += 1u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    let text = out.to_str() ?? ""
+    Stripped { text, in_block: block }
+}
+
+// =============================================================================================
+// Declaration classification
+
+struct Decl {
+    kind: Kind
+    name: str
+    col: u64
+    scoped: bool
+    virtual_ns: bool
+    detail: str
+}
+
+priv fn mk_decl(kind: Kind, plain: str, q: u64, e: u64, scoped: bool, virtual_ns: bool, raw: str) -> Decl {
+    Decl { kind, name: plain[q..e].clone(), col: q, scoped, virtual_ns, detail: raw.trim().clone() }
+}
+
+/// Parse one brace-language line. `plain` is the stripped line (same byte offsets as `raw`).
+/// `in_type` is true when the line sits directly inside a class/struct/trait/interface/impl.
+priv fn classify_brace_line(plain: str, raw: str, in_type: bool) -> Option<Decl> {
+    let bs: [u8] = plain
+    let n = bs.len
+    let first = first_non_space(bs)
+    if first >= n { return .None }
+    let has_open = std.bytes.count_byte(bs, 123u8) > 0u64
+
+    // Preprocessor `#define NAME ...`.
+    if bs[first] == 35u8 {
+        let e = word_end(bs, first + 1u64)
+        if token_is(bs, first + 1u64, e, "define") {
+            let q = skip_spaces(bs, e)
+            if q < n && is_name_start(bs[q]) {
+                let ne = name_end(bs, q)
+                return .Some(mk_decl(.Constant, plain, q, ne, false, false, raw))
+            }
+        }
+        return .None
+    }
+
+    let p0 = skip_modifiers(bs, first)
+    if p0 >= n { return .None }
+
+    // Methods written without a keyword inside a type body: `constructor() {`, `static foo() {`.
+    if in_type && has_open {
+        let op = find_byte(bs, p0, 40u8)
+        if op < n {
+            let nb = name_before(bs, op)
+            if nb.1 > nb.0 && !is_control(bs, nb.0, nb.1) && only_method_prefix(bs, p0, nb.0) {
+                return .Some(mk_decl(.Function, plain, nb.0, nb.1, true, false, raw))
+            }
+        }
+    }
+
+    let e0 = word_end(bs, p0)
+    if e0 == p0 { return .None }
+
+    // `fn` / `func` / `function` / `def`.
+    if token_is(bs, p0, e0, "fn") || token_is(bs, p0, e0, "func")
+        || token_is(bs, p0, e0, "function") || token_is(bs, p0, e0, "def") {
+        let q0 = skip_spaces(bs, e0)
+        let q = q0
+        if token_is(bs, p0, e0, "func") && q0 < n && bs[q0] == 40u8 {
+            // Go receiver: `func (r *Repo) Close(...)`.
+            let close = find_byte(bs, q0, 41u8)
+            if close < n { q = skip_spaces(bs, close + 1u64) }
+        }
+        if q >= n || !is_name_start(bs[q]) { return .None }
+        let ne = name_end(bs, q)
+        return .Some(mk_decl(.Function, plain, q, ne, true, false, raw))
+    }
+
+    // `impl Trait for Type {` / `impl<T> Type {`.
+    if token_is(bs, p0, e0, "impl") {
+        let q = skip_spaces(bs, e0)
+        if q >= n { return .None }
+        let ob = find_byte(bs, q, 123u8)
+        let cut = if ob < n { ob } else { n }
+        let wpos = plain.find(" where") ?? n
+        if wpos < cut { cut = wpos }
+        let ce = trim_space_end(bs, cut)
+        if ce <= q { return .None }
+        let s = plain[q..ce].trim().clone()
+        if s.is_empty() { return .None }
+        return .Some(Decl { kind: .Impl, name: s, col: q, scoped: true, virtual_ns: false, detail: raw.trim().clone() })
+    }
+
+    // Namespaces and modules.
+    if token_is(bs, p0, e0, "namespace") || token_is(bs, p0, e0, "mod")
+        || token_is(bs, p0, e0, "module") || token_is(bs, p0, e0, "package") {
+        let q = skip_spaces(bs, e0)
+        if q >= n || !is_name_start(bs[q]) { return .None }
+        let ne = name_end(bs, q)
+        if token_is(bs, p0, e0, "namespace") {
+            return .Some(mk_decl(.Namespace, plain, q, ne, has_open, !has_open, raw))
+        }
+        // `mod foo;`, `package a.b;`, `module x` have no body; `mod foo {` does.
+        return .Some(mk_decl(.Module, plain, q, ne, has_open, false, raw))
+    }
+
+    // Type declarations.
+    if token_is(bs, p0, e0, "class") || token_is(bs, p0, e0, "struct")
+        || token_is(bs, p0, e0, "enum") || token_is(bs, p0, e0, "trait")
+        || token_is(bs, p0, e0, "interface") {
+        let q = skip_spaces(bs, e0)
+        if token_is(bs, p0, e0, "enum") {
+            let e1 = word_end(bs, q)
+            if token_is(bs, q, e1, "class") || token_is(bs, q, e1, "struct") {
+                q = skip_spaces(bs, e1)
+            }
+        }
+        if q >= n || !is_name_start(bs[q]) { return .None }
+        let ne = name_end(bs, q)
+        let kind = if token_is(bs, p0, e0, "class") { Kind.Class }
+            else if token_is(bs, p0, e0, "struct") { Kind.Struct }
+            else if token_is(bs, p0, e0, "enum") { Kind.Enum }
+            else if token_is(bs, p0, e0, "trait") { Kind.Trait }
+            else { Kind.Interface }
+        return .Some(mk_decl(kind, plain, q, ne, true, false, raw))
+    }
+
+    // `type Name struct {`, `type Name interface {`, `type Name = ...`.
+    if token_is(bs, p0, e0, "type") {
+        let q = skip_spaces(bs, e0)
+        if q >= n || !is_name_start(bs[q]) { return .None }
+        let ne = name_end(bs, q)
+        let r = skip_spaces(bs, ne)
+        let re = word_end(bs, r)
+        if token_is(bs, r, re, "struct") {
+            return .Some(mk_decl(.Struct, plain, q, ne, true, false, raw))
+        }
+        if token_is(bs, r, re, "interface") {
+            return .Some(mk_decl(.Interface, plain, q, ne, true, false, raw))
+        }
+        return .Some(mk_decl(.Type, plain, q, ne, false, false, raw))
+    }
+
+    // `const`: `const fn` is a function; `const NAME =` is a constant.
+    if token_is(bs, p0, e0, "const") {
+        let q0 = skip_spaces(bs, e0)
+        let e1 = word_end(bs, q0)
+        if token_is(bs, q0, e1, "fn") {
+            let q = skip_spaces(bs, e1)
+            if q < n && is_name_start(bs[q]) {
+                return .Some(mk_decl(.Function, plain, q, name_end(bs, q), true, false, raw))
+            }
+            return .None
+        }
+        let q0 = skip_spaces(bs, e0)
+        let q = q0
+        let e2 = word_end(bs, q)
+        if token_is(bs, q, e2, "mut") { q = skip_spaces(bs, e2) }
+        if q >= n || !is_name_start(bs[q]) { return .None }
+        let ne = name_end(bs, q)
+        let eq = find_byte(bs, ne, 61u8)
+        // C#-style `const int NAME =`: skip one type word before the name.
+        if token_is(bs, p0, e0, "const") && ne < n && is_space(bs[ne]) {
+            let a = skip_spaces(bs, ne)
+            if a < n && is_word_start(bs[a]) {
+                let ae = word_end(bs, a)
+                let a2 = skip_spaces(bs, ae)
+                if a2 < n && (bs[a2] == 61u8 || bs[a2] == 58u8) {
+                    q = a
+                    ne = ae
+                }
+            }
+        }
+        if eq < n {
+            let arrow = plain.find("=>") ?? n
+            if arrow < n && arrow > eq {
+                return .Some(mk_decl(.Function, plain, q, ne, has_open, false, raw))
+            }
+        }
+        return .Some(mk_decl(.Constant, plain, q, ne, false, false, raw))
+    }
+
+    // `static`, `let`, `var`.
+    if token_is(bs, p0, e0, "static") || token_is(bs, p0, e0, "let") || token_is(bs, p0, e0, "var") {
+        let q = skip_spaces(bs, e0)
+        let e1 = word_end(bs, q)
+        if token_is(bs, q, e1, "mut") { q = skip_spaces(bs, e1) }
+        if q >= n || !is_name_start(bs[q]) { return .None }
+        let ne = name_end(bs, q)
+        let eq = find_byte(bs, ne, 61u8)
+        let kind = if token_is(bs, p0, e0, "static") { Kind.Constant } else { Kind.Variable }
+        if kind == .Variable && eq < n {
+            let arrow = plain.find("=>") ?? n
+            if arrow < n && arrow > eq {
+                return .Some(mk_decl(.Function, plain, q, ne, has_open, false, raw))
+            }
+        }
+        // `static int add(...)` in C/C++/Java is a function with a storage modifier: let the
+        // C-like rule below pick the name before `(`.
+        let op0 = find_byte(bs, ne, 40u8)
+        if kind == .Constant && op0 < eq {
+            // fall through to the C-like rule
+        } else if token_is(bs, p0, e0, "static") && eq == n && op0 < n {
+            // fall through to the C-like rule
+        } else {
+            return .Some(mk_decl(kind, plain, q, ne, false, false, raw))
+        }
+    }
+
+    // C / Java / C#-style: `int add(int a, int b) {`.
+    if is_control(bs, p0, e0) { return .None }
+    let op = find_byte(bs, p0, 40u8)
+    if op < n {
+        let nb = name_before(bs, op)
+        if nb.1 > nb.0 && nb.0 > p0 && !is_control(bs, nb.0, nb.1) && !has_expr_byte(bs, p0, nb.0) {
+            let scoped = has_open || !ends_with_semi(bs)
+            return .Some(mk_decl(.Function, plain, nb.0, nb.1, scoped, false, raw))
+        }
+    }
+    .None
+}
+
+/// Parse one Python-like line. `ind` is its indentation width (0 = module level).
+priv fn classify_indent_line(plain: str, raw: str, ind: u64) -> Option<Decl> {
+    let bs: [u8] = plain
+    let n = bs.len
+    let p = first_non_space(bs)
+    if p >= n { return .None }
+    if bs[p] == 64u8 { return .None } // decorator
+
+    let e = word_end(bs, p)
+    let p2 = p
+    let e2 = e
+    if token_is(bs, p, e, "async") {
+        p2 = skip_spaces(bs, e)
+        e2 = word_end(bs, p2)
+    }
+    if token_is(bs, p2, e2, "def") || token_is(bs, p2, e2, "class") {
+        let q = skip_spaces(bs, e2)
+        if q >= n || !is_name_start(bs[q]) { return .None }
+        let ne = name_end(bs, q)
+        let kind = if token_is(bs, p2, e2, "def") { Kind.Function } else { Kind.Class }
+        return .Some(mk_decl(kind, plain, q, ne, true, false, raw))
+    }
+
+    // Module-level ALL_CAPS assignment: `MAX_SIZE = 10` or `MAX: int = 10`.
+    if ind == 0u64 && is_word_start(bs[p]) {
+        let ne = word_end(bs, p)
+        if all_caps_name(bs, p, ne) {
+            let a = skip_spaces(bs, ne)
+            if a < n {
+                let c = bs[a]
+                if c == 61u8 {
+                    return .Some(mk_decl(.Constant, plain, p, ne, false, false, raw))
+                }
+                if c == 58u8 && find_byte(bs, a, 61u8) < n {
+                    return .Some(mk_decl(.Constant, plain, p, ne, false, false, raw))
+                }
+            }
+        }
+    }
+    .None
+}
+
+// =============================================================================================
+// Brace parser
+
+struct Scope {
+    sym: u64
+    body_depth: u64
+    virtual_ns: bool
+    kind: Kind
+}
+
+struct Pending {
+    sym: u64
+    kind: Kind
+    virtual_ok: bool
+}
+
+priv fn is_type_kind(k: Kind) -> bool {
+    k == .Class || k == .Struct || k == .Trait || k == .Interface || k == .Impl
+}
+
+priv fn close_virtual(mut syms: Vec<Symbol>, mut scopes: Vec<Scope>, lines: [OutlineLine], end_line: u64) {
+    while scopes.len() > 0u64 {
+        let top = scopes[scopes.len() - 1u64]
+        if !top.virtual_ns { break }
+        let slen = scopes.len() - 1u64
+        let el = if end_line < syms[top.sym].line { syms[top.sym].line } else { end_line }
+        syms[top.sym].end_line = el
+        syms[top.sym].end_col = if el < lines.len() { lines[el].len } else { 0u64 }
+        scopes.truncate(slen)
+    }
+}
+
+/// Extract an outline from `text` using `lang`. Never fails; malformed input yields whatever
+/// symbols could be recognized.
+pub fn extract(lang: Lang, text: str) -> Outline {
+    match lang {
+        .Auto => extract(detect(text), text)
+        .Brace => extract_brace(text)
+        .Indent => extract_indent(text)
+        .Markdown => extract_markdown(text)
+    }
+}
+
+/// Extract using the file path's extension (falls back to `detect` for unknown extensions).
+pub fn extract_path(path: str, text: str) -> Outline {
+    extract(lang_for_path(path), text)
+}
+
+/// Choose a language from a file extension. Unknown extensions return `.Auto`.
+pub fn lang_for_path(path: str) -> Lang {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".mdx") { return .Markdown }
+    if low.ends_with(".py") || low.ends_with(".pyw") || low.ends_with(".pyi") { return .Indent }
+    if low.ends_with(".rs") || low.ends_with(".blood") || low.ends_with(".js") || low.ends_with(".jsx")
+        || low.ends_with(".ts") || low.ends_with(".tsx") || low.ends_with(".mjs") || low.ends_with(".cjs")
+        || low.ends_with(".go") || low.ends_with(".c") || low.ends_with(".h") || low.ends_with(".cc")
+        || low.ends_with(".cpp") || low.ends_with(".hpp") || low.ends_with(".cxx") || low.ends_with(".java")
+        || low.ends_with(".cs") || low.ends_with(".kt") || low.ends_with(".kts") || low.ends_with(".swift")
+        || low.ends_with(".scala") || low.ends_with(".dart") || low.ends_with(".php")
+        || low.ends_with(".m") || low.ends_with(".mm") {
+        return .Brace
+    }
+    .Auto
+}
+
+@derive(Copy)
+priv struct OutlineLine { start: u64, len: u64 }
+
+priv fn next_outline_line(text: str, end: u64) -> u64 {
+    let n = text.len()
+    if end == n { return n }
+    if text.byte(end) == 13u8 && end + 1 < n && text.byte(end + 1) == 10u8 { end + 2 } else { end + 1 }
+}
+
+/// Store only byte ranges so parsing a large file does not copy every line.
+priv fn outline_lines(text: str) -> Vec<OutlineLine> {
+    let out: Vec<OutlineLine> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let end = std.bytes.find_byte2(text, start, text.len(), 13u8, 10u8)
+        out.push(OutlineLine { start, len: end - start })
+        start = next_outline_line(text, end)
+    }
+    out
+}
+
+/// Guess a language from the text alone: a `def ...:`/`class ...:` line means `.Indent`; a first
+/// non-blank line starting with `# ` means `.Markdown`; everything else is `.Brace`.
+pub fn detect(text: str) -> Lang {
+    let n = text.len()
+    let pos: u64 = 0
+    let seen: u64 = 0
+    let first_markdown = false
+    let saw_first = false
+    while pos < n && seen < 80u64 {
+        let end = std.bytes.find_byte2(text, pos, n, 13u8, 10u8)
+        let t = text[pos..end].trim()
+        if !t.is_empty() {
+            if !saw_first {
+                first_markdown = t.starts_with("# ")
+                saw_first = true
+            }
+            if t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("class ") {
+                if t.ends_with(":") { return .Indent }
+            }
+        }
+        seen += 1u64
+        pos = next_outline_line(text, end)
+    }
+    if first_markdown { return .Markdown }
+    .Brace
+}
+
+priv fn extract_brace(text: str) -> Outline {
+    let raws = outline_lines(text)
+    let n = raws.len()
+    let syms: Vec<Symbol> = []
+    let scopes: Vec<Scope> = []
+    let pending: Option<Pending> = .None
+    let depth: u64 = 0u64
+    let in_block = false
+    let last_line: u64 = if n > 0u64 { n - 1u64 } else { 0u64 }
+
+    let i: u64 = 0
+    while i < n {
+        let row = raws[i]
+        let raw: view str = text[row.start..row.start + row.len]
+        let sanitized: str = ""
+        let plain: view str = if in_block || needs_strip_c(raw) {
+            let st = strip_c(raw, in_block)
+            in_block = st.in_block
+            sanitized = st.text
+            sanitized
+        } else {
+            raw
+        }
+        let pb: [u8] = plain
+        let plen = pb.len
+        let first = first_non_space(pb)
+        let empty = first >= plen
+        let detect_line = true
+
+        if pending is .Some(p) {
+            if !empty && pb[first] == 123u8 {
+                scopes.push(Scope { sym: p.sym, body_depth: depth + 1u64, virtual_ns: false, kind: p.kind })
+                pending = .None
+                detect_line = false
+            } else if !empty && pb[first] == 125u8 {
+                pending = .None
+                detect_line = false
+            } else if !empty && token_is(pb, first, word_end(pb, first), "where") {
+                detect_line = false
+            } else if !empty {
+                if p.virtual_ok {
+                    close_virtual(mut syms, mut scopes, raws, if i > 0u64 { i - 1u64 } else { 0u64 })
+                    scopes.push(Scope { sym: p.sym, body_depth: depth, virtual_ns: true, kind: p.kind })
+                }
+                pending = .None
+            } else {
+                detect_line = false
+            }
+        }
+
+        let opens = std.bytes.count_byte(pb, 123u8)
+        let closes = std.bytes.count_byte(pb, 125u8)
+
+        if detect_line && !empty {
+            let in_type = if scopes.len() > 0u64 {
+                let top = scopes[scopes.len() - 1u64]
+                !top.virtual_ns && is_type_kind(top.kind)
+            } else { false }
+            let d = classify_brace_line(plain, raw, in_type)
+            if d is .Some(dec) {
+                let in_callable = false
+                if scopes.len() > 0u64 {
+                    let tk = scopes[scopes.len() - 1u64].kind
+                    in_callable = !scopes[scopes.len() - 1u64].virtual_ns && (tk == .Function || tk == .Method)
+                }
+                let skip_var = (dec.kind == .Variable && depth > 0u64)
+                    || (dec.kind == .Constant && in_callable)
+                if !skip_var {
+                    if dec.kind == .Namespace {
+                        close_virtual(mut syms, mut scopes, raws, if i > 0u64 { i - 1u64 } else { 0u64 })
+                    }
+                    let parent: Option<u64> = if scopes.len() > 0u64 {
+                        Option.Some(scopes[scopes.len() - 1u64].sym)
+                    } else { Option.None }
+                    let pdepth: u64 = 0u64
+                    let kind = dec.kind
+                    if parent is .Some(pi) {
+                        pdepth = syms[pi].depth + 1u64
+                        if kind == .Function && is_type_kind(syms[pi].kind) { kind = .Method }
+                    }
+                    let idx = syms.len()
+                    syms.push(Symbol {
+                        name: dec.name,
+                        detail: dec.detail,
+                        kind,
+                        line: i,
+                        col: dec.col,
+                        end_line: i,
+                        end_col: raw.len(),
+                        depth: pdepth,
+                        parent,
+                    })
+                    if dec.virtual_ns {
+                        scopes.push(Scope { sym: idx, body_depth: depth, virtual_ns: true, kind })
+                    } else if dec.scoped {
+                        if opens > 0u64 {
+                            scopes.push(Scope { sym: idx, body_depth: depth + 1u64, virtual_ns: false, kind })
+                        } else {
+                            pending = .Some(Pending { sym: idx, kind, virtual_ok: false })
+                        }
+                    }
+                }
+            }
+        }
+
+        // Update brace depth and close completed brace scopes.
+        let nd: u64 = depth + opens
+        if closes > nd { nd = 0u64 } else { nd -= closes }
+        depth = nd
+        while scopes.len() > 0u64 {
+            let top = scopes[scopes.len() - 1u64]
+            if !top.virtual_ns && top.body_depth > depth {
+                syms[top.sym].end_line = i
+                syms[top.sym].end_col = raw.len()
+                scopes.truncate(scopes.len() - 1u64)
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+
+    // Close everything still open at end of file.
+    let k = scopes.len()
+    while k > 0u64 {
+        k -= 1u64
+        let s = scopes[k]
+        let el = if last_line < syms[s.sym].line { syms[s.sym].line } else { last_line }
+        syms[s.sym].end_line = el
+        syms[s.sym].end_col = if el < n { raws[el].len } else { 0u64 }
+    }
+    Outline { symbols: syms }
+}
+
+// =============================================================================================
+// Indentation parser (Python-like)
+
+struct Ind {
+    indent: u64
+    sym: u64
+}
+
+priv fn indent_width(bs: [u8]) -> u64 {
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        let c = bs[i]
+        if c == 32u8 { w += 1u64 }
+        else if c == 9u8 { w += 4u64 }
+        else { break }
+        i += 1u64
+    }
+    w
+}
+
+/// Scan a Python line for triple-quoted string state (`"""` = 34u8, `'''` = 39u8, none = 0u8).
+/// Respects single-line `#` comments, normal single/double-quoted strings, and `\` escapes.
+priv fn scan_indent_triple(raw: str, start_triple: u8) -> u8 {
+    let bs: [u8] = raw
+    let n = bs.len
+    let i: u64 = 0u64
+    let triple = start_triple
+    let quote: u8 = 0u8
+    let escaped = false
+    while i < n {
+        let c = bs[i]
+        if triple != 0u8 {
+            if escaped {
+                escaped = false
+                i += 1u64
+            } else if c == 92u8 {
+                escaped = true
+                i += 1u64
+            } else if c == triple && i + 2u64 < n && bs[i + 1u64] == triple && bs[i + 2u64] == triple {
+                triple = 0u8
+                i += 3u64
+            } else {
+                i += 1u64
+            }
+        } else if quote != 0u8 {
+            if escaped {
+                escaped = false
+            } else if c == 92u8 {
+                escaped = true
+            } else if c == quote {
+                quote = 0u8
+            }
+            i += 1u64
+        } else if c == 35u8 {
+            // Comment runs to end of line; quotes inside it do not open a string.
+            break
+        } else if c == 34u8 || c == 39u8 {
+            if i + 2u64 < n && bs[i + 1u64] == c && bs[i + 2u64] == c {
+                triple = c
+                i += 3u64
+            } else {
+                quote = c
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    triple
+}
+
+priv fn extract_indent(text: str) -> Outline {
+    let raws = outline_lines(text)
+    let n = raws.len()
+    let syms: Vec<Symbol> = []
+    let stack: Vec<Ind> = []
+    let prev_nonblank: u64 = 0u64
+    let has_nonblank = false
+    let triple: u8 = 0u8
+
+    let i: u64 = 0
+    while i < n {
+        let row = raws[i]
+        let raw: view str = text[row.start..row.start + row.len]
+        let bs: [u8] = raw
+        let started_in_triple = triple != 0u8
+        triple = scan_indent_triple(raw, triple)
+        let first = first_non_space(bs)
+        let blank = first >= bs.len
+        let transparent = started_in_triple || blank
+        if !transparent && (bs[first] == 35u8 || bs[first] == 64u8) {
+            // Comment or decorator: does not close or extend a block.
+            transparent = true
+        }
+        if !transparent {
+            let ind = indent_width(bs)
+            while stack.len() > 0u64 {
+                let top = stack[stack.len() - 1u64]
+                if top.indent >= ind {
+                    let el = if has_nonblank && prev_nonblank >= syms[top.sym].line { prev_nonblank } else { syms[top.sym].line }
+                    syms[top.sym].end_line = el
+                    syms[top.sym].end_col = if el < n { raws[el].len } else { 0u64 }
+                    stack.truncate(stack.len() - 1u64)
+                } else { break }
+            }
+            let d = classify_indent_line(raw, raw, ind)
+            if d is .Some(dec) {
+                let parent: Option<u64> = if stack.len() > 0u64 {
+                    Option.Some(stack[stack.len() - 1u64].sym)
+                } else { Option.None }
+                let pdepth: u64 = 0u64
+                let kind = dec.kind
+                if parent is .Some(pi) {
+                    pdepth = syms[pi].depth + 1u64
+                    if kind == .Function && syms[pi].kind == .Class { kind = .Method }
+                }
+                let idx = syms.len()
+                syms.push(Symbol {
+                    name: dec.name,
+                    detail: dec.detail,
+                    kind,
+                    line: i,
+                    col: dec.col,
+                    end_line: i,
+                    end_col: raw.len(),
+                    depth: pdepth,
+                    parent,
+                })
+                stack.push(Ind { indent: ind, sym: idx })
+            }
+            prev_nonblank = i
+            has_nonblank = true
+        }
+        i += 1u64
+    }
+
+    let k = stack.len()
+    while k > 0u64 {
+        k -= 1u64
+        let s = stack[k]
+        let el = if has_nonblank && prev_nonblank >= syms[s.sym].line { prev_nonblank } else { syms[s.sym].line }
+        syms[s.sym].end_line = el
+        syms[s.sym].end_col = if el < n { raws[el].len } else { 0u64 }
+    }
+    Outline { symbols: syms }
+}
+
+// =============================================================================================
+// Markdown parser
+
+struct Md {
+    level: u64
+    sym: u64
+}
+
+priv fn extract_markdown(text: str) -> Outline {
+    let raws = outline_lines(text)
+    let n = raws.len()
+    let syms: Vec<Symbol> = []
+    let stack: Vec<Md> = []
+    let fence: u8 = 0
+    let fence_len: u64 = 0
+    let prev_nonblank: u64 = 0u64
+    let has_nonblank = false
+
+    let i: u64 = 0
+    while i < n {
+        let row = raws[i]
+        let raw: view str = text[row.start..row.start + row.len]
+        let bs: [u8] = raw
+        let first = first_non_space(bs)
+        if first >= bs.len {
+            i += 1u64
+            continue
+        }
+        let indented_code = indent_width(bs) >= 4u64
+        let marker = bs[first]
+        if !indented_code && (marker == 96u8 || marker == 126u8) {
+            let after = first + 1
+            while after < bs.len && bs[after] == marker { after += 1 }
+            let count = after - first
+            if fence == 0 && count >= 3 {
+                fence = marker
+                fence_len = count
+                i += 1
+                continue
+            }
+            if marker == fence && count >= fence_len && skip_spaces(bs, after) == bs.len {
+                fence = 0
+                i += 1
+                continue
+            }
+        }
+        let is_heading = false
+        let level: u64 = 0u64
+        let name_start: u64 = 0u64
+        let name_end_pos: u64 = 0u64
+        if fence == 0 && !indented_code && bs[first] == 35u8 {
+            let j = first
+            while j < bs.len && bs[j] == 35u8 && j - first < 6u64 { j += 1u64 }
+            if j - first >= 1u64 && j - first <= 6u64 {
+                if j >= bs.len {
+                    is_heading = false
+                } else if is_space(bs[j]) || bs[j] == 9u8 {
+                    let ns = skip_spaces(bs, j)
+                    let ne = trim_space_end(bs, bs.len)
+                    if ne > ns {
+                        level = j - first
+                        name_start = ns
+                        name_end_pos = ne
+                        is_heading = true
+                    }
+                }
+            }
+        }
+        if is_heading {
+            while stack.len() > 0u64 {
+                let top = stack[stack.len() - 1u64]
+                if top.level >= level {
+                    let el = if has_nonblank && prev_nonblank >= syms[top.sym].line { prev_nonblank } else { syms[top.sym].line }
+                    syms[top.sym].end_line = el
+                    syms[top.sym].end_col = if el < n { raws[el].len } else { 0u64 }
+                    stack.truncate(stack.len() - 1u64)
+                } else { break }
+            }
+            let parent: Option<u64> = if stack.len() > 0u64 {
+                Option.Some(stack[stack.len() - 1u64].sym)
+            } else { Option.None }
+            let pdepth = stack.len()
+            let idx = syms.len()
+            syms.push(Symbol {
+                name: raw[name_start..name_end_pos].clone(),
+                detail: raw.trim(),
+                kind: .Heading,
+                line: i,
+                col: name_start,
+                end_line: i,
+                end_col: raw.len(),
+                depth: pdepth,
+                parent,
+            })
+            stack.push(Md { level, sym: idx })
+        }
+        if fence == 0 {
+            prev_nonblank = i
+            has_nonblank = true
+        }
+        i += 1u64
+    }
+
+    let k = stack.len()
+    while k > 0u64 {
+        k -= 1u64
+        let s = stack[k]
+        let el = if has_nonblank && prev_nonblank >= syms[s.sym].line { prev_nonblank } else { syms[s.sym].line }
+        syms[s.sym].end_line = el
+        syms[s.sym].end_col = if el < n { raws[el].len } else { 0u64 }
+    }
+    Outline { symbols: syms }
+}
+
+// =============================================================================================
+// Outline queries
+
+pub fn Outline.new() -> Outline {
+    Outline { symbols: [] }
+}
+
+pub fn Outline.len(o: Outline) -> u64 {
+    o.symbols.len()
+}
+
+pub fn Outline.is_empty(o: Outline) -> bool {
+    o.symbols.len() == 0u64
+}
+
+/// Copy of symbol `i`, if it exists.
+pub fn Outline.at(o: Outline, i: u64) -> Option<Symbol> {
+    if i >= o.symbols.len() { return .None }
+    let s = o.symbols[i]
+    .Some(Symbol {
+        name: s.name.clone(),
+        detail: s.detail.clone(),
+        kind: s.kind,
+        line: s.line,
+        col: s.col,
+        end_line: s.end_line,
+        end_col: s.end_col,
+        depth: s.depth,
+        parent: s.parent,
+    })
+}
+
+/// Indices of the direct children of `parent` (`.None` = top-level symbols), in order.
+pub fn Outline.children(o: Outline, parent: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < o.symbols.len() {
+        let p = o.symbols[i].parent
+        let is_child = match parent {
+            .Some(target) => match p {
+                .Some(got) => got == target
+                .None => false
+            }
+            .None => match p {
+                .None => true
+                .Some(_) => false
+            }
+        }
+        if is_child { out.push(i) }
+        i += 1u64
+    }
+    out
+}
+
+/// True when symbol `i` has at least one direct child.
+pub fn Outline.has_children(o: Outline, i: u64) -> bool {
+    if i + 1u64 >= o.symbols.len() { return false }
+    match o.symbols[i + 1u64].parent {
+        .Some(p) => p == i
+        .None => false
+    }
+}
+
+priv fn is_hidden(o: Outline, idx: u64, collapsed: Vec<u64>) -> bool {
+    let p = o.symbols[idx].parent
+    loop {
+        match p {
+            .None => break
+            .Some(pi) => {
+                if collapsed.contains(pi) { return true }
+                p = o.symbols[pi].parent
+            }
+        }
+    }
+    false
+}
+
+priv fn is_ancestor(o: Outline, anc: u64, idx: u64) -> bool {
+    let p = o.symbols[idx].parent
+    loop {
+        match p {
+            .None => break
+            .Some(pi) => {
+                if pi == anc { return true }
+                p = o.symbols[pi].parent
+            }
+        }
+    }
+    false
+}
+
+/// Whether `idx` is an ancestor of `node` (used by the panel to unfold a revealed target).
+pub fn is_ancestor_of(o: Outline, idx: u64, node: u64) -> bool {
+    if idx == node { return false }
+    if idx >= o.symbols.len() || node >= o.symbols.len() { return false }
+    is_ancestor(o, idx, node)
+}
+
+/// Flatten the tree in pre-order for a panel: descendants of any index in `collapsed` are
+/// omitted. Unknown collapsed indices are ignored.
+pub fn flatten(o: Outline, collapsed: Vec<u64>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let i: u64 = 0
+    while i < o.symbols.len() {
+        if !is_hidden(o, i, collapsed) {
+            let s = o.symbols[i]
+            out.push(Row {
+                index: i,
+                depth: s.depth,
+                kind: s.kind,
+                line: s.line,
+                name: s.name.clone(),
+                matched: false,
+            })
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_subsequence(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hi: u64 = 0u64
+    let ni: u64 = 0u64
+    while hi < hb.len && ni < nb.len {
+        if hb[hi] == nb[ni] {
+            ni += 1u64
+        }
+        hi += 1u64
+    }
+    ni == nb.len
+}
+
+/// Match quality for `name` against an already lowercased, trimmed query:
+/// 0 = exact, 1 = prefix, 2 = substring, 3 = fuzzy subsequence, 4 = no match.
+priv fn match_rank(name: str, lower_query: str) -> u64 {
+    if lower_query.is_empty() { return 0u64 }
+    let low = std.text.ascii_lower_str(name)
+    if low == lower_query { return 0u64 }
+    if low.starts_with(lower_query) { return 1u64 }
+    if low.contains(lower_query) { return 2u64 }
+    if is_subsequence(low, lower_query) { return 3u64 }
+    4u64
+}
+
+priv fn name_matches(name: str, lower_query: str) -> bool {
+    match_rank(name, lower_query) < 4u64
+}
+
+/// Case-insensitive search over symbol names with fuzzy subsequence matching.
+/// Results are ordered exact, prefix, substring, then fuzzy subsequence (preserving document
+/// order within each tier). An empty or blank query matches every symbol in order.
+pub fn find(o: Outline, query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() {
+        let i: u64 = 0
+        while i < o.symbols.len() {
+            out.push(i)
+            i += 1u64
+        }
+        return out
+    }
+    let exact: Vec<u64> = []
+    let prefix: Vec<u64> = []
+    let substr: Vec<u64> = []
+    let fuzzy: Vec<u64> = []
+    let i: u64 = 0
+    while i < o.symbols.len() {
+        let rank = match_rank(o.symbols[i].name, q)
+        if rank == 0u64 { exact.push(i) }
+        else if rank == 1u64 { prefix.push(i) }
+        else if rank == 2u64 { substr.push(i) }
+        else if rank == 3u64 { fuzzy.push(i) }
+        i += 1u64
+    }
+    for idx in exact { out.push(idx) }
+    for idx in prefix { out.push(idx) }
+    for idx in substr { out.push(idx) }
+    for idx in fuzzy { out.push(idx) }
+    out
+}
+
+/// Rows for a filtered panel: with a blank query this is `flatten(o, collapsed)`; otherwise every
+/// match plus its ancestors, all expanded, with `matched` true on the matching symbols. Row depth
+/// stays the tree depth so indentation still shows the hierarchy.
+pub fn filter_rows(o: Outline, query: str, collapsed: Vec<u64>) -> Vec<Row> {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() { return flatten(o, collapsed) }
+    let n = o.symbols.len()
+    let include: Vec<u8> = []
+    let k: u64 = 0
+    while k < n {
+        include.push(0u8)
+        k += 1u64
+    }
+    let i: u64 = 0
+    while i < n {
+        if name_matches(o.symbols[i].name, q) {
+            include[i] = 2u8
+            let p = o.symbols[i].parent
+            loop {
+                match p {
+                    .None => break
+                    .Some(pi) => {
+                        if include[pi] == 0u8 { include[pi] = 1u8 }
+                        p = o.symbols[pi].parent
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let out: Vec<Row> = []
+    let j: u64 = 0
+    while j < n {
+        if include[j] != 0u8 {
+            let s = o.symbols[j]
+            out.push(Row {
+                index: j,
+                depth: s.depth,
+                kind: s.kind,
+                line: s.line,
+                name: s.name.clone(),
+                matched: include[j] == 2u8,
+            })
+        }
+        j += 1u64
+    }
+    out
+}
+
+/// Index of the first symbol starting on a line strictly after `line`, wrapping to the first
+/// symbol. `.None` only when the outline is empty.
+pub fn next(o: Outline, line: u64) -> Option<u64> {
+    let n = o.symbols.len()
+    if n == 0u64 { return .None }
+    let i: u64 = 0
+    while i < n {
+        if o.symbols[i].line > line { return .Some(i) }
+        i += 1u64
+    }
+    .Some(0u64)
+}
+
+/// Index of the last symbol starting on a line strictly before `line`, wrapping to the last
+/// symbol. `.None` only when the outline is empty.
+pub fn prev(o: Outline, line: u64) -> Option<u64> {
+    let n = o.symbols.len()
+    if n == 0u64 { return .None }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if o.symbols[i].line < line { return .Some(i) }
+    }
+    .Some(n - 1u64)
+}
+
+/// Innermost symbol whose body (`line..=end_line`) contains `line`, if any. Ties prefer the
+/// later symbol.
+pub fn enclosing(o: Outline, line: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_depth: u64 = 0u64
+    let i: u64 = 0
+    while i < o.symbols.len() {
+        let s = o.symbols[i]
+        if s.line <= line && line <= s.end_line {
+            if best is .None || s.depth >= best_depth {
+                best = .Some(i)
+                best_depth = s.depth
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Jump target of symbol `i` (its name position, and the end of its body).
+pub fn jump_for(o: Outline, i: u64) -> Option<Jump> {
+    if i >= o.symbols.len() { return .None }
+    let s = o.symbols[i]
+    .Some(Jump { line: s.line, col: s.col, end_line: s.end_line, end_col: s.end_col })
+}
+
+/// Jump target for the next symbol after `line` (wrap-around); `.None` when empty.
+pub fn jump_next(o: Outline, line: u64) -> Option<Jump> {
+    let idx = next(o, line)
+    if idx is .Some(i) { jump_for(o, i) } else { .None }
+}
+
+/// Jump target for the previous symbol before `line` (wrap-around); `.None` when empty.
+pub fn jump_prev(o: Outline, line: u64) -> Option<Jump> {
+    let idx = prev(o, line)
+    if idx is .Some(i) { jump_for(o, i) } else { .None }
+}
+
+/// Short label for a kind (for panel rows).
+pub fn kind_name(k: Kind) -> str {
+    match k {
+        .Function => "fn"
+        .Method => "method"
+        .Class => "class"
+        .Struct => "struct"
+        .Enum => "enum"
+        .Trait => "trait"
+        .Interface => "interface"
+        .Impl => "impl"
+        .Namespace => "namespace"
+        .Module => "module"
+        .Variable => "var"
+        .Constant => "const"
+        .Type => "type"
+        .Heading => "heading"
+    }
+}
+
+test "outline: strip_c fast path, detect prefix scan and filter_rows single pass" {
+    let b = std.text.Builder.with_capacity(4096)
+    for i in 0..120 {
+        b.push_str("fn alpha_${i}() {\n    let x = ${i}\n}\n")
+    }
+    let src = b.finish()
+    assert detect(src) == .Brace
+    let o = extract(.Brace, src)
+    assert o.len() == 120u64
+    let rows = filter_rows(o, "alpha_11", [])
+    // Matches alpha_11, alpha_110..alpha_119, and fuzzy subsequence alpha_101.
+    assert rows.len() == 12u64
+    for r in rows { assert r.matched }
+    let empty_rows = filter_rows(o, "zzz_missing", [])
+    assert empty_rows.is_empty()
+}
+
+
+test "outline parses lone CR lines and ignores mismatched Markdown fence closers" {
+    let python = extract(.Auto, "def first():\r    pass\rdef second():\r    pass")
+    assert python.len() == 2 && python.symbols[1].line == 2
+    let md = extract(.Markdown, "# shown\r````text\r~~~\r# hidden\r```\r# also hidden\r````\r## child")
+    assert md.len() == 2
+    assert md.symbols[1].name == "child" && md.symbols[1].line == 7
+    assert md.symbols[1].parent == .Some(0u64)
+}

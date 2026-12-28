@@ -1,0 +1,265 @@
+/// Parser for the output of `git status --porcelain=v1 -z`.
+///
+/// The input is the raw, NUL-terminated stream Git writes with `--porcelain=v1 -z`.
+/// Every record starts with two status bytes (`X` for the index, `Y` for the worktree), one
+/// separating space, and a NUL-terminated path. Rename and copy records (`R` or `C` in either
+/// status column) carry one more NUL-terminated field: the destination path comes first and the
+/// source path second. Untracked (`??`), ignored (`!!`) and unmerged records have one path.
+///
+/// Git does not C-quote paths in `-z` mode, even when `core.quotePath` is true. Spaces, tabs,
+/// quotes, backslashes, newlines and UTF-8 bytes are therefore data inside a path; only NUL
+/// separates fields. The parser keeps input order and every path byte exactly, applies no
+/// trimming or unquoting, and rejects malformed or truncated streams instead of guessing.
+///
+/// This module starts no process. The caller runs Git and passes its standard output as a
+/// valid UTF-8 `str`. Branch headers from `--branch` are not status records and are rejected.
+namespace aorta;
+
+/// One record from `git status --porcelain=v1 -z`.
+@derive(Eq, Show)
+pub struct GitStatusEntry {
+    /// `X`: the index status byte (`M`, `A`, `D`, `R`, `C`, `T`, `U` or space), or the first
+    /// `?`/`!` of an untracked/ignored record.
+    pub index: u8,
+    /// `Y`: the worktree status byte (`M`, `A`, `D`, `R`, `C`, `T`, `U` or space), or the
+    /// second `?`/`!` of an untracked/ignored record.
+    pub worktree: u8,
+    /// The path as Git reported it: the destination for a rename or copy.
+    pub path: str,
+    /// For a rename or copy, the source path that followed the destination. `.None` for every
+    /// other record.
+    pub orig_path: Option<str>,
+}
+
+/// Why a porcelain v1 `-z` stream was rejected. `at` is a UTF-8 byte offset into the input:
+/// the record start for [[GitStatusError.BadStatus]], the field start for path failures, and
+/// the current end of input for [[GitStatusError.MissingPath]].
+@derive(Eq, Copy, Show)
+pub enum GitStatusError {
+    /// The stream ends in the middle of a status header or before a field's NUL terminator.
+    Truncated { at: u64 },
+    /// The status bytes are not a porcelain v1 pair, or byte three is not the separating space.
+    BadStatus { at: u64 },
+    /// A rename or copy record ends before its source path begins.
+    MissingPath { at: u64 },
+    /// A path field is zero bytes long.
+    EmptyPath { at: u64 },
+}
+
+priv fn gitstatus_status_byte(b: u8) -> bool {
+    b == ' ' || b == 'M' || b == 'A' || b == 'D' || b == 'R' || b == 'C'
+        || b == 'T' || b == 'U' || b == '?' || b == '!'
+}
+
+/// A status pair is two known status bytes; `??` and `!!` stand alone, and a clean pair is
+/// never emitted by Git. Other pairs are left to Git so newer valid combinations still parse.
+priv fn gitstatus_pair_ok(index: u8, worktree: u8) -> bool {
+    if !gitstatus_status_byte(index) || !gitstatus_status_byte(worktree) { return false }
+    if index == '?' || worktree == '?' { return index == '?' && worktree == '?' }
+    if index == '!' || worktree == '!' { return index == '!' && worktree == '!' }
+    !(index == ' ' && worktree == ' ')
+}
+
+/// Renames and copies have a second path, whether staged, in the worktree, or both.
+priv fn gitstatus_has_source(index: u8, worktree: u8) -> bool {
+    index == 'R' || index == 'C' || worktree == 'R' || worktree == 'C'
+}
+
+/// Offset of the first NUL at or after `from`, or `.None` when the field is unterminated.
+@budget(max_heap_allocs: 0)
+priv fn gitstatus_nul_from(text: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < text.len() {
+        if text.byte(i) == 0u8 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Parses a complete `git status --porcelain=v1 -z` stream in input order.
+///
+/// Each entry owns copies of its path fields, so the result does not borrow `input`. The input
+/// is never modified. An empty input yields an empty vector. Every record must be complete and
+/// NUL-terminated, including the final one; a trailing newline or a second path on a non-rename
+/// record is rejected rather than skipped.
+pub fn gitstatus_parse(input: str) -> Vec<GitStatusEntry> fails { GitStatusError } {
+    let entries: Vec<GitStatusEntry> = []
+    let len = input.len()
+    let pos = 0u64
+    while pos < len {
+        let record = pos
+        if len - record < 3 { fail GitStatusError.Truncated { at: record } }
+        let index = input.byte(record)
+        let worktree = input.byte(record + 1)
+        if input.byte(record + 2) != ' ' || !gitstatus_pair_ok(index, worktree) {
+            fail GitStatusError.BadStatus { at: record }
+        }
+
+        let path_start = record + 3
+        let .Some(path_end) = gitstatus_nul_from(input, path_start) else {
+            fail GitStatusError.Truncated { at: path_start }
+        }
+        if path_end == path_start { fail GitStatusError.EmptyPath { at: path_start } }
+        let path: str = input[path_start..path_end].clone()
+        pos = path_end + 1
+
+        let orig_path: Option<str> = .None
+        if gitstatus_has_source(index, worktree) {
+            if pos >= len { fail GitStatusError.MissingPath { at: pos } }
+            let source_start = pos
+            let .Some(source_end) = gitstatus_nul_from(input, source_start) else {
+                fail GitStatusError.Truncated { at: source_start }
+            }
+            if source_end == source_start { fail GitStatusError.EmptyPath { at: source_start } }
+            orig_path = .Some(input[source_start..source_end].clone())
+            pos = source_end + 1
+        }
+
+        entries.push(GitStatusEntry {
+            index: index,
+            worktree: worktree,
+            path: path,
+            orig_path: orig_path,
+        })
+    }
+    entries
+}
+
+// ---- Tests ----
+
+priv fn gitstatus_rejected(input: str) -> Option<GitStatusError> {
+    try {
+        let _ = gitstatus_parse(input)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+}
+
+test "gitstatus.parse empty stream has no entries" {
+    let entries = gitstatus_parse("")?
+    assert entries.is_empty()
+    assert entries == []
+}
+
+test "gitstatus.parse keeps order and splits each status pair from its path" {
+    let entries = gitstatus_parse(" M src/a.blood\0M  README.md\0A  new file.txt\0 D gone.txt\0MM both.txt\0 A intent.txt\0")?
+    assert entries == [
+        GitStatusEntry { index: ' ', worktree: 'M', path: "src/a.blood", orig_path: .None },
+        GitStatusEntry { index: 'M', worktree: ' ', path: "README.md", orig_path: .None },
+        GitStatusEntry { index: 'A', worktree: ' ', path: "new file.txt", orig_path: .None },
+        GitStatusEntry { index: ' ', worktree: 'D', path: "gone.txt", orig_path: .None },
+        GitStatusEntry { index: 'M', worktree: 'M', path: "both.txt", orig_path: .None },
+        GitStatusEntry { index: ' ', worktree: 'A', path: "intent.txt", orig_path: .None },
+    ]
+}
+
+test "gitstatus.parse recognises untracked and ignored records including directories" {
+    let entries = gitstatus_parse("?? notes/todo.txt\0!! build/out/\0?? docs/new dir/\0")?
+    assert entries.len() == 3
+    assert entries[0].index == '?' && entries[0].worktree == '?'
+    assert entries[0].path == "notes/todo.txt"
+    assert entries[0].orig_path.is_none()
+    assert entries[1].index == '!' && entries[1].worktree == '!'
+    assert entries[1].path == "build/out/"
+    assert entries[1].orig_path.is_none()
+    assert entries[2].index == '?' && entries[2].worktree == '?'
+    assert entries[2].path == "docs/new dir/"
+    assert entries[2].orig_path.is_none()
+}
+
+test "gitstatus.parse consumes destination then source for staged and worktree renames and copies" {
+    let entries = gitstatus_parse(
+        "R  new/name.txt\0old/name.txt\0C  copy.txt\0source.txt\0RM new2.txt\0old2.txt\0 R work-new.txt\0work-old.txt\0MR moved-new.txt\0moved-old.txt\0?? after.txt\0",
+    )?
+    assert entries.len() == 6
+    assert entries[0] == GitStatusEntry {
+        index: 'R', worktree: ' ', path: "new/name.txt", orig_path: .Some("old/name.txt"),
+    }
+    assert entries[1] == GitStatusEntry {
+        index: 'C', worktree: ' ', path: "copy.txt", orig_path: .Some("source.txt"),
+    }
+    assert entries[2] == GitStatusEntry {
+        index: 'R', worktree: 'M', path: "new2.txt", orig_path: .Some("old2.txt"),
+    }
+    assert entries[3] == GitStatusEntry {
+        index: ' ', worktree: 'R', path: "work-new.txt", orig_path: .Some("work-old.txt"),
+    }
+    assert entries[4] == GitStatusEntry {
+        index: 'M', worktree: 'R', path: "moved-new.txt", orig_path: .Some("moved-old.txt"),
+    }
+    assert entries[5] == GitStatusEntry {
+        index: '?', worktree: '?', path: "after.txt", orig_path: .None,
+    }
+}
+
+test "gitstatus.parse unmerged records take one path and consume no source field" {
+    let entries = gitstatus_parse(
+        "DD both.txt\0AU ours.txt\0UD theirs.txt\0UA their-add.txt\0DU our-delete.txt\0AA both-add.txt\0UU both-mod.txt\0?? next.txt\0",
+    )?
+    assert entries.len() == 8
+    assert entries[0] == GitStatusEntry { index: 'D', worktree: 'D', path: "both.txt", orig_path: .None }
+    assert entries[1] == GitStatusEntry { index: 'A', worktree: 'U', path: "ours.txt", orig_path: .None }
+    assert entries[2] == GitStatusEntry { index: 'U', worktree: 'D', path: "theirs.txt", orig_path: .None }
+    assert entries[3] == GitStatusEntry { index: 'U', worktree: 'A', path: "their-add.txt", orig_path: .None }
+    assert entries[4] == GitStatusEntry { index: 'D', worktree: 'U', path: "our-delete.txt", orig_path: .None }
+    assert entries[5] == GitStatusEntry { index: 'A', worktree: 'A', path: "both-add.txt", orig_path: .None }
+    assert entries[6] == GitStatusEntry { index: 'U', worktree: 'U', path: "both-mod.txt", orig_path: .None }
+    assert entries[7].path == "next.txt"
+}
+
+test "gitstatus.parse keeps raw UTF8 names and their byte lengths" {
+    let entries = gitstatus_parse(
+        "R  \u{65e5}\u{672c}\u{8a9e}/new \u{1f600}.txt\0caf\u{e9}/\u{65e7}.txt\0?? \u{1f469}\u{200d}\u{1f4bb}.txt\0",
+    )?
+    assert entries.len() == 2
+    assert entries[0].path == "\u{65e5}\u{672c}\u{8a9e}/new \u{1f600}.txt"
+    assert entries[0].orig_path == .Some("caf\u{e9}/\u{65e7}.txt")
+    assert entries[0].path.len == 22
+    assert entries[0].path.byte(0) == 0xe6u8
+    assert entries[1].index == '?' && entries[1].worktree == '?'
+    assert entries[1].path == "\u{1f469}\u{200d}\u{1f4bb}.txt"
+    assert entries[1].path.len == 15
+    assert entries[1].orig_path.is_none()
+}
+
+test "gitstatus.parse preserves spaces quotes backslashes and newlines in paths" {
+    let entries = gitstatus_parse(
+        "??   padded name  \0 M dir/line\nbreak\t\"quoted\"\\file\0?? \"literal\\303\\251.txt\"\0",
+    )?
+    assert entries.len() == 3
+    assert entries[0].path == "  padded name  "
+    assert entries[1].path == "dir/line\nbreak\t\"quoted\"\\file"
+    assert entries[2].path == "\"literal\\303\\251.txt\""
+    assert entries[2].orig_path.is_none()
+}
+
+test "gitstatus.parse rejects malformed or incomplete status headers" {
+    assert gitstatus_rejected("??") == .Some(GitStatusError.Truncated { at: 0 })
+    assert gitstatus_rejected("?? ") == .Some(GitStatusError.Truncated { at: 3 })
+    assert gitstatus_rejected("??\0") == .Some(GitStatusError.BadStatus { at: 0 })
+    assert gitstatus_rejected("??x a\0") == .Some(GitStatusError.BadStatus { at: 0 })
+    assert gitstatus_rejected("ZZ a\0") == .Some(GitStatusError.BadStatus { at: 0 })
+    assert gitstatus_rejected("  a\0") == .Some(GitStatusError.BadStatus { at: 0 })
+    assert gitstatus_rejected("M? a\0") == .Some(GitStatusError.BadStatus { at: 0 })
+    assert gitstatus_rejected("?M a\0") == .Some(GitStatusError.BadStatus { at: 0 })
+    assert gitstatus_rejected(" M! a\0") == .Some(GitStatusError.BadStatus { at: 0 })
+    assert gitstatus_rejected("## main\0") == .Some(GitStatusError.BadStatus { at: 0 })
+    assert gitstatus_rejected("?? a\0\n") == .Some(GitStatusError.Truncated { at: 5 })
+    assert gitstatus_rejected("?? a\0ZZ b\0") == .Some(GitStatusError.BadStatus { at: 5 })
+}
+
+test "gitstatus.parse rejects missing empty and unterminated path fields" {
+    assert gitstatus_rejected("?? a") == .Some(GitStatusError.Truncated { at: 3 })
+    assert gitstatus_rejected("?? \0") == .Some(GitStatusError.EmptyPath { at: 3 })
+    assert gitstatus_rejected("?? a\0\0") == .Some(GitStatusError.Truncated { at: 5 })
+    assert gitstatus_rejected("?? a\0M") == .Some(GitStatusError.Truncated { at: 5 })
+    assert gitstatus_rejected("?? a\0M ") == .Some(GitStatusError.Truncated { at: 5 })
+    assert gitstatus_rejected("R  new\0") == .Some(GitStatusError.MissingPath { at: 7 })
+    assert gitstatus_rejected("C  new\0") == .Some(GitStatusError.MissingPath { at: 7 })
+    assert gitstatus_rejected(" R new\0") == .Some(GitStatusError.MissingPath { at: 7 })
+    assert gitstatus_rejected("RM new\0") == .Some(GitStatusError.MissingPath { at: 7 })
+    assert gitstatus_rejected("R  new\0\0") == .Some(GitStatusError.EmptyPath { at: 7 })
+    assert gitstatus_rejected("R  new\0old") == .Some(GitStatusError.Truncated { at: 7 })
+    assert gitstatus_rejected("R  new\0old\0\0") == .Some(GitStatusError.Truncated { at: 11 })
+}

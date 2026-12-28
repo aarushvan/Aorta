@@ -1,0 +1,1101 @@
+/// Workbench lifecycle service, ported from VS Code 1.151.0:
+///   src/vs/workbench/services/lifecycle/common/lifecycle.ts
+///   src/vs/workbench/services/lifecycle/common/lifecycleService.ts
+///   src/vs/workbench/services/lifecycle/electron-browser/lifecycleService.ts
+///   src/vs/workbench/services/lifecycle/common/unattendedRestart.ts
+///   src/vs/platform/lifecycle/common/unattendedRestart.ts
+///
+/// Blood has no async/await, promises or `Error` values, so the port keeps the upstream state
+/// machine and models asynchronous work explicitly as data:
+/// - Event listeners are registered as declarative `VetoSpec` / `FinalVetoSpec` / `JoinSpec`
+///   records. `handle_before_shutdown` and `handle_will_shutdown` fire them in registration
+///   order exactly where upstream fires `Emitter.fire`, and record every event and log line.
+/// - Rejected promises are `VetoSpecKind.Rejected` / `JoinOutcome.Rejected`; a rejected veto is
+///   treated as a veto and fires `onBeforeShutdownError`, a rejected joiner is logged and does
+///   not abort shutdown. A long-running veto/joiner is `Pending` and is treated as resolved
+///   when the joiner/promise settles in upstream; here ordering is deterministic.
+/// - Joiners are split into the upstream two phases: all `Default` joiners run first, then all
+///   `Last` joiners run, matching `handleWillShutdown`.
+/// - `force()` (token cancellation) is modelled by `token_cancelled`; cancelled join phases skip
+///   their remaining joiners and log the cancellation error like upstream's catch blocks.
+/// - Storage (`onWillSaveState` / `LAST_SHUTDOWN_REASON_KEY`) is an owned entry list.
+/// - Unattended restart participant checks are declarative records; a `Timeout` participant
+///   never answers, is reported as `participant.timeout` and has its token cancelled.
+///
+/// No DOM, Electron, window, timer or wall clock is touched.
+namespace aorta.chrome
+
+// ---------------------------------------------------------------------------
+// Constants (common/lifecycleService.ts, electron-browser/lifecycleService.ts)
+// ---------------------------------------------------------------------------
+
+/// Typo is upstream's: `AbstractLifecycleService.LAST_SHUTDOWN_REASON_KEY`.
+pub const LAST_SHUTDOWN_REASON_KEY: str = "lifecyle.lastShutdownReason"
+pub const BEFORE_SHUTDOWN_WARNING_DELAY: u64 = 5000
+pub const WILL_SHUTDOWN_WARNING_DELAY: u64 = 800
+pub const UNATTENDED_RESTART_PARTICIPANT_TIMEOUT: u64 = 5000
+
+// ---------------------------------------------------------------------------
+// Enums and value helpers (common/lifecycle.ts)
+// ---------------------------------------------------------------------------
+
+/// `const enum ShutdownReason` (CLOSE=1, QUIT=2, RELOAD=3, LOAD=4).
+@derive(Copy, Eq, Show)
+pub enum ShutdownReason {
+    Close,
+    Quit,
+    Reload,
+    Load,
+}
+
+pub fn shutdown_reason_value(r: ShutdownReason) -> u64 {
+    match r {
+        .Close => 1u64
+        .Quit => 2u64
+        .Reload => 3u64
+        .Load => 4u64
+    }
+}
+
+pub fn shutdown_reason_from_value(v: u64) -> Option<ShutdownReason> {
+    match v {
+        1u64 => .Some(.Close)
+        2u64 => .Some(.Quit)
+        3u64 => .Some(.Reload)
+        4u64 => .Some(.Load)
+        _ => .None
+    }
+}
+
+/// `const enum StartupKind` (NewWindow=1, ReloadedWindow=3, ReopenedWindow=4).
+@derive(Copy, Eq, Show)
+pub enum StartupKind {
+    NewWindow,
+    ReloadedWindow,
+    ReopenedWindow,
+}
+
+pub fn startup_kind_value(k: StartupKind) -> u64 {
+    match k {
+        .NewWindow => 1u64
+        .ReloadedWindow => 3u64
+        .ReopenedWindow => 4u64
+    }
+}
+
+/// `StartupKindToString`.
+pub fn startup_kind_to_string(k: StartupKind) -> str {
+    match k {
+        .NewWindow => "NewWindow".clone()
+        .ReloadedWindow => "ReloadedWindow".clone()
+        .ReopenedWindow => "ReopenedWindow".clone()
+    }
+}
+
+/// `const enum LifecyclePhase` (Starting=1, Ready=2, Restored=3, Eventually=4).
+@derive(Copy, Eq, Show)
+pub enum LifecyclePhase {
+    Starting,
+    Ready,
+    Restored,
+    Eventually,
+}
+
+pub fn lifecycle_phase_value(p: LifecyclePhase) -> u64 {
+    match p {
+        .Starting => 1u64
+        .Ready => 2u64
+        .Restored => 3u64
+        .Eventually => 4u64
+    }
+}
+
+/// `LifecyclePhaseToString`.
+pub fn lifecycle_phase_to_string(p: LifecyclePhase) -> str {
+    match p {
+        .Starting => "Starting".clone()
+        .Ready => "Ready".clone()
+        .Restored => "Restored".clone()
+        .Eventually => "Eventually".clone()
+    }
+}
+
+/// `WillShutdownJoinerOrder` (Default=1, Last=2).
+@derive(Copy, Eq, Show)
+pub enum WillShutdownJoinerOrder {
+    Default,
+    Last,
+}
+
+pub fn will_shutdown_joiner_order_value(o: WillShutdownJoinerOrder) -> u64 {
+    match o {
+        .Default => 1u64
+        .Last => 2u64
+    }
+}
+
+/// `IWillShutdownEventJoiner` / `IWillShutdownEventDefaultJoiner` / `IWillShutdownEventLastJoiner`.
+@derive(Eq, Show)
+pub struct JoinerInfo {
+    pub id: str = ""
+    pub label: str = ""
+    pub order: WillShutdownJoinerOrder = .Default
+}
+
+// ---------------------------------------------------------------------------
+// Storage model for `IStorageService` bits used by AbstractLifecycleService
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StorageScope {
+    Workspace,
+    Global,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StorageTarget {
+    Machine,
+    User,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WillSaveStateReason {
+    None,
+    Shutdown,
+}
+
+@derive(Eq, Show)
+pub struct StorageEntry {
+    pub key: str = ""
+    pub value: Option<u64> = .None
+    pub scope: StorageScope = .Workspace
+    pub target: StorageTarget = .Machine
+}
+
+/// Minimal owned `IStorageService`: numeric entries keyed by scope + key.
+pub struct WorkbenchStorage {
+    pub entries: Vec<StorageEntry> = [],
+    pub save_state_events: Vec<WillSaveStateReason> = [],
+}
+
+pub fn WorkbenchStorage.new() -> WorkbenchStorage {
+    WorkbenchStorage {}
+}
+
+pub fn WorkbenchStorage.get_number(s: WorkbenchStorage, key: str, scope: StorageScope) -> Option<u64> {
+    for e in s.entries {
+        if e.key == key && e.scope == scope {
+            return e.value
+        }
+    }
+    .None
+}
+
+pub fn WorkbenchStorage.store_number(mut s: WorkbenchStorage, key: str, value: Option<u64>,
+    scope: StorageScope, target: StorageTarget) {
+    let i: u64 = 0u64
+    while i < s.entries.len() {
+        if s.entries[i].key == key && s.entries[i].scope == scope {
+            s.entries[i].value = value
+            s.entries[i].target = target
+            return
+        }
+        i += 1u64
+    }
+    s.entries.push(StorageEntry { key: key.clone(), value, scope, target })
+}
+
+pub fn WorkbenchStorage.remove(mut s: WorkbenchStorage, key: str, scope: StorageScope) {
+    let kept: Vec<StorageEntry> = []
+    for e in s.entries {
+        if !(e.key == key && e.scope == scope) {
+            kept.push(e.clone())
+        }
+    }
+    s.entries = kept
+}
+
+// ---------------------------------------------------------------------------
+// Event payloads and listener specifications
+// ---------------------------------------------------------------------------
+
+/// `BeforeShutdownEvent` as recorded on each `onBeforeShutdown` fire.
+@derive(Copy, Eq, Show)
+pub struct BeforeShutdownEvent {
+    pub reason: ShutdownReason = .Quit
+    pub will_restart: bool = false
+}
+
+/// `BeforeShutdownErrorEvent`.
+@derive(Eq, Show)
+pub struct BeforeShutdownErrorEvent {
+    pub reason: ShutdownReason = .Quit
+    pub error: str = ""
+}
+
+/// How a veto value settles. Upstream's `boolean | Promise<boolean>`:
+///   Immediate(b) = `b`; Resolved(b) = a promise resolving to `b`; Rejected = rejected promise.
+@derive(Copy, Eq, Show)
+pub enum VetoSpecKind {
+    Immediate(bool),
+    Resolved(bool),
+    Rejected,
+}
+
+/// One `e.veto(value, id)` call made by an `onBeforeShutdown` listener.
+@derive(Eq, Show)
+pub struct VetoSpec {
+    pub kind: VetoSpecKind = .Immediate(false)
+    pub id: str = "",
+}
+
+pub fn veto_immediate(value: bool, id: str) -> VetoSpec {
+    VetoSpec { kind: .Immediate(value), id: id.clone() }
+}
+
+pub fn veto_resolved(value: bool, id: str) -> VetoSpec {
+    VetoSpec { kind: .Resolved(value), id: id.clone() }
+}
+
+pub fn veto_rejected(id: str) -> VetoSpec {
+    VetoSpec { kind: .Rejected, id: id.clone() }
+}
+
+/// One `e.finalVeto(fn, id)` registration. `kind` is the value the function resolves to or
+/// `.Rejected` when it throws/rejects.
+@derive(Eq, Show)
+pub struct FinalVetoSpec {
+    pub kind: VetoSpecKind = .Immediate(false)
+    pub id: str = "",
+}
+
+pub fn final_veto_immediate(value: bool, id: str) -> FinalVetoSpec {
+    FinalVetoSpec { kind: .Immediate(value), id: id.clone() }
+}
+
+pub fn final_veto_resolved(value: bool, id: str) -> FinalVetoSpec {
+    FinalVetoSpec { kind: .Resolved(value), id: id.clone() }
+}
+
+pub fn final_veto_rejected(id: str) -> FinalVetoSpec {
+    FinalVetoSpec { kind: .Rejected, id: id.clone() }
+}
+
+/// A registered `onBeforeShutdown` listener. Async vetoes settle in parallel in upstream; the
+/// recorded order is the listener registration order, and immediates are evaluated first per
+/// `handleVetos`.
+@derive(Eq, Show)
+pub struct BeforeShutdownListener {
+    pub id: u64 = 0u64
+    pub vetos: Vec<VetoSpec> = [],
+    pub final_veto: Option<FinalVetoSpec> = .None,
+}
+
+/// Outcome of a joined operation: resolves (`Ok`) or rejects (`Rejected`).
+@derive(Copy, Eq, Show)
+pub enum JoinOutcome {
+    Ok,
+    Rejected,
+}
+
+/// One `e.join(...)` call made from an `onWillShutdown` listener. `steps` are the observable
+/// effects of the joined async function, in order. For `Default` order they run while the
+/// default phase is awaited; for `Last` order the function itself is only invoked after every
+/// default joiner settled (upstream wraps it in `() => promiseFn().finally(...)`).
+@derive(Eq, Show)
+pub struct JoinSpec {
+    pub id: str = ""
+    pub label: str = ""
+    pub order: WillShutdownJoinerOrder = .Default
+    pub steps: Vec<str> = [],
+    pub outcome: JoinOutcome = .Ok,
+}
+
+pub fn join_default(id: str, label: str, steps: Vec<str>, outcome: JoinOutcome) -> JoinSpec {
+    JoinSpec { id: id.clone(), label: label.clone(), order: .Default, steps: steps.clone(), outcome }
+}
+
+pub fn join_last(id: str, label: str, steps: Vec<str>, outcome: JoinOutcome) -> JoinSpec {
+    JoinSpec { id: id.clone(), label: label.clone(), order: .Last, steps: steps.clone(), outcome }
+}
+
+/// A registered `onWillShutdown` listener: joins it makes, and whether it calls `e.force()`.
+@derive(Eq, Show)
+pub struct WillShutdownListener {
+    pub id: u64 = 0u64
+    pub joins: Vec<JoinSpec> = [],
+    pub force: bool = false,
+}
+
+/// Record of one `onWillShutdown` fire.
+@derive(Eq, Show)
+pub struct WillShutdownFire {
+    pub reason: ShutdownReason = .Quit
+    /// Value of `lifecycleService.willShutdown` observed inside the `onWillShutdown` listeners.
+    pub will_shutdown_at_fire: bool = false,
+    /// `e.joiners()` snapshot after all listeners ran, before any joiner settles.
+    pub joiners_at_fire: Vec<JoinerInfo> = [],
+    pub token_cancelled: bool = false,
+}
+
+/// Listener kinds; `ListenerHandle` maps to the emitter that owns the registration.
+@derive(Copy, Eq, Show)
+pub enum ListenerKind {
+    BeforeShutdown,
+    WillShutdown,
+    DidShutdown,
+    BeforeShutdownError,
+    ShutdownVeto,
+}
+
+/// Disposable returned by `on_before_shutdown` / `on_will_shutdown` etc.
+@derive(Copy, Eq, Show)
+pub struct ListenerHandle {
+    pub id: u64 = 0u64,
+    pub kind: ListenerKind = .BeforeShutdown,
+}
+
+/// One `onWillShutdown` joiner as tracked in `pendingJoiners`.
+@derive(Eq, Show)
+pub struct PendingJoiner {
+    pub id: str = "",
+    pub label: str = "",
+}
+
+// ---------------------------------------------------------------------------
+// AbstractLifecycleService + NativeLifecycleService state machine
+// ---------------------------------------------------------------------------
+
+/// Port of `AbstractLifecycleService` (common/lifecycleService.ts) together with the renderer
+/// shutdown handlers from `NativeLifecycleService` (electron-browser/lifecycleService.ts):
+/// `handleBeforeShutdown`, `handleWillShutdown`, `handleBeforeShutdownError`,
+/// `onShutdownVeto` and `onDidShutdown`.
+pub struct WorkbenchLifecycleService {
+    // --- AbstractLifecycleService ---
+    pub storage: WorkbenchStorage = WorkbenchStorage {},
+    pub startup_kind: StartupKind = .NewWindow,
+    pub phase: LifecyclePhase = .Starting,
+    pub will_shutdown: bool = false,
+    /// `protected shutdownReason`.
+    pub shutdown_reason: Option<ShutdownReason> = .None,
+    /// `phaseWhen` barriers: phases that `when()` is currently waiting on.
+    pub phase_waiters: Vec<LifecyclePhase> = [],
+
+    // Emitters, observed through these ordered logs.
+    pub before_shutdown_events: Vec<BeforeShutdownEvent> = [],
+    pub before_shutdown_error_events: Vec<BeforeShutdownErrorEvent> = [],
+    pub shutdown_veto_events: u64 = 0u64,
+    pub did_shutdown_events: u64 = 0u64,
+    pub will_shutdown_events: Vec<WillShutdownFire> = [],
+
+    // Listener tables.
+    pub next_listener_id: u64 = 1u64,
+    pub before_listeners: Vec<BeforeShutdownListener> = [],
+    pub will_listeners: Vec<WillShutdownListener> = [],
+    pub did_listener_ids: Vec<u64> = [],
+    pub veto_listener_ids: Vec<u64> = [],
+    pub error_listener_ids: Vec<u64> = [],
+
+    // handleBeforeShutdown bookkeeping.
+    /// Ids of promises still pending when the long-running warning would fire.
+    pub pending_veto_ids: Vec<str> = [],
+    /// Calls observed while handling a before-shutdown event, in execution order:
+    /// `veto:<id>` when a listener's `e.veto` executor runs, `final:<id>` when the final
+    /// veto function is actually invoked (only after the first-stage vetos did not veto).
+    pub veto_call_log: Vec<str> = [],
+    /// Upstream throws on a second `finalVeto`; the port records the thrown message here.
+    pub final_veto_errors: Vec<str> = [],
+    /// Upstream records `onBeforeShutdown` long-running warnings through the log service.
+    pub before_shutdown_warning_fired: bool = false,
+    pub will_shutdown_warning_fired: bool = false,
+
+    // handleWillShutdown bookkeeping.
+    pub pending_joiners: Vec<PendingJoiner> = [],
+    /// Joiner ids whose function was actually invoked (for `Last`, only after defaults).
+    pub joiners_invoked: Vec<str> = [],
+    /// Ordered effects pushed by joined operations (`JoinSpec.steps`).
+    pub join_order: Vec<str> = [],
+    /// Token cancellation induced by `e.force()`.
+    pub token_cancelled: bool = false,
+
+    // Logs (ILogService).
+    pub trace_logs: Vec<str> = [],
+    pub info_logs: Vec<str> = [],
+    pub warn_logs: Vec<str> = [],
+    pub error_logs: Vec<str> = [],
+}
+
+/// `WorkbenchLifecycleService` constructor: resolves the startup kind from storage and installs
+/// the `onWillSaveState` listener that persists `shutdownReason` on SHUTDOWN.
+pub fn WorkbenchLifecycleService.new() -> WorkbenchLifecycleService {
+    WorkbenchLifecycleService.new_with_storage(WorkbenchStorage {})
+}
+
+/// Creates the service on top of an existing modeled storage service (the previous window's
+/// saved shutdown reason lives there).
+pub fn WorkbenchLifecycleService.new_with_storage(storage: WorkbenchStorage) -> WorkbenchLifecycleService {
+    let s = WorkbenchLifecycleService { storage: storage.clone() }
+    let kind = s.resolve_startup_kind()
+    s.startup_kind = kind
+    s
+}
+
+/// `resolveStartupKind`: `doResolveStartupKind() ?? StartupKind.NewWindow`.
+fn WorkbenchLifecycleService.resolve_startup_kind(mut s: WorkbenchLifecycleService) -> StartupKind {
+    let resolved = s.do_resolve_startup_kind()
+    let kind = match resolved {
+        .Some(k) => k
+        .None => .NewWindow
+    }
+    s.trace_logs.push("[lifecycle] starting up (startup kind: ${startup_kind_value(kind)})".clone())
+    kind
+}
+
+/// `doResolveStartupKind`: read and reset `LAST_SHUTDOWN_REASON_KEY`, convert RELOAD -> ReloadedWindow
+/// and LOAD -> ReopenedWindow.
+pub fn WorkbenchLifecycleService.do_resolve_startup_kind(mut s: WorkbenchLifecycleService) -> Option<StartupKind> {
+    let last = s.storage.get_number(LAST_SHUTDOWN_REASON_KEY.clone(), .Workspace)
+    s.storage.remove(LAST_SHUTDOWN_REASON_KEY.clone(), .Workspace)
+    match last {
+        .Some(v) => match shutdown_reason_from_value(v) {
+            .Some(.Reload) => .Some(.ReloadedWindow)
+            .Some(.Load) => .Some(.ReopenedWindow)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// Mirrors the registered `storageService.onWillSaveState` listener: when the reason is
+/// `SHUTDOWN`, store `shutdownReason` under the workspace/machine entry.
+pub fn WorkbenchLifecycleService.on_will_save_state(mut s: WorkbenchLifecycleService,
+    reason: WillSaveStateReason) {
+    s.storage.save_state_events.push(reason)
+    if reason == .Shutdown {
+        s.storage.store_number(LAST_SHUTDOWN_REASON_KEY.clone(), match s.shutdown_reason {
+            .Some(r) => .Some(shutdown_reason_value(r))
+            .None => .None
+        }, .Workspace, .Machine)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase and when()
+// ---------------------------------------------------------------------------
+
+/// `set phase(value)` / `when(phase)`. Returns `.None` on success (same phase is a no-op) and
+/// `.Some("Lifecycle cannot go backwards")` for a lower phase; state is left unchanged.
+pub fn WorkbenchLifecycleService.set_phase(mut s: WorkbenchLifecycleService,
+    value: LifecyclePhase) -> Option<str> {
+    if lifecycle_phase_value(value) < lifecycle_phase_value(s.phase) {
+        return .Some("Lifecycle cannot go backwards".clone())
+    }
+    if s.phase == value {
+        return .None
+    }
+    s.trace_logs.push("lifecycle: phase changed (value: ${lifecycle_phase_value(value)})".clone())
+    s.phase = value
+    // Open and delete only the barrier keyed by the phase we just reached.
+    let kept: Vec<LifecyclePhase> = []
+    for waiting in s.phase_waiters {
+        if waiting == value {
+            s.trace_logs.push("lifecycle: phase barrier opened (${lifecycle_phase_to_string(value)})".clone())
+        } else {
+            kept.push(waiting)
+        }
+    }
+    s.phase_waiters = kept
+    .None
+}
+
+/// `when(phase)`: true resolves immediately (phase already reached or earlier); false means the
+/// caller is parked on `phase`'s barrier, or joins the existing barrier for that phase.
+pub fn WorkbenchLifecycleService.when(mut s: WorkbenchLifecycleService, phase: LifecyclePhase) -> bool {
+    if lifecycle_phase_value(phase) <= lifecycle_phase_value(s.phase) {
+        return true
+    }
+    let present = false
+    for waiting in s.phase_waiters {
+        if waiting == phase { present = true }
+    }
+    if !present {
+        s.phase_waiters.push(phase)
+    }
+    false
+}
+
+/// True while a barrier for `phase` is still open (a `when(phase)` would park).
+pub fn WorkbenchLifecycleService.is_waiting(s: WorkbenchLifecycleService, phase: LifecyclePhase) -> bool {
+    for waiting in s.phase_waiters {
+        if waiting == phase { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Listener registration / disposal
+// ---------------------------------------------------------------------------
+
+pub fn WorkbenchLifecycleService.on_before_shutdown(mut s: WorkbenchLifecycleService,
+    vetos: Vec<VetoSpec>, final_veto: Option<FinalVetoSpec>) -> ListenerHandle {
+    let id = s.next_listener_id
+    s.next_listener_id += 1u64
+    s.before_listeners.push(BeforeShutdownListener { id, vetos: vetos.clone(), final_veto: final_veto.clone() })
+    ListenerHandle { id, kind: .BeforeShutdown }
+}
+
+pub fn WorkbenchLifecycleService.on_will_shutdown(mut s: WorkbenchLifecycleService,
+    joins: Vec<JoinSpec>, force: bool) -> ListenerHandle {
+    let id = s.next_listener_id
+    s.next_listener_id += 1u64
+    s.will_listeners.push(WillShutdownListener { id, joins: joins.clone(), force })
+    ListenerHandle { id, kind: .WillShutdown }
+}
+
+pub fn WorkbenchLifecycleService.on_did_shutdown(mut s: WorkbenchLifecycleService) -> ListenerHandle {
+    let id = s.next_listener_id
+    s.next_listener_id += 1u64
+    s.did_listener_ids.push(id)
+    ListenerHandle { id, kind: .DidShutdown }
+}
+
+pub fn WorkbenchLifecycleService.on_before_shutdown_error(mut s: WorkbenchLifecycleService) -> ListenerHandle {
+    let id = s.next_listener_id
+    s.next_listener_id += 1u64
+    s.error_listener_ids.push(id)
+    ListenerHandle { id, kind: .BeforeShutdownError }
+}
+
+pub fn WorkbenchLifecycleService.on_shutdown_veto(mut s: WorkbenchLifecycleService) -> ListenerHandle {
+    let id = s.next_listener_id
+    s.next_listener_id += 1u64
+    s.veto_listener_ids.push(id)
+    ListenerHandle { id, kind: .ShutdownVeto }
+}
+
+/// Disposes a listener handle returned above (upstream `disposables.add(...)` / `.dispose()`).
+pub fn WorkbenchLifecycleService.dispose_listener(mut s: WorkbenchLifecycleService,
+    handle: ListenerHandle) -> bool {
+    match handle.kind {
+        .BeforeShutdown => {
+            let kept: Vec<BeforeShutdownListener> = []
+            for l in s.before_listeners {
+                if l.id != handle.id { kept.push(l.clone()) }
+            }
+            let existed = kept.len() != s.before_listeners.len()
+            s.before_listeners = kept
+            existed
+        }
+        .WillShutdown => {
+            let kept: Vec<WillShutdownListener> = []
+            for l in s.will_listeners {
+                if l.id != handle.id { kept.push(l.clone()) }
+            }
+            let existed = kept.len() != s.will_listeners.len()
+            s.will_listeners = kept
+            existed
+        }
+        .DidShutdown => {
+            let kept: Vec<u64> = []
+            for x in s.did_listener_ids {
+                if x != handle.id { kept.push(x) }
+            }
+            let existed = kept.len() != s.did_listener_ids.len()
+            s.did_listener_ids = kept
+            existed
+        }
+        .BeforeShutdownError => {
+            let kept: Vec<u64> = []
+            for x in s.error_listener_ids {
+                if x != handle.id { kept.push(x) }
+            }
+            let existed = kept.len() != s.error_listener_ids.len()
+            s.error_listener_ids = kept
+            existed
+        }
+        .ShutdownVeto => {
+            let kept: Vec<u64> = []
+            for x in s.veto_listener_ids {
+                if x != handle.id { kept.push(x) }
+            }
+            let existed = kept.len() != s.veto_listener_ids.len()
+            s.veto_listener_ids = kept
+            existed
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// onBeforeShutdown / veto handling (NativeLifecycleService.handleBeforeShutdown)
+// ---------------------------------------------------------------------------
+
+/// Fires `onBeforeShutdown` with `{ reason, willRestart }` (upstream defaults willRestart to
+/// false through `!!reply.willRestart`), runs all vetos and the optional final veto, and returns
+/// true when shutdown is vetoed. Errors in async vetos fire `onBeforeShutdownError` and veto.
+pub fn WorkbenchLifecycleService.handle_before_shutdown(mut s: WorkbenchLifecycleService,
+    reason: ShutdownReason, will_restart: bool) -> bool {
+    // Snapshot listeners: upstream iterates the emitter's current listener list.
+    let listeners = s.before_listeners.clone()
+
+    let vetos: Vec<VetoSpec> = []
+    let final_veto: Option<FinalVetoSpec> = .None
+    let final_veto_id = "".clone()
+
+    let i: u64 = 0u64
+    while i < listeners.len() {
+        let l = listeners[i].clone()
+        s.before_shutdown_events.push(BeforeShutdownEvent { reason, will_restart })
+        // e.veto(value, id): immediate true logs instantly; async ones are tracked in
+        // pendingVetos until they settle. Upstream's listener calls veto synchronously while
+        // the event is being fired, so every listener contributes to the same lists.
+        for v in l.vetos {
+            vetos.push(v.clone())
+            s.veto_call_log.push("veto:${v.id}".clone())
+            match v.kind {
+                .Immediate(true) => s.info_logs.push("[lifecycle]: Shutdown was prevented (id: ${v.id})".clone())
+                .Immediate(false) => {}
+                .Resolved(true) => s.info_logs.push("[lifecycle]: Shutdown was prevented (id: ${v.id})".clone())
+                .Resolved(false) => {}
+                .Rejected => {}
+            }
+        }
+        match l.final_veto {
+            .Some(f) => {
+                if final_veto == .None {
+                    final_veto_id = f.id.clone()
+                    final_veto = .Some(f.clone())
+                } else {
+                    // Upstream throws from inside fire(); abort the handler by recording the
+                    // same message and returning a veto (the exception would reject the call).
+                    s.final_veto_errors.push("[lifecycle]: Final veto is already defined (id: ${f.id})".clone())
+                    return true
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+
+    // First: run the list of vetos, `handleVetos(vetos, onError)`.
+    // (a) an immediate `true` wins at once, without evaluating final veto.
+    for v in vetos {
+        if v.kind is .Immediate(true) {
+            return true
+        }
+    }
+    // (b) async vetos run in parallel; any resolved true or rejection sets lazyValue.
+    let veto = false
+    for v in vetos {
+        match v.kind {
+            .Resolved(true) => { veto = true }
+            .Rejected => {
+                veto = true
+                s.handle_before_shutdown_error("Fail".clone(), reason)
+            }
+            _ => {}
+        }
+    }
+    if veto {
+        return true
+    }
+
+    // Second: the final veto, if one was registered. Errors are treated as a veto.
+    match final_veto {
+        .Some(f) => {
+            s.pending_veto_ids.push(final_veto_id.clone())
+            s.veto_call_log.push("final:${final_veto_id}".clone())
+            match f.kind {
+                .Immediate(value) | .Resolved(value) => {
+                    if value {
+                        s.info_logs.push("[lifecycle]: Shutdown was prevented by final veto (id: ${final_veto_id})".clone())
+                        return true
+                    }
+                }
+                .Rejected => {
+                    s.handle_before_shutdown_error("Fail".clone(), reason)
+                    return true
+                }
+            }
+            s.pending_veto_ids = remove_str(s.pending_veto_ids, final_veto_id.clone())
+        }
+        .None => {}
+    }
+    false
+}
+
+/// Convenience matching upstream's optional `willRestart` (defaults to false).
+pub fn WorkbenchLifecycleService.handle_before_shutdown_default(mut s: WorkbenchLifecycleService,
+    reason: ShutdownReason) -> bool {
+    s.handle_before_shutdown(reason, false)
+}
+
+/// `handleBeforeShutdownError`: log `error` and fire `onBeforeShutdownError({ reason, error })`.
+fn WorkbenchLifecycleService.handle_before_shutdown_error(mut s: WorkbenchLifecycleService,
+    error: str, reason: ShutdownReason) {
+    s.error_logs.push("[lifecycle]: Error during before-shutdown phase (error: ${error})".clone())
+    s.before_shutdown_error_events.push(BeforeShutdownErrorEvent { reason, error: error.clone() })
+}
+
+priv fn remove_str(items: Vec<str>, target: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    for x in items {
+        if x != target { kept.push(x.clone()) }
+    }
+    kept
+}
+
+/// Renderer IPC `vscode:onBeforeUnload`: collects vetos; a veto fires `onShutdownVeto` and sends
+/// the cancel reply; no veto records `shutdownReason` and sends the ok reply. Returns the veto.
+pub fn WorkbenchLifecycleService.request_before_unload(mut s: WorkbenchLifecycleService,
+    reason: ShutdownReason, will_restart: bool) -> bool {
+    let veto = s.handle_before_shutdown(reason, will_restart)
+    if veto {
+        s.shutdown_veto_events += 1u64
+    } else {
+        s.shutdown_reason = .Some(reason)
+    }
+    veto
+}
+
+// ---------------------------------------------------------------------------
+// onWillShutdown / joiners (NativeLifecycleService.handleWillShutdown)
+// ---------------------------------------------------------------------------
+
+/// Fires `onWillShutdown` with `willShutdown = true`, invokes default joiners first and last
+/// joiners afterwards, awaits them, logs errors without aborting, and clears pending joiners.
+/// Returns true when shutdown was forced (token cancelled) during the event.
+pub fn WorkbenchLifecycleService.handle_will_shutdown(mut s: WorkbenchLifecycleService,
+    reason: ShutdownReason) -> bool {
+    s.will_shutdown = true
+    let listeners = s.will_listeners.clone()
+
+    let default_joins: Vec<JoinSpec> = []
+    let last_joins: Vec<JoinSpec> = []
+    let all_joins: Vec<JoinSpec> = []
+    let force = false
+
+    // Fire `_onWillShutdown`: listeners register joiners and may call force().
+    let i: u64 = 0u64
+    while i < listeners.len() {
+        let l = listeners[i].clone()
+        if l.force { force = true }
+        for j in l.joins {
+            s.pending_joiners.push(PendingJoiner { id: j.id.clone(), label: j.label.clone() })
+            all_joins.push(j.clone())
+            if j.order is .Last {
+                last_joins.push(j.clone())
+            } else {
+                default_joins.push(j.clone())
+            }
+        }
+        i += 1u64
+    }
+
+    // e.joiners() returns pending joiners in registration order while the event is firing.
+    let snapshot: Vec<JoinerInfo> = []
+    for j in all_joins {
+        snapshot.push(JoinerInfo { id: j.id.clone(), label: j.label.clone(), order: j.order })
+    }
+
+    if force {
+        s.token_cancelled = true
+    }
+    s.will_shutdown_events.push(WillShutdownFire {
+        reason,
+        will_shutdown_at_fire: s.will_shutdown,
+        joiners_at_fire: snapshot.clone(),
+        token_cancelled: s.token_cancelled,
+    })
+
+    // First phase: default joiners. If forced, `raceCancellation(Promises.settled(joiners),
+    // token)` rejects immediately with the cancellation error.
+    if s.token_cancelled {
+        s.error_logs.push("[lifecycle]: Error during will-shutdown phase in default joiners (error: Canceled)".clone())
+        s.error_logs.push("[lifecycle]: Error during will-shutdown phase in last joiners (error: Canceled)".clone())
+    } else {
+        let default_error = false
+        for j in default_joins {
+            s.invoke_joiner(j)
+            if j.outcome is .Rejected { default_error = true }
+            s.pending_joiners = remove_pending(s.pending_joiners, j.id.clone(), j.label.clone())
+        }
+        if default_error {
+            s.error_logs.push("[lifecycle]: Error during will-shutdown phase in default joiners (error: Fail)".clone())
+        }
+
+        // Second phase: last joiners are invoked only now; a function closure is deferred until
+        // after the default phase settled.
+        let last_error = false
+        for j in last_joins {
+            s.invoke_joiner(j)
+            if j.outcome is .Rejected { last_error = true }
+            s.pending_joiners = remove_pending(s.pending_joiners, j.id.clone(), j.label.clone())
+        }
+        if last_error {
+            s.error_logs.push("[lifecycle]: Error during will-shutdown phase in last joiners (error: Fail)".clone())
+        }
+    }
+
+    s.pending_joiners = []
+    s.token_cancelled
+}
+
+priv fn WorkbenchLifecycleService.invoke_joiner(mut s: WorkbenchLifecycleService, j: JoinSpec) {
+    s.joiners_invoked.push(j.id.clone())
+    for step in j.steps {
+        s.join_order.push(step.clone())
+    }
+}
+
+priv fn remove_pending(pending: Vec<PendingJoiner>, id: str, label: str) -> Vec<PendingJoiner> {
+    let kept: Vec<PendingJoiner> = []
+    let removed = false
+    for p in pending {
+        if !removed && p.id == id && p.label == label {
+            removed = true
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    kept
+}
+
+/// Renderer IPC `vscode:onWillUnload`: handle will-shutdown, then fire `onDidShutdown`.
+pub fn WorkbenchLifecycleService.request_will_unload(mut s: WorkbenchLifecycleService,
+    reason: ShutdownReason) -> bool {
+    let forced = s.handle_will_shutdown(reason)
+    s.did_shutdown_events += 1u64
+    forced
+}
+
+// ---------------------------------------------------------------------------
+// UnattendedRestartService (common/unattendedRestart.ts)
+// ---------------------------------------------------------------------------
+
+/// `UnattendedRestartCheckResult`: no blocker, a string blocker id, or an id with detail.
+@derive(Eq, Show)
+pub struct UnattendedRestartBlocker {
+    pub id: str = "",
+    pub detail: str = "",
+}
+
+/// Declarative participant check. `Timeout` never answers (the awaited Promise in upstream never
+/// settles), `Failure` throws synchronously/asynchronously and becomes `participant.error`.
+@derive(Eq, Show)
+pub enum UnattendedCheck {
+    Clear,
+    /// Plain string blocker id, without detail.
+    BlockerId(str),
+    /// `{ id, detail }` blocker.
+    Blocker(UnattendedRestartBlocker),
+    Failure,
+    Timeout,
+}
+
+@derive(Eq, Show)
+pub struct UnattendedParticipant {
+    pub id: u64 = 0u64,
+    pub check: UnattendedCheck = .Clear,
+}
+
+/// Handle returned by `registerParticipant`; `dispose_participant` forgets the participant.
+@derive(Copy, Eq, Show)
+pub struct ParticipantHandle {
+    pub id: u64 = 0u64,
+    pub disposed: bool = false,
+}
+
+/// `IUnattendedRestartReadiness`: sorted stable blocker ids plus optional per-id details.
+@derive(Eq, Show)
+pub struct UnattendedRestartReadiness {
+    pub blockers: Vec<str> = [],
+    pub details: Vec<(str, str)> = [],
+}
+
+pub fn UnattendedRestartReadiness.detail(r: UnattendedRestartReadiness, id: str) -> Option<str> {
+    for d in r.details {
+        if d.0 == id { return .Some(d.1.clone()) }
+    }
+    .None
+}
+
+/// `describeUnattendedRestartBlockers`: `id` or `id (detail)`, joined with `, `.
+pub fn describe_unattended_restart_blockers(blockers: Vec<str>, details: Vec<(str, str)>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < blockers.len() {
+        let id = blockers[i].clone()
+        let detail = ""
+        for d in details {
+            if d.0 == id { detail = d.1.clone() }
+        }
+        let part = if detail.len() > 0u64 { "${id} (${detail})" } else { id.clone() }
+        out = if i == 0u64 { part } else { "${out}, ${part}" }
+        i += 1u64
+    }
+    out
+}
+
+pub struct UnattendedRestartService {
+    pub participants: Vec<UnattendedParticipant> = [],
+    pub next_participant_id: u64 = 1u64,
+    /// Participant ids whose check token was cancelled (`cts.dispose(true)` after a timeout or
+    /// completion).
+    pub cancelled_tokens: Vec<u64> = [],
+    /// Ids whose check timed out and therefore had its token cancelled while still running.
+    pub timed_out: Vec<u64> = [],
+    pub last_logged_blockers: str = "",
+    pub info_logs: Vec<str> = [],
+    pub error_logs: Vec<str> = [],
+    pub calls: u64 = 0u64,
+}
+
+pub fn UnattendedRestartService.new() -> UnattendedRestartService {
+    UnattendedRestartService {}
+}
+
+/// `registerParticipant`: returns a disposable handle. Registration order is preserved.
+pub fn UnattendedRestartService.register_participant(mut s: UnattendedRestartService,
+    check: UnattendedCheck) -> ParticipantHandle {
+    let id = s.next_participant_id
+    s.next_participant_id += 1u64
+    s.participants.push(UnattendedParticipant { id, check: check.clone() })
+    ParticipantHandle { id, disposed: false }
+}
+
+/// `disposable.dispose()`: forgets the participant; later checks no longer include it.
+pub fn UnattendedRestartService.dispose_participant(mut s: UnattendedRestartService,
+    handle: ParticipantHandle) -> bool {
+    let kept: Vec<UnattendedParticipant> = []
+    for p in s.participants {
+        if p.id != handle.id { kept.push(p.clone()) }
+    }
+    let existed = kept.len() != s.participants.len()
+    s.participants = kept
+    existed
+}
+
+/// `canRestartUnattended`: checks all participants in parallel (in registration order),
+/// collects unique sorted blockers (failures -> `participant.error`, timeouts ->
+/// `participant.timeout` with token cancellation), concatenates details for repeated ids with
+/// `; `, and logs only when the described summary changes.
+pub fn UnattendedRestartService.can_restart_unattended(mut s: UnattendedRestartService) -> UnattendedRestartReadiness {
+    s.calls += 1u64
+    let ids: Vec<str> = []
+    let details: Vec<(str, str)> = []
+
+    let checks = s.participants.clone()
+    for p in checks {
+        let outcome = s.check_participant(p)
+        match outcome {
+            .None => {}
+            .Some(res) => {
+                let id = res.id.clone()
+                let found = contains_str(ids, id.clone())
+                if !found { ids.push(id.clone()) }
+                if res.detail.len() > 0u64 {
+                    let existing: Option<u64> = .None
+                    let di: u64 = 0u64
+                    while di < details.len() {
+                        if details[di].0 == id { existing = .Some(di); break }
+                        di += 1u64
+                    }
+                    match existing {
+                        .Some(at) => {
+                            let old = details[at].1.clone()
+                            details[at] = (id.clone(), "${old}; ${res.detail}")
+                        }
+                        .None => details.push((id.clone(), res.detail.clone()))
+                    }
+                }
+            }
+        }
+    }
+
+    let blockers = sorted_strings(ids)
+    let sorted_details = sorted_details(details)
+
+    let summary = describe_unattended_restart_blockers(blockers.clone(), sorted_details.clone())
+    if summary != s.last_logged_blockers {
+        s.last_logged_blockers = summary.clone()
+        if blockers.len() > 0u64 {
+            s.info_logs.push("[unattended restart] blocked by: ${summary}".clone())
+        } else {
+            s.info_logs.push("[unattended restart] no longer blocked".clone())
+        }
+    }
+
+    UnattendedRestartReadiness { blockers, details: sorted_details }
+}
+
+/// Runs one participant's check and maps its result to `UnattendedRestartCheckResult`.
+/// Timeouts cancel the participant token; failures log `[unattended restart] participant failed`.
+fn UnattendedRestartService.check_participant(mut s: UnattendedRestartService,
+    p: UnattendedParticipant) -> Option<UnattendedRestartBlocker> {
+    let check = p.check.clone()
+    match check {
+        .Clear => {
+            s.cancelled_tokens.push(p.id)
+            .None
+        }
+        .BlockerId(id) => {
+            s.cancelled_tokens.push(p.id)
+            .Some(UnattendedRestartBlocker { id: id.clone(), detail: "".clone() })
+        }
+        .Blocker(b) => {
+            s.cancelled_tokens.push(p.id)
+            .Some(b.clone())
+        }
+        .Failure => {
+            s.cancelled_tokens.push(p.id)
+            s.error_logs.push("[unattended restart] participant failed".clone())
+            .Some(UnattendedRestartBlocker { id: "participant.error".clone(), detail: "" })
+        }
+        .Timeout => {
+            s.timed_out.push(p.id)
+            s.cancelled_tokens.push(p.id)
+            .Some(UnattendedRestartBlocker { id: "participant.timeout".clone(), detail: "" })
+        }
+    }
+}
+
+priv fn contains_str(items: Vec<str>, want: str) -> bool {
+    for x in items {
+        if x == want { return true }
+    }
+    false
+}
+
+priv fn sorted_strings(items: Vec<str>) -> Vec<str> {
+    let out = items.clone()
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].clone() > key.clone() {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+priv fn sorted_details(items: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out = items.clone()
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].0.clone() > key.0.clone() {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}

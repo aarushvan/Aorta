@@ -1,0 +1,585 @@
+/// Indentation style and tab-size detection for Aorta documents.
+///
+/// Detection is a bounded lexical sample of the first non-blank lines. It never parses a
+/// language and never changes the text.
+///
+/// Style: each non-blank, indented line votes once, by its first leading whitespace byte. A
+/// leading tab votes for `.Tabs`; a leading space votes for `.Spaces`. Mixed indentation still
+/// votes once by the byte it starts with. A strict majority whose rounded percentage reaches
+/// `min_style_confidence` wins; a tie or a weaker majority falls back to
+/// `default_insert_spaces`.
+///
+/// Tab size: consecutive sampled non-blank lines that both have tab-free leading whitespace
+/// (spaces only, including no indentation at all) contribute the absolute difference of their
+/// space counts when that difference lies in `min_tab_size..=max_tab_size`. The most frequent
+/// difference is the tab size when its rounded share of all counted differences reaches
+/// `min_tab_size_confidence` and no other size ties it. Otherwise `default_tab_size` is used.
+/// A line with a tab in its indentation breaks that adjacency, and tab-size detection is not
+/// attempted when the winning style is `.Tabs` (tab width cannot be read from tab indentation).
+///
+/// Everything is plain owned scalar data and meets `std.Storable`; no handles exist.
+namespace aorta.indentdetect
+
+/// Tab size used when detection has no confident answer.
+pub const DEFAULT_TAB_SIZE: u64 = 4
+/// Indentation style used when detection has no confident answer: spaces.
+pub const DEFAULT_INSERT_SPACES: bool = true
+/// Default number of non-blank lines sampled.
+pub const DEFAULT_MAX_LINES: u64 = 2000
+/// Default number of leading text bytes that may be sampled.
+pub const DEFAULT_MAX_BYTES: u64 = 262144
+/// Default minimum share, in percent, for a style or tab-size answer to be trusted.
+pub const DEFAULT_MIN_CONFIDENCE: u64 = 60
+/// Smallest accepted delta and tab size for tab-size detection.
+pub const MIN_TAB_SIZE: u64 = 1
+/// Largest tab size `Options` and the result can carry.
+pub const MAX_TAB_SIZE: u64 = 16
+/// Default largest line delta considered as a tab-size candidate.
+pub const DEFAULT_MAX_DELTA: u64 = 8
+
+/// Tuning for `detect_with`. Defaults are the values `detect` uses.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// Tab size returned when tab-size detection falls back. 0 means `DEFAULT_TAB_SIZE`;
+    /// values above `MAX_TAB_SIZE` are clamped.
+    pub default_tab_size: u64 = DEFAULT_TAB_SIZE
+    /// Style returned when style detection falls back.
+    pub default_insert_spaces: bool = DEFAULT_INSERT_SPACES
+    /// Minimum percent (0 to 100) of indented lines that must agree on the winning style.
+    pub min_style_confidence: u64 = DEFAULT_MIN_CONFIDENCE
+    /// Minimum percent (0 to 100) of counted line deltas that must agree on the winning size.
+    pub min_tab_size_confidence: u64 = DEFAULT_MIN_CONFIDENCE
+    /// Non-blank lines sampled from the start of the text. 0 samples nothing.
+    pub max_lines: u64 = DEFAULT_MAX_LINES
+    /// Leading bytes of the text that may be sampled. 0 samples nothing.
+    pub max_bytes: u64 = DEFAULT_MAX_BYTES
+    /// Smallest line delta counted as a tab-size candidate (raised to at least 1).
+    pub min_tab_size: u64 = MIN_TAB_SIZE
+    /// Largest line delta counted as a tab-size candidate (clamped to `MAX_TAB_SIZE`, and
+    /// raised to `min_tab_size` when given a smaller value).
+    pub max_tab_size: u64 = DEFAULT_MAX_DELTA
+}
+
+/// Indentation style of a detection result.
+@derive(Copy, Eq, Show)
+pub enum IndentStyle {
+    Spaces,
+    Tabs,
+}
+
+/// Result of one indentation detection pass.
+///
+/// `insert_spaces` and `tab_size` are the values to apply. `*_fallback` says that value came
+/// from the matching default because no confident answer was found. `*_confidence` is the
+/// rounded percent support of the leading vote (0 when nothing was counted), including when
+/// the leading vote lost a tie or missed the threshold and a fallback default was returned.
+@derive(Copy, Eq, Show)
+pub struct Detection {
+    /// True apply spaces for one level; false apply a tab.
+    pub insert_spaces: bool,
+    /// Tab width or number of spaces for one level, 1 to 16.
+    pub tab_size: u64,
+    /// Percent of indented lines behind the leading style vote, 0 to 100.
+    pub style_confidence: u64,
+    /// Percent of counted deltas behind the leading tab-size vote, 0 to 100.
+    pub tab_size_confidence: u64,
+    /// True when `insert_spaces` is `default_insert_spaces` because of fallback.
+    pub style_fallback: bool,
+    /// True when `tab_size` is `default_tab_size` because of fallback.
+    pub tab_size_fallback: bool,
+    /// Non-blank lines sampled.
+    pub sampled_lines: u64,
+    /// Sampled lines with leading whitespace (tab_lines + space_lines).
+    pub indented_lines: u64,
+    /// Sampled lines whose first leading whitespace byte is a tab.
+    pub tab_lines: u64,
+    /// Sampled lines whose first leading whitespace byte is a space.
+    pub space_lines: u64,
+    /// Line deltas counted as tab-size candidates (0 when the result uses tabs).
+    pub delta_votes: u64,
+}
+
+priv fn clamp_confidence(percent: u64) -> u64 {
+    if percent > 100 { 100 } else { percent }
+}
+
+priv fn normalise(options: Options) -> Options {
+    let default_size = if options.default_tab_size == 0 {
+        DEFAULT_TAB_SIZE
+    } else if options.default_tab_size > MAX_TAB_SIZE {
+        MAX_TAB_SIZE
+    } else {
+        options.default_tab_size
+    }
+    let lo = options.min_tab_size
+    if lo < MIN_TAB_SIZE { lo = MIN_TAB_SIZE }
+    if lo > MAX_TAB_SIZE { lo = MAX_TAB_SIZE }
+    let hi = options.max_tab_size
+    if hi < lo { hi = lo }
+    if hi > MAX_TAB_SIZE { hi = MAX_TAB_SIZE }
+    Options {
+        default_tab_size: default_size,
+        default_insert_spaces: options.default_insert_spaces,
+        min_style_confidence: clamp_confidence(options.min_style_confidence),
+        min_tab_size_confidence: clamp_confidence(options.min_tab_size_confidence),
+        max_lines: options.max_lines,
+        max_bytes: options.max_bytes,
+        min_tab_size: lo,
+        max_tab_size: hi,
+    }
+}
+
+/// Rounded percentage of `part` in `total`; 0 when `total` is 0.
+priv fn percent(part: u64, total: u64) -> u64 {
+    if total == 0 { return 0 }
+    (part * 100 + total / 2) / total
+}
+
+/// Detect indentation with default options: fall back to 4 spaces, up to 2000 non-blank lines
+/// and 262144 leading bytes.
+pub fn detect(text: str) -> Detection {
+    detect_with(text, Options {})
+}
+
+/// Detect indentation with explicit options. Pure: scans at most `max_lines` non-blank lines
+/// within the first `max_bytes` bytes and allocates nothing.
+pub fn detect_with(text: str, options: Options) -> Detection {
+    let o = normalise(options)
+    let full = text.len()
+    let limit = if full < o.max_bytes { full } else { o.max_bytes }
+
+    let sampled = 0u64
+    let tab_lines = 0u64
+    let space_lines = 0u64
+    let votes: [u64; 17] = [0u64; 17]
+    let delta_votes = 0u64
+    let has_prev = false
+    let prev_space_only = false
+    let prev_width = 0u64
+
+    let i = 0u64
+    while i < limit && sampled < o.max_lines {
+        let spaces = 0u64
+        let tabs = 0u64
+        let p = i
+        // Only ASCII space and tab are indentation; every other byte starts content.
+        while p < limit && (text.byte(p) == 32u8 || text.byte(p) == 9u8) {
+            if text.byte(p) == 9u8 { tabs += 1 } else { spaces += 1 }
+            p += 1
+        }
+        let blank = p >= limit || text.byte(p) == 10u8 || text.byte(p) == 13u8
+        let q = p
+        while q < limit && text.byte(q) != 10u8 && text.byte(q) != 13u8 { q += 1 }
+        // LF, CRLF and a lone CR are each one line terminator.
+        let next = if q >= limit {
+            limit
+        } else if text.byte(q) == 13u8 {
+            if q + 1 < limit && text.byte(q + 1) == 10u8 { q + 2 } else { q + 1 }
+        } else {
+            q + 1
+        }
+        if !blank {
+            sampled += 1
+            if tabs > 0 && text.byte(i) == 9u8 {
+                tab_lines += 1
+            } else if spaces > 0 {
+                space_lines += 1
+            }
+            let space_only = tabs == 0
+            if has_prev && prev_space_only && space_only {
+                let delta = if spaces >= prev_width { spaces - prev_width } else { prev_width - spaces }
+                if delta >= o.min_tab_size && delta <= o.max_tab_size {
+                    votes[delta] += 1
+                    delta_votes += 1
+                }
+            }
+            prev_space_only = space_only
+            prev_width = spaces
+            has_prev = true
+        }
+        i = next
+    }
+
+    let indented = tab_lines + space_lines
+    let style_conf = 0u64
+    let insert_spaces = o.default_insert_spaces
+    let style_fallback = true
+    if indented > 0 {
+        let spaces_more = space_lines > tab_lines
+        let tabs_more = tab_lines > space_lines
+        let winner = if spaces_more { space_lines } else { tab_lines }
+        style_conf = percent(winner, indented)
+        // A tie is never confident, even when the threshold is lowered.
+        if (spaces_more || tabs_more) && style_conf >= o.min_style_confidence {
+            insert_spaces = spaces_more
+            style_fallback = false
+        }
+    }
+
+    let tab_size = o.default_tab_size
+    let tab_conf = 0u64
+    let tab_fallback = true
+    if insert_spaces && delta_votes > 0 {
+        let best_count = 0u64
+        let best_delta = 0u64
+        let tied = false
+        let d = o.min_tab_size
+        while d <= o.max_tab_size {
+            let count = votes[d]
+            if count > best_count {
+                best_count = count
+                best_delta = d
+                tied = false
+            } else if count == best_count && count > 0 {
+                tied = true
+            }
+            d += 1
+        }
+        if best_count > 0 {
+            tab_conf = percent(best_count, delta_votes)
+            if !tied && tab_conf >= o.min_tab_size_confidence {
+                tab_size = best_delta
+                tab_fallback = false
+            }
+        }
+    }
+
+    Detection {
+        insert_spaces: insert_spaces,
+        tab_size: tab_size,
+        style_confidence: style_conf,
+        tab_size_confidence: tab_conf,
+        style_fallback: style_fallback,
+        tab_size_fallback: tab_fallback,
+        sampled_lines: sampled,
+        indented_lines: indented,
+        tab_lines: tab_lines,
+        space_lines: space_lines,
+        delta_votes: if insert_spaces { delta_votes } else { 0 },
+    }
+}
+
+/// The detected indentation style, derived from `insert_spaces`.
+pub fn Detection.style(d: Detection) -> IndentStyle {
+    if d.insert_spaces { .Spaces } else { .Tabs }
+}
+
+/// The text of one indentation level: `"\t"` for tabs, otherwise `tab_size` spaces.
+pub fn Detection.indent_unit(d: Detection) -> str {
+    if d.insert_spaces { std.text.repeat(" ", d.tab_size) } else { "\t" }
+}
+
+/// True when both the style and the tab size were confidently detected (neither fell back).
+pub fn Detection.is_confident(d: Detection) -> bool {
+    !d.style_fallback && !d.tab_size_fallback
+}
+
+test "empty, whitespace-only and unindented text falls back to the defaults" {
+    let empty = Detection {
+        insert_spaces: true,
+        tab_size: 4,
+        style_confidence: 0,
+        tab_size_confidence: 0,
+        style_fallback: true,
+        tab_size_fallback: true,
+        sampled_lines: 0,
+        indented_lines: 0,
+        tab_lines: 0,
+        space_lines: 0,
+        delta_votes: 0,
+    }
+    assert detect("") == empty
+    assert detect("   \n\t\n\r\n  ") == empty
+    assert detect("a\n\n   \n\t\n") == Detection { sampled_lines: 1, ..empty }
+    let e = detect("")
+    assert e.style() == .Spaces && e.indent_unit() == "    " && !e.is_confident()
+
+    let plain = detect("one\ntwo\nthree")
+    assert plain.sampled_lines == 3 && plain.indented_lines == 0 && plain.delta_votes == 0
+    assert plain.insert_spaces && plain.tab_size == 4
+    assert plain.style_fallback && plain.tab_size_fallback
+    assert plain.style_confidence == 0 && plain.tab_size_confidence == 0
+
+    // Fallback values come from Options, not from the constants.
+    let custom = detect_with("one\ntwo", Options { default_tab_size: 8, default_insert_spaces: false })
+    assert custom.tab_size == 8 && !custom.insert_spaces
+    assert custom.style() == .Tabs && custom.indent_unit() == "\t"
+    assert custom.style_fallback && custom.tab_size_fallback
+}
+
+test "a four-space source file detects spaces and a four-column unit with full confidence" {
+    let text = "namespace demo\n\npub fn add(a: u64, b: u64) -> u64 {\n    // sum\n    let total = a + b\n    if total > 10 {\n        return total\n    }\n    total\n}\n"
+    let d = detect(text)
+    assert d == Detection {
+        insert_spaces: true,
+        tab_size: 4,
+        style_confidence: 100,
+        tab_size_confidence: 100,
+        style_fallback: false,
+        tab_size_fallback: false,
+        sampled_lines: 9,
+        indented_lines: 6,
+        tab_lines: 0,
+        space_lines: 6,
+        delta_votes: 4,
+    }
+    assert d.style() == .Spaces && d.indent_unit() == "    " && d.is_confident()
+}
+
+test "one, two, three and eight space indentation each give their own tab size" {
+    let one = detect("a\n b\n  c\n")
+    assert one.tab_size == 1 && one.tab_size_confidence == 100 && one.delta_votes == 2
+    assert one.indented_lines == 2 && one.sampled_lines == 3 && one.indent_unit() == " "
+
+    let two = detect("a\n  b\n    c\n      d\n        e\n")
+    assert two.tab_size == 2 && two.tab_size_confidence == 100 && two.delta_votes == 4
+    assert two.indented_lines == 4 && two.sampled_lines == 5 && two.indent_unit() == "  "
+
+    let three = detect("a\n   b\n      c\n         d\n")
+    assert three.tab_size == 3 && three.tab_size_confidence == 100 && three.delta_votes == 3
+    assert three.indented_lines == 3 && three.sampled_lines == 4 && three.indent_unit() == "   "
+
+    let eight = detect("a\n        b\n                c\n")
+    assert eight.tab_size == 8 && eight.tab_size_confidence == 100 && eight.delta_votes == 2
+    assert eight.indented_lines == 2 && eight.sampled_lines == 3 && eight.indent_unit() == "        "
+}
+
+test "mixed line deltas pick the most frequent step and report the rounded share" {
+    // Widths 0, 4, 8, 4, 6, 8, 4, 4, 0 give deltas 4, 4, 4, 2, 2, 4, 0, 4.
+    let text = "fn f() {\n    a\n        b\n    c\n      d\n        e\n    g\n    h\n}\n"
+    let d = detect(text)
+    assert d.insert_spaces && d.tab_size == 4
+    assert d.style_confidence == 100 && d.tab_size_confidence == 71
+    assert !d.style_fallback && !d.tab_size_fallback
+    assert d.sampled_lines == 9 && d.indented_lines == 7 && d.delta_votes == 7
+
+    // Widths 0, 4, 8, 11 give deltas 4, 4, 3: two of three votes is 67 percent.
+    let noisy = detect("a\n    b\n        c\n           d\n")
+    assert noisy.tab_size == 4 && noisy.tab_size_confidence == 67
+    assert noisy.delta_votes == 3 && noisy.indented_lines == 3
+    assert !noisy.tab_size_fallback
+}
+
+test "tab-indented files detect tabs and fall back for the unreadable tab width" {
+    let text = "fn f() {\n\tif x {\n\t\ty\n\t} else {\n\t\tz\n\t}\n}\n"
+    let d = detect(text)
+    assert d == Detection {
+        insert_spaces: false,
+        tab_size: 4,
+        style_confidence: 100,
+        tab_size_confidence: 0,
+        style_fallback: false,
+        tab_size_fallback: true,
+        sampled_lines: 7,
+        indented_lines: 5,
+        tab_lines: 5,
+        space_lines: 0,
+        delta_votes: 0,
+    }
+    assert d.style() == .Tabs && d.indent_unit() == "\t" && !d.is_confident()
+
+    let eight = detect_with(text, Options { default_tab_size: 8, default_insert_spaces: true })
+    assert !eight.insert_spaces && eight.tab_size == 8
+    assert !eight.style_fallback && eight.tab_size_fallback
+    assert eight.tab_size_confidence == 0 && eight.delta_votes == 0
+}
+
+test "style majority wins at the threshold, ties and weaker majorities fall back" {
+    // Three tab lines and two space lines: 60 percent for tabs, accepted at the default 60.
+    let tabs60 = "\ta\n\tb\n\tc\n  d\n    e\n"
+    let a = detect(tabs60)
+    assert !a.insert_spaces && a.style() == .Tabs
+    assert a.tab_lines == 3 && a.space_lines == 2 && a.indented_lines == 5
+    assert a.style_confidence == 60 && !a.style_fallback
+    assert a.tab_size == 4 && a.tab_size_fallback && a.tab_size_confidence == 0 && a.delta_votes == 0
+
+    // Raising the threshold to 61 turns the same file into a fallback to spaces; the space
+    // delta between the two space lines (2) is then usable and confidently gives 2.
+    let b = detect_with(tabs60, Options { min_style_confidence: 61 })
+    assert b.insert_spaces && b.style() == .Spaces && b.style_fallback
+    assert b.style_confidence == 60
+    assert b.tab_size == 2 && b.tab_size_confidence == 100 && b.delta_votes == 1
+    assert !b.tab_size_fallback
+
+    // Two tab lines and two space lines tie at 50 percent: fallback to the default style.
+    let tie = "\ta\n\tb\n    c\n    d\n"
+    let c = detect(tie)
+    assert c.insert_spaces && c.style_fallback && c.style_confidence == 50
+    assert c.tab_lines == 2 && c.space_lines == 2
+    assert c.tab_size == 4 && c.tab_size_fallback && c.delta_votes == 0
+
+    let tie_tabs = detect_with(tie, Options { default_insert_spaces: false })
+    assert !tie_tabs.insert_spaces && tie_tabs.style_fallback && tie_tabs.style_confidence == 50
+    assert tie_tabs.tab_size == 4 && tie_tabs.tab_size_fallback
+
+    // Three space lines and two tab lines give 60 percent for spaces and a two-space delta.
+    let spaces60 = "  a\n    b\n  c\n\td\n\te\n"
+    let e = detect(spaces60)
+    assert e.insert_spaces && !e.style_fallback && e.style_confidence == 60
+    assert e.tab_lines == 2 && e.space_lines == 3
+    assert e.tab_size == 2 && e.tab_size_confidence == 100 && e.delta_votes == 2
+    assert !e.tab_size_fallback
+
+    // Two tab lines against one space line are a 67 percent tab majority.
+    let f = detect("\ta\n\tb\n  c\n")
+    assert !f.insert_spaces && !f.style_fallback && f.style_confidence == 67
+    assert f.tab_size == 4 && f.tab_size_fallback
+}
+
+test "tab-size ties, thresholds and custom defaults fall back cleanly" {
+    // Widths 0, 2, 6 give one delta of 2 and one delta of 4: an even tie at 50 percent.
+    let tie = detect("a\n  b\n      c\n")
+    assert tie.insert_spaces && tie.style_confidence == 100
+    assert tie.delta_votes == 2 && tie.tab_size_confidence == 50
+    assert tie.tab_size == 4 && tie.tab_size_fallback
+
+    let tie_custom = detect_with("a\n  b\n      c\n", Options { default_tab_size: 3, min_tab_size_confidence: 50 })
+    assert tie_custom.tab_size == 3 && tie_custom.tab_size_fallback
+    assert tie_custom.tab_size_confidence == 50
+
+    // Widths 0, 4, 8, 11 give votes 4, 4, 3: the winner has 67 percent.
+    let text = "a\n    b\n        c\n           d\n"
+    let exact = detect_with(text, Options { min_tab_size_confidence: 67 })
+    assert exact.tab_size == 4 && exact.tab_size_confidence == 67 && !exact.tab_size_fallback
+    let strict = detect_with(text, Options { default_tab_size: 8, min_tab_size_confidence: 68 })
+    assert strict.tab_size == 8 && strict.tab_size_confidence == 67 && strict.tab_size_fallback
+    assert strict.style_confidence == 100 && !strict.style_fallback
+}
+
+test "only adjacent tab-free lines vote for tab size; mixed indentation votes by first byte" {
+    // The tab line breaks the space-only chain: it restarts at the next space line, so only
+    // the 4->8 delta between d and e is counted.
+    let text = "a\n    b\n\tc\n    d\n    e\n"
+    let d = detect(text)
+    assert d.insert_spaces && d.style_confidence == 75
+    assert d.tab_lines == 1 && d.space_lines == 3 && d.indented_lines == 4
+    assert d.delta_votes == 1 && d.tab_size == 4 && d.tab_size_confidence == 100
+    assert !d.tab_size_fallback && d.sampled_lines == 5
+
+    // " \ta" starts with a space (space vote, not tab-free); "\t c" starts with a tab.
+    let mixed = " \ta\n  b\n\t c\n"
+    let m = detect(mixed)
+    assert m.space_lines == 2 && m.tab_lines == 1 && m.indented_lines == 3
+    assert m.insert_spaces && m.style_confidence == 67 && !m.style_fallback
+    assert m.delta_votes == 0 && m.tab_size == 4 && m.tab_size_fallback && m.tab_size_confidence == 0
+    assert m.sampled_lines == 3
+}
+
+test "LF, CRLF and lone CR line endings are sampled identically" {
+    let crlf = detect("fn f() {\r\n    a\r\n    b\r\n}\r\n")
+    assert crlf.sampled_lines == 4 && crlf.indented_lines == 2
+    assert crlf.tab_lines == 0 && crlf.space_lines == 2
+    assert crlf.delta_votes == 2 && crlf.tab_size == 4 && crlf.tab_size_confidence == 100
+    assert crlf.insert_spaces && crlf.style_confidence == 100
+
+    let cr = detect("a\r  b\r    c\r")
+    assert cr.sampled_lines == 3 && cr.indented_lines == 2
+    assert cr.delta_votes == 2 && cr.tab_size == 2 && cr.tab_size_confidence == 100
+    assert cr.insert_spaces && cr.style_confidence == 100
+
+    let mixed = detect("a\r\n  b\n    c\r\n\r\n")
+    assert mixed.sampled_lines == 3 && mixed.tab_size == 2 && mixed.delta_votes == 2
+    assert mixed == detect("a\n  b\n    c\n")
+}
+
+test "line and byte caps sample only the start of large documents" {
+    let text = "  a\n    b\n  c\n\td\n\t\te\n\tf\n\tg\n\th\n\ti\n\tj\n"
+    let full = detect(text)
+    assert full.sampled_lines == 10 && full.tab_lines == 7 && full.space_lines == 3
+    assert full.style_confidence == 70 && !full.insert_spaces && !full.style_fallback
+    assert full.tab_size == 4 && full.tab_size_fallback && full.delta_votes == 0
+
+    // Only the first three non-blank lines are sampled: all spaces, with deltas 2 and 2.
+    let head = detect_with(text, Options { max_lines: 3 })
+    assert head.sampled_lines == 3 && head.indented_lines == 3
+    assert head.tab_lines == 0 && head.space_lines == 3
+    assert head.insert_spaces && head.style_confidence == 100 && !head.style_fallback
+    assert head.tab_size == 2 && head.tab_size_confidence == 100 && head.delta_votes == 2
+    assert !head.tab_size_fallback
+
+    // Blank lines do not use up the line budget.
+    let blanks = detect_with("  a\n\n\n    b\n\tc\n", Options { max_lines: 2 })
+    assert blanks.sampled_lines == 2 && blanks.tab_lines == 0 && blanks.space_lines == 2
+    assert blanks.tab_size == 2 && blanks.delta_votes == 1
+
+    // A zero cap samples nothing at all.
+    let none = detect_with(text, Options { max_lines: 0 })
+    assert none.sampled_lines == 0 && none.indented_lines == 0 && none.delta_votes == 0
+    assert none.style_fallback && none.tab_size_fallback
+    assert none.insert_spaces && none.tab_size == 4
+
+    // Ten bytes cover "  a\n    b\n"; the tab-heavy rest is outside the sample.
+    let capped = detect_with("  a\n    b\n\tc\n\td\n\te\n\tf\n", Options { max_bytes: 10 })
+    assert capped.sampled_lines == 2 && capped.space_lines == 2 && capped.tab_lines == 0
+    assert capped.insert_spaces && capped.style_confidence == 100
+    assert capped.delta_votes == 1 && capped.tab_size == 2 && capped.tab_size_confidence == 100
+
+    // The cap landing between CR and LF still yields exactly one sampled line.
+    let edge = detect_with("  a\r\n\tb\r\n", Options { max_bytes: 4 })
+    assert edge.sampled_lines == 1 && edge.space_lines == 1 && edge.tab_lines == 0
+    assert edge.insert_spaces && edge.style_confidence == 100 && edge.delta_votes == 0
+    assert detect_with(text, Options { max_bytes: 0 }).sampled_lines == 0
+}
+
+test "non-ASCII whitespace is content, not indentation" {
+    let text = "\u{00a0}\u{00a0}x\n  y\n    z\n  w\tv\n"
+    let d = detect(text)
+    assert d.sampled_lines == 4 && d.indented_lines == 3
+    assert d.space_lines == 3 && d.tab_lines == 0
+    assert d.insert_spaces && d.style_confidence == 100
+    assert d.delta_votes == 3 && d.tab_size == 2 && d.tab_size_confidence == 100
+    assert !d.tab_size_fallback
+}
+
+test "large jumps are ignored and option bounds are normalised" {
+    // Widths 0, 12, 16, 12, 0: the 12-column jumps exceed the default delta ceiling of 8.
+    let jumps = "a\n            b\n                c\n            d\ne\n"
+    let d = detect(jumps)
+    assert d.indented_lines == 3 && d.sampled_lines == 5
+    assert d.delta_votes == 2 && d.tab_size == 4 && d.tab_size_confidence == 100
+
+    // Widths 0, 1, 5, 9, 5 give deltas 1, 4, 4, 4.
+    let mixed = "a\n b\n     c\n         d\n     e\n"
+    let all = detect(mixed)
+    assert all.delta_votes == 4 && all.tab_size == 4 && all.tab_size_confidence == 75
+    let no_one = detect_with(mixed, Options { min_tab_size: 2 })
+    assert no_one.delta_votes == 3 && no_one.tab_size == 4 && no_one.tab_size_confidence == 100
+
+    // Widths 0, 6, 10 give deltas 6 and 4. An inverted min/max range becomes [6, 6].
+    let inverted = detect_with("a\n      b\n          c\n", Options { min_tab_size: 6, max_tab_size: 2 })
+    assert inverted.delta_votes == 1 && inverted.tab_size == 6 && inverted.tab_size_confidence == 100
+    let tied = detect("a\n      b\n          c\n")
+    assert tied.delta_votes == 2 && tied.tab_size == 4 && tied.tab_size_fallback
+    assert tied.tab_size_confidence == 50
+
+    // A delta of 12 is only counted when max_tab_size is raised above the default 8.
+    let wide = "a\n            b\n                        c\n"
+    let default_wide = detect(wide)
+    assert default_wide.delta_votes == 0 && default_wide.tab_size == 4 && default_wide.tab_size_fallback
+    let allowed = detect_with(wide, Options { max_tab_size: 99 })
+    assert allowed.delta_votes == 2 && allowed.tab_size == 12 && allowed.tab_size_confidence == 100
+    assert !allowed.tab_size_fallback
+
+    // Defaults and thresholds are clamped to sensible ranges.
+    let zeros = detect_with("a\n  b\n    c\n", Options { default_tab_size: 0, max_lines: 0 })
+    assert zeros.tab_size == 4
+    let huge = detect_with("a", Options { default_tab_size: 99 })
+    assert huge.tab_size == 16 && huge.tab_size_fallback
+    let strict = detect_with("\ta\n\tb\n\tc\n  d\n    e\n", Options { min_style_confidence: 500 })
+    assert strict.style_confidence == 60 && strict.style_fallback && strict.insert_spaces
+}
+
+test "detection results are plain storable data and survive a copy" {
+    needs_storable<Options>()
+    needs_storable<Detection>()
+    needs_storable<IndentStyle>()
+    let a = detect("x\n  y\n    z\n")
+    let b = a.clone()
+    assert b == a && b.is_confident() && b.style() == .Spaces && b.indent_unit() == "  "
+    let t = detect("\tx\n\t\ty\n")
+    assert t.style() == .Tabs && t.indent_unit() == "\t" && !t.is_confident()
+    assert t.clone() == t
+    assert detect_with("x\n  y\n    z\n", Options {}) == a
+}
+
+priv fn needs_storable<T: std.Storable>() {}

@@ -1,0 +1,288 @@
+/// LSP workspace edit preview for symbol rename.
+///
+/// The server sends edits as zero-based lines and UTF-16 columns. This module groups those edits
+/// by file, checks each range against the current text of that file, drops groups whose revision
+/// is stale, and turns the rest into byte-offset edits for a preview. Nothing is applied here.
+///
+/// Rules:
+/// - A `FileChange` with `rev = Some(n)` is stale when the document's `rev` is not `n` or when
+///   no document is supplied for that path; that whole change is skipped and listed in
+///   `Ready.skipped`. A change without a revision is checked against the document text as given.
+/// - Every non-stale path must name a document supplied to `preview`. An unknown path without a
+///   revision is refused rather than guessed at, because its ranges cannot be validated.
+/// - Lines end at LF, CRLF or a lone CR. A position must be inside its line's content: a line or
+///   character past the end is invalid, and a UTF-16 column that lands inside a surrogate pair
+///   (the middle of a 4-byte UTF-8 character) is invalid. Reversed ranges are invalid.
+/// - Edits that strictly overlap, or two zero-length inserts at the same point, are refused.
+///   Touching edits (one ends where the next begins) and an insert at the start or end of a
+///   replaced range are allowed.
+/// - Any refused edit refuses the whole preview: no files are returned and nothing is skipped
+///   except stale revisions. The outcome is all files or none.
+namespace aorta.workspaceedit
+
+/// An LSP position: zero-based line, zero-based UTF-16 code unit column.
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub line: u64
+    pub character: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub start: Position
+    pub end: Position
+}
+
+/// One protocol edit in UTF-16 coordinates.
+@derive(Eq, Show)
+pub struct TextEdit {
+    pub range: Range
+    pub new_text: str
+}
+
+/// One server change for one file; `documentChanges` may repeat a path.
+@derive(Eq, Show)
+pub struct FileChange {
+    pub path: str
+    /// Revision of the text the server made these edits for. `None` means no revision was given.
+    pub rev: Option<u64>
+    pub edits: Vec<TextEdit>
+}
+
+/// The current open text of one file.
+@derive(Eq, Show)
+pub struct Document {
+    pub path: str
+    pub rev: u64
+    pub text: str
+}
+
+/// A validated byte edit. Offsets are UTF-8 bytes into the file's current text.
+@derive(Eq, Show)
+pub struct Edit {
+    pub lo: u64
+    pub hi: u64
+    pub new_text: str
+}
+
+/// The preview of one file after all its edits.
+@derive(Eq, Show)
+pub struct FilePreview {
+    pub path: str
+    pub rev: u64
+    pub edits: Vec<Edit>
+    pub text: str
+    pub changed: bool
+}
+
+/// A revision that was skipped, one per stale `FileChange`.
+@derive(Eq, Show)
+pub struct Skipped {
+    pub path: str
+    pub rev: Option<u64>
+}
+
+@derive(Eq, Show)
+pub enum Problem {
+    /// No document was supplied for this path.
+    UnknownFile { path: str }
+    /// Edit `edit` of `path` has an invalid UTF-16 range or is reversed.
+    BadRange { path: str, edit: u64 }
+    /// Edit `second` overlaps edit `first` in `path`. Both are merged input indices for `path`
+    /// (matching `BadRange.edit`), reported in deterministic sorted `(lo, hi, ix)` text order.
+    Overlap { path: str, first: u64, second: u64 }
+}
+
+/// A successful preview. `files` follows the order in which paths first appear in the changes.
+@derive(Eq, Show)
+pub struct Ready {
+    pub files: Vec<FilePreview>
+    pub skipped: Vec<Skipped>
+}
+
+@derive(Eq, Show)
+pub enum Outcome {
+    Preview(Ready)
+    Rejected(Problem)
+}
+
+/// Byte offsets where lines start. Lines end at LF, CRLF or a lone CR.
+pub fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        i += 1
+        if c == 13u8 && i < n && text.byte(i) == 10u8 { i += 1 }
+        if c == 13u8 || c == 10u8 { out.push(i) }
+    }
+    out
+}
+
+/// End of a line without its line ending.
+priv fn line_end(text: str, starts: Vec<u64>, line: u64) -> u64 {
+    if line + 1 >= starts.len() { return text.len() }
+    let hi = starts[line + 1] - 1
+    if hi > starts[line] && text.byte(hi) == 10u8 && text.byte(hi - 1) == 13u8 { hi - 1 } else { hi }
+}
+
+/// UTF-16 code units contributed by a character's lead byte.
+priv fn units(b: u8) -> u64 {
+    if b >= 0xF0u8 { 2 } else if b >= 0xC0u8 || b < 0x80u8 { 1 } else { 0 }
+}
+
+/// Strict UTF-16 position to byte offset. Returns `None` past the line, inside a character's
+/// surrogate pair, on a line ending, or for a line past the last line.
+pub fn position_to_byte(text: str, starts: Vec<u64>, at: Position) -> Option<u64> {
+    if at.line >= starts.len() { return .None }
+    let i = starts[at.line]
+    if i > text.len() || !text.is_char_boundary(i) { return .None }
+    if at.line + 1 < starts.len() {
+        let next = starts[at.line + 1]
+        if next <= i || next > text.len() || !text.is_char_boundary(next) { return .None }
+        let ending = text.byte(next - 1)
+        if ending != 10u8 && ending != 13u8 { return .None }
+    }
+    let stop = line_end(text, starts, at.line)
+    let col: u64 = 0
+    while i < stop {
+        if col == at.character { return .Some(i) }
+        let next = i + 1
+        while next < stop && !text.is_char_boundary(next) { next += 1 }
+        let step = units(text.byte(i))
+        if at.character < col + step { return .None }
+        col += step
+        i = next
+    }
+    if col == at.character { .Some(stop) } else { .None }
+}
+
+/// Strict range to byte offsets. Reversed, malformed or out-of-line ranges give `None`.
+pub fn range_to_bytes(text: str, starts: Vec<u64>, range: Range) -> Option<(u64, u64)> {
+    let .Some(lo) = position_to_byte(text, starts, range.start) else { return .None }
+    let .Some(hi) = position_to_byte(text, starts, range.end) else { return .None }
+    if hi < lo { return .None }
+    .Some((lo, hi))
+}
+
+/// Whether `at` is a valid strict position for `text`.
+pub fn valid_position(text: str, at: Position) -> bool {
+    position_to_byte(text, line_starts(text), at).is_some()
+}
+
+priv struct Cut {
+    lo: u64
+    hi: u64
+    ix: u64
+}
+
+priv struct Group {
+    path: str
+    doc: u64
+    edits: Vec<TextEdit>
+}
+
+/// Validate, group and preview a workspace edit against the current documents.
+/// Any bad range, overlap or unknown file refuses the whole outcome.
+pub fn preview(docs: [Document], changes: [FileChange]) -> Outcome {
+    let by_path: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..docs.len() {
+        by_path.insert(docs[i].path.clone(), i)
+    }
+    let where: Map<str, u64> = Map.new<str, u64>()
+    let groups: Vec<Group> = []
+    let skipped: Vec<Skipped> = []
+    for ci in 0..changes.len() {
+        let c = changes[ci]
+        let found = by_path.lookup(c.path)
+        if c.rev is .Some(n) {
+            let stale = match found {
+                .Some(di) => n != docs[di].rev
+                .None => true
+            }
+            if stale {
+                skipped.push(Skipped { path: c.path.clone(), rev: c.rev })
+                continue
+            }
+        }
+        let .Some(di) = found else {
+            return Outcome.Rejected(Problem.UnknownFile { path: c.path.clone() })
+        }
+        let gi: u64 = match where.lookup(c.path) {
+            .Some(g) => g
+            .None => {
+                let g = groups.len()
+                groups.push(Group { path: c.path.clone(), doc: di, edits: [] })
+                where.insert(c.path.clone(), g)
+                g
+            }
+        }
+        for ei in 0..c.edits.len() {
+            let e = c.edits[ei]
+            groups[gi].edits.push(TextEdit { range: e.range, new_text: e.new_text.clone() })
+        }
+    }
+    let files: Vec<FilePreview> = []
+    for gi in 0..groups.len() {
+        let path = groups[gi].path.clone()
+        let didx = groups[gi].doc
+        let dtext = docs[didx].text.clone()
+        let drev = docs[didx].rev
+        let starts = line_starts(dtext)
+        let cuts: Vec<Cut> = []
+        for ei in 0..groups[gi].edits.len() {
+            let e = groups[gi].edits[ei]
+            let .Some((lo, hi)) = range_to_bytes(dtext, starts, e.range) else {
+                return Outcome.Rejected(Problem.BadRange { path: path.clone(), edit: ei })
+            }
+            cuts.push(Cut { lo: lo, hi: hi, ix: ei })
+        }
+        // Sort deterministically by byte start, then byte end, then merged input index `ix`.
+        cuts.sort_by { a: Cut, b: Cut =>
+            if a.lo != b.lo { a.lo.cmp(b.lo) } else if a.hi != b.hi { a.hi.cmp(b.hi) } else { a.ix.cmp(b.ix) }
+        }
+        let edits: Vec<Edit> = []
+        for k in 0..cuts.len() {
+            let c = cuts[k]
+            if k > 0 {
+                let p = cuts[k - 1]
+                let strict = c.lo < p.hi
+                let twin = c.lo == p.lo && c.lo == c.hi && p.lo == p.hi
+                if strict || twin {
+                    // `first` and `second` are merged input indices in sorted `(lo, hi, ix)` text order.
+                    return Outcome.Rejected(Problem.Overlap { path: path.clone(), first: p.ix, second: c.ix })
+                }
+            }
+            edits.push(Edit { lo: c.lo, hi: c.hi, new_text: groups[gi].edits[c.ix].new_text.clone() })
+        }
+        let out = std.text.Builder.with_capacity(dtext.len() + 64)
+        let at: u64 = 0
+        for k in 0..edits.len() {
+            out.push_str(dtext[at..edits[k].lo])
+            out.push_str(edits[k].new_text)
+            at = edits[k].hi
+        }
+        out.push_str(dtext[at..dtext.len()])
+        let text = out.finish()
+        let changed = text != dtext
+        files.push(FilePreview {
+            path: path.clone()
+            rev: drev
+            edits: edits
+            text: move text
+            changed: changed
+        })
+    }
+    Outcome.Preview(Ready { files: files, skipped: skipped })
+}
+
+/// Short label for a refusal, for status lines and tests.
+pub fn Problem.text(p: Problem) -> str {
+    match p {
+        .UnknownFile { path } => "No current text for ${path}"
+        .BadRange { path, .. } => "Invalid UTF-16 range in ${path}"
+        .Overlap { path, .. } => "Overlapping edits in ${path}"
+    }
+}
+

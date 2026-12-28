@@ -1,0 +1,636 @@
+/// Rectangular (column) selection over UTF-8 text, with display columns that follow tabs,
+/// wide graphemes and virtual space past the end of short rows.
+///
+/// A `BoxSel` is two visual points (`anchor` and `head`), each a row plus a display column. A
+/// column is a boundary between cells measured from the left edge of the row; columns may be
+/// larger than the row's content width, in which case they address virtual spaces. A selection
+/// rectangle covers cells `[left, right)` on every row from `top` through `bottom`.
+///
+/// Text offsets are UTF-8 byte offsets, the same units as `Buffer.anchor` and `Buffer.caret`.
+/// Rows come from `aorta.LineIndex`, so LF, CRLF and lone CR each end a row and a trailing
+/// terminator leaves a final empty row. Every result type contains only numbers, booleans,
+/// `str` and `Vec` of those, so all of them are `std.Storable` and can live in the app's `S`.
+namespace aorta.boxselect
+
+/// Default distance between tab stops.
+pub const DEFAULT_TAB_COLS: u64 = 4
+
+/// Display settings. `tab_cols` of 0 is treated as 1 by every function here.
+@derive(Copy, Eq)
+pub struct Config {
+    pub tab_cols: u64 = DEFAULT_TAB_COLS
+}
+
+/// A normalised configuration: `tab_cols` is at least 1.
+pub fn Config.new(tab_cols: u64) -> Config {
+    Config { tab_cols: if tab_cols == 0 { 1 } else { tab_cols } }
+}
+
+/// A visual point: zero-based row and display column. `col` may exceed the row width (virtual).
+@derive(Copy, Eq)
+pub struct Point {
+    pub row: u64
+    pub col: u64
+}
+
+/// A rectangular selection between a fixed `anchor` and a moving `head`, both visual points.
+/// The rectangle is `[top..=bottom] x [left..right)`; a zero-width rectangle (`left == right`)
+/// is a column of carets, one per row.
+@derive(Copy, Eq)
+pub struct BoxSel {
+    pub anchor: Point
+    pub head: Point
+}
+
+/// What one row of a rectangle covers. `text[lo..hi]` is the byte range selected on `row`;
+/// `virtual_cells` counts selected display cells past the end of the row's content.
+@derive(Copy, Eq)
+pub struct RowSpan {
+    pub row: u64
+    pub lo: u64
+    pub hi: u64
+    /// Display width of the row content, without its terminator.
+    pub line_width: u64
+    /// Selected cells lying beyond `line_width`; 0 for a zero-width rectangle.
+    pub virtual_cells: u64
+}
+
+/// A caret seated on a row. `offset` is a byte offset in the current text. `col` is the display
+/// column of the seat; it exceeds the row width only when `virtual` is true.
+@derive(Copy, Eq)
+pub struct Caret {
+    pub row: u64
+    pub col: u64
+    pub offset: u64
+    pub virtual: bool
+}
+
+/// Result of a rectangular edit: the whole new text, whether it differs, and one collapsed
+/// caret per row in row order (top to bottom): after each inserted row, or at the current head
+/// seats when nothing changed.
+@derive(Eq)
+pub struct Edit {
+    pub text: str
+    pub changed: bool
+    pub carets: Vec<Caret>
+}
+
+priv fn tab_size(cfg: Config) -> u64 {
+    if cfg.tab_cols == 0 { 1 } else { cfg.tab_cols }
+}
+
+/// Display cells one grapheme cluster takes when it starts at column `col`.
+priv fn cell_cols(cluster: str, col: u64, tab: u64) -> u64 {
+    let first = cluster.byte(0)
+    if first == 9u8 { return tab - col % tab }
+    if first < 128u8 { return 1 }
+    let w = cluster.str_width()
+    if w == 0 { 1 } else { w }
+}
+
+/// Width of `text[start..stop)` in display cells, assuming it begins at `start_col`.
+/// `start` and `stop` must be grapheme boundaries.
+priv fn width_to(text: str, start: u64, stop: u64, start_col: u64, tab: u64) -> u64 {
+    let i = start
+    let col = start_col
+    while i < stop {
+        let next = std.text.next_grapheme(text, i)
+        col += cell_cols(text[i..next], col, tab)
+        i = next
+    }
+    col - start_col
+}
+
+/// Display cells `s` takes when it starts at column `start_col`. Tabs advance to the next tab
+/// stop; a line break inside `s` stops the measurement.
+pub fn text_width(s: str, start_col: u64, cfg: Config) -> u64 {
+    let tab = tab_size(cfg)
+    let i: u64 = 0
+    let col = start_col
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 { break }
+        let next = std.text.next_grapheme(s, i)
+        col += cell_cols(s[i..next], col, tab)
+        i = next
+    }
+    col - start_col
+}
+
+priv fn line_width_at(index: aorta.LineIndex, text: str, row: u64, tab: u64) -> u64 {
+    let start = index.line_start(row) ?? 0
+    let end = index.line_end(text, row) ?? text.len()
+    width_to(text, start, end, 0, tab)
+}
+
+/// Display width of `row` without its terminator; 0 for a row past the last row.
+pub fn line_width(text: str, row: u64, cfg: Config) -> u64 {
+    let index = aorta.LineIndex.new(text)
+    if row >= index.line_count() { return 0 }
+    line_width_at(index, text, row, tab_size(cfg))
+}
+
+/// Largest extended grapheme boundary at or before `at`, clamped to the text length.
+@budget(max_heap_allocs: 0)
+priv fn snap(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if at >= n { return n }
+    if at == 0 { return 0 }
+    let p = at
+    while p > 0 && !text.is_char_boundary(p) { p -= 1 }
+    if p == 0 { return 0 }
+    let start = std.text.prev_grapheme(text, p)
+    let next = std.text.next_grapheme(text, start)
+    while next < p {
+        start = next
+        next = std.text.next_grapheme(text, start)
+    }
+    if next == p { p } else { start }
+}
+
+/// Row and display column of the grapheme boundary at `at` (clamped, snapped left).
+pub fn point_at(text: str, at: u64, cfg: Config) -> Point {
+    let tab = tab_size(cfg)
+    let index = aorta.LineIndex.new(text)
+    let p = snap(text, at)
+    let row = index.row_of(p) ?? 0
+    let start = index.line_start(row) ?? 0
+    let end = index.line_end(text, row) ?? text.len()
+    let stop = if p < end { p } else { end }
+    Point { row: row, col: width_to(text, start, stop, 0, tab) }
+}
+
+/// Display column of the grapheme boundary at `at` (clamped, snapped left).
+pub fn column_of(text: str, at: u64, cfg: Config) -> u64 {
+    point_at(text, at, cfg).col
+}
+
+/// Nearest caret seat to display column `want` on `row`, clamped to the row's byte range.
+/// An interior column of a wide or tab cluster picks the nearer boundary (ties pick the later).
+/// Columns past the end of the row give the row's end offset.
+priv fn seat_in(index: aorta.LineIndex, text: str, row: u64, want: u64, tab: u64) -> u64 {
+    let start = index.line_start(row) ?? 0
+    let end = index.line_end(text, row) ?? text.len()
+    let i = start
+    let col: u64 = 0
+    while i < end {
+        let next = std.text.next_grapheme(text, i)
+        let w = cell_cols(text[i..next], col, tab)
+        if col + w > want {
+            return if (want - col) * 2 >= w && w > 1 { next } else { i }
+        }
+        col += w
+        i = next
+    }
+    end
+}
+
+/// Byte offset of the caret seat nearest display column `col` on `row`. Rows past the last row
+/// clamp to the last row; columns past the row width clamp to its end.
+pub fn offset_at(text: str, row: u64, col: u64, cfg: Config) -> u64 {
+    let index = aorta.LineIndex.new(text)
+    let count = index.line_count()
+    let r = if row < count { row } else { count - 1 }
+    seat_in(index, text, r, col, tab_size(cfg))
+}
+
+/// Whitespace (spaces) needed at the end of `row` so its content reaches display column `col`.
+/// Empty when `col` is within the row's current width or `row` is past the last row.
+pub fn virtual_pad(text: str, row: u64, col: u64, cfg: Config) -> str {
+    let tab = tab_size(cfg)
+    let index = aorta.LineIndex.new(text)
+    if row >= index.line_count() { return "" }
+    let width = line_width_at(index, text, row, tab)
+    let b: std.text.Builder = std.text.Builder.with_capacity(0)
+    if col > width { push_spaces(mut b, col - width) }
+    b.finish()
+}
+
+priv fn push_spaces(mut b: std.text.Builder, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        b.push_byte(32u8)
+        i += 1
+    }
+}
+
+priv fn clamp_row(row: u64, count: u64) -> u64 {
+    let last = count - 1
+    if row < last { row } else { last }
+}
+
+/// First byte whose grapheme ends after column `left`: the first cluster intersecting the left
+/// edge of a non-empty rectangle.
+priv fn cover_lo(index: aorta.LineIndex, text: str, row: u64, left: u64, tab: u64) -> u64 {
+    let start = index.line_start(row) ?? 0
+    let end = index.line_end(text, row) ?? text.len()
+    let i = start
+    let col: u64 = 0
+    while i < end {
+        let next = std.text.next_grapheme(text, i)
+        let w = cell_cols(text[i..next], col, tab)
+        if col + w > left { return i }
+        col += w
+        i = next
+    }
+    end
+}
+
+/// First byte whose grapheme starts at or after column `right`: one past the last cluster
+/// intersecting the right edge of a non-empty rectangle.
+priv fn cover_hi(index: aorta.LineIndex, text: str, row: u64, right: u64, tab: u64) -> u64 {
+    let start = index.line_start(row) ?? 0
+    let end = index.line_end(text, row) ?? text.len()
+    let i = start
+    let col: u64 = 0
+    while i < end {
+        if col >= right { return i }
+        let next = std.text.next_grapheme(text, i)
+        let w = cell_cols(text[i..next], col, tab)
+        col += w
+        i = next
+    }
+    end
+}
+
+priv fn virtual_cells_for(left: u64, right: u64, width: u64) -> u64 {
+    if right <= left || right <= width { return 0 }
+    let from = if left > width { left } else { width }
+    right - from
+}
+
+/// Per-row byte ranges and virtual cell counts of `sel`, top to bottom.
+///
+/// A non-empty rectangle includes every whole grapheme that intersects its column range, so a
+/// tab or wide cluster straddling an edge is selected whole. A zero-width rectangle gives one
+/// empty span per row at the caret seat nearest `sel.left()`. Rows of `sel` beyond the last row
+/// clamp to the last row.
+pub fn spans(text: str, sel: BoxSel, cfg: Config) -> Vec<RowSpan> {
+    let tab = tab_size(cfg)
+    let index = aorta.LineIndex.new(text)
+    let count = index.line_count()
+    let top = clamp_row(sel.top(), count)
+    let bottom = clamp_row(sel.bottom(), count)
+    let left = sel.left()
+    let right = sel.right()
+    let out: Vec<RowSpan> = Vec.with_capacity(bottom - top + 1)
+    let r = top
+    while r <= bottom {
+        let start = index.line_start(r) ?? 0
+        let end = index.line_end(text, r) ?? text.len()
+        let width = width_to(text, start, end, 0, tab)
+        let lo: u64 = if left == right { seat_in(index, text, r, left, tab) } else { cover_lo(index, text, r, left, tab) }
+        let hi: u64 = if left == right { lo } else { cover_hi(index, text, r, right, tab) }
+        out.push(RowSpan {
+            row: r
+            lo: lo
+            hi: hi
+            line_width: width
+            virtual_cells: virtual_cells_for(left, right, width)
+        })
+        r += 1
+    }
+    out
+}
+
+/// Caret seated at display column `col` on valid row `row`.
+priv fn caret_on_row(index: aorta.LineIndex, text: str, row: u64, col: u64, tab: u64) -> Caret {
+    let width = line_width_at(index, text, row, tab)
+    if col > width {
+        let end = index.line_end(text, row) ?? text.len()
+        return Caret { row: row, col: col, offset: end, virtual: true }
+    }
+    let off = seat_in(index, text, row, col, tab)
+    let start = index.line_start(row) ?? 0
+    let actual = width_to(text, start, off, 0, tab)
+    Caret { row: row, col: actual, offset: off, virtual: false }
+}
+
+/// One caret on every row of `sel` at the head column. A head column past a row's width gives a
+/// virtual caret seated at that row's end offset. Rows clamp to the text.
+pub fn carets(text: str, sel: BoxSel, cfg: Config) -> Vec<Caret> {
+    let tab = tab_size(cfg)
+    let index = aorta.LineIndex.new(text)
+    let count = index.line_count()
+    let top = clamp_row(sel.top(), count)
+    let bottom = clamp_row(sel.bottom(), count)
+    let out: Vec<Caret> = Vec.with_capacity(bottom - top + 1)
+    let r = top
+    while r <= bottom {
+        out.push(caret_on_row(index, text, r, sel.head.col, tab))
+        r += 1
+    }
+    out
+}
+
+/// Caret for a known byte offset in the current text.
+priv fn caret_from_offset(index: aorta.LineIndex, text: str, off: u64, tab: u64) -> Caret {
+    let floor = snap(text, off)
+    let at = if floor == off { off } else { std.text.next_grapheme(text, floor) }
+    let row = index.row_of(at) ?? 0
+    let start = index.line_start(row) ?? 0
+    let end = index.line_end(text, row) ?? text.len()
+    let stop = if at < end { at } else { end }
+    let col = width_to(text, start, stop, 0, tab)
+    Caret { row: row, col: col, offset: at, virtual: false }
+}
+
+/// Split clipboard text into rows on CRLF, LF or CR. One trailing line terminator is dropped, so
+/// `"a\nb\n"` is `["a", "b"]` and `"a\n\n"` is `["a", ""]`. Empty text gives no rows.
+priv fn split_clip(clip: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if clip.is_empty() { return out }
+    let n = clip.len()
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < n {
+        let b = clip.byte(at)
+        if b == 10u8 {
+            out.push(clip[start..at].clone())
+            at += 1
+            start = at
+        } else if b == 13u8 {
+            out.push(clip[start..at].clone())
+            if at + 1 < n && clip.byte(at + 1) == 10u8 { at += 2 } else { at += 1 }
+            start = at
+        } else {
+            at += 1
+        }
+    }
+    if start < n { out.push(clip[start..n].clone()) }
+    out
+}
+
+/// Row terminator that ends `row`, or `"\n"` when the row has none (the last row of a document
+/// without a final line break).
+priv fn row_eol(index: aorta.LineIndex, text: str, row: u64) -> str {
+    let end = index.line_end(text, row) ?? text.len()
+    if index.line_start(row + 1) is .Some(next) && next > end {
+        return text[end..next].clone()
+    }
+    let nl: str = "\n"
+    nl.clone()
+}
+
+/// Copy the rectangle `sel` as rows joined by `"\n"`. A non-empty rectangle pads each short row
+/// with spaces for its selected virtual cells, so the copied rows keep the rectangle's width.
+/// A zero-width rectangle selects nothing and copies `""`.
+pub fn copy(text: str, sel: BoxSel, cfg: Config) -> str {
+    copy_with_eol(text, sel, cfg, .Lf)
+}
+
+/// Copy the rectangle `sel` as rows joined by `eol` (CRLF/LF/CR). Like [[copy]], a non-empty
+/// rectangle pads short rows with spaces for their selected virtual cells; zero width copies `""`.
+pub fn copy_with_eol(text: str, sel: BoxSel, cfg: Config, eol: aorta.paste.LineEnding) -> str {
+    if sel.cols() == 0 { return "" }
+    let brk = aorta.paste.eol_text(eol)
+    let rows = spans(text, sel, cfg)
+    let extra: u64 = 8
+    let b: std.text.Builder = std.text.Builder.with_capacity(text.len() / 2 + extra)
+    let i: u64 = 0
+    while i < rows.len() {
+        let s = rows[i]
+        if i > 0 { b.push_str(brk) }
+        if s.hi > s.lo { b.push_str(text[s.lo..s.hi]) }
+        push_spaces(mut b, s.virtual_cells)
+        i += 1
+    }
+    b.finish()
+}
+
+/// Copy a rectangle with clipboard metadata parity: `is_block` is always true and the row
+/// separator is the destination `eol` (VS Code copies a block as `vscode-editor-data` with
+/// `isBlock`). A zero-width rectangle copies `""` but still records block metadata.
+pub fn copy_copied(text: str, sel: BoxSel, cfg: Config, eol: aorta.paste.LineEnding) -> aorta.paste.Copied {
+    let rows = spans(text, sel, cfg)
+    let ranges: Vec<aorta.paste.Range> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        let s = rows[i]
+        if sel.cols() > 0 { ranges.push(aorta.paste.Range.new(s.lo, s.hi)) }
+        i += 1
+    }
+    let value = copy_with_eol(text, sel, cfg, eol)
+    let multi: Option<Vec<str>> = .None
+    aorta.paste.Copied {
+        text: value
+        metadata: aorta.paste.ClipMetadata {
+            is_from_empty_selection: false
+            is_block: true
+            multicursor_text: multi
+            mode: .None
+        }
+        source_ranges: ranges
+    }
+}
+
+/// Remove the selected bytes of every row of `sel`. A zero-width rectangle is unchanged.
+/// Carets sit at each row's deletion point (the row end for a row shorter than the rectangle).
+pub fn erase(text: str, sel: BoxSel, cfg: Config) -> Edit {
+    if sel.cols() == 0 {
+        return Edit { text: text.clone(), changed: false, carets: carets(text, sel, cfg) }
+    }
+    let tab = tab_size(cfg)
+    let rows = spans(text, sel, cfg)
+    let b: std.text.Builder = std.text.Builder.with_capacity(text.len())
+    let offsets: Vec<u64> = Vec.with_capacity(rows.len())
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < rows.len() {
+        let s = rows[i]
+        if s.lo > pos { b.push_str(text[pos..s.lo]) }
+        offsets.push(b.len())
+        pos = s.hi
+        i += 1
+    }
+    if pos < text.len() { b.push_str(text[pos..text.len()]) }
+    let next = b.finish()
+    let changed = next != text
+    let index = aorta.LineIndex.new(next)
+    let list: Vec<Caret> = Vec.with_capacity(offsets.len())
+    for off in offsets { list.push(caret_from_offset(index, next, off, tab)) }
+    Edit { text: next, changed: changed, carets: list }
+}
+
+/// Rectangular paste: put clipboard rows into the rectangle `sel`, one paste row per selected
+/// row starting at `top`, with tabs kept and measured from the column where each row starts.
+///
+/// Clipboard text is split on CRLF, LF or CR. Every selected row is rewritten:
+/// - the row's selected bytes `[lo, hi)` are replaced;
+/// - when the row is shorter than `left`, spaces pad it to column `left` first;
+/// - a row's paste text is `rows[(row - top) % count]`, so a clipboard with fewer rows than the
+///   selection tiles its rows down the rectangle (one copied line fills every selected row).
+///
+/// When the clipboard has more rows than the rectangle, the first rows fill the selected rows
+/// and the rest become new document rows inserted directly below `bottom`, each padded with
+/// `left` spaces so the pasted block stays aligned; bottom's own suffix and line ending stay
+/// after them, and new rows use bottom's line ending (or `\n` when bottom has none).
+///
+/// Empty clipboard text changes nothing. `Edit.carets` has one collapsed caret after each
+/// pasted row (selected rows first, then inserted rows), recomputed on the new text.
+pub fn paste(text: str, sel: BoxSel, clip: str, cfg: Config) -> Edit {
+    paste_rows(text, sel, clip, cfg, .None)
+}
+
+/// Rectangular paste like [[paste]] except that every new document row inserted for clipboard
+/// overflow uses `eol` instead of the bottom row's existing terminator. Clipboard row splitting
+/// already accepts CRLF, LF and lone CR; this normalizes the line endings the paste introduces.
+pub fn paste_with_eol(text: str, sel: BoxSel, clip: str, cfg: Config, eol: aorta.paste.LineEnding) -> Edit {
+    paste_rows(text, sel, clip, cfg, .Some(eol))
+}
+
+priv fn paste_rows(text: str, sel: BoxSel, clip: str, cfg: Config, fixed_eol: Option<aorta.paste.LineEnding>) -> Edit {
+    let tab = tab_size(cfg)
+    let rows = split_clip(clip)
+    let total = rows.len()
+    if total == 0 {
+        return Edit { text: text.clone(), changed: false, carets: carets(text, sel, cfg) }
+    }
+    let index = aorta.LineIndex.new(text)
+    let count = index.line_count()
+    let top = clamp_row(sel.top(), count)
+    let bottom = clamp_row(sel.bottom(), count)
+    let left = sel.left()
+    let right = sel.right()
+    let d = bottom - top + 1
+    let b: std.text.Builder = std.text.Builder.with_capacity(text.len() + clip.len() + 16)
+    let offsets: Vec<u64> = Vec.with_capacity(if total > d { total } else { d })
+    let pos: u64 = 0
+    let r = top
+    while r <= bottom {
+        let start = index.line_start(r) ?? 0
+        let end = index.line_end(text, r) ?? text.len()
+        let width = width_to(text, start, end, 0, tab)
+        let lo: u64 = if left == right { seat_in(index, text, r, left, tab) } else { cover_lo(index, text, r, left, tab) }
+        let hi: u64 = if left == right { lo } else { cover_hi(index, text, r, right, tab) }
+        if lo > pos { b.push_str(text[pos..lo]) }
+        let pad: u64 = if width < left { left - width } else { 0 }
+        push_spaces(mut b, pad)
+        b.push_str(rows[(r - top) % total])
+        offsets.push(b.len())
+        pos = hi
+        if r == bottom && total > d {
+            // Keep bottom's suffix on bottom's row, then append the clipboard overflow as new
+            // rows before bottom's original terminator (which the tail copies below).
+            if end > pos {
+                b.push_str(text[pos..end])
+                pos = end
+            }
+            let eol = match fixed_eol {
+                .Some(e) => aorta.paste.eol_text(e)
+                .None => row_eol(index, text, r)
+            }
+            let j = d
+            while j < total {
+                b.push_str(eol)
+                push_spaces(mut b, left)
+                b.push_str(rows[j])
+                offsets.push(b.len())
+                j += 1
+            }
+        }
+        r += 1
+    }
+    if pos < text.len() { b.push_str(text[pos..text.len()]) }
+    let next = b.finish()
+    let changed = next != text
+    let next_index = aorta.LineIndex.new(next)
+    let list: Vec<Caret> = Vec.with_capacity(offsets.len())
+    for off in offsets { list.push(caret_from_offset(next_index, next, off, tab)) }
+    Edit { text: next, changed: changed, carets: list }
+}
+
+/// Typing in a rectangle: the same as `paste` with `typed` as the clipboard. Single-line text
+/// goes into every selected row (padded to `left` on short rows) and leaves one caret per row.
+pub fn insert(text: str, sel: BoxSel, typed: str, cfg: Config) -> Edit {
+    paste(text, sel, typed, cfg)
+}
+
+/// A selection of the grapheme boundaries at `anchor` and `caret` offsets. Direction is kept.
+pub fn from_offsets(text: str, anchor: u64, caret: u64, cfg: Config) -> BoxSel {
+    BoxSel { anchor: point_at(text, anchor, cfg), head: point_at(text, caret, cfg) }
+}
+
+/// A collapsed rectangle: anchor and head both at (`row`, `col`).
+pub fn start(row: u64, col: u64) -> BoxSel {
+    let p = Point { row: row, col: col }
+    BoxSel { anchor: p, head: p }
+}
+
+/// Normalised edges and size of a rectangle.
+pub fn BoxSel.new(anchor: Point, head: Point) -> BoxSel {
+    BoxSel { anchor: anchor, head: head }
+}
+
+/// Smallest row of the rectangle.
+pub fn BoxSel.top(s: BoxSel) -> u64 {
+    if s.anchor.row < s.head.row { s.anchor.row } else { s.head.row }
+}
+
+/// Largest row of the rectangle.
+pub fn BoxSel.bottom(s: BoxSel) -> u64 {
+    if s.anchor.row > s.head.row { s.anchor.row } else { s.head.row }
+}
+
+/// Left edge column of the rectangle.
+pub fn BoxSel.left(s: BoxSel) -> u64 {
+    if s.anchor.col < s.head.col { s.anchor.col } else { s.head.col }
+}
+
+/// Right edge column of the rectangle (exclusive).
+pub fn BoxSel.right(s: BoxSel) -> u64 {
+    if s.anchor.col > s.head.col { s.anchor.col } else { s.head.col }
+}
+
+/// Number of rows the rectangle spans, including both ends.
+pub fn BoxSel.rows(s: BoxSel) -> u64 {
+    s.bottom() - s.top() + 1
+}
+
+/// Number of display columns the rectangle spans.
+pub fn BoxSel.cols(s: BoxSel) -> u64 {
+    s.right() - s.left()
+}
+
+/// True when the rectangle has no width (a column of carets).
+pub fn BoxSel.is_empty(s: BoxSel) -> bool {
+    s.cols() == 0
+}
+
+/// The head caret resolved against `text`.
+pub fn BoxSel.caret(s: BoxSel, text: str, cfg: Config) -> Caret {
+    let tab = tab_size(cfg)
+    let index = aorta.LineIndex.new(text)
+    let row = clamp_row(s.head.row, index.line_count())
+    caret_on_row(index, text, row, s.head.col, tab)
+}
+
+/// Move the head by `row_delta` rows and `col_delta` columns, keeping the anchor fixed. Rows
+/// clamp to the text, columns clamp at 0 on the left and may grow past the row end on the right
+/// (virtual space). The head column is kept when moving between rows of different widths.
+pub fn BoxSel.extend(s: BoxSel, text: str, row_delta: i64, col_delta: i64) -> BoxSel {
+    let last = aorta.LineIndex.new(text).line_count() - 1
+    let base = if s.head.row < last { s.head.row } else { last }
+    let warn: u64 = if row_delta < 0 { (0i64 - (row_delta + 1i64)).to_u64() + 1u64 } else { row_delta.to_u64() }
+    let wcol: u64 = if col_delta < 0 { (0i64 - (col_delta + 1i64)).to_u64() + 1u64 } else { col_delta.to_u64() }
+    let row: u64 = if row_delta < 0 {
+        if warn > base { 0 } else { base - warn }
+    } else {
+        if warn > last - base { last } else { base + warn }
+    }
+    let col: u64 = if col_delta < 0 {
+        if wcol > s.head.col { 0 } else { s.head.col - wcol }
+    } else {
+        let cap: u64 = 0xffff_ffff_ffff_ffffu64
+        if wcol > cap - s.head.col { cap } else { s.head.col + wcol }
+    }
+    BoxSel { anchor: s.anchor, head: Point { row: row, col: col } }
+}
+
+/// Set the head to an absolute visual point (a mouse drag), keeping the anchor fixed. `row`
+/// clamps to the text; `col` may lie past the row end (virtual space) and is kept as given.
+pub fn BoxSel.with_head(s: BoxSel, text: str, row: u64, col: u64) -> BoxSel {
+    let last = aorta.LineIndex.new(text).line_count() - 1
+    let r = if row < last { row } else { last }
+    BoxSel { anchor: s.anchor, head: Point { row: r, col: col } }
+}

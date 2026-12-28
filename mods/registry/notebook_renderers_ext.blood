@@ -1,0 +1,2157 @@
+/// Notebook output renderers, headless port of VS Code 1.151.0
+/// `extensions/notebook-renderers`.
+///
+/// Ported sources:
+/// - `src/index.ts`: output MIME routing (`text/html`, `image/svg+xml`
+///   `application/javascript`, image types, error, stdout/stderr stream, `text/plain`
+///   other `text/*`), trust gating, image/SVG descriptors, minimal error details
+///   expand/collapse state, settings-change word-wrap propagation.
+/// - `src/ansi.ts`: SGR escape parsing, 4/8/24-bit colors, basic formatting toggles
+///   style spans, CSS color formatting, reverse foreground/background.
+/// - `src/color.ts`, `src/colorMap.ts`: RGBA clamping and ANSI theme color table.
+/// - `src/textHelper.ts`: line splitting, soft (5000) and hard (8000) line limits
+///   truncation view-more links, nested "view all" link, scrollable streaming append.
+/// - `src/stackTraceHelper.ts`: IPython stack cleanup and linkification.
+/// - `src/rendererTypes.ts`: render options and output item shapes.
+///
+/// Pure Blood: all state is owned plain data (`std.Storable`), no DOM, no globals
+/// no clipboard. The renderer session is synchronous and returns render descriptors
+/// describing the classes, content, links and state the UI layer would produce.
+/// Copyright (c) Microsoft Corporation. MIT License.
+namespace aorta.registry
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+pub const NBR_SOFT_SCROLLABLE_LINE_LIMIT: u64 = 5000
+pub const NBR_HARD_SCROLLABLE_LINE_LIMIT: u64 = 8000
+pub const NBR_MINIMAL_ERROR_LINE_LIMIT: u64 = 1000
+pub const NBR_SCROLLABLE_CLASS: str = "scrollable"
+pub const NBR_TRUNCATION_MESSAGE_CLASS: str = "truncation-message"
+pub const NBR_OPEN_LARGE_OUTPUT_COMMAND: str = "workbench.action.openLargeOutput"
+pub const NBR_ENABLE_SCROLLING_COMMAND: str = "cellOutput.enableScrolling"
+pub const NBR_SETTINGS_COMMAND: str = "workbench.action.openSettings?%5B%22%40tag%3AnotebookOutputLayout%22%5D"
+pub const NBR_TOGGLE_SHOW_DETAILS: str = "Show Details"
+pub const NBR_TOGGLE_HIDE_DETAILS: str = "Hide Details"
+
+// ---------------------------------------------------------------------------
+// String helpers
+// ---------------------------------------------------------------------------
+
+priv fn nbr_streq(a: str, b: str) -> bool {
+    a.len() == b.len() && a == b
+}
+
+priv fn nbr_find_from(s: str, needle: str, from: u64) -> u64 {
+    let n = needle.len()
+    if n == 0 { return if from <= s.len() { from } else { s.len() } }
+    if s.len() < n { return s.len() }
+    let i = from
+    while i + n <= s.len() {
+        let ok = true
+        let j: u64 = 0
+        while j < n {
+            if s.byte(i + j) != needle.byte(j) { ok = false; break }
+            j += 1
+        }
+        if ok { return i }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn nbr_find_byte_from(s: str, needle: u8, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == needle { return i }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn nbr_has_prefix(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn nbr_has_suffix(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    let i: u64 = 0
+    while i < suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn nbr_is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+priv fn nbr_is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+priv fn nbr_esc() -> str {
+    let b = std.text.Builder.new()
+    let _ = b.push_scalar(27u32)
+    b.finish()
+}
+
+priv fn nbr_json_escape(s: str) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34u8 { b.push_str("\\\"") }
+        else if c == 92u8 { b.push_str("\\\\") }
+        else if c == 10u8 { b.push_str("\\n") }
+        else if c == 13u8 { b.push_str("\\r") }
+        else if c == 9u8 { b.push_str("\\t") }
+        else { b.push_str(s[i..i + 1]) }
+        i += 1
+    }
+    b.finish()
+}
+
+priv fn nbr_parse_u64(s: str) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if !nbr_is_digit(c) { break }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        i += 1
+    }
+    v
+}
+
+priv fn nbr_trim(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && nbr_is_space(s.byte(start)) { start += 1 }
+    while end > start && nbr_is_space(s.byte(end - 1)) { end -= 1 }
+    s[start..end].clone()
+}
+
+/// `text.split(/\r\n|\r|\n/g)`.
+pub fn nbr_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 13u8 || c == 10u8 {
+            out.push(text[start..i].clone())
+            if c == 13u8 && i + 1 < text.len() && text.byte(i + 1) == 10u8 { i += 2 } else { i += 1 }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[start..].clone())
+    out
+}
+
+/// Splits on a single ASCII delimiter character.
+priv fn nbr_split_char(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..].clone())
+    out
+}
+
+priv fn nbr_join(lines: Vec<str>, sep: str) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0 { b.push_str(sep.clone()) }
+        b.push_str(lines[i].clone())
+        i += 1
+    }
+    b.finish()
+}
+
+priv fn nbr_slice_lines(lines: Vec<str>, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = lines.len()
+    let a = if from > n { n } else { from }
+    let z = if to > n { n } else { to }
+    let i = a
+    while i < z {
+        out.push(lines[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn nbr_remove_str(v: Vec<str>, needle: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in v {
+        if item != needle { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn nbr_remove_str2(v: Vec<str>, a: str, b: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in v {
+        if item != a && item != b { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn nbr_remove_prefix(v: Vec<str>, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in v {
+        if !nbr_has_prefix(item.clone(), prefix.clone()) { out.push(item.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// RGBA / CSS colors (`color.ts`, `colorMap.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct NbrRgba {
+    pub r: u64
+    pub g: u64
+    pub b: u64
+    pub a: f64
+}
+
+fn nbr_round_half_up(x: f64) -> f64 {
+    (x + 0.5).to_i64().to_f64()
+}
+
+pub fn NbrRgba.new(r: i64, g: i64, b: i64, a: f64) -> NbrRgba {
+    let rr = if r < 0 { 0u64 } else if r > 255 { 255u64 } else { r.to_u64() }
+    let gg = if g < 0 { 0u64 } else if g > 255 { 255u64 } else { g.to_u64() }
+    let bb = if b < 0 { 0u64 } else if b > 255 { 255u64 } else { b.to_u64() }
+    let aa0 = if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+    let aa = nbr_round_half_up(aa0 * 1000.0) / 1000.0
+    NbrRgba { r: rr, g: gg, b: bb, a: aa }
+}
+
+pub fn NbrRgba.css(c: NbrRgba) -> str {
+    if c.a == 1.0 {
+        "rgb(${c.r}, ${c.g}, ${c.b})"
+    } else {
+        let rounded = nbr_round_half_up(c.a * 100.0) / 100.0
+        "rgba(${c.r}, ${c.g}, ${c.b}, ${rounded})"
+    }
+}
+
+@derive(Eq)
+pub struct NbrAnsiColorId {
+    pub name: str
+    pub value: str
+}
+
+/// `ansiColorIdentifiers[index]` after the colorMap loop. Indexes 0..15 are standard
+/// then bright ANSI theme colors; out-of-range indexes return `.None`.
+pub fn nbr_ansi_color(index: u64) -> Option<NbrAnsiColorId> {
+    let names = [
+        "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White"
+        "BrightBlack", "BrightRed", "BrightGreen", "BrightYellow"
+        "BrightBlue", "BrightMagenta", "BrightCyan", "BrightWhite"
+    ]
+    if index >= 16 { return .None }
+    let id = "terminal.ansi${names[index]}"
+    .Some(NbrAnsiColorId {
+        name: names[index].clone()
+        value: "var(--vscode-terminal-ansi${names[index]})"
+    })
+}
+
+pub fn nbr_ansi_color_value(index: u64) -> Option<str> {
+    match nbr_ansi_color(index) {
+        .Some(c) => .Some(c.value.clone())
+        .None => .None
+    }
+}
+
+/// `calcANSI8bitColor`: only indexes 16..255 map to an RGBA color.
+pub fn nbr_calc_ansi_8bit_color(color_number: i64) -> Option<NbrRgba> {
+    if color_number < 0 { return .None }
+    if color_number >= 16 && color_number <= 231 {
+        let n = color_number - 16
+        let blue = n % 6
+        let r1 = (n - blue) / 6
+        let green = r1 % 6
+        let red = (r1 - green) / 6
+        let conv: f64 = 255.0 / 5.0
+        let b2 = nbr_round_half_up(blue.to_f64() * conv).to_i64()
+        let g2 = nbr_round_half_up(green.to_f64() * conv).to_i64()
+        let r2 = nbr_round_half_up(red.to_f64() * conv).to_i64()
+        .Some(NbrRgba.new(r2, g2, b2, 1.0))
+    } else if color_number >= 232 && color_number <= 255 {
+        let n = color_number - 232
+        let level = nbr_round_half_up((n.to_f64() / 23.0) * 255.0).to_i64()
+        .Some(NbrRgba.new(level, level, level, 1.0))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ANSI SGR parsing (`ansi.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct NbrAnsiSpan {
+    pub text: str
+    pub classes: Vec<str>
+    pub fg: Option<str>
+    pub bg: Option<str>
+    pub underline: Option<str>
+}
+
+@derive(Eq)
+pub struct NbrAnsiRender {
+    pub spans: Vec<NbrAnsiSpan>
+    pub plain_text: str
+}
+
+pub struct NbrAnsiState {
+    pub classes: Vec<str> = []
+    pub fg: Option<str> = .None
+    pub bg: Option<str> = .None
+    pub ul: Option<str> = .None
+    pub inverted: bool = false
+}
+
+pub fn NbrAnsiState.new() -> NbrAnsiState { NbrAnsiState {} }
+
+priv fn nbr_ansi_change_color(mut st: NbrAnsiState, color_type: u64, color: Option<str>) {
+    if color_type == 1u64 { st.fg = color.clone() }
+    else if color_type == 2u64 { st.bg = color.clone() }
+    else if color_type == 3u64 { st.ul = color.clone() }
+    let key = if color_type == 1u64 { "code-foreground-colored" }
+        else if color_type == 2u64 { "code-background-colored" }
+        else { "code-underline-colored" }
+    st.classes = nbr_remove_str(st.classes.clone(), key.clone())
+    match color {
+        .Some(_) => st.classes.push(key.clone())
+        .None => {}
+    }
+}
+
+priv fn nbr_ansi_reverse(mut st: NbrAnsiState) {
+    let old_fg = st.fg.clone()
+    let old_bg = st.bg.clone()
+    nbr_ansi_change_color(mut st, 1u64, old_bg)
+    nbr_ansi_change_color(mut st, 2u64, old_fg)
+}
+
+priv fn nbr_ansi_set_basic_color(mut st: NbrAnsiState, code: u64) {
+    let idx: u64 = 999
+    let ctype: u64 = 0
+    if code >= 30 && code <= 37 {
+        idx = code - 30
+        ctype = 1
+    } else if code >= 90 && code <= 97 {
+        idx = code - 90 + 8
+        ctype = 1
+    } else if code >= 40 && code <= 47 {
+        idx = code - 40
+        ctype = 2
+    } else if code >= 100 && code <= 107 {
+        idx = code - 100 + 8
+        ctype = 2
+    }
+    if ctype == 0 { return }
+    match nbr_ansi_color_value(idx) {
+        .Some(v) => nbr_ansi_change_color(mut st, ctype, .Some(v))
+        .None => {}
+    }
+}
+
+priv fn nbr_ansi_add_unique(mut st: NbrAnsiState, code: str, removes: Vec<str>) {
+    st.classes = nbr_remove_str(st.classes.clone(), code.clone())
+    for r in removes { st.classes = nbr_remove_str(st.classes.clone(), r.clone()) }
+    st.classes.push(code.clone())
+}
+
+priv fn nbr_ansi_set_basic_formatters(mut st: NbrAnsiState, codes: Vec<u64>) {
+    for raw in codes {
+        let code = raw
+        if code == 0u64 {
+            st.classes = []
+            st.fg = .None
+            st.bg = .None
+        } else if code == 1u64 {
+            nbr_ansi_add_unique(mut st, "code-bold", [])
+        } else if code == 2u64 {
+            nbr_ansi_add_unique(mut st, "code-dim", [])
+        } else if code == 3u64 {
+            nbr_ansi_add_unique(mut st, "code-italic", [])
+        } else if code == 4u64 {
+            nbr_ansi_add_unique(mut st, "code-underline", ["code-double-underline"])
+        } else if code == 5u64 {
+            nbr_ansi_add_unique(mut st, "code-blink", [])
+        } else if code == 6u64 {
+            nbr_ansi_add_unique(mut st, "code-rapid-blink", [])
+        } else if code == 7u64 {
+            if !st.inverted {
+                st.inverted = true
+                nbr_ansi_reverse(mut st)
+            }
+        } else if code == 8u64 {
+            nbr_ansi_add_unique(mut st, "code-hidden", [])
+        } else if code == 9u64 {
+            nbr_ansi_add_unique(mut st, "code-strike-through", [])
+        } else if code == 10u64 {
+            st.classes = nbr_remove_prefix(st.classes.clone(), "code-font")
+        } else if code >= 11 && code <= 20 {
+            st.classes = nbr_remove_prefix(st.classes.clone(), "code-font")
+            st.classes.push("code-font-${code - 10}")
+        } else if code == 21u64 {
+            nbr_ansi_add_unique(mut st, "code-double-underline", ["code-underline"])
+        } else if code == 22u64 {
+            st.classes = nbr_remove_str2(st.classes.clone(), "code-bold", "code-dim")
+        } else if code == 23u64 {
+            st.classes = nbr_remove_str2(st.classes.clone(), "code-italic", "code-font-10")
+        } else if code == 24u64 {
+            st.classes = nbr_remove_str2(st.classes.clone(), "code-underline", "code-double-underline")
+        } else if code == 25u64 {
+            st.classes = nbr_remove_str2(st.classes.clone(), "code-blink", "code-rapid-blink")
+        } else if code == 27u64 {
+            if st.inverted {
+                st.inverted = false
+                nbr_ansi_reverse(mut st)
+            }
+        } else if code == 28u64 {
+            st.classes = nbr_remove_str(st.classes.clone(), "code-hidden")
+        } else if code == 29u64 {
+            st.classes = nbr_remove_str(st.classes.clone(), "code-strike-through")
+        } else if code == 53u64 {
+            nbr_ansi_add_unique(mut st, "code-overline", [])
+        } else if code == 55u64 {
+            st.classes = nbr_remove_str(st.classes.clone(), "code-overline")
+        } else if code == 39u64 {
+            nbr_ansi_change_color(mut st, 1u64, .None)
+        } else if code == 49u64 {
+            nbr_ansi_change_color(mut st, 2u64, .None)
+        } else if code == 59u64 {
+            nbr_ansi_change_color(mut st, 3u64, .None)
+        } else if code == 73u64 {
+            nbr_ansi_add_unique(mut st, "code-superscript", ["code-subscript"])
+        } else if code == 74u64 {
+            nbr_ansi_add_unique(mut st, "code-subscript", ["code-superscript"])
+        } else if code == 75u64 {
+            st.classes = nbr_remove_str2(st.classes.clone(), "code-superscript", "code-subscript")
+        } else {
+            nbr_ansi_set_basic_color(mut st, code)
+        }
+    }
+}
+
+priv fn nbr_ansi_set_24bit(mut st: NbrAnsiState, codes: Vec<u64>, color_type: u64) {
+    if codes.len() >= 5 && codes[2] <= 255 && codes[3] <= 255 && codes[4] <= 255 {
+        let c = NbrRgba.new(codes[2].to_i64(), codes[3].to_i64(), codes[4].to_i64(), 1.0)
+        nbr_ansi_change_color(mut st, color_type, .Some(c.css()))
+    }
+}
+
+priv fn nbr_ansi_set_8bit(mut st: NbrAnsiState, codes: Vec<u64>, color_type: u64) {
+    if codes.len() < 3 { return }
+    let color_number = codes[2]
+    match nbr_calc_ansi_8bit_color(color_number.to_i64()) {
+        .Some(c) => nbr_ansi_change_color(mut st, color_type, .Some(c.css()))
+        .None => {
+            if color_number <= 15 {
+                if color_type == 3u64 {
+                    match nbr_ansi_color_value(color_number) {
+                        .Some(v) => nbr_ansi_change_color(mut st, color_type, .Some(v))
+                        .None => {}
+                    }
+                    return
+                }
+                let mapped = color_number + 30
+                if mapped >= 38 { mapped += 52 }
+                if color_type == 2u64 { mapped += 10 }
+                nbr_ansi_set_basic_color(mut st, mapped)
+            }
+        }
+    }
+}
+
+/// Group A of the upstream SGR sequence expression: valid first style code.
+priv fn nbr_ansi_first_ok(code: u64) -> bool {
+    (code <= 9)
+        || (code >= 10 && code <= 19)
+        || (code >= 21 && code <= 25)
+        || (code >= 27 && code <= 29)
+        || (code >= 30 && code <= 38)
+        || (code == 39)
+        || (code >= 40 && code <= 48)
+        || (code == 49)
+        || (code == 58 || code == 59)
+        || (code >= 90 && code <= 97)
+        || (code >= 100 && code <= 107)
+}
+
+/// Group B: valid second style code.
+priv fn nbr_ansi_second_ok(code: u64) -> bool {
+    (code >= 30 && code <= 37)
+        || (code >= 40 && code <= 47)
+        || (code >= 90 && code <= 97)
+        || (code >= 100 && code <= 107)
+        || code == 0 || code == 1 || code == 3
+        || code == 2 || code == 4 || code == 5
+        || code == 39 || code == 49
+}
+
+/// Remaining codes: `[012]?[0-9]?[0-9]`.
+priv fn nbr_ansi_rest_ok(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 3 { return false }
+    let i: u64 = 0
+    while i < n {
+        if !nbr_is_digit(s.byte(i)) { return false }
+        i += 1
+    }
+    if n == 3 && !(s.byte(0) == 48u8 || s.byte(0) == 49u8 || s.byte(0) == 50u8) { return false }
+    true
+}
+
+/// Applies one SGR body (the text between ESC[ and the terminating m).
+priv fn nbr_ansi_apply_sgr(mut st: NbrAnsiState, body: str) {
+    let raw_parts = nbr_split_char(body, 59u8) // ';'
+    let parts: Vec<str> = []
+    for p in raw_parts {
+        if !p.is_empty() { parts.push(p.clone()) }
+    }
+    if parts.len() == 0 { return }
+    for p in parts.clone() {
+        let q: u64 = 0
+        while q < p.len() {
+            if !nbr_is_digit(p.byte(q)) { return }
+            q += 1
+        }
+    }
+    if !nbr_ansi_first_ok(nbr_parse_u64(parts[0].clone())) { return }
+    // The optional second group (`[349][0-7]|10[0-7]|[013]|[245]|[34]9`) is only
+    // consumed when it matches; otherwise the code is validated by the remaining
+    // `[012]?[0-9]?[0-9]` groups.
+    let start: u64 = 1
+    if parts.len() >= 2 && nbr_ansi_second_ok(nbr_parse_u64(parts[1].clone())) { start = 2 }
+    let k: u64 = start
+    while k < parts.len() {
+        if !nbr_ansi_rest_ok(parts[k].clone()) { return }
+        k += 1
+    }
+    let codes: Vec<u64> = []
+    for p in parts { codes.push(nbr_parse_u64(p)) }
+    let first = codes[0]
+    if first == 38 || first == 48 || first == 58 {
+        let color_type = if first == 38u64 { 1u64 } else if first == 48u64 { 2u64 } else { 3u64 }
+        if codes.len() >= 2 {
+            if codes[1] == 5 { nbr_ansi_set_8bit(mut st, codes, color_type) }
+            else if codes[1] == 2 { nbr_ansi_set_24bit(mut st, codes, color_type) }
+        }
+    } else {
+        nbr_ansi_set_basic_formatters(mut st, codes)
+    }
+}
+
+priv fn nbr_ansi_is_terminator(c: u8) -> bool {
+    c == 65u8 || c == 66u8 || c == 67u8 || c == 68u8 || c == 72u8 || c == 73u8
+        || c == 74u8 || c == 75u8 || c == 102u8 || c == 104u8 || c == 109u8
+        || c == 112u8 || c == 115u8 || c == 117u8
+}
+
+fn nbr_ansi_push_span(mut spans: Vec<NbrAnsiSpan>, mut plain: std.text.Builder, text: str, st: NbrAnsiState) {
+    if text.is_empty() { return }
+    plain.push_str(text.clone())
+    spans.push(NbrAnsiSpan {
+        text: text.clone()
+        classes: st.classes.clone()
+        fg: st.fg.clone()
+        bg: st.bg.clone()
+        underline: st.ul.clone()
+    })
+}
+
+/// `handleANSIOutput`: walks ANSI CSI sequences, emits styled text spans, and hides
+/// unsupported sequences. Returns both spans and the concatenated visible text.
+pub fn nbr_handle_ansi(text: str) -> NbrAnsiRender {
+    let state = NbrAnsiState.new()
+    let spans: Vec<NbrAnsiSpan> = []
+    let plain = std.text.Builder.new()
+    let n = text.len()
+    let pos: u64 = 0
+    let buf_start: u64 = 0
+    while pos < n {
+        let c = text.byte(pos)
+        if c == 27u8 && pos + 1 < n && text.byte(pos + 1) == 91u8 { // ESC [
+            let start = pos
+            let p = pos + 2
+            let found = false
+            let end = p
+            while p < n {
+                let ch = text.byte(p)
+                p += 1
+                if nbr_ansi_is_terminator(ch) {
+                    found = true
+                    end = p
+                    break
+                }
+            }
+            if found {
+                if start > buf_start {
+                    nbr_ansi_push_span(mut spans, mut plain, text[buf_start..start].clone(), state.clone())
+                }
+                let seq = text[start + 2..end].clone()
+                let final_ch = text.byte(end - 1)
+                if final_ch == 109u8 { // 'm'
+                    let body = seq[0..seq.len() - 1].clone()
+                    nbr_ansi_apply_sgr(mut state, body)
+                }
+                pos = end
+                buf_start = end
+            } else {
+                // Not a known sequence: the ESC is ordinary text.
+                pos += 1
+            }
+        } else {
+            pos += 1
+        }
+    }
+    if buf_start < n {
+        nbr_ansi_push_span(mut spans, mut plain, text[buf_start..].clone(), state.clone())
+    }
+    NbrAnsiRender { spans: spans.clone(), plain_text: plain.finish() }
+}
+
+/// Visible text after hiding ANSI escape sequences (convenience for stripping).
+pub fn nbr_strip_ansi(text: str) -> str {
+    nbr_handle_ansi(text).plain_text
+}
+
+// ---------------------------------------------------------------------------
+// Stack trace helper (`stackTraceHelper.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct NbrStackResult {
+    pub formatted_stack: str
+    pub error_location: Option<str>
+}
+
+@derive(Eq)
+struct NbrFileMatch {
+    pub path: str
+    pub line: str
+}
+
+pub struct NbrStackHelper {}
+
+/// Removes background SGR colors from escape sequences: `ESC[4dm` sequences are
+/// dropped and a trailing `;4d` inside an SGR body is removed.
+priv fn nbr_stack_remove_background(stack: str) -> str {
+    let b = std.text.Builder.new()
+    let n = stack.len()
+    let i: u64 = 0
+    while i < n {
+        let c = stack.byte(i)
+        if c == 27u8 && i + 1 < n && stack.byte(i + 1) == 91u8 {
+            let body_start = i + 2
+            let p = body_start
+            let ok = true
+            while p < n {
+                let ch = stack.byte(p)
+                if ch == 109u8 { break }
+                if !(ch == 59u8 || nbr_is_digit(ch)) { ok = false; break }
+                p += 1
+            }
+            if ok && p < n && stack.byte(p) == 109u8 {
+                let body = stack[body_start..p].clone()
+                // Remove ESC[4dm (two body bytes: '4' and one digit).
+                if body.len() == 2 && body.byte(0) == 52u8 && nbr_is_digit(body.byte(1)) {
+                    i = p + 1
+                    continue
+                }
+                // Remove a trailing ;4d before m.
+                if body.len() >= 4 {
+                    let tail = body.len() - 3
+                    if body.byte(tail) == 59u8 && body.byte(tail + 1) == 52u8 && nbr_is_digit(body.byte(tail + 2)) {
+                        body = body[0..tail].clone()
+                    }
+                }
+                b.push_str("\u{1b}[")
+                b.push_str(body)
+                b.push_str("m")
+                i = p + 1
+                continue
+            }
+        }
+        b.push_str(stack[i..i + 1])
+        i += 1
+    }
+    b.finish()
+}
+
+/// Replaces `ESC[38;...<digit>m` with `ESC[39m`.
+priv fn nbr_stack_replace_38(stack: str) -> str {
+    let b = std.text.Builder.new()
+    let n = stack.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 4 < n && stack.byte(i) == 27u8 && stack.byte(i + 1) == 91u8
+            && stack.byte(i + 2) == 51u8 && stack.byte(i + 3) == 56u8 && stack.byte(i + 4) == 59u8 {
+            // Find the first m preceded by a digit.
+            let p = i + 5
+            let end = n
+            while p < n {
+                if stack.byte(p) == 109u8 && p > i + 4 && nbr_is_digit(stack.byte(p - 1)) {
+                    end = p + 1
+                    break
+                }
+                p += 1
+            }
+            if end < n || (end == n && end > i + 5 && nbr_is_digit(stack.byte(end - 2))) {
+                b.push_str("\u{1b}[39m")
+                i = end
+                continue
+            }
+        }
+        b.push_str(stack[i..i + 1])
+        i += 1
+    }
+    b.finish()
+}
+
+/// Turns foreground colors after `;32m[ ->]*<digits>` into default foreground.
+priv fn nbr_stack_reset_traceback_colors(stack: str) -> str {
+    let lines = nbr_split_lines(stack)
+    let out: Vec<str> = []
+    for line in lines {
+        let marker = nbr_find_from(line.clone(), ";32m", 0)
+        let replaced = line.clone()
+        if marker < line.len() {
+            let p = marker + 4
+            while p < line.len() && (line.byte(p) == 32u8 || line.byte(p) == 45u8 || line.byte(p) == 62u8) { p += 1 }
+            let digits_start = p
+            while p < line.len() && nbr_is_digit(line.byte(p)) { p += 1 }
+            if p > digits_start {
+                let prefix = line[0..p].clone()
+                let suffix = nbr_stack_default_fg(line[p..].clone())
+                replaced = "${prefix}${suffix}"
+            }
+        }
+        out.push(replaced)
+    }
+    nbr_join(out, "\n")
+}
+
+priv fn nbr_stack_default_fg(s: str) -> str {
+    let b = std.text.Builder.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 4 < n && s.byte(i) == 27u8 && s.byte(i + 1) == 91u8
+            && s.byte(i + 2) == 51u8 && nbr_is_digit(s.byte(i + 3)) && s.byte(i + 4) == 109u8 {
+            b.push_str("\u{1b}[39m")
+            i += 5
+        } else {
+            b.push_str(s[i..i + 1])
+            i += 1
+        }
+    }
+    b.finish()
+}
+
+/// Finds the rightmost `:<digits>` in `s` (greedy capture in `(.+):(\d+)`).
+priv fn nbr_last_colon_digits(s: str) -> Option<(u64, u64)> {
+    let result: Option<(u64, u64)> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 58u8 {
+            let p = i + 1
+            while p < s.len() && nbr_is_digit(s.byte(p)) { p += 1 }
+            if p > i + 1 {
+                result = .Some((i, p))
+            }
+        }
+        i += 1
+    }
+    result
+}
+
+/// Matches the `File ...:line` regex against a line. Returns capture path and line digits.
+priv fn nbr_stack_file_match(line: str) -> Option<NbrFileMatch> {
+    let f = nbr_find_from(line.clone(), "File", 0)
+    if f >= line.len() { return .None }
+    let p = f + 4
+    let ws_start = p
+    while p < line.len() && nbr_is_space(line.byte(p)) { p += 1 }
+    if p == ws_start { return .None }
+    // Optional escape sequence ESC[ ... m.
+    if p + 1 < line.len() && line.byte(p) == 27u8 && line.byte(p + 1) == 91u8 {
+        let q = p + 2
+        let found = false
+        while q < line.len() {
+            if line.byte(q) == 109u8 {
+                found = true
+                q += 1
+                break
+            }
+            q += 1
+        }
+        if found { p = q }
+    }
+    let rest = line[p..].clone()
+    match nbr_last_colon_digits(rest.clone()) {
+        .Some((colon, dig_end)) => {
+            if colon > 0 {
+                .Some(NbrFileMatch { path: rest[0..colon].clone(), line: rest[colon + 1..dig_end].clone() })
+            } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// Result of matching `cellRegex`.
+@derive(Eq)
+pub struct NbrCellMatch {
+    pub prefix: str
+    pub line_label: str
+    pub line_number: str
+    pub execution_count: str
+}
+
+/// Skips white space or an SGR-like escape `ESC[digits;...m`; returns new position or
+/// the same position when no token matched.
+priv fn nbr_skip_ws_or_csi(s: str, at: u64) -> u64 {
+    if at >= s.len() { return at }
+    let c = s.byte(at)
+    if nbr_is_space(c) { return at + 1 }
+    if c == 27u8 && at + 1 < s.len() && s.byte(at + 1) == 91u8 {
+        let p = at + 2
+        while p < s.len() {
+            let ch = s.byte(p)
+            if ch == 109u8 { return p + 1 }
+            if !(ch == 59u8 || nbr_is_digit(ch)) { return at }
+            p += 1
+        }
+    }
+    at
+}
+
+priv fn nbr_stack_cell_match(line: str) -> Option<NbrCellMatch> {
+    let n = line.len()
+    let p: u64 = 0
+    // prefix: tokens then "Cell".
+    loop {
+        let q = nbr_skip_ws_or_csi(line.clone(), p)
+        if q == p { break }
+        p = q
+    }
+    if p + 4 > n || line[p..p + 4] != "Cell" { return .None }
+    p += 4
+    loop {
+        let q = nbr_skip_ws_or_csi(line.clone(), p)
+        if q == p { break }
+        p = q
+    }
+    if p + 2 > n || line[p..p + 2] != "In" { return .None }
+    p += 2
+    loop {
+        let q = nbr_skip_ws_or_csi(line.clone(), p)
+        if q == p { break }
+        p = q
+    }
+    if p >= n || line.byte(p) != 91u8 { return .None }
+    p += 1
+    let ec_start = p
+    while p < n && nbr_is_digit(line.byte(p)) { p += 1 }
+    if p == ec_start || p >= n || line.byte(p) != 93u8 { return .None }
+    let execution_count = line[ec_start..p].clone()
+    p += 1
+    // One or more of whitespace, escape sequence, or comma.
+    let consumed = false
+    loop {
+        if p < n && line.byte(p) == 44u8 { p += 1; consumed = true; continue }
+        let q = nbr_skip_ws_or_csi(line.clone(), p)
+        if q != p { p = q; consumed = true; continue }
+        break
+    }
+    if !consumed { return .None }
+    let prefix = line[0..p].clone()
+    if p + 5 > n || line[p..p + 5] != "line " { return .None }
+    p += 5
+    let ln_start = p
+    while p < n && nbr_is_digit(line.byte(p)) { p += 1 }
+    if p == ln_start { return .None }
+    let line_number = line[ln_start..p].clone()
+    let line_label = "line ${line_number}"
+    // The upstream expression consumes the rest of the line.
+    .Some(NbrCellMatch {
+        prefix: prefix
+        line_label: line_label
+        line_number: line_number
+        execution_count: execution_count
+    })
+}
+
+@derive(Eq)
+pub struct NbrInputMatch {
+    pub matched: str
+    pub cell_label: str
+    pub postfix: str
+    pub execution_count: str
+}
+
+/// Matches `Input\s+?ESC[.+?m(In\s*\[(\d+)\])`.
+priv fn nbr_stack_input_match(line: str) -> Option<NbrInputMatch> {
+    let f = nbr_find_from(line.clone(), "Input", 0)
+    if f >= line.len() { return .None }
+    let p = f + 5
+    if p >= line.len() || !nbr_is_space(line.byte(p)) { return .None }
+    while p < line.len() && nbr_is_space(line.byte(p)) { p += 1 }
+    if p + 1 >= line.len() || line.byte(p) != 27u8 || line.byte(p + 1) != 91u8 { return .None }
+    let esc_start = p
+    let q = p + 2
+    let esc_end = line.len()
+    while q < line.len() {
+        if line.byte(q) == 109u8 { esc_end = q + 1; break }
+        q += 1
+    }
+    if esc_end >= line.len() { return .None }
+    p = esc_end
+    let in_start = p
+    if p + 2 > line.len() || line[p..p + 2] != "In" { return .None }
+    p += 2
+    while p < line.len() && nbr_is_space(line.byte(p)) { p += 1 }
+    if p >= line.len() || line.byte(p) != 91u8 { return .None }
+    p += 1
+    let ec_start = p
+    while p < line.len() && nbr_is_digit(line.byte(p)) { p += 1 }
+    if p == ec_start || p >= line.len() || line.byte(p) != 93u8 { return .None }
+    let execution_count = line[ec_start..p].clone()
+    p += 1
+    let cell_label = line[in_start..p].clone()
+    let matched = line[f..p].clone()
+    // Extra whitespace before ESC is included in the overall match by `\s+?`? No:
+    // `\s+?` is lazy but must reach ESC immediately; whitespace between is not matched
+    // so the regex only matches when exactly the consumed whitespace precedes ESC.
+    if esc_start != p - (p - esc_start) { return .None }
+    .Some(NbrInputMatch {
+        matched: matched
+        cell_label: cell_label
+        postfix: line[p..].clone()
+        execution_count: execution_count
+    })
+}
+
+priv fn nbr_strip_formatting(text: str) -> str {
+    let b = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && text.byte(i) == 27u8 && text.byte(i + 1) == 91u8 {
+            // ESC[.+?m (at least one char before m)
+            let q = i + 2
+            let end = n
+            while q < n {
+                if text.byte(q) == 109u8 && q > i + 2 { end = q + 1; break }
+                q += 1
+            }
+            if end <= n && end > i + 2 {
+                i = end
+                continue
+            }
+        }
+        b.push_str(text[i..i + 1])
+        i += 1
+    }
+    nbr_trim(b.finish())
+}
+
+@derive(Eq)
+pub struct NbrLineMatch {
+    pub prefix: str
+    pub num: str
+    pub suffix: str
+}
+
+/// Matches `(-+>(?:CSI|\s)*)(\d+)(.*)`.
+priv fn nbr_stack_line_number_match(line: str) -> Option<NbrLineMatch> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        if line.byte(i) == 45u8 { // '-'
+            let p = i
+            while p < n && line.byte(p) == 45u8 { p += 1 }
+            if p < n && line.byte(p) == 62u8 { // '>'
+                p += 1
+                loop {
+                    let q = nbr_skip_ws_or_csi(line.clone(), p)
+                    if q == p { break }
+                    p = q
+                }
+                let ds = p
+                while p < n && nbr_is_digit(line.byte(p)) { p += 1 }
+                if p > ds {
+                    return .Some(NbrLineMatch {
+                        prefix: line[0..ds].clone()
+                        num: line[ds..p].clone()
+                        suffix: line[p..].clone()
+                    })
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// True when any line looks like an IPython traceback (`cellRegex`, `inputRegex` or
+/// `fileRegex`).
+priv fn nbr_is_ipython_stack(stack: str) -> bool {
+    for line in nbr_split_lines(stack) {
+        if nbr_stack_cell_match(line.clone()).is_some() { return true }
+        if nbr_stack_input_match(line.clone()).is_some() { return true }
+        if nbr_stack_file_match(line.clone()).is_some() { return true }
+    }
+    false
+}
+
+priv fn nbr_linkify_stack(stack: str) -> NbrStackResult {
+    let lines = nbr_split_lines(stack)
+    let out: Vec<str> = []
+    let location_kind: u64 = 0 // 0 none, 1 file, 2 cell
+    let location_path = ""
+    let location_link: Option<str> = .None
+    for original in lines {
+        match nbr_stack_file_match(original.clone()) {
+            .Some(m) => {
+                location_kind = 1
+                location_path = nbr_strip_formatting(m.path.clone())
+                out.push(original.clone())
+                continue
+            }
+            .None => {}
+        }
+        match nbr_stack_cell_match(original.clone()) {
+            .Some(m) => {
+                location_kind = 2
+                location_path = "vscode-notebook-cell:?execution_count=${m.execution_count}"
+                let link = "<a href='${location_path}&line=${m.line_number}'>${m.line_label}</a>"
+                out.push("${m.prefix}${link}")
+                if location_link.is_none() { location_link = .Some(link.clone()) }
+                continue
+            }
+            .None => {}
+        }
+        match nbr_stack_input_match(original.clone()) {
+            .Some(m) => {
+                location_kind = 2
+                location_path = "vscode-notebook-cell:?execution_count=${m.execution_count}"
+                let link = "<a href='${location_path}'>${m.cell_label}</a>"
+                out.push("Input ${link}${m.postfix}")
+                continue
+            }
+            .None => {}
+        }
+        if location_kind == 0 || nbr_trim(original.clone()).is_empty() {
+            location_kind = 0
+            out.push(original.clone())
+            continue
+        }
+        match nbr_stack_line_number_match(original.clone()) {
+            .Some(m) => {
+                let href = if location_kind == 1 {
+                    "${location_path}:${m.num}"
+                } else {
+                    "${location_path}&line=${m.num}"
+                }
+                out.push("${m.prefix}<a href='${href}'>${m.num}</a>${m.suffix}")
+            }
+            .None => out.push(original.clone())
+        }
+    }
+    NbrStackResult {
+        formatted_stack: nbr_join(out, "\n")
+        error_location: location_link
+    }
+}
+
+/// `formatStackTrace(stack, trustHtml)`.
+pub fn nbr_format_stack_trace(stack: str, trust_html: bool) -> NbrStackResult {
+    let cleaned = nbr_stack_remove_background(stack)
+    let cleaned = nbr_stack_replace_38(cleaned)
+    let cleaned = nbr_stack_reset_traceback_colors(cleaned)
+    if nbr_is_ipython_stack(cleaned.clone()) && trust_html {
+        return nbr_linkify_stack(cleaned)
+    }
+    NbrStackResult { formatted_stack: cleaned, error_location: .None }
+}
+
+// ---------------------------------------------------------------------------
+// Render options / metadata / output items (`rendererTypes.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct NbrSettings {
+    pub output_word_wrap: bool
+    pub output_scrolling: bool
+    pub line_limit: u64
+    pub linkify_file_paths: bool
+    pub minimal_error: bool
+}
+
+pub fn NbrSettings.default() -> NbrSettings {
+    NbrSettings {
+        output_word_wrap: false
+        output_scrolling: false
+        line_limit: 30
+        linkify_file_paths: true
+        minimal_error: false
+    }
+}
+
+/// Settings used by upstream renderer tests.
+pub fn NbrSettings.test_default() -> NbrSettings {
+    NbrSettings {
+        output_word_wrap: true
+        output_scrolling: true
+        line_limit: 30
+        linkify_file_paths: true
+        minimal_error: false
+    }
+}
+
+@derive(Eq)
+pub struct NbrMetadata {
+    pub alt_text: Option<str>
+    pub scrollable: Option<bool>
+}
+
+pub fn NbrMetadata.none() -> NbrMetadata {
+    NbrMetadata { alt_text: .None, scrollable: .None }
+}
+
+/// Extracts `metadata.vscode_altText` and `metadata.scrollable` from a JSON object.
+pub fn nbr_metadata_from_json(json: str) -> NbrMetadata {
+    if !is_valid_cfg_json(json.clone()) { return NbrMetadata.none() }
+    let v = parse_cfg_json(json)
+    if !v.is_object() { return NbrMetadata.none() }
+    let alt: Option<str> = .None
+    let scroll: Option<bool> = .None
+    match v.field("vscode_altText") {
+        .Some(.Str(s)) => alt = .Some(s.clone())
+        .Some(_) => {}
+        .None => {}
+    }
+    match v.field("scrollable") {
+        .Some(.Bool(b)) => scroll = .Some(b)
+        .Some(_) => {}
+        .None => {}
+    }
+    NbrMetadata { alt_text: alt, scrollable: scroll }
+}
+
+@derive(Eq)
+pub struct NbrOutputItem {
+    pub id: str
+    pub mime: str
+    pub text: str
+    pub appended_text: Option<str>
+    pub metadata: NbrMetadata
+}
+
+pub fn NbrOutputItem.new(id: str, mime: str, text: str) -> NbrOutputItem {
+    NbrOutputItem {
+        id: id.clone()
+        mime: mime.clone()
+        text: text.clone()
+        appended_text: .None
+        metadata: NbrMetadata.none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output content / truncation (`textHelper.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct NbrLinkDescriptor {
+    pub text: str
+    pub href: str
+    pub aria_label: str
+    pub title: str
+}
+
+@derive(Eq)
+pub struct NbrContent {
+    pub id: str
+    pub item_id: str
+    pub scrollable: bool
+    pub error: bool
+    pub truncated: bool
+    pub total_lines: u64
+    pub shown_lines: u64
+    pub lines_limit: u64
+    pub head_lines: Vec<str>
+    pub tail_lines: Vec<str>
+    pub show_ellipsis: bool
+    pub spans: Vec<NbrAnsiSpan>
+    pub view_more_links: Vec<NbrLinkDescriptor>
+    pub nested_view_all: bool
+    pub context_json: str
+    pub classes: Vec<str>
+}
+
+pub struct NbrTextHelper {}
+
+fn nbr_text_context_json(id: str) -> str {
+    "{\"webviewSection\":\"text\",\"outputId\":\"${nbr_json_escape(id)}\",\"preventDefaultContextMenuItems\":true}"
+}
+
+pub fn nbr_view_more_links(id: str) -> Vec<NbrLinkDescriptor> {
+    [
+        NbrLinkDescriptor {
+            text: "scrollable element"
+            href: "command:${NBR_ENABLE_SCROLLING_COMMAND}?${id}"
+            aria_label: "enable scrollable output"
+            title: ""
+        }
+        NbrLinkDescriptor {
+            text: "text editor"
+            href: "command:${NBR_OPEN_LARGE_OUTPUT_COMMAND}?${id}"
+            aria_label: "open output in text editor"
+            title: ""
+        }
+        NbrLinkDescriptor {
+            text: "settings"
+            href: "command:${NBR_SETTINGS_COMMAND}"
+            aria_label: "notebook output settings"
+            title: ""
+        }
+    ]
+}
+
+pub fn nbr_nested_view_all_link(id: str) -> NbrLinkDescriptor {
+    NbrLinkDescriptor {
+        text: "..."
+        href: "command:${NBR_OPEN_LARGE_OUTPUT_COMMAND}?${id}"
+        aria_label: "Open full output in text editor"
+        title: "Open full output in text editor"
+    }
+}
+
+/// `truncatedArrayOfString`: returns lines and whether an elision row is inserted.
+pub fn nbr_truncate_lines(buffer: Vec<str>, lines_limit: u64) -> (Vec<str>, Vec<str>, bool) {
+    let line_count = buffer.len()
+    if line_count <= lines_limit {
+        return (buffer.clone(), [], false)
+    }
+    let head_count = if lines_limit > 5 { lines_limit - 5 } else { 0 }
+    let head = nbr_slice_lines(buffer.clone(), 0, head_count)
+    let tail = nbr_slice_lines(buffer.clone(), line_count - 5, line_count)
+    (head, tail, true)
+}
+
+/// `scrollableArrayOfString`: keeps the last 5000 lines.
+pub fn nbr_scrollable_lines(buffer: Vec<str>) -> (Vec<str>, bool) {
+    let line_count = buffer.len()
+    let nested = line_count > NBR_SOFT_SCROLLABLE_LINE_LIMIT
+    if nested {
+        (nbr_slice_lines(buffer, line_count - NBR_SOFT_SCROLLABLE_LINE_LIMIT, line_count), true)
+    } else {
+        (buffer.clone(), false)
+    }
+}
+
+pub struct NbrContentOptions {
+    pub lines_limit: u64 = 30
+    pub scrollable: bool = false
+    pub trust_html: bool = false
+    pub error: bool = false
+    pub linkify_file_paths: bool = true
+}
+
+pub fn nbr_default_content_options() -> NbrContentOptions {
+    NbrContentOptions {
+        lines_limit: 30
+        scrollable: false
+        trust_html: false
+        error: false
+        linkify_file_paths: true
+    }
+}
+
+/// Builds the text content descriptor for an output item (headless DOM equivalent).
+pub fn nbr_create_output_content(id: str, output_text: str, options: NbrContentOptions) -> NbrContent {
+    let buffer = nbr_split_lines(output_text)
+    let total = buffer.len()
+    let spans: Vec<NbrAnsiSpan> = []
+    let view_links: Vec<NbrLinkDescriptor> = []
+    let head: Vec<str> = []
+    let tail: Vec<str> = []
+    let truncated = false
+    let show_ellipsis = false
+    let nested = false
+    let shown: u64 = total
+    let classes: Vec<str> = []
+    if options.scrollable {
+        let (displayed, nested_flag) = nbr_scrollable_lines(buffer)
+        nested = nested_flag
+        shown = displayed.len()
+        if nested {
+            let r = nbr_handle_ansi(nbr_join(displayed, "\n"))
+            for s in r.spans { spans.push(s.clone()) }
+        } else {
+            let r = nbr_handle_ansi(nbr_join(displayed, "\n"))
+            for s in r.spans { spans.push(s.clone()) }
+        }
+    } else {
+        let (h, t, elided) = nbr_truncate_lines(buffer, options.lines_limit)
+        truncated = elided
+        show_ellipsis = elided
+        head = h.clone()
+        tail = t.clone()
+        if !elided {
+            let r = nbr_handle_ansi(nbr_join(h, "\n"))
+            for s in r.spans { spans.push(s.clone()) }
+            shown = total
+        } else {
+            let hr = nbr_handle_ansi(nbr_join(h, "\n"))
+            for s in hr.spans { spans.push(s.clone()) }
+            spans.push(NbrAnsiSpan {
+                text: "..."
+                classes: []
+                fg: .None
+                bg: .None
+                underline: .None
+            })
+            let tr = nbr_handle_ansi(nbr_join(t, "\n"))
+            for s in tr.spans { spans.push(s.clone()) }
+            for l in nbr_view_more_links(id.clone()) { view_links.push(l.clone()) }
+            shown = head.len() + tail.len() + 1
+        }
+    }
+    if options.error { classes.push("error") }
+    NbrContent {
+        id: id.clone()
+        item_id: id.clone()
+        scrollable: options.scrollable
+        error: options.error
+        truncated: truncated
+        total_lines: total
+        shown_lines: shown
+        lines_limit: options.lines_limit
+        head_lines: head
+        tail_lines: tail
+        show_ellipsis: show_ellipsis
+        spans: spans.clone()
+        view_more_links: view_links.clone()
+        nested_view_all: nested
+        context_json: nbr_text_context_json(id)
+        classes: classes
+    }
+}
+
+/// Concatenated visible text of a content descriptor.
+pub fn nbr_content_plain_text(content: NbrContent) -> str {
+    let b = std.text.Builder.new()
+    for s in content.spans { b.push_str(s.text.clone()) }
+    b.finish()
+}
+
+/// `appendScrollableOutput`: returns the new cumulative line count, or `.None` when the
+/// hard 8000-line limit is exceeded.
+pub fn nbr_append_scrollable_count(current_lines: u64, appended: str) -> Option<u64> {
+    let buffer = nbr_split_lines(appended)
+    let appended_length = buffer.len() + current_lines
+    if appended_length > NBR_HARD_SCROLLABLE_LINE_LIMIT { .None } else { .Some(appended_length) }
+}
+
+// ---------------------------------------------------------------------------
+// Render descriptors and MIME routing (`index.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum NbrRoute {
+    Html
+    Javascript
+    Image
+    Error
+    Stdout
+    Stderr
+    Text
+    Ignored
+}
+
+pub fn nbr_route_mime(mime: str) -> NbrRoute {
+    let m = mime.clone()
+    if m == "text/html" || m == "image/svg+xml" { return .Html }
+    if m == "application/javascript" { return .Javascript }
+    if m == "image/gif" || m == "image/png" || m == "image/jpeg" || m == "image/git" { return .Image }
+    if m == "application/vnd.code.notebook.error" { return .Error }
+    if m == "application/vnd.code.notebook.stdout"
+        || m == "application/x.notebook.stdout"
+        || m == "application/x.notebook.stream" { return .Stdout }
+    if m == "application/vnd.code.notebook.stderr"
+        || m == "application/x.notebook.stderr" { return .Stderr }
+    if m == "text/plain" { return .Text }
+    // JSON notebook output is rendered as text (upstream's `text/*` fallback extended
+    // to the JSON media types carried by notebook formats).
+    if m == "application/json" || nbr_has_suffix(m.clone(), "+json") { return .Text }
+    if nbr_find_from(m.clone(), "text/", 0) < m.len() { return .Text }
+    .Ignored
+}
+
+pub fn nbr_route_requires_trust(route: NbrRoute) -> bool {
+    match route {
+        .Html => true
+        .Javascript => true
+        _ => false
+    }
+}
+
+@derive(Eq)
+pub struct NbrImageDescriptor {
+    pub mime: str
+    pub src: str
+    pub alt: Option<str>
+    pub context_json: str
+    pub display_class: str
+}
+
+@derive(Eq)
+pub struct NbrScriptDescriptor {
+    pub text: str
+    pub script_type: str
+    pub src: str
+    pub nonce: str
+    pub no_module: bool
+    pub is_async: bool
+}
+
+@derive(Eq)
+pub struct NbrHtmlDescriptor {
+    pub html: str
+    pub is_svg: bool
+    pub svg_alt_text: Option<str>
+    pub svg_class: str
+    pub svg_context_json: Option<str>
+    pub scripts: Vec<NbrScriptDescriptor>
+    pub cleared_container: bool
+}
+
+@derive(Eq)
+pub struct NbrJsDescriptor {
+    pub script_text: str
+    pub script_type: str
+}
+
+@derive(Eq)
+pub struct NbrErrorDescriptor {
+    pub name: str
+    pub message: str
+    pub header_message: str
+    pub stack: Option<str>
+    pub formatted_stack: str
+    pub error_location: Option<str>
+    pub minimal: bool
+    pub details_expanded: bool
+    pub details_visible: bool
+    pub toggle_label: str
+    pub line_limit: u64
+    pub scrollable: bool
+    pub word_wrap: bool
+    pub inner_classes: Vec<str>
+    pub content: Option<NbrContent>
+}
+
+@derive(Eq)
+pub struct NbrRenderDescriptor {
+    pub item_id: str
+    pub mime: str
+    pub route: NbrRoute
+    pub rendered: bool
+    pub trust_blocked: bool
+    pub remove_padding: bool
+    pub word_wrap: bool
+    pub scrollable: bool
+    pub element_classes: Vec<str>
+    pub inner_classes: Vec<str>
+    pub content: Option<NbrContent>
+    pub image: Option<NbrImageDescriptor>
+    pub html: Option<NbrHtmlDescriptor>
+    pub js: Option<NbrJsDescriptor>
+    pub error: Option<NbrErrorDescriptor>
+    pub consolidated: bool
+    pub consolidated_into: Option<str>
+    pub tab_index: u64
+}
+
+pub fn NbrRenderDescriptor.empty(item_id: str, mime: str) -> NbrRenderDescriptor {
+    NbrRenderDescriptor {
+        item_id: item_id.clone()
+        mime: mime.clone()
+        route: .Ignored
+        rendered: false
+        trust_blocked: false
+        remove_padding: true
+        word_wrap: false
+        scrollable: false
+        element_classes: ["remove-padding"]
+        inner_classes: []
+        content: .None
+        image: .None
+        html: .None
+        js: .None
+        error: .None
+        consolidated: false
+        consolidated_into: .None
+        tab_index: 0
+    }
+}
+
+/// `scrollingEnabled`: metadata.scrollable overrides settings.outputScrolling.
+pub fn nbr_scrolling_enabled(item: NbrOutputItem, settings: NbrSettings) -> bool {
+    match item.metadata.scrollable {
+        .Some(v) => v
+        .None => settings.output_scrolling
+    }
+}
+
+pub fn nbr_image_context_json(id: str) -> str {
+    "{\"webviewSection\":\"image\",\"outputId\":\"${nbr_json_escape(id)}\",\"preventDefaultContextMenuItems\":true}"
+}
+
+/// Extracts `<script ...>...</script>` elements in document order and copies the
+/// preserved attributes (`type`, `src`, `nonce`, `noModule`, `async`).
+pub fn nbr_extract_scripts(html: str) -> Vec<NbrScriptDescriptor> {
+    let out: Vec<NbrScriptDescriptor> = []
+    let pos: u64 = 0
+    loop {
+        let open = nbr_find_from(html.clone(), "<script", pos)
+        if open >= html.len() { break }
+        let tag_end = nbr_find_byte_from(html.clone(), 62u8, open + 7) // '>'
+        if tag_end >= html.len() { break }
+        let close = nbr_find_from(html.clone(), "</script>", tag_end + 1)
+        let content_end = if close < html.len() { close } else { html.len() }
+        let attrs = html[open + 7..tag_end].clone()
+        let text = html[tag_end + 1..content_end].clone()
+        let script_type = ""
+        let src = ""
+        let nonce = ""
+        let no_module = false
+        let is_async = false
+        let apos: u64 = 0
+        let ap = apos
+        while ap < attrs.len() {
+            while ap < attrs.len() && nbr_is_space(attrs.byte(ap)) { ap += 1 }
+            let ks = ap
+            while ap < attrs.len() && !nbr_is_space(attrs.byte(ap)) && attrs.byte(ap) != 61u8 { ap += 1 }
+            let key = attrs[ks..ap].clone()
+            let val = ""
+            while ap < attrs.len() && nbr_is_space(attrs.byte(ap)) { ap += 1 }
+            if ap < attrs.len() && attrs.byte(ap) == 61u8 {
+                ap += 1
+                while ap < attrs.len() && nbr_is_space(attrs.byte(ap)) { ap += 1 }
+                if ap < attrs.len() && (attrs.byte(ap) == 34u8 || attrs.byte(ap) == 39u8) {
+                    let quote = attrs.byte(ap)
+                    ap += 1
+                    let vs = ap
+                    while ap < attrs.len() && attrs.byte(ap) != quote { ap += 1 }
+                    val = attrs[vs..ap].clone()
+                    if ap < attrs.len() { ap += 1 }
+                } else {
+                    let vs = ap
+                    while ap < attrs.len() && !nbr_is_space(attrs.byte(ap)) { ap += 1 }
+                    val = attrs[vs..ap].clone()
+                }
+            }
+            if key == "type" { script_type = val.clone() }
+            else if key == "src" { src = val.clone() }
+            else if key == "nonce" { nonce = val.clone() }
+            else if key == "nomodule" { no_module = true }
+            else if key == "async" { is_async = true }
+            if ap == ks { ap += 1 }
+        }
+        out.push(NbrScriptDescriptor {
+            text: text
+            script_type: script_type
+            src: src
+            nonce: nonce
+            no_module: no_module
+            is_async: is_async
+        })
+        pos = content_end + 9
+    }
+    out
+}
+
+/// Builds the HTML descriptor including the `fixUpSvgElement` behavior: `svg` MIME
+/// content gets alt text as a `<title>` prepended to the first `<svg>` and the
+/// `output-image` class plus image context attributes.
+pub fn nbr_describe_html(item: NbrOutputItem) -> NbrHtmlDescriptor {
+    let html_content = item.text.clone()
+    let is_svg = nbr_find_from(item.mime.clone(), "svg", 0) < item.mime.len()
+    let svg_alt: Option<str> = if is_svg { item.metadata.alt_text.clone() } else { .None }
+    let svg_class = if is_svg { "output-image" } else { "" }
+    let svg_ctx: Option<str> = if is_svg { .Some(nbr_image_context_json(item.id.clone())) } else { .None }
+    let scripts = nbr_extract_scripts(html_content.clone())
+    NbrHtmlDescriptor {
+        html: html_content
+        is_svg: is_svg
+        svg_alt_text: svg_alt
+        svg_class: svg_class
+        svg_context_json: svg_ctx
+        scripts: scripts
+        cleared_container: true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Renderer session
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct NbrOutputEntry {
+    pub id: str
+    pub mime: str
+    pub route: NbrRoute
+    pub descriptor: NbrRenderDescriptor
+    pub listens_settings: bool
+    pub disposed: bool
+}
+
+pub struct NbrRendererSession {
+    pub settings: NbrSettings = NbrSettings.default()
+    pub trusted: bool = true
+    pub outputs: Map<str, NbrOutputEntry> = Map.new<str, NbrOutputEntry>()
+    pub order: Vec<str> = []
+    pub render_calls: u64 = 0
+    pub setting_listener_count: u64 = 0
+    pub disposed_items: u64 = 0
+    pub revoked_urls: u64 = 0
+    pub stream_line_counts: Map<str, u64> = Map.new<str, u64>()
+    pub last_rendered_id: Option<str> = .None
+}
+
+pub fn NbrRendererSession.new(settings: NbrSettings, trusted: bool) -> NbrRendererSession {
+    NbrRendererSession { settings: settings.clone(), trusted: trusted }
+}
+
+pub fn NbrRendererSession.test_session(trusted: bool) -> NbrRendererSession {
+    NbrRendererSession { settings: NbrSettings.test_default(), trusted: trusted }
+}
+
+priv fn nbr_remove_class(classes: Vec<str>, name: str) -> Vec<str> {
+    nbr_remove_str(classes, name)
+}
+
+priv fn nbr_add_class_unique(classes: Vec<str>, name: str) -> Vec<str> {
+    if classes.contains(name.clone()) { return classes.clone() }
+    let out = classes.clone()
+    out.push(name.clone())
+    out
+}
+
+pub fn NbrRendererSession.dispose_output(mut s: NbrRendererSession, id: str) {
+    match s.outputs.lookup(id.clone()) {
+        .Some(entry) => {
+            if entry.listens_settings { s.setting_listener_count = if s.setting_listener_count > 0 { s.setting_listener_count - 1 } else { 0 } }
+            if entry.route == .Image { s.revoked_urls += 1 }
+        }
+        .None => {}
+    }
+    s.disposed_items += 1
+    let _ = s.outputs.remove(id.clone())
+}
+
+pub fn NbrRendererSession.dispose_all(mut s: NbrRendererSession) {
+    let ids: Vec<str> = []
+    for k in s.outputs.keys_view() { ids.push(k.clone()) }
+    for id in ids { s.dispose_output(id) }
+    s.outputs = Map.new<str, NbrOutputEntry>()
+    s.order = []
+    s.setting_listener_count = 0
+}
+
+priv fn nbr_register_entry(mut s: NbrRendererSession, entry: NbrOutputEntry) {
+    let id = entry.id.clone()
+    let existed = false
+    match s.outputs.lookup(id.clone()) {
+        .Some(old) => {
+            existed = true
+            if old.listens_settings {
+                s.setting_listener_count = if s.setting_listener_count > 0 { s.setting_listener_count - 1 } else { 0 }
+            }
+        }
+        .None => {}
+    }
+    if entry.listens_settings { s.setting_listener_count += 1 }
+    s.outputs.insert(id.clone(), entry.clone())
+    if !existed { s.order.push(id.clone()) }
+}
+
+/// Renders one output item and returns the descriptor. Mirrors `renderOutputItem`:
+/// clears previous per-id disposables, routes by MIME, honors the workspace trust
+/// gate, consolidates scrollable streaming appends under the 8000-line hard limit
+/// and adds `remove-padding` plus word-wrap/scroll classes.
+pub fn NbrRendererSession.render_output(mut s: NbrRendererSession, item: NbrOutputItem) -> NbrRenderDescriptor {
+    s.render_calls += 1
+    let id = item.id.clone()
+    let mime = item.mime.clone()
+    let route = nbr_route_mime(mime.clone())
+    let desc = NbrRenderDescriptor.empty(id.clone(), mime.clone())
+    desc.route = route.clone()
+    desc.element_classes = ["remove-padding"]
+    s.last_rendered_id = .Some(id.clone())
+
+    if nbr_route_requires_trust(route.clone()) && !s.trusted {
+        desc.rendered = false
+        desc.trust_blocked = true
+        nbr_register_entry(mut s, NbrOutputEntry {
+            id: id.clone()
+            mime: mime.clone()
+            route: route
+            descriptor: desc.clone()
+            listens_settings: false
+            disposed: false
+        })
+        return desc
+    }
+
+    let settings = s.settings.clone()
+    let existing = s.outputs.lookup(id.clone())
+    let existing_is_stream = false
+    let existing_descriptor: Option<NbrRenderDescriptor> = .None
+    match existing {
+        .Some(e) => {
+            if e.route == .Stdout || e.route == .Stderr {
+                existing_is_stream = true
+                existing_descriptor = .Some(e.descriptor.clone())
+            }
+        }
+        .None => {}
+    }
+
+    if route == .Stdout || route == .Stderr {
+        let is_error = route == .Stderr
+        let output_scrolling = nbr_scrolling_enabled(item.clone(), settings.clone())
+        let opts = NbrContentOptions {
+            lines_limit: settings.line_limit
+            scrollable: output_scrolling
+            trust_html: false
+            error: is_error
+            linkify_file_paths: settings.linkify_file_paths
+        }
+        let appended_ok = false
+        let content: Option<NbrContent> = .None
+        if existing_is_stream {
+            match existing_descriptor.clone() {
+                .Some(prev) => {
+                    if output_scrolling {
+                        match item.appended_text.clone() {
+                            .Some(appended) => {
+                                let fallback: u64 = 0
+                                match prev.content.clone() {
+                                    .Some(c) => fallback = c.total_lines
+                                    .None => {}
+                                }
+                                let current = match s.stream_line_counts.lookup(id.clone()) {
+                                    .Some(n) => n
+                                    .None => fallback
+                                }
+                                match nbr_append_scrollable_count(current, appended.clone()) {
+                                    .Some(new_count) => {
+                                        s.stream_line_counts.insert(id.clone(), new_count)
+                                        let existing_content = match prev.content.clone() {
+                                            .Some(c) => c
+                                            .None => nbr_create_output_content(id.clone(), item.text.clone(), opts.clone())
+                                        }
+                                        let ar = nbr_handle_ansi(appended.clone())
+                                        for sp in ar.spans { existing_content.spans.push(sp.clone()) }
+                                        existing_content.total_lines = new_count
+                                        existing_content.shown_lines = new_count
+                                        existing_content.truncated = false
+                                        existing_content.show_ellipsis = false
+                                        existing_content.view_more_links = []
+                                        existing_content.nested_view_all = false
+                                        appended_ok = true
+                                        content = .Some(existing_content)
+                                    }
+                                    .None => { appended_ok = false }
+                                }
+                            }
+                            .None => { appended_ok = false }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !appended_ok {
+            let c = nbr_create_output_content(id.clone(), item.text.clone(), opts.clone())
+            s.stream_line_counts.insert(id.clone(), if c.total_lines > NBR_SOFT_SCROLLABLE_LINE_LIMIT { NBR_SOFT_SCROLLABLE_LINE_LIMIT } else { c.total_lines })
+            content = .Some(c)
+        }
+        let elem: Vec<str> = ["remove-padding", "output-stream"]
+        if settings.output_word_wrap { elem.push("word-wrap") }
+        let inner: Vec<str> = if output_scrolling { ["scrollable"] } else { [] }
+        desc.rendered = true
+        desc.word_wrap = settings.output_word_wrap
+        desc.scrollable = output_scrolling
+        desc.element_classes = elem
+        desc.inner_classes = inner
+        desc.content = content
+        desc.consolidated = appended_ok
+        if appended_ok { desc.consolidated_into = .Some(id.clone()) }
+        desc.tab_index = 0
+        s.disposed_items += 1
+        nbr_register_entry(mut s, NbrOutputEntry {
+            id: id.clone()
+            mime: mime.clone()
+            route: route
+            descriptor: desc.clone()
+            listens_settings: true
+            disposed: false
+        })
+        return desc
+    }
+
+    if route == .Text {
+        let output_scrolling = nbr_scrolling_enabled(item.clone(), settings.clone())
+        let opts = NbrContentOptions {
+            lines_limit: settings.line_limit
+            scrollable: output_scrolling
+            trust_html: false
+            error: false
+            linkify_file_paths: settings.linkify_file_paths
+        }
+        let content = nbr_create_output_content(id.clone(), item.text.clone(), opts)
+        let inner: Vec<str> = ["output-plaintext"]
+        let inner2 = inner.clone()
+        if settings.output_word_wrap { inner2 = nbr_add_class_unique(inner2, "word-wrap") }
+        if output_scrolling { inner2 = nbr_add_class_unique(inner2, "scrollable") }
+        desc.rendered = true
+        desc.word_wrap = settings.output_word_wrap
+        desc.scrollable = output_scrolling
+        desc.element_classes = ["remove-padding"]
+        desc.inner_classes = inner2
+        desc.content = .Some(content)
+        desc.tab_index = 0
+        s.disposed_items += 1
+        nbr_register_entry(mut s, NbrOutputEntry {
+            id: id.clone()
+            mime: mime.clone()
+            route: route
+            descriptor: desc.clone()
+            listens_settings: true
+            disposed: false
+        })
+        return desc
+    }
+
+    if route == .Image {
+        let alt = item.metadata.alt_text.clone()
+        let src = "blob:${id}/${mime}"
+        desc.rendered = true
+        desc.element_classes = ["remove-padding"]
+        desc.inner_classes = ["display"]
+        desc.image = .Some(NbrImageDescriptor {
+            mime: mime.clone()
+            src: src
+            alt: alt
+            context_json: nbr_image_context_json(id.clone())
+            display_class: "display"
+        })
+        desc.tab_index = 0
+        // Dispose the previous object URL for this id, then register the new one.
+        match s.outputs.lookup(id.clone()) {
+            .Some(old) => { if old.route == .Image { s.revoked_urls += 1 } }
+            .None => {}
+        }
+        nbr_register_entry(mut s, NbrOutputEntry {
+            id: id.clone()
+            mime: mime.clone()
+            route: route
+            descriptor: desc.clone()
+            listens_settings: false
+            disposed: false
+        })
+        return desc
+    }
+
+    if route == .Html {
+        let h = nbr_describe_html(item.clone())
+        desc.rendered = true
+        desc.element_classes = ["remove-padding"]
+        desc.inner_classes = []
+        desc.html = .Some(h)
+        desc.tab_index = 1
+        nbr_register_entry(mut s, NbrOutputEntry {
+            id: id.clone()
+            mime: mime.clone()
+            route: route
+            descriptor: desc.clone()
+            listens_settings: false
+            disposed: false
+        })
+        return desc
+    }
+
+    if route == .Javascript {
+        desc.rendered = true
+        desc.element_classes = ["remove-padding"]
+        desc.inner_classes = []
+        desc.js = .Some(NbrJsDescriptor { script_text: item.text.clone(), script_type: "module" })
+        desc.tab_index = 1
+        nbr_register_entry(mut s, NbrOutputEntry {
+            id: id.clone()
+            mime: mime.clone()
+            route: route
+            descriptor: desc.clone()
+            listens_settings: false
+            disposed: false
+        })
+        return desc
+    }
+
+    if route == .Error {
+        let parsed_ok = is_valid_cfg_json(item.text.clone())
+        let v = parse_cfg_json(item.text.clone())
+        let name = ""
+        let message = ""
+        let stack: Option<str> = .None
+        if parsed_ok && v.is_object() {
+            match v.field("name") {
+                .Some(.Str(s)) => name = s.clone()
+                _ => {}
+            }
+            match v.field("message") {
+                .Some(.Str(s)) => message = s.clone()
+                _ => {}
+            }
+            match v.field("stack") {
+                .Some(.Str(s)) => stack = .Some(s.clone())
+                _ => {}
+            }
+        }
+        if !parsed_ok {
+            // Upstream returns before adding the 'error' class on invalid JSON.
+            desc.rendered = true
+            desc.element_classes = ["remove-padding"]
+            desc.inner_classes = []
+            nbr_register_entry(mut s, NbrOutputEntry {
+                id: id.clone()
+                mime: mime.clone()
+                route: route
+                descriptor: desc.clone()
+                listens_settings: false
+                disposed: false
+            })
+            return desc
+        }
+        let header = if !name.is_empty() && !message.is_empty() { "${name}: ${message}" }
+            else if !name.is_empty() { name.clone() }
+            else { message.clone() }
+        let output_word_wrap = settings.output_word_wrap
+        let stack_text = match stack.clone() {
+            .Some(s) => s
+            .None => ""
+        }
+        let has_stack = !stack_text.is_empty()
+        let elem: Vec<str> = ["remove-padding"]
+        let inner: Vec<str> = []
+        let err_desc: Option<NbrErrorDescriptor> = .None
+        if has_stack {
+            let minimal = settings.minimal_error && !header.is_empty()
+            elem = nbr_add_class_unique(elem, "traceback")
+            let st_res = nbr_format_stack_trace(stack_text.clone(), s.trusted)
+            let output_scrolling = !minimal && nbr_scrolling_enabled(item.clone(), settings.clone())
+            let line_limit = if minimal { NBR_MINIMAL_ERROR_LINE_LIMIT } else { settings.line_limit }
+            let opts = NbrContentOptions {
+                lines_limit: line_limit
+                scrollable: output_scrolling
+                trust_html: s.trusted
+                error: false
+                linkify_file_paths: false
+            }
+            let content = nbr_create_output_content(id.clone(), st_res.formatted_stack.clone(), opts)
+            if output_word_wrap { elem = nbr_add_class_unique(elem, "word-wrap") }
+            if !minimal {
+                if output_scrolling { inner = ["scrollable"] }
+            }
+            err_desc = .Some(NbrErrorDescriptor {
+                name: name.clone()
+                message: message.clone()
+                header_message: header.clone()
+                stack: stack.clone()
+                formatted_stack: st_res.formatted_stack.clone()
+                error_location: st_res.error_location.clone()
+                minimal: minimal
+                details_expanded: false
+                details_visible: !minimal
+                toggle_label: NBR_TOGGLE_SHOW_DETAILS
+                line_limit: line_limit
+                scrollable: output_scrolling
+                word_wrap: output_word_wrap
+                inner_classes: inner.clone()
+                content: .Some(content.clone())
+            })
+            desc.content = .Some(content)
+        } else {
+            err_desc = .Some(NbrErrorDescriptor {
+                name: name.clone()
+                message: message.clone()
+                header_message: header.clone()
+                stack: .None
+                formatted_stack: ""
+                error_location: .None
+                minimal: false
+                details_expanded: false
+                details_visible: false
+                toggle_label: NBR_TOGGLE_SHOW_DETAILS
+                line_limit: settings.line_limit
+                scrollable: false
+                word_wrap: output_word_wrap
+                inner_classes: []
+                content: .None
+            })
+        }
+        elem = nbr_add_class_unique(elem, "error")
+        desc.rendered = true
+        desc.word_wrap = output_word_wrap
+        let err_scroll = false
+        match err_desc.clone() {
+            .Some(e) => err_scroll = e.scrollable
+            .None => {}
+        }
+        desc.scrollable = err_scroll
+        desc.element_classes = elem
+        desc.inner_classes = inner
+        desc.error = err_desc
+        desc.tab_index = 0
+        s.disposed_items += 1
+        nbr_register_entry(mut s, NbrOutputEntry {
+            id: id.clone()
+            mime: mime.clone()
+            route: route
+            descriptor: desc.clone()
+            listens_settings: true
+            disposed: false
+        })
+        return desc
+    }
+
+    // Ignored MIME: only remove-padding is added upstream.
+    desc.rendered = false
+    desc.element_classes = ["remove-padding"]
+    nbr_register_entry(mut s, NbrOutputEntry {
+        id: id.clone()
+        mime: mime.clone()
+        route: route
+        descriptor: desc.clone()
+        listens_settings: false
+        disposed: false
+    })
+    desc
+}
+
+/// Toggles the minimal error "Show Details" / "Hide Details" stack visibility for an
+/// output item. Returns the new descriptor when the item exists and is a minimal error.
+pub fn NbrRendererSession.toggle_error_details(mut s: NbrRendererSession, id: str) -> Option<NbrRenderDescriptor> {
+    match s.outputs.lookup(id.clone()) {
+        .Some(entry) => {
+            let desc = entry.descriptor.clone()
+            match desc.error.clone() {
+                .Some(err) => {
+                    if !err.minimal { return .Some(desc) }
+                    let expanded = !err.details_expanded
+                    let next = err.clone()
+                    next.details_expanded = expanded
+                    next.details_visible = expanded
+                    next.toggle_label = if expanded { NBR_TOGGLE_HIDE_DETAILS } else { NBR_TOGGLE_SHOW_DETAILS }
+                    desc.error = .Some(next)
+                    s.outputs.insert(id.clone(), NbrOutputEntry {
+                        id: entry.id.clone()
+                        mime: entry.mime.clone()
+                        route: entry.route
+                        descriptor: desc.clone()
+                        listens_settings: entry.listens_settings
+                        disposed: entry.disposed
+                    })
+                    .Some(desc)
+                }
+                .None => .Some(desc)
+            }
+        }
+        .None => .None
+    }
+}
+
+/// `onDidChangeSettings`: propagates word wrap to already-rendered outputs.
+pub fn NbrRendererSession.apply_settings(mut s: NbrRendererSession, next: NbrSettings) {
+    let old_ids: Vec<str> = []
+    for k in s.outputs.keys_view() { old_ids.push(k.clone()) }
+    for id in old_ids {
+        match s.outputs.lookup(id.clone()) {
+            .Some(entry) => {
+                if !entry.listens_settings { continue }
+                let desc = entry.descriptor.clone()
+                let wrap = next.output_word_wrap
+                if wrap {
+                    desc.element_classes = nbr_add_class_unique(desc.element_classes.clone(), "word-wrap")
+                    desc.inner_classes = nbr_add_class_unique(desc.inner_classes.clone(), "word-wrap")
+                } else {
+                    desc.element_classes = nbr_remove_class(desc.element_classes.clone(), "word-wrap")
+                    desc.inner_classes = nbr_remove_class(desc.inner_classes.clone(), "word-wrap")
+                }
+                desc.word_wrap = wrap
+                match desc.error.clone() {
+                    .Some(e) => {
+                        e.word_wrap = wrap
+                        desc.error = .Some(e)
+                    }
+                    .None => {}
+                }
+                s.outputs.insert(id.clone(), NbrOutputEntry {
+                    id: entry.id.clone()
+                    mime: entry.mime.clone()
+                    route: entry.route
+                    descriptor: desc.clone()
+                    listens_settings: entry.listens_settings
+                    disposed: entry.disposed
+                }.clone())
+            }
+            .None => {}
+        }
+    }
+    s.settings = next.clone()
+}
+
+pub fn NbrRendererSession.get_output(s: NbrRendererSession, id: str) -> Option<NbrRenderDescriptor> {
+    match s.outputs.lookup(id.clone()) {
+        .Some(e) => .Some(e.descriptor.clone())
+        .None => .None
+    }
+}
+
+pub fn NbrRendererSession.output_count(s: NbrRendererSession) -> u64 {
+    s.outputs.len()
+}

@@ -1,0 +1,457 @@
+/// Explorer file nesting: group sibling file names under a parent file from order-preserving
+/// patterns such as `"*.ts": "${capture}.js, ${capture}.d.ts, ${capture}.test.ts"`.
+///
+/// Matching follows VS Code's Explorer file nesting syntax: `*` matches any run of characters,
+/// the first `*` in a parent pattern is the captured text, and child templates substitute
+/// `${capture}`, `${basename}`, `${dirname}` and `${extname}` (also written `$(...)`). A parent
+/// pattern with no `*` captures the empty string. Every other byte, including `?` and `[`, is
+/// literal. Matching is case-sensitive unless `Config.ignore_case` is set; that option folds
+/// ASCII `A`..`Z` only and leaves non-ASCII bytes exact.
+///
+/// `nest` never lets a file parent itself and breaks every parent cycle. A file is shown under
+/// each root ancestor reachable through parent links (normally one); a file whose parent links
+/// only lead around a cycle, or whose cycle has no parentless exit, becomes a root. Ancestors
+/// are flattened: if `a.min.js` is a child of `a.js` and `a.js` is a child of `a.ts`, both are
+/// children of `a.ts`. Groups keep the parent's order from `files`, and children keep their
+/// order from `files`, so the result is deterministic and independent of rule order.
+///
+/// Everything here is pure, owned data and implements `std.Storable`; no filesystem, UI,
+/// process or linear handle is involved.
+namespace aorta.nesting
+
+/// One configured parent-to-children rule. `parent` is a single pattern; each entry of
+/// `children` is an unexpanded child template. Blank values and invalid rules simply match
+/// nothing. Plain owned data, so it can live in app state (`std.Storable`).
+@derive(Eq, Show)
+pub struct Rule {
+    pub parent: str = ""
+    pub children: Vec<str> = []
+}
+
+/// File nesting configuration kept by the app. `enabled: false` makes every input file a root
+/// with no children. `ignore_case` folds ASCII letters while matching patterns, while returned
+/// names keep their original spelling. Plain owned data (`std.Storable`).
+@derive(Eq, Show)
+pub struct Config {
+    pub enabled: bool = true
+    pub ignore_case: bool = false
+    pub rules: Vec<Rule> = []
+}
+
+/// A top-level file and the files displayed beneath it. `children` does not repeat `parent`.
+/// Plain owned data (`std.Storable`).
+@derive(Eq, Show)
+pub struct Group {
+    pub parent: str
+    pub children: Vec<str> = []
+}
+
+/// Result of nesting one folder's files. `groups` holds one entry per root file, in the order
+/// those roots occur in the input. Plain owned data (`std.Storable`).
+@derive(Eq, Show)
+pub struct Forest {
+    pub groups: Vec<Group> = []
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small text helpers
+
+priv fn fold(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn same_byte(a: u8, b: u8, ignore_case: bool) -> bool {
+    if ignore_case { fold(a) == fold(b) } else { a == b }
+}
+
+/// Next UTF-8 character boundary after `i`, clamped to `len`.
+priv fn next_char(s: str, i: u64) -> u64 {
+    let len = s.len()
+    let mut_k = i + 1u64
+    while mut_k < len && (s.byte(mut_k) & 0xC0u8) == 0x80u8 { mut_k += 1u64 }
+    if mut_k > len { len } else { mut_k }
+}
+
+/// Previous UTF-8 character boundary before `i` (which must be greater than zero).
+priv fn prev_char(s: str, i: u64) -> u64 {
+    let mut_k = i - 1u64
+    while mut_k > 0u64 && (s.byte(mut_k) & 0xC0u8) == 0x80u8 { mut_k -= 1u64 }
+    mut_k
+}
+
+priv fn starts_with_fold(text: str, prefix: str, ignore_case: bool) -> bool {
+    if prefix.len() > text.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if !same_byte(prefix.byte(i), text.byte(i), ignore_case) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// First byte offset of `*` in `p`, or None.
+priv fn first_star(p: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == 42u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Match a `*` wildcard pattern against all of `text`. `*` matches any run of characters,
+/// including the empty run and `/`; every other byte is literal. The first star is greedy in
+/// [[match_parent]], while here only a yes/no answer is needed, so the linear backtracking scan
+/// below is enough. `ignore_case` folds ASCII letters only.
+pub fn glob_match(pattern: str, text: str, ignore_case: bool) -> bool {
+    let plen = pattern.len()
+    let tlen = text.len()
+    let mut_pi: u64 = 0
+    let mut_ti: u64 = 0
+    let mut_star: u64 = 0
+    let mut_star_ti: u64 = 0
+    let mut_has_star: bool = false
+    loop {
+        if mut_pi < plen && pattern.byte(mut_pi) == 42u8 {
+            // Remember the newest star so the next mismatch backtracks to it.
+            mut_has_star = true
+            mut_star = mut_pi
+            mut_star_ti = mut_ti
+            mut_pi += 1u64
+            continue
+        }
+        if mut_ti < tlen && mut_pi < plen && same_byte(pattern.byte(mut_pi), text.byte(mut_ti), ignore_case) {
+            mut_pi += 1u64
+            mut_ti += 1u64
+            continue
+        }
+        if mut_ti >= tlen {
+            // Text is exhausted: only trailing stars in the pattern may remain.
+            while mut_pi < plen && pattern.byte(mut_pi) == 42u8 { mut_pi += 1u64 }
+            return mut_pi >= plen
+        }
+        if !mut_has_star || mut_star_ti >= tlen { return false }
+        // Let the last star consume one more character and retry what follows it.
+        mut_star_ti = next_char(text, mut_star_ti)
+        if mut_star_ti > tlen { return false }
+        mut_ti = mut_star_ti
+        mut_pi = mut_star + 1u64
+    }
+}
+
+/// Match a parent `pattern` against one file `name` and return the captured text of its first
+/// `*`, or `.None` when it does not match. No `*` means an exact match with capture `""`; one
+/// `*` captures the longest text that still lets the rest of the pattern match (so `*.ts`
+/// against `a.ts.ts` captures `a.ts`, matching VS Code). Empty patterns never match.
+pub fn match_parent(pattern: str, name: str, ignore_case: bool) -> Option<str> {
+    if pattern.len() == 0u64 { return .None }
+    let star = first_star(pattern)
+    if star is .None {
+        if glob_match(pattern, name, ignore_case) { return .Some("") }
+        return .None
+    }
+    let .Some(at) = star else { return .None }
+    let prefix = pattern[0..at]
+    if !starts_with_fold(name, prefix, ignore_case) { return .None }
+    let rest: str = pattern[at + 1u64..pattern.len()]
+    let mut_k = name.len()
+    loop {
+        if mut_k >= prefix.len() && glob_match(rest, name[mut_k..name.len()], ignore_case) {
+            return .Some(name[prefix.len()..mut_k].clone())
+        }
+        if mut_k <= prefix.len() { break }
+        mut_k = prev_char(name, mut_k)
+    }
+    .None
+}
+
+/// Split the comma-separated child-pattern text of one config entry. Each part is trimmed,
+/// embedded zero-width spaces (U+200B) are removed and it is trimmed again; empty parts are
+/// dropped. Order is preserved.
+pub fn parse_children(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = text.split(",")
+    let i: u64 = 0
+    while i < raw.len() {
+        let cleaned = raw[i].trim().replace("\u{200b}", "").trim()
+        if cleaned.len() > 0u64 { out.push(cleaned) }
+        i += 1u64
+    }
+    out
+}
+
+/// Build a rule from one config entry (`parent` pattern and comma-separated `children` text).
+/// The parent is trimmed; a blank parent or a list with no non-empty children yields a rule
+/// that matches nothing. Plain config values never fail parsing.
+pub fn rule(parent: str, children: str) -> Rule {
+    Rule { parent: parent.trim().clone(), children: parse_children(children) }
+}
+
+/// Whether `r` can ever contribute a child pattern: a non-empty parent and at least one
+/// non-empty child template.
+pub fn Rule.is_valid(r: Rule) -> bool {
+    if r.parent.len() == 0u64 { return false }
+    let i: u64 = 0
+    while i < r.children.len() {
+        if r.children[i].len() > 0u64 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Compute the VS Code filename attributes of `parent`: `(basename, extname)`. A dot only
+/// splits the name when it is not the first byte, so `.gitignore` has basename `.gitignore`
+/// and empty extname, `index.test.json` has `index.test` and `json`, and `Makefile` has
+/// `Makefile` and empty extname.
+pub fn filename_attrs(parent: str) -> (str, str) {
+    let mut_dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < parent.len() {
+        if parent.byte(i) == 46u8 && i > 0u64 { mut_dot = .Some(i) }
+        i += 1u64
+    }
+    if mut_dot is .Some(at) {
+        (parent[0..at].clone(), parent[at + 1u64..parent.len()].clone())
+    } else {
+        (parent.clone(), "")
+    }
+}
+
+/// Expand the substitution tokens in one child `template` in a single pass. Recognized tokens
+/// are `${capture}` and `$(capture)`, plus the same forms of `basename`, `dirname` and
+/// `extname`; they are filled from `capture`, `parent` and the folder `dirname`. Unknown tokens
+/// and lone `$` characters stay literal, and substituted text is never expanded again.
+pub fn substitute(template: str, capture: str, parent: str, dirname: str) -> str {
+    let (basename, extname) = filename_attrs(parent)
+    let out = std.text.Builder.with_capacity(template.len())
+    let n = template.len()
+    let mut_i: u64 = 0
+    while mut_i < n {
+        let b = template.byte(mut_i)
+        if b == 36u8 && mut_i + 2u64 < n {
+            let open = template.byte(mut_i + 1u64)
+            let close: u8 = if open == 123u8 { 125u8 } else if open == 40u8 { 41u8 } else { 0u8 }
+            if close != 0u8 {
+                let mut_end = mut_i + 2u64
+                let mut_found: Option<u64> = .None
+                while mut_end < n {
+                    if template.byte(mut_end) == close { mut_found = .Some(mut_end); break }
+                    mut_end += 1u64
+                }
+                if mut_found is .Some(end) {
+                    let key = template[mut_i + 2u64..end]
+                    let known = key == "capture" || key == "basename" || key == "dirname" || key == "extname"
+                    if known {
+                        if key == "capture" { out.push_str(capture) }
+                        else if key == "basename" { out.push_str(basename) }
+                        else if key == "dirname" { out.push_str(dirname) }
+                        else { out.push_str(extname) }
+                        mut_i = end + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        // Copy one byte (or one whole UTF-8 character for bytes >= 128) literally.
+        if b >= 128u8 {
+            let e = next_char(template, mut_i)
+            out.push_str(template[mut_i..e])
+            mut_i = e
+        } else {
+            out.push_byte(b)
+            mut_i += 1u64
+        }
+    }
+    out.finish()
+}
+
+/// Expand every child template of `rule` for the concrete parent file `parent` in folder
+/// `dirname`. Returns no patterns when the rule's parent pattern does not match `parent` or the
+/// rule is invalid. Empty expansions are dropped; order follows `rule.children`.
+pub fn expand_children(rule: Rule, parent: str, dirname: str, ignore_case: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if !rule.is_valid() { return out }
+    let capture = match_parent(rule.parent, parent, ignore_case)
+    if capture is .None { return out }
+    let .Some(cap) = capture else { return out }
+    let i: u64 = 0
+    while i < rule.children.len() {
+        let template = rule.children[i]
+        if template.len() > 0u64 {
+            let expanded = substitute(template, cap, parent, dirname)
+            if expanded.len() > 0u64 { out.push(expanded) }
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Nesting
+
+/// Nest one folder's file `files` using `config`. `dirname` is the folder's leaf name, used only
+/// for `${dirname}` substitutions; pass `""` when there is none. `files` should be leaf names
+/// (directories are not part of nesting and are kept separately by the caller).
+///
+/// The result has one [[Group]] per root file. Roots appear in their `files` order and each
+/// group's children appear in their `files` order; a file nested through several unrelated
+/// roots appears under each of them. A file is never placed under itself by name, and no cycle
+/// can nest anything: cycle members fall back to roots unless the cycle has an exit to a
+/// parentless root, in which case the whole chain flattens under that root. Duplicate names are
+/// compared by name for self-parent prevention; callers should pass each sibling once.
+pub fn nest(files: Vec<str>, dirname: str, config: Config) -> Forest {
+    let out = Forest { groups: [] }
+    let n = files.len()
+    if n == 0u64 { return out }
+    if !config.enabled {
+        let i: u64 = 0
+        while i < n {
+            out.groups.push(Group { parent: files[i].clone(), children: [] })
+            i += 1u64
+        }
+        return out
+    }
+
+    // parents[child] = indices of files that can parent child, in parent-file order.
+    let parents: Vec<Vec<u64>> = []
+    let i: u64 = 0
+    while i < n { parents.push([]); i += 1u64 }
+
+    let p: u64 = 0
+    while p < n {
+        let r: u64 = 0
+        while r < config.rules.len() {
+            let expanded = expand_children(config.rules[r], files[p], dirname, config.ignore_case)
+            let k: u64 = 0
+            while k < expanded.len() {
+                let pattern = expanded[k]
+                let f: u64 = 0
+                while f < n {
+                    // Never parent itself; duplicate spellings of the same name are self too.
+                    if f != p && files[f] != files[p] && glob_match(pattern, files[f], config.ignore_case) {
+                        if !parents[f].contains(p) { parents[f].push(p) }
+                    }
+                    f += 1u64
+                }
+                k += 1u64
+            }
+            r += 1u64
+        }
+        p += 1u64
+    }
+
+    // dependents[p] = children that name p as a candidate parent.
+    let dependents: Vec<Vec<u64>> = []
+    let roots: Vec<Vec<u64>> = []
+    let queued: Vec<bool> = []
+    let queue: Vec<u64> = []
+    let j: u64 = 0
+    while j < n {
+        dependents.push([])
+        roots.push([])
+        queued.push(false)
+        j += 1u64
+    }
+    let child: u64 = 0
+    while child < n {
+        let k: u64 = 0
+        while k < parents[child].len() {
+            dependents[parents[child][k]].push(child)
+            k += 1u64
+        }
+        child += 1u64
+    }
+
+    // Every file without a candidate parent is a root. Propagate each root down to every
+    // dependent reachable through parent links, ignoring edges that stay inside a cycle.
+    let s: u64 = 0
+    while s < n {
+        if parents[s].len() == 0u64 {
+            roots[s].push(s)
+            queued[s] = true
+            queue.push(s)
+        }
+        s += 1u64
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let p = queue[head]
+        head += 1u64
+        queued[p] = false
+        let d: u64 = 0
+        while d < dependents[p].len() {
+            let c = dependents[p][d]
+            let added = false
+            let k: u64 = 0
+            while k < roots[p].len() {
+                let r = roots[p][k]
+                if !roots[c].contains(r) {
+                    roots[c].push(r)
+                    added = true
+                }
+                k += 1u64
+            }
+            if added && !queued[c] {
+                queued[c] = true
+                queue.push(c)
+            }
+            d += 1u64
+        }
+    }
+
+    // A component with no parentless exit has no root to hang from; each of its files stays a
+    // root itself. Fallback roots are deliberately not propagated along parent links.
+    let f: u64 = 0
+    while f < n {
+        if roots[f].len() == 0u64 { roots[f].push(f) }
+        f += 1u64
+    }
+
+    let root: u64 = 0
+    while root < n {
+        let is_root = roots[root].len() == 1u64 && roots[root][0] == root
+        if is_root {
+            let children: Vec<str> = []
+            let f: u64 = 0
+            while f < n {
+                if f != root && roots[f].contains(root) { children.push(files[f].clone()) }
+                f += 1u64
+            }
+            out.groups.push(Group { parent: files[root].clone(), children: children })
+        }
+        root += 1u64
+    }
+    out
+}
+
+/// Children of `parent` in `forest`, or an empty list when `parent` is not a root.
+pub fn Forest.children_of(forest: Forest, parent: str) -> Vec<str> {
+    let i: u64 = 0
+    while i < forest.groups.len() {
+        if forest.groups[i].parent == parent { return forest.groups[i].children.clone() }
+        i += 1u64
+    }
+    []
+}
+
+/// Whether `name` appears in some group's `children` in `forest`. A group's own `parent` is not
+/// counted unless the same name is also displayed beneath another root.
+pub fn Forest.is_nested(forest: Forest, name: str) -> bool {
+    let i: u64 = 0
+    while i < forest.groups.len() {
+        if forest.groups[i].children.contains(name) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Root file names in display order.
+pub fn Forest.roots(forest: Forest) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < forest.groups.len() {
+        out.push(forest.groups[i].parent.clone())
+        i += 1u64
+    }
+    out
+}

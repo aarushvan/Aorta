@@ -1,0 +1,325 @@
+/// Crash recovery edge cases: adoption, unrenamed and orphan files, ordering, live siblings,
+/// original-file safety, ignored offers, and interrupted shared-file writes.
+namespace aorta.store
+
+/// Writes a snapshot with a chosen save time, for hand-built recovery folders.
+fn fs_store_crash_put(s: Store, key: str, revision: u64, text: str, at_ms: i64, path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_snap(s, Draft { key: key.clone(), name: "n-$key", revision: revision, text: text.clone() }, at_ms)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(bytes))?
+}
+
+fn fs_store_crash_keys(r: Recovered) -> Vec<str> {
+    let keys: Vec<str> = []
+    for f in r.items { keys.push(f.key.clone()) }
+    keys
+}
+
+test "fs_store_crash two dead editors with the same buffer key both survive adoption" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("data")?
+        let a = open_store(root)
+        scope {
+            let ca = claim(mut a)
+            defer crash(move ca)
+            assert a.problem is .None && a.instance != ""
+            write_snapshot(a, Draft { key: "b1", name: "a-one", revision: 1, text: "from a one" })?
+            write_snapshot(a, Draft { key: "b2", name: "a-two", revision: 1, text: "from a two" })?
+        }
+        let b = open_store(root)
+        scope {
+            let cb = claim(mut b)
+            defer crash(move cb)
+            assert b.problem is .None && b.instance != a.instance
+            write_snapshot(b, Draft { key: "b1", name: "b-one", revision: 1, text: "from b one" })?
+            write_snapshot(b, Draft { key: "b3", name: "b-three", revision: 1, text: "from b three" })?
+        }
+        let c = open_store(root)
+        let cc = claim(mut c)
+        defer release(c, move cc)
+        let got = recover(c)
+        assert got.notes.is_empty() && got.items.len() == 4
+        let keys = fs_store_crash_keys(got)
+        assert keys.contains("r-${a.instance}-b1") && keys.contains("r-${a.instance}-b2")
+        assert keys.contains("r-${b.instance}-b1") && keys.contains("r-${b.instance}-b3")
+        assert read_snapshot(c, "r-${a.instance}-b1")? == .Some("from a one")
+        assert read_snapshot(c, "r-${a.instance}-b2")? == .Some("from a two")
+        assert read_snapshot(c, "r-${b.instance}-b1")? == .Some("from b one")
+        assert read_snapshot(c, "r-${b.instance}-b3")? == .Some("from b three")
+        // Both dead folders are gone; only the new editor's folder remains.
+        assert std.sys.Fs.list(child(c, "recovery"))?.len() == 1
+        assert !std.sys.Fs.exists(home(a))? && !std.sys.Fs.exists(home(b))?
+    }
+}
+
+test "fs_store_crash zero byte temps dropped and newer unrenamed temp wins" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("data")?
+        let dead = open_store(root)
+        scope {
+            let cd = claim(mut dead)
+            defer crash(move cd)
+            write_snapshot(dead, Draft { key: "b1", name: "old final", revision: 1, text: "old final" })?
+            write_snapshot(dead, Draft { key: "b3", name: "kept", revision: 1, text: "kept final" })?
+            write_snapshot(dead, Draft { key: "b4", name: "high final", revision: 3, text: "newer final" })?
+        }
+        let dir = home(dead)
+        // A complete, newer copy that crashed before its rename over b1.snap.
+        fs_store_crash_put(dead, "b1", 2, "newer temp", 12345, std.path.join(dir, ".b1.snap${TEMP_MARK}aaa"))?
+        // A complete but older copy must not replace the higher revision final.
+        fs_store_crash_put(dead, "b4", 2, "stale temp", 12345, std.path.join(dir, ".b4.snap${TEMP_MARK}bbb"))?
+        // Zero-byte leftovers: one with no final, one beside a valid final.
+        std.sys.write_text(std.path.join(dir, ".b2.snap${TEMP_MARK}zero"), "")?
+        std.sys.write_text(std.path.join(dir, ".b3.snap${TEMP_MARK}zero"), "")?
+        let b = open_store(root)
+        let cb = claim(mut b)
+        defer release(b, move cb)
+        let got = recover(b)
+        assert got.notes.is_empty() && got.items.len() == 3
+        assert read_snapshot(b, "r-${dead.instance}-b1")? == .Some("newer temp")
+        assert read_snapshot(b, "r-${dead.instance}-b3")? == .Some("kept final")
+        assert read_snapshot(b, "r-${dead.instance}-b4")? == .Some("newer final")
+        assert read_snapshot(b, "r-${dead.instance}-b2")? is .None
+        assert !std.sys.Fs.exists(dir)?
+        assert !std.sys.Fs.exists(child(b, "aside"))?
+    }
+}
+
+test "fs_store_crash orphan half first snapshot is set aside and other snapshots recover" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("data")?
+        let dead = open_store(root)
+        scope {
+            let cd = claim(mut dead)
+            defer crash(move cd)
+            write_snapshot(dead, Draft { key: "b1", name: "valid one", revision: 1, text: "valid one" })?
+            write_snapshot(dead, Draft { key: "b2", name: "valid two", revision: 1, text: "valid two" })?
+        }
+        let dir = home(dead)
+        let whole = encode_snap(dead, Draft { key: "b9", name: "orphan", revision: 1, text: "orphan text" }, 77)
+        let cut = whole.len() - 5
+        let half = std.bytes.Bytes.into_vec(whole)
+        std.sys.Fs.write(std.path.join(dir, "b9.snap"), half[0..cut].to_vec())?
+        let b = open_store(root)
+        let cb = claim(mut b)
+        defer release(b, move cb)
+        let got = recover(b)
+        assert got.items.len() == 2 && got.notes.len() == 1
+        assert got.notes[0].contains("A recovery file")
+        assert read_snapshot(b, "r-${dead.instance}-b1")? == .Some("valid one")
+        assert read_snapshot(b, "r-${dead.instance}-b2")? == .Some("valid two")
+        assert read_snapshot(b, "r-${dead.instance}-b9")? is .None
+        let kept = std.sys.Fs.list(child(b, "aside"))?
+        assert kept.len() == 1 && kept[0].name.ends_with("b9.snap")
+        let moved = std.sys.Fs.read(std.path.join(child(b, "aside"), kept[0].name))?
+        assert moved.len() == cut
+        assert !std.sys.Fs.exists(dir)?
+    }
+}
+
+test "fs_store_crash live sibling snapshots stay untouched while dead ones are adopted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("data")?
+        let live = open_store(root)
+        let cl = claim(mut live)
+        defer release(live, move cl)
+        write_snapshot(live, Draft { key: "b1", name: "live", revision: 1, text: "live text" })?
+        let dead = open_store(root)
+        scope {
+            let cd = claim(mut dead)
+            defer crash(move cd)
+            assert dead.instance != live.instance
+            write_snapshot(dead, Draft { key: "b1", name: "dead one", revision: 1, text: "dead text" })?
+            write_snapshot(dead, Draft { key: "b2", name: "dead two", revision: 1, text: "dead two" })?
+        }
+        let got = recover(live)
+        assert got.notes.is_empty() && got.items.len() == 2
+        let keys = fs_store_crash_keys(got)
+        assert keys.contains("r-${dead.instance}-b1") && keys.contains("r-${dead.instance}-b2")
+        assert read_snapshot(live, "r-${dead.instance}-b1")? == .Some("dead text")
+        assert read_snapshot(live, "r-${dead.instance}-b2")? == .Some("dead two")
+        // The live editor's own snapshot is neither listed nor overwritten.
+        assert read_snapshot(live, "b1")? == .Some("live text")
+        assert std.sys.Fs.exists(std.path.join(home(live), "b1.snap"))?
+        assert std.sys.Fs.list(home(live))?.len() == 4
+        assert !std.sys.Fs.exists(home(dead))? && std.sys.Fs.exists(home(live))?
+        // A later editor still cannot take the live sibling's snapshot.
+        scope {
+            let other = open_store(root)
+            let co = claim(mut other)
+            defer release(other, move co)
+            assert recover(other).items.is_empty()
+        }
+    }
+}
+
+test "fs_store_crash recovered snapshots are ordered newest first by saved time" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("data")?
+        let dead = open_store(root)
+        let cd = claim(mut dead)
+        crash(move cd)
+        let dir = home(dead)
+        fs_store_crash_put(dead, "b1", 1, "at 500", 500, std.path.join(dir, "b1.snap"))?
+        fs_store_crash_put(dead, "b2", 1, "at 9000", 9000, std.path.join(dir, "b2.snap"))?
+        fs_store_crash_put(dead, "b3", 1, "at 100", 100, std.path.join(dir, "b3.snap"))?
+        fs_store_crash_put(dead, "b4", 1, "at 5000", 5000, std.path.join(dir, "b4.snap"))?
+        let b = open_store(root)
+        let cb = claim(mut b)
+        defer release(b, move cb)
+        let got = recover(b)
+        assert got.notes.is_empty() && got.items.len() == 4
+        assert got.items[0].saved_ms == 9000 && got.items[0].key == "r-${dead.instance}-b2"
+        assert got.items[1].saved_ms == 5000 && got.items[1].key == "r-${dead.instance}-b4"
+        assert got.items[2].saved_ms == 500 && got.items[2].key == "r-${dead.instance}-b1"
+        assert got.items[3].saved_ms == 100 && got.items[3].key == "r-${dead.instance}-b3"
+    }
+}
+
+test "fs_store_crash original project file is never modified by snapshot recover or discard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("data")?
+        let file = temp.join("project.blood")?
+        let original = "line one\r\nline two\n"
+        std.sys.write_text(file, original)?
+        let before = std.sys.Fs.stat(file)?
+        scope {
+            let a = open_store(root)
+            let ca = claim(mut a)
+            defer crash(move ca)
+            write_snapshot(a, Draft {
+                key: buffer_key(1), path: .Some(file.clone()), name: "project.blood"
+                base: fingerprint(std.sys.Fs.read(file)?), revision: 5, text: "unsaved project edits"
+            })?
+            assert recover(a).items.is_empty()
+            assert std.sys.Fs.read_text(file)? == original
+            assert std.sys.Fs.stat(file)?.len == before.len && std.sys.Fs.stat(file)?.modified.ns == before.modified.ns
+        }
+        let b = open_store(root)
+        let cb = claim(mut b)
+        defer release(b, move cb)
+        let got = recover(b)
+        assert got.notes.is_empty() && got.items.len() == 1
+        assert got.items[0].path == .Some(file.clone())
+        assert base_state(got.items[0]) == .Same
+        assert read_snapshot(b, got.items[0].key)? == .Some("unsaved project edits")
+        assert std.sys.Fs.read_text(file)? == original
+        assert std.sys.Fs.stat(file)?.len == before.len && std.sys.Fs.stat(file)?.modified.ns == before.modified.ns
+        discard(b, got.items[0].key)?
+        assert std.sys.Fs.read_text(file)? == original
+        assert std.sys.Fs.stat(file)?.len == before.len && std.sys.Fs.stat(file)?.modified.ns == before.modified.ns
+    }
+}
+
+test "fs_store_crash repeated recover keeps offering ignored snapshots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("data")?
+        let dead = open_store(root)
+        scope {
+            let cd = claim(mut dead)
+            defer crash(move cd)
+            write_snapshot(dead, Draft { key: "b1", name: "one", revision: 1, text: "one text" })?
+            write_snapshot(dead, Draft { key: "b2", name: "two", revision: 1, text: "two text" })?
+        }
+        scope {
+            let b = open_store(root)
+            let cb = claim(mut b)
+            defer release(b, move cb)
+            for round in 0..3 {
+                let got = recover(b)
+                assert got.notes.is_empty() && got.items.len() == 2
+                let keys = fs_store_crash_keys(got)
+                assert keys.contains("r-${dead.instance}-b1") && keys.contains("r-${dead.instance}-b2")
+                assert read_snapshot(b, "r-${dead.instance}-b1")? == .Some("one text")
+                assert read_snapshot(b, "r-${dead.instance}-b2")? == .Some("two text")
+                assert !std.sys.Fs.exists(child(b, "aside"))?
+            }
+            discard(b, "r-${dead.instance}-b1")?
+            let left = recover(b)
+            assert left.items.len() == 1 && left.items[0].key == "r-${dead.instance}-b2"
+        }
+        // Ignoring the offer in a different session still keeps it on disk.
+        let c = open_store(root)
+        let cc = claim(mut c)
+        defer release(c, move cc)
+        let last = recover(c)
+        assert last.notes.is_empty() && last.items.len() == 1
+        assert last.items[0].key == "r-${dead.instance}-b2"
+        assert read_snapshot(c, last.items[0].key)? == .Some("two text")
+        discard(c, last.items[0].key)?
+        assert recover(c).items.is_empty()
+    }
+}
+
+test "fs_store_crash interrupted session recent and settings writes keep prior files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("aorta")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("data")?
+        let s = open_store(root)
+        save_session(s, Session { folder: "old" })?
+        let _ = note_recent(s, .File, "old")?
+        let _ = ensure_settings(s)?
+        let _ = change_setting(s, .TabSize { value: 7 })?
+        let session_next = std.json.encode(Session { folder: "new" })
+        let recent_next = std.json.encode(Recent { files: ["new"], folders: ["nf"] })
+        let settings_next = "{\"tab_size\": 9}"
+        let session_len = session_next.len()
+        let recent_len = recent_next.len()
+        let settings_len = settings_next.len()
+        let session_cuts: Vec<u64> = [0, session_len / 2, session_len - 1]
+        let recent_cuts: Vec<u64> = [0, recent_len / 2, recent_len - 1]
+        let settings_cuts: Vec<u64> = [0, settings_len / 2, settings_len - 1]
+        let crashed: u64 = 0
+        for n in session_cuts {
+            crash_after(child(s, "session.json"), session_next, n)?
+            crashed += 1
+            let got = load_session(s)
+            assert got.value.folder == "old" && got.note is .None
+            assert crashed == temps_in(root)?
+        }
+        for n in recent_cuts {
+            crash_after(child(s, "recent.json"), recent_next, n)?
+            crashed += 1
+            let got = load_recent(s)
+            assert got.value.files == ["old"] && got.value.folders.is_empty() && got.note is .None
+            assert crashed == temps_in(root)?
+        }
+        for n in settings_cuts {
+            crash_after(settings_path(s), settings_next, n)?
+            crashed += 1
+            let got = load_settings(s)
+            assert got.note is .None && got.problems.is_empty()
+            assert got.value.tab_size == 7 && got.value.font_size == 13.0
+            assert crashed == temps_in(root)?
+        }
+        assert crashed == 9
+        assert !std.sys.Fs.exists(child(s, "aside"))?
+        let again = open_store(root)
+        assert again.problem is .None && temps_in(again.root)? == 0
+        assert load_session(again).value.folder == "old"
+        assert load_recent(again).value.files == ["old"]
+        assert load_settings(again).value.tab_size == 7
+        save_session(again, Session { folder: "new" })?
+        let _ = note_recent(again, .File, "new")?
+        let _ = change_setting(again, .TabSize { value: 9 })?
+        assert load_session(again).value.folder == "new"
+        assert load_recent(again).value.files == ["new", "old"]
+        assert load_settings(again).value.tab_size == 9
+        assert temps_in(again.root)? == 0
+    }
+}

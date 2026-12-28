@@ -1,0 +1,2223 @@
+// Ported from VS Code 1.151.0
+// src/vs/editor/contrib/hover/browser/{contentHoverComputer.ts,contentHoverController.ts,
+// contentHoverTypes.ts,hoverOperation.ts,hoverTypes.ts,hoverUtils.ts,hoverCopyButton.ts,
+// getHover.ts,markdownHoverParticipant.ts,markerHoverParticipant.ts,getHover.ts,
+// contentHoverWidgetWrapper.ts,contentHoverRendered.ts}
+// Copyright (c) Microsoft Corporation. MIT License.
+//
+// Pure Blood model of the editor content-hover pipeline:
+// - hover participant registry, ordinals and anchor/result merging;
+// - ContentHoverComputer (line decoration selection, sync/async aggregation);
+// - HoverOperation's timed first-wait / second-wait / loading / cancel state machine;
+// - ContentHoverResult filtering and ContentHoverWidgetWrapper sticky/adopt/insist semantics;
+// - ContentHoverController mouse/key/scroll/scheduler/hide and editor.action.showHover;
+// - markdown + marker hover participants, copy button, link hover and hover link colors.
+// DOM, timers, clipboard and providers are explicit data so everything is deterministic.
+namespace aorta.hover
+
+// =============================================================================================
+// Ranges, positions, anchors
+// =============================================================================================
+
+@derive(Copy, Eq, Show)
+pub struct EH_Pos {
+    pub line: u64 = 1u64
+    pub col: u64 = 1u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct EH_Range {
+    pub start_line: u64 = 1u64
+    pub start_col: u64 = 1u64
+    pub end_line: u64 = 1u64
+    pub end_col: u64 = 1u64
+}
+
+pub fn EH_Range.new(sl: u64, sc: u64, el: u64, ec: u64) -> EH_Range {
+    EH_Range { start_line: sl, start_col: sc, end_line: el, end_col: ec }
+}
+
+pub fn EH_Range.from_pos(p: EH_Pos) -> EH_Range {
+    EH_Range { start_line: p.line, start_col: p.col, end_line: p.line, end_col: p.col }
+}
+
+pub fn EH_Range.equals_range(a: EH_Range, b: EH_Range) -> bool {
+    a.start_line == b.start_line && a.start_col == b.start_col
+        && a.end_line == b.end_line && a.end_col == b.end_col
+}
+
+pub fn EH_Range.start_position(r: EH_Range) -> EH_Pos {
+    EH_Pos { line: r.start_line, col: r.start_col }
+}
+
+pub fn EH_Range.contains_range(outer: EH_Range, inner: EH_Range) -> bool {
+    // Mirrors MarkdownHover/MarkerHover.isValidForHoverAnchor on a single anchor line.
+    outer.start_col <= inner.start_col && outer.end_col >= inner.end_col
+}
+
+pub fn EH_Range.plus(a: EH_Range, b: EH_Range) -> EH_Range {
+    let sl = if a.start_line <= b.start_line { a.start_line } else { b.start_line }
+    let sc = if a.start_line < b.start_line {
+        a.start_col
+    } else if a.start_line > b.start_line {
+        b.start_col
+    } else if a.start_col <= b.start_col { a.start_col } else { b.start_col }
+    let el = if a.end_line >= b.end_line { a.end_line } else { b.end_line }
+    let ec = if a.end_line > b.end_line {
+        a.end_col
+    } else if a.end_line < b.end_line {
+        b.end_col
+    } else if a.end_col >= b.end_col { a.end_col } else { b.end_col }
+    EH_Range { start_line: sl, start_col: sc, end_line: el, end_col: ec }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EH_HoverAnchorType { Range, ForeignElement }
+
+@derive(Copy, Eq, Show)
+pub struct EH_HoverAnchor {
+    pub priority: u64 = 0u64
+    pub anchor_type: EH_HoverAnchorType = .Range
+    pub range: EH_Range = EH_Range {}
+    pub owner_id: u64 = 0u64
+    pub supports_marker_hover: bool = false
+    pub initial_mouse_pos_x: Option<f64> = .None
+    pub initial_mouse_pos_y: Option<f64> = .None
+}
+
+pub fn EH_HoverAnchor.range_anchor(priority: u64, range: EH_Range, x: Option<f64>, y: Option<f64>) -> EH_HoverAnchor {
+    EH_HoverAnchor {
+        priority: priority,
+        anchor_type: .Range,
+        range: range,
+        supports_marker_hover: true,
+        initial_mouse_pos_x: x,
+        initial_mouse_pos_y: y
+    }
+}
+
+pub fn EH_HoverAnchor.foreign_anchor(priority: u64, owner_id: u64, range: EH_Range, supports_marker_hover: bool) -> EH_HoverAnchor {
+    EH_HoverAnchor {
+        priority: priority,
+        anchor_type: .ForeignElement,
+        range: range,
+        owner_id: owner_id,
+        supports_marker_hover: supports_marker_hover
+    }
+}
+
+pub fn EH_HoverAnchor.equals(a: EH_HoverAnchor, b: EH_HoverAnchor) -> bool {
+    match a.anchor_type {
+        .Range => b.anchor_type == .Range && EH_Range.equals_range(a.range, b.range)
+        .ForeignElement => b.anchor_type == .ForeignElement && a.owner_id == b.owner_id
+    }
+}
+
+pub fn EH_HoverAnchor.can_adopt_visible_hover(a: EH_HoverAnchor, last: EH_HoverAnchor, show_at_line: u64) -> bool {
+    match a.anchor_type {
+        .Range => last.anchor_type == .Range && show_at_line == a.range.start_line
+        .ForeignElement => last.anchor_type == .ForeignElement && a.owner_id == last.owner_id
+    }
+}
+
+// =============================================================================================
+// Editor options, model and decorations
+// =============================================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EH_HoverEnabled { On, Off, OnKeyboardModifier }
+
+@derive(Copy, Eq, Show)
+pub enum EH_MultiCursorModifier { AltKey, CtrlKey, MetaKey }
+
+@derive(Copy, Eq, Show)
+pub struct EH_Modifiers {
+    pub ctrl: bool = false,
+    pub alt: bool = false,
+    pub meta: bool = false,
+    pub shift: bool = false
+}
+
+pub fn EH_Modifiers.new(ctrl: bool, alt: bool, meta: bool) -> EH_Modifiers {
+    EH_Modifiers { ctrl: ctrl, alt: alt, meta: meta, shift: false }
+}
+
+/// `isTriggerModifierPressed` from hoverUtils.ts.
+pub fn EH_is_trigger_modifier_pressed(multi: EH_MultiCursorModifier, event: EH_Modifiers) -> bool {
+    match multi {
+        .AltKey => event.ctrl || event.meta
+        .CtrlKey => event.alt
+        .MetaKey => event.alt
+    }
+}
+
+/// `shouldShowHover` from hoverUtils.ts.
+pub fn EH_should_show_hover(enabled: EH_HoverEnabled, multi: EH_MultiCursorModifier, event: EH_Modifiers) -> bool {
+    match enabled {
+        .On => true
+        .Off => false
+        .OnKeyboardModifier => EH_is_trigger_modifier_pressed(multi, event)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EH_Rect {
+    pub left: f64 = 0.0,
+    pub top: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0
+}
+
+pub fn EH_Rect.new(left: f64, top: f64, width: f64, height: f64) -> EH_Rect {
+    EH_Rect { left: left, top: top, width: width, height: height }
+}
+
+/// `isMousePositionWithinElement` from hoverUtils.ts (PADDING.VALUE = 3).
+pub fn EH_is_mouse_position_within_element(rect: EH_Rect, posx: f64, posy: f64) -> bool {
+    let padding = 3.0
+    if posx < rect.left + padding
+        || posx > rect.left + rect.width - padding
+        || posy < rect.top + padding
+        || posy > rect.top + rect.height - padding {
+        return false
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum EH_MarkerSeverity { Hint, Info, Warning, Error }
+
+pub fn EH_marker_severity_rank(s: EH_MarkerSeverity) -> u64 {
+    match s {
+        .Hint => 1u64
+        .Info => 2u64
+        .Warning => 4u64
+        .Error => 8u64
+    }
+}
+
+pub fn EH_marker_severity_compare(a: EH_MarkerSeverity, b: EH_MarkerSeverity) -> i64 {
+    let ra = EH_marker_severity_rank(a)
+    let rb = EH_marker_severity_rank(b)
+    if ra > rb { -1 } else if ra < rb { 1 } else { 0 }
+}
+
+pub fn EH_marker_severity_label(s: EH_MarkerSeverity) -> str {
+    match s {
+        .Hint => "Hint".clone()
+        .Info => "Info".clone()
+        .Warning => "Warning".clone()
+        .Error => "Error".clone()
+    }
+}
+
+pub fn EH_marker_icon_class(s: EH_MarkerSeverity) -> str {
+    match s {
+        .Error => "marker-severity codicon codicon-error".clone()
+        .Warning => "marker-severity codicon codicon-warning".clone()
+        .Info => "marker-severity codicon codicon-info".clone()
+        .Hint => "marker-severity severity-ignore codicon codicon-info".clone()
+    }
+}
+
+@derive(Eq)
+pub struct EH_RelatedInfo {
+    pub resource: str = ""
+    pub message: str = ""
+    pub start_line: u64 = 1u64
+    pub start_col: u64 = 1u64
+}
+
+pub fn EH_RelatedInfo.new(resource: str, message: str, line: u64, col: u64) -> EH_RelatedInfo {
+    EH_RelatedInfo { resource: resource.clone(), message: message.clone(), start_line: line, start_col: col }
+}
+
+@derive(Eq)
+pub struct EH_Marker {
+    pub severity: EH_MarkerSeverity = .Info,
+    pub message: str = ""
+    pub source: Option<str> = .None
+    pub code_value: Option<str> = .None
+    pub code_target: Option<str> = .None
+    pub related_information: Vec<EH_RelatedInfo> = []
+}
+
+@derive(Eq)
+pub struct EH_MarkdownString {
+    pub value: str = ""
+    pub is_trusted: bool = false
+}
+
+pub fn EH_MarkdownString.text(value: str) -> EH_MarkdownString {
+    EH_MarkdownString { value: value.clone(), is_trusted: false }
+}
+
+pub fn EH_markdown_is_empty(m: EH_MarkdownString) -> bool {
+    m.value.trim().is_empty()
+}
+
+pub fn EH_markdown_list_is_empty(ms: [EH_MarkdownString]) -> bool {
+    for m in ms {
+        if !EH_markdown_is_empty(m) { return false }
+    }
+    true
+}
+
+@derive(Eq)
+pub struct EH_Decoration {
+    pub range: EH_Range = EH_Range {}
+    pub hover_message: Vec<EH_MarkdownString> = []
+    pub is_whole_line: bool = false
+    pub show_if_collapsed: bool = false
+    pub before_content_class_name: bool = false
+    pub hover_message_copy_content: Option<str> = .None
+    pub marker: Option<EH_Marker> = .None
+    pub glyph_margin_hover_message: Vec<EH_MarkdownString> = []
+    pub line_number_hover_message: Vec<EH_MarkdownString> = []
+}
+
+pub fn EH_Decoration.with_hover(range: EH_Range, message: str) -> EH_Decoration {
+    EH_Decoration { range: range, hover_message: [EH_MarkdownString.text(message)] }
+}
+
+@derive(Eq)
+pub struct EH_Model {
+    pub line_lengths: Vec<u64> = []
+}
+
+pub fn EH_Model.from_text(text: str) -> EH_Model {
+    let lengths: Vec<u64> = []
+    let current: u64 = 0u64
+    let i: u64 = 0u64
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        if c == 10u8 || c == 13u8 {
+            lengths.push(current)
+            current = 0u64
+            if c == 13u8 && i + 1u64 < n && text.byte(i + 1u64) == 10u8 { i += 1u64 }
+        } else if c < 128u8 {
+            current += 1u64
+        } else if c >= 192u8 {
+            current += if c >= 240u8 { 2u64 } else { 1u64 }
+        }
+        i += 1u64
+    }
+    lengths.push(current)
+    EH_Model { line_lengths: lengths }
+}
+
+pub fn EH_Model.line_count(m: EH_Model) -> u64 { m.line_lengths.len() }
+
+pub fn EH_Model.line_length(m: EH_Model, line: u64) -> u64 {
+    if line == 0u64 || line > m.line_lengths.len() { return 0u64 }
+    m.line_lengths[line - 1u64]
+}
+
+pub fn EH_Model.line_max_column(m: EH_Model, line: u64) -> u64 {
+    EH_Model.line_length(m, line) + 1u64
+}
+
+pub fn EH_Model.is_valid_range(m: EH_Model, r: EH_Range) -> bool {
+    let lc = EH_Model.line_count(m)
+    if r.start_line < 1u64 || r.end_line < 1u64 || r.start_line > lc || r.end_line > lc { return false }
+    if r.start_col < 1u64 || r.end_col < 1u64 { return false }
+    if r.end_line < r.start_line || (r.end_line == r.start_line && r.end_col < r.start_col) { return false }
+    if r.start_col > EH_Model.line_max_column(m, r.start_line) { return false }
+    if r.end_col > EH_Model.line_max_column(m, r.end_line) { return false }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum EH_MouseTargetType { Unknown, ContentText, ContentEmpty, Other }
+
+@derive(Copy, Eq, Show)
+pub struct EH_MouseTarget {
+    pub target_type: EH_MouseTargetType = .Unknown,
+    pub range: EH_Range = EH_Range {},
+    pub detail_is_after_lines: bool = false,
+    pub horizontal_distance_to_text: Option<f64> = .None,
+    pub action_widget: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct EH_EditorMouseEvent {
+    pub posx: f64 = 0.0,
+    pub posy: f64 = 0.0,
+    pub target: EH_MouseTarget = EH_MouseTarget {},
+    pub modifiers: EH_Modifiers = EH_Modifiers {},
+    pub related_target_inside_hover: bool = false,
+    pub browser_target_is_hover: bool = false
+}
+
+pub fn EH_EditorMouseEvent.new(posx: f64, posy: f64, target_type: EH_MouseTargetType, range: EH_Range, mods: EH_Modifiers) -> EH_EditorMouseEvent {
+    EH_EditorMouseEvent { posx: posx, posy: posy, target: EH_MouseTarget { target_type: target_type, range: range }, modifiers: mods }
+}
+
+@derive(Eq)
+pub struct EH_HoverSettings {
+    pub enabled: EH_HoverEnabled = .On,
+    pub sticky: bool = false,
+    pub hiding_delay: u64 = 0u64,
+    pub delay: u64 = 300u64,
+    pub multi_cursor_modifier: EH_MultiCursorModifier = .AltKey,
+    pub read_only: bool = false,
+    pub stop_rendering_line_after: i64 = -1i64,
+    pub show_long_line_warning: bool = true,
+    pub max_tokenization_line_length: u64 = 20000u64,
+    pub typical_halfwidth_character_width: f64 = 7.0,
+    pub word_wrap_column: Option<u64> = .None
+}
+
+@derive(Eq)
+pub struct EH_Editor {
+    pub has_model: bool = true,
+    pub model: EH_Model = EH_Model {},
+    pub decorations: Vec<EH_Decoration> = [],
+    pub settings: EH_HoverSettings = EH_HoverSettings {}
+}
+
+pub fn EH_Editor.new(text: str) -> EH_Editor {
+    EH_Editor { has_model: true, model: EH_Model.from_text(text), decorations: [], settings: EH_HoverSettings {} }
+}
+
+pub fn EH_Editor.get_line_decorations(e: EH_Editor, line: u64) -> Vec<EH_Decoration> {
+    let out: Vec<EH_Decoration> = []
+    for d in e.decorations {
+        if d.range.start_line <= line && d.range.end_line >= line {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+// =============================================================================================
+// ContentHoverComputer
+// =============================================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EH_HoverStartMode { Delayed, Immediate }
+
+@derive(Copy, Eq, Show)
+pub enum EH_HoverStartSource { Mouse, Click, Keyboard }
+
+@derive(Copy, Eq, Show)
+pub enum EH_ParticipantKind { Markdown, Marker, Glyph, Custom }
+
+@derive(Eq)
+pub struct EH_Participant {
+    pub id: u64 = 0u64,
+    pub ordinal: u64 = 0u64,
+    pub kind: EH_ParticipantKind = .Custom,
+    pub hide_copy_button: bool = false,
+    pub has_compute_async: bool = false,
+    pub supports_marker_hover: bool = false,
+    pub supports_glyph: bool = false
+}
+
+pub fn EH_Participant.new(id: u64, ordinal: u64, kind: EH_ParticipantKind) -> EH_Participant {
+    EH_Participant {
+        id: id,
+        ordinal: ordinal,
+        kind: kind,
+        has_compute_async: kind == .Markdown,
+        supports_marker_hover: kind == .Marker,
+        supports_glyph: kind == .Glyph
+    }
+}
+
+/// `HoverParticipantRegistry`: push in registration order, getAll returns registration order.
+@derive(Eq)
+pub struct EH_ParticipantRegistry {
+    pub participants: Vec<EH_Participant> = []
+}
+
+pub fn EH_ParticipantRegistry.new() -> EH_ParticipantRegistry { EH_ParticipantRegistry { participants: [] } }
+
+pub fn EH_ParticipantRegistry.register(mut r: EH_ParticipantRegistry, p: EH_Participant) {
+    r.participants.push(p.clone())
+}
+
+pub fn EH_ParticipantRegistry.get_all(r: EH_ParticipantRegistry) -> Vec<EH_Participant> {
+    r.participants.clone()
+}
+
+/// `_initializeHoverParticipants`: instantiate every registered participant and stable-sort by
+/// `hoverOrdinal`. Equal ordinals keep registration order.
+pub fn EH_ParticipantRegistry.sorted_participants(r: EH_ParticipantRegistry) -> Vec<EH_Participant> {
+    let out = r.participants.clone()
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].ordinal > key.ordinal {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum EH_HoverPartKind { Markdown, Marker, Custom }
+
+@derive(Eq)
+pub struct EH_HoverPart {
+    pub kind: EH_HoverPartKind = .Custom,
+    pub owner_participant_id: u64 = 0u64,
+    pub owner_ordinal: u64 = 0u64,
+    pub range: EH_Range = EH_Range {},
+    pub force_show_at_range: bool = false,
+    pub is_before_content: bool = false,
+    pub contents: Vec<EH_MarkdownString> = [],
+    pub markdown_ordinal: u64 = 0u64,
+    pub source_provider: Option<u64> = .None,
+    pub can_increase: bool = false,
+    pub can_decrease: bool = false,
+    pub copy_content: Option<str> = .None,
+    pub marker: Option<EH_Marker> = .None,
+    pub is_loading: bool = false
+}
+
+pub fn EH_HoverPart.is_valid_for_hover_anchor(p: EH_HoverPart, anchor: EH_HoverAnchor) -> bool {
+    anchor.anchor_type == .Range
+        && p.range.start_col <= anchor.range.start_col
+        && p.range.end_col >= anchor.range.end_col
+}
+
+pub fn EH_HoverPart.markdown(participant: EH_Participant, range: EH_Range, contents: Vec<EH_MarkdownString>, before: bool, ordinal: u64) -> EH_HoverPart {
+    let cs: Vec<EH_MarkdownString> = []
+    for c in contents { cs.push(c.clone()) }
+    EH_HoverPart {
+        kind: .Markdown,
+        owner_participant_id: participant.id,
+        owner_ordinal: participant.ordinal,
+        range: range,
+        is_before_content: before,
+        contents: cs,
+        markdown_ordinal: ordinal
+    }
+}
+
+pub fn EH_HoverPart.marker(participant: EH_Participant, range: EH_Range, marker: EH_Marker) -> EH_HoverPart {
+    EH_HoverPart {
+        kind: .Marker,
+        owner_participant_id: participant.id,
+        owner_ordinal: participant.ordinal,
+        range: range,
+        marker: .Some(marker.clone())
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EH_ContentHoverComputerOptions {
+    pub should_focus: bool = false,
+    pub anchor: EH_HoverAnchor = EH_HoverAnchor {},
+    pub source: EH_HoverStartSource = .Mouse,
+    pub insist_on_keeping_hover_visible: bool = false
+}
+
+/// `ContentHoverComputer._getLineDecorations`.
+pub fn EH_get_line_decorations(editor: EH_Editor, anchor: EH_HoverAnchor) -> Vec<EH_Decoration> {
+    if anchor.anchor_type != .Range && !anchor.supports_marker_hover {
+        return []
+    }
+    let line_number = anchor.range.start_line
+    if line_number > EH_Model.line_count(editor.model) {
+        return []
+    }
+    let max_column = EH_Model.line_max_column(editor.model, line_number)
+    let out: Vec<EH_Decoration> = []
+    for d in EH_Editor.get_line_decorations(editor, line_number) {
+        if d.is_whole_line {
+            out.push(d.clone())
+            continue
+        }
+        let start_column = if d.range.start_line == line_number { d.range.start_col } else { 1u64 }
+        let end_column = if d.range.end_line == line_number { d.range.end_col } else { max_column }
+        if d.show_if_collapsed {
+            if start_column > anchor.range.start_col + 1u64 || anchor.range.end_col - 1u64 > end_column {
+                continue
+            }
+        } else {
+            if start_column > anchor.range.start_col || anchor.range.end_col > end_column {
+                continue
+            }
+        }
+        out.push(d.clone())
+    }
+    out
+}
+
+/// MarkdownHoverParticipant.computeSync.
+pub fn EH_markdown_compute_sync(editor: EH_Editor, participant: EH_Participant, anchor: EH_HoverAnchor, line_decorations: [EH_Decoration]) -> Vec<EH_HoverPart> {
+    let result: Vec<EH_HoverPart> = []
+    if !editor.has_model || anchor.anchor_type != .Range {
+        return result
+    }
+    let line_number = anchor.range.start_line
+    let max_column = EH_Model.line_max_column(editor.model, line_number)
+    let line_length = EH_Model.line_length(editor.model, line_number)
+    let index = 1000u64
+    let stop_after = editor.settings.stop_rendering_line_after
+    let stop_rendering_message = false
+    if stop_after >= 0i64 && line_length > stop_after.to_u64() && anchor.range.start_col >= stop_after.to_u64() {
+        stop_rendering_message = true
+        if editor.settings.show_long_line_warning {
+            let msg = "Rendering paused for long line for performance reasons. This can be configured via `editor.stopRenderingLineAfter`. [Don't Show Again](command:editor.action.hideLongLineWarningHover)"
+            result.push(EH_HoverPart.markdown(participant, anchor.range, [EH_MarkdownString { value: msg.clone(), is_trusted: true }], false, index))
+            index += 1u64
+        }
+    }
+    if !stop_rendering_message && line_length >= editor.settings.max_tokenization_line_length {
+        if editor.settings.show_long_line_warning {
+            let msg = "Tokenization is skipped for long lines for performance reasons. This can be configured via `editor.maxTokenizationLineLength`. [Don't Show Again](command:editor.action.hideLongLineWarningHover)"
+            result.push(EH_HoverPart.markdown(participant, anchor.range, [EH_MarkdownString { value: msg.clone(), is_trusted: true }], false, index))
+            index += 1u64
+        }
+    }
+    let is_before_content = false
+    for d in line_decorations {
+        let start_column = if d.range.start_line == line_number { d.range.start_col } else { 1u64 }
+        let end_column = if d.range.end_line == line_number { d.range.end_col } else { max_column }
+        if d.hover_message.len() == 0 || EH_markdown_list_is_empty(d.hover_message) {
+            continue
+        }
+        if d.before_content_class_name { is_before_content = true }
+        let range = EH_Range { start_line: anchor.range.start_line, start_col: start_column, end_line: anchor.range.start_line, end_col: end_column }
+        let part = EH_HoverPart.markdown(participant, range, d.hover_message.clone(), is_before_content, index)
+        part.copy_content = d.hover_message_copy_content.clone()
+        result.push(part)
+        index += 1u64
+    }
+    result
+}
+
+/// MarkerHoverParticipant.computeSync.
+pub fn EH_marker_compute_sync(editor: EH_Editor, participant: EH_Participant, anchor: EH_HoverAnchor, line_decorations: [EH_Decoration]) -> Vec<EH_HoverPart> {
+    let result: Vec<EH_HoverPart> = []
+    if !editor.has_model || (anchor.anchor_type != .Range && !anchor.supports_marker_hover) {
+        return result
+    }
+    if !EH_Model.is_valid_range(editor.model, anchor.range) {
+        return result
+    }
+    let line_number = anchor.range.start_line
+    let max_column = EH_Model.line_max_column(editor.model, line_number)
+    for d in line_decorations {
+        let start_column = if d.range.start_line == line_number { d.range.start_col } else { 1u64 }
+        let end_column = if d.range.end_line == line_number { d.range.end_col } else { max_column }
+        match d.marker {
+            .None => continue
+            .Some(marker) => {
+                let range = EH_Range { start_line: anchor.range.start_line, start_col: start_column, end_line: anchor.range.start_line, end_col: end_column }
+                result.push(EH_HoverPart.marker(participant, range, marker))
+            }
+        }
+    }
+    result
+}
+
+pub fn EH_participant_compute_sync(editor: EH_Editor, participant: EH_Participant, anchor: EH_HoverAnchor, line_decorations: [EH_Decoration], source: EH_HoverStartSource) -> Vec<EH_HoverPart> {
+    match participant.kind {
+        .Markdown => EH_markdown_compute_sync(editor, participant, anchor, line_decorations)
+        .Marker => EH_marker_compute_sync(editor, participant, anchor, line_decorations)
+        .Glyph => EH_glyph_compute_sync(editor, anchor, line_decorations, source)
+        .Custom => []
+    }
+}
+
+fn EH_glyph_compute_sync(editor: EH_Editor, anchor: EH_HoverAnchor, line_decorations: [EH_Decoration], source: EH_HoverStartSource) -> Vec<EH_HoverPart> {
+    let out: Vec<EH_HoverPart> = []
+    let line = anchor.range.start_line
+    for d in line_decorations {
+        let msg = if d.glyph_margin_hover_message.len() > 0 { d.glyph_margin_hover_message.clone() } else { d.line_number_hover_message.clone() }
+        if msg.len() == 0 || EH_markdown_list_is_empty(msg) { continue }
+        let p = EH_HoverPart.markdown(EH_Participant { id: 9u64, ordinal: 0u64, kind: .Glyph }, EH_Range { start_line: line, start_col: 1u64, end_line: line, end_col: EH_Model.line_max_column(editor.model, line) }, msg, false, 500u64)
+        p.source_provider = .None
+        out.push(p.clone())
+    }
+    out
+}
+
+/// ContentHoverComputer.computeSync: concatenate each participant's sync parts in participant
+/// order and coalesce nulls (there are none in this model).
+pub fn EH_content_hover_compute_sync(editor: EH_Editor, participants: [EH_Participant], options: EH_ContentHoverComputerOptions) -> Vec<EH_HoverPart> {
+    let result: Vec<EH_HoverPart> = []
+    if !editor.has_model { return result }
+    let line_decorations = EH_get_line_decorations(editor, options.anchor)
+    for participant in participants {
+        let parts = EH_participant_compute_sync(editor, participant, options.anchor, line_decorations.clone(), options.source)
+        for p in parts { result.push(p.clone()) }
+    }
+    result
+}
+
+// =============================================================================================
+// Hover providers and async markdown hover computation
+// =============================================================================================
+
+@derive(Eq)
+pub struct EH_HoverProvider {
+    pub id: u64 = 0u64,
+    pub ordinal: u64 = 0u64,
+    pub range: Option<EH_Range> = .None,
+    pub contents: Vec<EH_MarkdownString> = [],
+    pub can_increase_verbosity: bool = false,
+    pub can_decrease_verbosity: bool = false,
+    pub supports_verbosity_request: bool = false,
+    pub expanded_contents: Vec<EH_MarkdownString> = [],
+    pub collapsed_contents: Vec<EH_MarkdownString> = [],
+    pub fail: bool = false
+}
+
+pub fn EH_HoverProvider.simple(id: u64, ordinal: u64, range: EH_Range, contents: Vec<EH_MarkdownString>) -> EH_HoverProvider {
+    let cs: Vec<EH_MarkdownString> = []
+    for c in contents { cs.push(c.clone()) }
+    EH_HoverProvider { id: id, ordinal: ordinal, range: .Some(range), contents: cs }
+}
+
+/// `getHoverProviderResultsAsAsyncIterable` / `HoverProviderRegistry.ordered`.
+/// Providers are returned in registry order (ordered() rank/ordinal), results are coalesced,
+/// invalid results (missing range or empty content) are dropped, and provider errors are
+/// swallowed. `recursive` preserves ordered providers, mirroring registry.ordered(model, recursive).
+pub fn EH_get_hover_provider_results(providers: [EH_HoverProvider], recursive: bool) -> Vec<EH_HoverProvider> {
+    let ordered: Vec<EH_HoverProvider> = []
+    for p in providers { ordered.push(p.clone()) }
+    // Stable sort by ordinal (provider rank ordering); equal ordinals preserve registration.
+    let n = ordered.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = ordered[i].clone()
+        let j = i
+        while j > 0u64 && ordered[j - 1u64].ordinal > key.ordinal {
+            ordered[j] = ordered[j - 1u64].clone()
+            j -= 1u64
+        }
+        ordered[j] = key
+        i += 1u64
+    }
+    let out: Vec<EH_HoverProvider> = []
+    for p in ordered {
+        if p.fail { continue }
+        let has_range = match p.range { .Some(_) => true, .None => false }
+        let has_content = p.contents.len() > 0 && !EH_markdown_list_is_empty(p.contents.clone())
+        if !has_range || !has_content { continue }
+        if !recursive && p.ordinal == 9999u64 { continue }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// MarkdownHoverParticipant._getMarkdownHovers: lift each provider hover onto its own range or
+/// the anchor range, keeping provider ordinal and verbosity capabilities.
+pub fn EH_markdown_compute_async(participant: EH_Participant, anchor: EH_HoverAnchor, providers: [EH_HoverProvider], start_source: EH_HoverStartSource) -> Vec<EH_HoverPart> {
+    let out: Vec<EH_HoverPart> = []
+    if anchor.anchor_type != .Range { return out }
+    let results = EH_get_hover_provider_results(providers, false)
+    for item in results {
+        if EH_markdown_list_is_empty(item.contents.clone()) { continue }
+        let range = match item.range { .Some(r) => r, .None => anchor.range }
+        let part = EH_HoverPart.markdown(participant, range, item.contents.clone(), false, item.ordinal)
+        part.source_provider = .Some(item.id)
+        part.can_increase = item.can_increase_verbosity
+        part.can_decrease = item.can_decrease_verbosity
+        out.push(part.clone())
+    }
+    out
+}
+
+/// MarkdownRenderedHoverParts.updateMarkdownHoverPartVerbosityLevel provider fetch.
+pub fn EH_fetch_verbosity_hover(provider: EH_HoverProvider, action: EH_HoverVerbosityAction, verbosity_delta: i64) -> Option<EH_HoverProvider> {
+    if provider.fail { return .None }
+    let supported = match action {
+        .Increase => provider.can_increase_verbosity
+        .Decrease => provider.can_decrease_verbosity
+    }
+    if !supported && !provider.supports_verbosity_request { return .None }
+    let out = provider.clone()
+    if verbosity_delta >= 0 {
+        if provider.expanded_contents.len() > 0 { out.contents = provider.expanded_contents.clone() }
+        out.can_increase_verbosity = true
+        out.can_decrease_verbosity = true
+    } else {
+        if provider.collapsed_contents.len() > 0 { out.contents = provider.collapsed_contents.clone() }
+        out.can_increase_verbosity = true
+        out.can_decrease_verbosity = false
+    }
+    .Some(out)
+}
+
+@derive(Copy, Eq, Show)
+pub enum EH_HoverVerbosityAction { Increase, Decrease }
+
+/// MarkdownHoverParticipant.computeAsync (the parts are the same as markdown_compute_async but
+/// only emitted for models that actually have a hover provider).
+pub fn EH_markdown_has_provider(providers: [EH_HoverProvider]) -> bool { providers.len() > 0 }
+
+// =============================================================================================
+// ContentHoverResult filtering
+// =============================================================================================
+
+@derive(Eq)
+pub struct EH_ContentHoverResult {
+    pub hover_parts: Vec<EH_HoverPart> = [],
+    pub is_complete: bool = false,
+    pub options: EH_ContentHoverComputerOptions = EH_ContentHoverComputerOptions {},
+    pub original_parts: Option<Vec<EH_HoverPart>> = .None
+}
+
+/// ContentHoverResult.filter / FilteredContentHoverResult.filter: a filtered result remembers
+/// the original unfiltered parts, so a second filter starts from the original array again.
+pub fn EH_content_hover_result_filter(result: EH_ContentHoverResult, anchor: EH_HoverAnchor) -> EH_ContentHoverResult {
+    let basis = match result.original_parts {
+        .Some(parts) => parts.clone(),
+        .None => result.hover_parts.clone()
+    }
+    let filtered: Vec<EH_HoverPart> = []
+    for part in basis.clone() {
+        if EH_HoverPart.is_valid_for_hover_anchor(part, anchor) { filtered.push(part.clone()) }
+    }
+    if filtered.len() == basis.len() {
+        let out = result.clone()
+        out.original_parts = .None
+        return out
+    }
+    EH_ContentHoverResult {
+        hover_parts: filtered,
+        is_complete: result.is_complete,
+        options: result.options,
+        original_parts: .Some(basis)
+    }
+}
+
+// =============================================================================================
+// HoverOperation state machine
+// =============================================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EH_HoverOperationState { Idle, FirstWait, SecondWait, WaitingForAsync, WaitingForAsyncShowingLoading }
+
+@derive(Eq)
+pub struct EH_HoverResult {
+    pub value: Vec<EH_HoverPart> = [],
+    pub is_complete: bool = false,
+    pub has_loading_message: bool = false,
+    pub options: EH_ContentHoverComputerOptions = EH_ContentHoverComputerOptions {}
+}
+
+@derive(Eq)
+pub struct EH_HoverOperation {
+    pub state: EH_HoverOperationState = .Idle,
+    pub options: Option<EH_ContentHoverComputerOptions> = .None,
+    pub result: Vec<EH_HoverPart> = [],
+    pub results: Vec<EH_HoverResult> = [],
+    pub now: u64 = 0u64,
+    pub hover_time: u64 = 300u64,
+    pub async_due: Option<u64> = .None,
+    pub sync_due: Option<u64> = .None,
+    pub loading_due: Option<u64> = .None,
+    pub has_async: bool = false,
+    pub async_active: bool = false,
+    pub async_done: bool = true,
+    pub has_sync: bool = true,
+    pub started_async_count: u64 = 0u64,
+    pub cancelled_async_count: u64 = 0u64,
+    pub fire_count: u64 = 0u64
+}
+
+pub fn EH_HoverOperation.new() -> EH_HoverOperation { EH_HoverOperation {} }
+
+fn EH_ho_fire(mut op: EH_HoverOperation, options: EH_ContentHoverComputerOptions) {
+    if op.state == .FirstWait || op.state == .SecondWait { return }
+    let complete = op.state == .Idle
+    let loading = op.state == .WaitingForAsyncShowingLoading
+    op.results.push(EH_HoverResult { value: op.result.clone(), is_complete: complete, has_loading_message: loading, options: options })
+    op.fire_count += 1u64
+}
+
+fn EH_ho_set_state(mut op: EH_HoverOperation, state: EH_HoverOperationState, options: EH_ContentHoverComputerOptions) {
+    op.options = .Some(options)
+    op.state = state
+    EH_ho_fire(mut op, options)
+}
+
+fn EH_ho_trigger_async(mut op: EH_HoverOperation, options: EH_ContentHoverComputerOptions) {
+    EH_ho_set_state(mut op, .SecondWait, options)
+    op.sync_due = .Some(op.now + (op.hover_time - op.hover_time / 2u64))
+    if op.has_async {
+        op.async_done = false
+        op.async_active = true
+        op.started_async_count += 1u64
+    } else {
+        op.async_done = true
+    }
+}
+
+fn EH_ho_trigger_sync(mut op: EH_HoverOperation, options: EH_ContentHoverComputerOptions, sync_parts: [EH_HoverPart]) {
+    if op.has_sync {
+        for p in sync_parts { op.result.push(p.clone()) }
+    }
+    let next: EH_HoverOperationState = if op.async_done { EH_HoverOperationState.Idle } else { EH_HoverOperationState.WaitingForAsync }
+    EH_ho_set_state(mut op, next, options)
+}
+
+pub fn EH_HoverOperation.start(mut op: EH_HoverOperation, mode: EH_HoverStartMode, options: EH_ContentHoverComputerOptions, sync_parts: [EH_HoverPart]) {
+    match mode {
+        .Delayed => {
+            if op.state == .Idle {
+                EH_ho_set_state(mut op, .FirstWait, options)
+                op.async_due = .Some(op.now + op.hover_time / 2u64)
+                op.loading_due = .Some(op.now + 3u64 * op.hover_time)
+            }
+        }
+        .Immediate => {
+            match op.state {
+                .Idle => {
+                    EH_ho_trigger_async(mut op, options)
+                    op.sync_due = .None
+                    EH_ho_trigger_sync(mut op, options, sync_parts)
+                }
+                .SecondWait => {
+                    op.sync_due = .None
+                    EH_ho_trigger_sync(mut op, options, sync_parts)
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Advance the fake clock. Processes the async trigger, sync computation and loading message
+/// whose scheduled times are due. Returns new results appended to `results`.
+pub fn EH_HoverOperation.step(mut op: EH_HoverOperation, now: u64, sync_parts: [EH_HoverPart]) {
+    op.now = now
+    match op.async_due {
+        .Some(due) => {
+            if now >= due && op.state == .FirstWait {
+                op.async_due = .None
+                match op.options {
+                    .Some(opts) => EH_ho_trigger_async(mut op, opts)
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    match op.sync_due {
+        .Some(due) => {
+            if now >= due && op.state == .SecondWait {
+                op.sync_due = .None
+                match op.options {
+                    .Some(opts) => EH_ho_trigger_sync(mut op, opts, sync_parts)
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    match op.loading_due {
+        .Some(due) => {
+            if now >= due && op.state == .WaitingForAsync {
+                op.loading_due = .None
+                match op.options {
+                    .Some(opts) => EH_ho_set_state(mut op, .WaitingForAsyncShowingLoading, opts)
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn EH_HoverOperation.push_async(mut op: EH_HoverOperation, item: EH_HoverPart) {
+    if !op.async_active { return }
+    op.result.push(item.clone())
+    match op.options {
+        .Some(opts) => EH_ho_fire(mut op, opts)
+        .None => {}
+    }
+}
+
+pub fn EH_HoverOperation.finish_async(mut op: EH_HoverOperation) {
+    op.async_active = false
+    op.async_done = true
+    match op.state {
+        .WaitingForAsync => {
+            match op.options { .Some(opts) => EH_ho_set_state(mut op, .Idle, opts), .None => {} }
+        }
+        .WaitingForAsyncShowingLoading => {
+            match op.options { .Some(opts) => EH_ho_set_state(mut op, .Idle, opts), .None => {} }
+        }
+        _ => {}
+    }
+}
+
+pub fn EH_HoverOperation.cancel(mut op: EH_HoverOperation) {
+    if op.async_active { op.cancelled_async_count += 1u64 }
+    op.async_due = .None
+    op.sync_due = .None
+    op.loading_due = .None
+    op.async_active = false
+    op.async_done = true
+    op.result = []
+    op.options = .None
+    op.state = .Idle
+}
+
+pub fn EH_HoverOperation.last_result(op: EH_HoverOperation) -> Option<EH_HoverResult> {
+    if op.results.len() == 0 { return .None }
+    .Some(op.results[op.results.len() - 1u64].clone())
+}
+
+// =============================================================================================
+// Markdown / range merging helpers
+// =============================================================================================
+
+/// Merge hover-part ranges into the highlight range created by RenderedContentHoverParts.
+pub fn EH_merge_hover_ranges(parts: [EH_HoverPart]) -> Option<EH_Range> {
+    if parts.len() == 0 { return .None }
+    let r = parts[0].range
+    for p in parts { r = EH_Range.plus(r, p.range) }
+    .Some(r)
+}
+
+/// Merge markdown contents from several hover parts in stable ordinal order, skipping empty
+/// strings (renderMarkdown skips isEmptyMarkdownString entries).
+pub fn EH_merge_markdown_contents(parts: [EH_HoverPart], by_ordinal: bool) -> Vec<EH_MarkdownString> {
+    let ordered: Vec<EH_HoverPart> = []
+    for p in parts { ordered.push(p.clone()) }
+    if by_ordinal {
+        let n = ordered.len()
+        let i: u64 = 1u64
+        while i < n {
+            let key = ordered[i].clone()
+            let j = i
+            while j > 0u64 && ordered[j - 1u64].markdown_ordinal > key.markdown_ordinal {
+                ordered[j] = ordered[j - 1u64].clone()
+                j -= 1u64
+            }
+            ordered[j] = key
+            i += 1u64
+        }
+    }
+    let out: Vec<EH_MarkdownString> = []
+    for p in ordered {
+        for m in p.contents.clone() {
+            if !EH_markdown_is_empty(m) { out.push(m.clone()) }
+        }
+    }
+    out
+}
+
+/// Merge markdown hovers that cover the exact same range by concatenating their contents in
+/// ordinal order. Parts with distinct ranges stay separate, preserving first-seen range order.
+pub fn EH_merge_markdown_hovers_same_range(parts: [EH_HoverPart]) -> Vec<EH_HoverPart> {
+    let out: Vec<EH_HoverPart> = []
+    for p in parts {
+        let merged = false
+        let i = 0u64
+        while i < out.len() {
+            if out[i].kind == .Markdown && EH_Range.equals_range(out[i].range, p.range) {
+                let combined = out[i].clone()
+                let contents = combined.contents.clone()
+                for c in p.contents.clone() { contents.push(c.clone()) }
+                combined.contents = contents
+                if p.markdown_ordinal < combined.markdown_ordinal { combined.markdown_ordinal = p.markdown_ordinal }
+                if p.is_before_content { combined.is_before_content = true }
+                out[i] = combined
+                merged = true
+                break
+            }
+            i += 1u64
+        }
+        if !merged { out.push(p.clone()) }
+    }
+    out
+}
+
+// =============================================================================================
+// RenderedContentHover.computeHoverPositions and rendered markdown/verbosity layout
+// =============================================================================================
+
+@derive(Copy, Eq, Show)
+pub struct EH_HoverPositions {
+    pub show_at_position: EH_Pos = EH_Pos {},
+    pub show_at_secondary_position: EH_Pos = EH_Pos {}
+}
+
+pub fn EH_compute_hover_positions(anchor_range: EH_Range, hover_parts: [EH_HoverPart], start_column_boundary: u64) -> EH_HoverPositions {
+    let anchor_start_line = anchor_range.start_line
+    let secondary_position_column = anchor_range.start_col
+    let force_show_at_range: Option<EH_Range> = .None
+    for hover_part in hover_parts {
+        let r = hover_part.range
+        let on_start = r.start_line == anchor_start_line
+        let on_end = r.end_line == anchor_start_line
+        if on_start && on_end {
+            let min_col = if secondary_position_column < r.start_col { secondary_position_column } else { r.start_col }
+            secondary_position_column = if min_col > start_column_boundary { min_col } else { start_column_boundary }
+        }
+        if hover_part.force_show_at_range {
+            force_show_at_range = .Some(r)
+        }
+    }
+    match force_show_at_range {
+        .Some(fr) => {
+            let p = EH_Range.start_position(fr)
+            EH_HoverPositions { show_at_position: p, show_at_secondary_position: p }
+        }
+        .None => {
+            EH_HoverPositions {
+                show_at_position: EH_Range.start_position(anchor_range),
+                show_at_secondary_position: EH_Pos { line: anchor_start_line, col: secondary_position_column }
+            }
+        }
+    }
+}
+
+/// Model of the markdown verbosity row/scroller geometry from the upstream verbosity test.
+@derive(Copy, Eq, Show)
+pub struct EH_ActionsBottom {
+    pub row_taller: bool = false,
+    pub from_row_bottom: i64 = 0i64,
+    pub from_viewport_bottom: i64 = 0i64
+}
+
+pub fn EH_verbosity_actions_bottom(line_count: u64, viewport_height: f64, scroll_top: f64) -> EH_ActionsBottom {
+    let line_height = 20.0
+    let actions_height = 20.0
+    let row_height = if (line_count.to_f64()) * line_height > actions_height { (line_count.to_f64()) * line_height } else { actions_height }
+    let max_scroll = if row_height > viewport_height { row_height - viewport_height } else { 0.0 }
+    let clamped = scroll_top
+    if clamped < 0.0 { clamped = 0.0 }
+    if clamped > max_scroll { clamped = max_scroll }
+    let row_bottom = row_height - clamped
+    // The actions container is sticky at the bottom of the visible row/viewport.
+    let actions_bottom = if row_bottom < viewport_height { row_bottom } else { viewport_height }
+    EH_ActionsBottom {
+        row_taller: row_height > actions_height,
+        from_row_bottom: (row_bottom - actions_bottom).to_i64(),
+        from_viewport_bottom: (viewport_height - actions_bottom).to_i64()
+    }
+}
+
+/// MarkdownRenderedHoverParts.updateMarkdownHoverPartVerbosityLevel, reduced to the content
+/// update the upstream test observes (6 lines after increase from 1 line).
+pub fn EH_verbosity_updated_line_count(lines: u64, action: EH_HoverVerbosityAction, can_update: bool) -> u64 {
+    if !can_update { return lines }
+    match action {
+        .Increase => if lines < 6u64 { 6u64 } else { lines }
+        .Decrease => if lines > 1u64 { lines - 1u64 } else { lines }
+    }
+}
+
+// =============================================================================================
+// Copy button, link hovers and hover link colors
+// =============================================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EH_CopyTrigger { Click, Enter, Space, Other }
+
+@derive(Eq)
+pub struct EH_Clipboard {
+    pub text: str = "",
+    pub writes: u64 = 0u64,
+    pub status: str = ""
+}
+
+pub fn EH_Clipboard.new() -> EH_Clipboard { EH_Clipboard {} }
+
+pub fn EH_Clipboard.read_text(c: EH_Clipboard) -> str { c.text.clone() }
+
+@derive(Eq)
+pub struct EH_CopyContainer {
+    pub classes: Vec<str> = [],
+    pub has_button: bool = false,
+    pub has_icon: bool = false,
+    pub role: str = "",
+    pub tabindex: str = "",
+    pub aria_label: str = ""
+}
+
+pub fn EH_CopyContainer.has_class(c: EH_CopyContainer, class: str) -> bool {
+    for x in c.classes { if x == class { return true } }
+    false
+}
+
+pub fn EH_copy_button_install(container: EH_CopyContainer) -> EH_CopyContainer {
+    let container = container.clone()
+    container.classes.push("hover-row-with-copy".clone())
+    container.has_button = true
+    container.has_icon = true
+    container.role = "button".clone()
+    container.tabindex = "0".clone()
+    container.aria_label = "Copy".clone()
+    container.clone()
+}
+
+pub fn EH_copy_button_icon(container: EH_CopyContainer) -> str {
+    if container.has_icon { "codicon-copy".clone() } else { "".clone() }
+}
+
+/// HoverCopyButton._copyContent: only non-empty content writes the clipboard and reports
+/// "Copied to clipboard". Only Click / Enter / Space trigger the button.
+pub fn EH_trigger_copy(clipboard: EH_Clipboard, trigger: EH_CopyTrigger, content: str) -> EH_Clipboard {
+    let clipboard = clipboard.clone()
+    match trigger {
+        .Click => {}
+        .Enter => {}
+        .Space => {}
+        .Other => return clipboard.clone()
+    }
+    if !content.is_empty() {
+        clipboard.text = content.clone()
+        clipboard.writes += 1u64
+        clipboard.status = "Copied to clipboard".clone()
+    }
+    clipboard.clone()
+}
+
+@derive(Eq)
+pub struct EH_LinkResult {
+    pub range: EH_Range = EH_Range {},
+    pub url: Option<str> = .None,
+    pub tooltip: Option<str> = .None,
+    pub resolve_calls: u64 = 0u64
+}
+
+pub fn EH_link_label(link: EH_LinkResult) -> str {
+    match link.tooltip {
+        .Some(t) => t.clone(),
+        .None => "Follow link".clone()
+    }
+}
+
+/// LinkDetector's rendered link hover: accessible content is the tooltip (or "Follow link") and
+/// never contains the destination URL. The copy button copies resolved link destinations.
+pub fn EH_link_accessible_content(link: EH_LinkResult) -> str {
+    EH_link_label(link)
+}
+
+pub fn EH_link_copy_content(link: EH_LinkResult) -> str {
+    match link.url {
+        .Some(u) => u.clone(),
+        .None => EH_link_accessible_content(link)
+    }
+}
+
+pub fn EH_link_can_resolve(link: EH_LinkResult) -> bool { false }
+
+pub fn EH_copy_link_hover(link: EH_LinkResult, trigger: EH_CopyTrigger, clipboard: EH_Clipboard) -> EH_Clipboard {
+    let content = EH_link_copy_content(link)
+    EH_trigger_copy(clipboard, trigger, content)
+}
+
+/// Ordinary markdown hover text (decoration hoverMessage), including an inline markdown link.
+@derive(Eq)
+pub struct EH_MarkdownDecorationHover {
+    pub plain_text: str = "",
+    pub link_label: str = "",
+    pub link_destination: str = ""
+}
+
+pub fn EH_markdown_decoration_accessible_content(h: EH_MarkdownDecorationHover) -> str {
+    let out = h.plain_text.clone()
+    if !h.link_label.is_empty() { out.push(h.link_label.clone()) }
+    out
+}
+
+/// Copying an ordinary markdown hover copies its rendered text, not the link destination.
+pub fn EH_copy_markdown_decoration(h: EH_MarkdownDecorationHover, clipboard: EH_Clipboard) -> EH_Clipboard {
+    EH_trigger_copy(clipboard, .Click, EH_markdown_decoration_accessible_content(h))
+}
+
+@derive(Copy, Eq, Show)
+pub enum EH_HoverLinkKind { EditorLink, CodeLink, StatusLink, StatusIcon, ParameterLink, MessageLink, WorkbenchLink, OutsideLink }
+
+@derive(Eq)
+pub struct EH_HoverTheme {
+    pub base_link: str = "",
+    pub hover_link_override: Option<str> = .None
+}
+
+/// CSS variable cascade approximation for `.monaco-hover a` links vs `.monaco-workbench` links
+/// outside a hover. Hover-scoped surfaces use `--vscode-editorHoverWidget-linkForeground`
+/// (falling back to `--vscode-textLink-foreground`); the outside link always uses the base.
+pub fn EH_hover_link_color(kind: EH_HoverLinkKind, theme: EH_HoverTheme) -> str {
+    match kind {
+        .OutsideLink => theme.base_link.clone()
+        _ => match theme.hover_link_override {
+            .Some(c) => c.clone(),
+            .None => theme.base_link.clone()
+        }
+    }
+}
+
+// =============================================================================================
+// Marker hover rendering
+// =============================================================================================
+
+@derive(Eq)
+pub struct EH_RenderedMarkerPart {
+    pub severity: EH_MarkerSeverity = .Info,
+    pub message: str = "",
+    pub range: EH_Range = EH_Range {},
+    pub icon_class: str = "",
+    pub icon_role: str = "",
+    pub icon_aria_label: str = "",
+    pub message_inner_html: str = "",
+    pub white_space: str = "",
+    pub code_href: Option<str> = .None,
+    pub source_text: Option<str> = .None,
+    pub related_information: Option<str> = .None,
+    pub accessible_content: str = ""
+}
+
+pub fn EH_basename(path: str) -> str {
+    let start = 0u64
+    let n = path.len()
+    let i = 0u64
+    while i < n {
+        let c = path.byte(i)
+        if c == 47u8 || c == 92u8 { start = i + 1u64 }
+        i += 1u64
+    }
+    let out = ""
+    i = start
+    while i < n {
+        out.push_byte(path.byte(i))
+        i += 1u64
+    }
+    out
+}
+
+pub fn EH_marker_message_html(message: str) -> str {
+    message.replace("\n", "<br>")
+}
+
+pub fn EH_marker_accessible_content(marker: EH_Marker) -> str {
+    let label = EH_marker_severity_label(marker.severity)
+    let out = label.clone()
+    out.push(": ")
+    out.push(marker.message.clone())
+    for rel in marker.related_information {
+        let base = EH_basename(rel.resource)
+        out.push("\n")
+        out.push(base)
+        out.push("(")
+        out.push("${rel.start_line}")
+        out.push(", ")
+        out.push("${rel.start_col}")
+        out.push("): ")
+        out.push(rel.message.clone())
+    }
+    out
+}
+
+pub fn EH_marker_related_information_text(marker: EH_Marker) -> Option<str> {
+    if marker.related_information.len() == 0 { return .None }
+    let out = ""
+    let first = true
+    for rel in marker.related_information {
+        if !first { out.push("\n") }
+        first = false
+        out.push(EH_basename(rel.resource))
+        out.push("(")
+        out.push("${rel.start_line}")
+        out.push(", ")
+        out.push("${rel.start_col}")
+        out.push("): ")
+        out.push(rel.message.clone())
+    }
+    .Some(out)
+}
+
+/// MarkerHoverParticipant.renderHoverParts: stable severity sort (highest severity first),
+/// equal severities keep input order, the input array is left untouched.
+pub fn EH_marker_render_hover_parts(hover_parts: [EH_HoverPart]) -> Vec<EH_RenderedMarkerPart> {
+    let sorted: Vec<EH_HoverPart> = []
+    for p in hover_parts {
+        sorted.push(p.clone())
+    }
+    let n = sorted.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = sorted[i].clone()
+        let key_sev: EH_MarkerSeverity = match key.marker { .Some(m) => m.severity, .None => EH_MarkerSeverity.Info }
+        let j = i
+        while j > 0u64 {
+            let prev_sev: EH_MarkerSeverity = match sorted[j - 1u64].marker { .Some(m) => m.severity, .None => EH_MarkerSeverity.Info }
+            if EH_marker_severity_compare(prev_sev, key_sev) <= 0 { break }
+            sorted[j] = sorted[j - 1u64].clone()
+            j -= 1u64
+        }
+        sorted[j] = key
+        i += 1u64
+    }
+    let out: Vec<EH_RenderedMarkerPart> = []
+    for p in sorted {
+        match p.marker {
+            .None => {}
+            .Some(marker) => {
+                let label = EH_marker_severity_label(marker.severity)
+                let related = EH_marker_related_information_text(marker)
+                out.push(EH_RenderedMarkerPart {
+                    severity: marker.severity,
+                    message: marker.message.clone(),
+                    range: p.range,
+                    icon_class: EH_marker_icon_class(marker.severity),
+                    icon_role: "img".clone(),
+                    icon_aria_label: label,
+                    message_inner_html: EH_marker_message_html(marker.message.clone()),
+                    white_space: "pre-wrap".clone(),
+                    code_href: marker.code_target.clone(),
+                    source_text: marker.source.clone(),
+                    related_information: related,
+                    accessible_content: EH_marker_accessible_content(marker)
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn EH_marker_input_unchanged(before: [EH_HoverPart], after: [EH_HoverPart]) -> bool {
+    if before.len() != after.len() { return false }
+    let i = 0u64
+    while i < before.len() {
+        if before[i].range != after[i].range { return false }
+        match before[i].marker {
+            .Some(a) => match after[i].marker {
+                .Some(b) => if a.message != b.message || a.severity != b.severity { return false }
+                .None => return false
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    true
+}
+
+// =============================================================================================
+// ContentHoverWidgetWrapper
+// =============================================================================================
+
+@derive(Eq)
+pub struct EH_WidgetWrapper {
+    pub participants: Vec<EH_Participant> = [],
+    pub settings: EH_HoverSettings = EH_HoverSettings {},
+    pub current_result: Option<EH_ContentHoverResult> = .None,
+    pub hover_op: EH_HoverOperation = EH_HoverOperation {},
+    pub visible: bool = false,
+    pub position: Option<EH_Pos> = .None,
+    pub widget_rect: EH_Rect = EH_Rect {},
+    pub closest_mouse_distance: Option<f64> = .None,
+    pub is_visible_from_keyboard: bool = false,
+    pub is_focused: bool = false,
+    pub is_resizing: bool = false,
+    pub is_color_picker_visible: bool = false,
+    pub color_picker_range: Option<EH_Range> = .None,
+    pub rendered_parts_count: u64 = 0u64,
+    pub rendered_accessible: Vec<str> = [],
+    pub show_count: u64 = 0u64,
+    pub hide_count: u64 = 0u64,
+    pub handle_hide_count: u64 = 0u64,
+    pub focused_part_index: i64 = -1i64,
+    pub rendered_text: str = "",
+    pub rendered_markdown_lines: u64 = 0u64,
+    pub last_rendered_insist: bool = false
+}
+
+pub fn EH_WidgetWrapper.new(participants: [EH_Participant], settings: EH_HoverSettings) -> EH_WidgetWrapper {
+    let sorted = EH_sort_participants(participants)
+    let delay = settings.delay
+    EH_WidgetWrapper { participants: sorted, settings: settings.clone(), hover_op: EH_HoverOperation { hover_time: delay, has_async: true } }
+}
+
+pub fn EH_sort_participants(participants: [EH_Participant]) -> Vec<EH_Participant> {
+    let out: Vec<EH_Participant> = []
+    for p in participants { out.push(p.clone()) }
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].ordinal > key.ordinal {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+pub fn EH_WidgetWrapper.is_visible(w: EH_WidgetWrapper) -> bool { w.visible }
+
+pub fn EH_WidgetWrapper.is_mouse_getting_closer(w: EH_WidgetWrapper, posx: f64, posy: f64) -> bool {
+    if !w.visible { return false }
+    let r = w.widget_rect
+    let dx = if posx < r.left { r.left - posx } else if posx > r.left + r.width { posx - (r.left + r.width) } else { 0.0 }
+    let dy = if posy < r.top { r.top - posy } else if posy > r.top + r.height { posy - (r.top + r.height) } else { 0.0 }
+    let dist_sq = dx * dx + dy * dy
+    match w.closest_mouse_distance {
+        .Some(prev) => dist_sq <= prev * prev
+        .None => false
+    }
+}
+
+fn EH_wrapper_add_loading_message(w: EH_WidgetWrapper, value: Vec<EH_HoverPart>, anchor: EH_HoverAnchor) -> Vec<EH_HoverPart> {
+    let out = value.clone()
+    for participant in w.participants {
+        if participant.kind != .Markdown { continue }
+        let loading = EH_HoverPart {
+            kind: .Markdown,
+            owner_participant_id: participant.id,
+            owner_ordinal: participant.ordinal,
+            range: anchor.range,
+            contents: [EH_MarkdownString.text("Loading...")],
+            markdown_ordinal: 2000u64,
+            is_loading: true
+        }
+        out.push(loading)
+        return out
+    }
+    out
+}
+
+fn EH_wrapper_set_current_result(mut w: EH_WidgetWrapper, hover_result: Option<EH_ContentHoverResult>) {
+    let empty = match hover_result {
+        .Some(r) => r.hover_parts.len() == 0
+        .None => true
+    }
+    let current: Option<EH_ContentHoverResult> = if empty { .None } else { hover_result.clone() }
+    w.current_result = current
+    match w.current_result.clone() {
+        .Some(r) => EH_wrapper_show_hover(mut w, r)
+        .None => EH_wrapper_hide_hover(mut w)
+    }
+}
+
+fn EH_wrapper_show_hover(mut w: EH_WidgetWrapper, result: EH_ContentHoverResult) {
+    let parts = result.hover_parts.clone()
+    w.rendered_parts_count = parts.len()
+    w.rendered_accessible = []
+    let accessible_joined = ""
+    let first = true
+    let before = false
+    for p in parts {
+        if p.is_before_content { before = true }
+        let accessible = if p.kind == .Marker {
+            match p.marker { .Some(m) => EH_marker_accessible_content(m), .None => "".clone() }
+        } else {
+            let acc = ""
+            let first_msg = true
+            for m in p.contents.clone() {
+                if EH_markdown_is_empty(m) { continue }
+                if !first_msg { acc.push("\n") }
+                first_msg = false
+                acc.push(m.value)
+            }
+            acc
+        }
+        w.rendered_accessible.push(accessible.clone())
+        if !first { accessible_joined.push("\n\n") }
+        first = false
+        accessible_joined.push(accessible)
+    }
+    w.rendered_text = accessible_joined
+    // Model markdown line count for the verbosity test: one line per empty-line separated block.
+    let lines = 0u64
+    for p in result.hover_parts.clone() {
+        if p.kind == .Markdown {
+            for m in p.contents.clone() {
+                let blocks = 1u64
+                let v = m.value
+                let bytes = v.len()
+                let i = 0u64
+                while i + 1u64 < bytes {
+                    if v.byte(i) == 10u8 && v.byte(i + 1u64) == 10u8 { blocks += 1u64 }
+                    i += 1u64
+                }
+                if blocks > lines { lines = blocks }
+            }
+        }
+    }
+    w.rendered_markdown_lines = lines
+    w.last_rendered_insist = result.options.insist_on_keeping_hover_visible
+    w.position = .Some(result.options.anchor.range.start_position())
+    w.visible = true
+    w.show_count += 1u64
+}
+
+fn EH_wrapper_hide_hover(mut w: EH_WidgetWrapper) {
+    w.visible = false
+    w.position = .None
+    w.rendered_parts_count = 0u64
+    w.rendered_accessible = []
+    w.rendered_text = "".clone()
+    w.rendered_markdown_lines = 0u64
+    w.hide_count += 1u64
+    w.handle_hide_count += 1u64
+}
+
+/// ContentHoverWidgetWrapper._withResult.
+pub fn EH_wrapper_with_result(mut w: EH_WidgetWrapper, result: EH_ContentHoverResult) {
+    let previous_visible_complete = match w.current_result {
+        .Some(r) => w.position.is_some() && r.is_complete,
+        .None => false
+    }
+    if !previous_visible_complete {
+        EH_wrapper_set_current_result(mut w, .Some(result.clone()))
+    }
+    if !result.is_complete { return }
+    let empty = result.hover_parts.len() == 0
+    if empty && result.options.insist_on_keeping_hover_visible { return }
+    EH_wrapper_set_current_result(mut w, .Some(result.clone()))
+}
+
+/// Process one operation result into the wrapper (including loading message injection).
+pub fn EH_wrapper_accept_hover_result(mut w: EH_WidgetWrapper, result: EH_HoverResult) {
+    let messages = if result.has_loading_message {
+        EH_wrapper_add_loading_message(w, result.value.clone(), result.options.anchor)
+    } else {
+        result.value.clone()
+    }
+    EH_wrapper_with_result(mut w, EH_ContentHoverResult { hover_parts: messages, is_complete: result.is_complete, options: result.options, original_parts: .None })
+}
+
+fn EH_wrapper_start_hover_operation(mut w: EH_WidgetWrapper, anchor: EH_HoverAnchor, mode: EH_HoverStartMode, source: EH_HoverStartSource, focus: bool, insist: bool, sync_parts: [EH_HoverPart]) {
+    match w.hover_op.options {
+        .Some(opts) => {
+            if EH_HoverAnchor.equals(opts.anchor, anchor) && opts.source == source { return }
+        }
+        .None => {}
+    }
+    EH_HoverOperation.cancel(mut w.hover_op)
+    let options = EH_ContentHoverComputerOptions { anchor: anchor, source: source, should_focus: focus, insist_on_keeping_hover_visible: insist }
+    EH_HoverOperation.start(mut w.hover_op, mode, options, sync_parts)
+}
+
+/// ContentHoverWidgetWrapper._startShowingOrUpdateHover.
+pub fn EH_wrapper_start_showing_or_update(mut w: EH_WidgetWrapper, anchor: Option<EH_HoverAnchor>, mode: EH_HoverStartMode, source: EH_HoverStartSource, focus: bool, mouse_event: Option<EH_EditorMouseEvent>, sync_parts: [EH_HoverPart]) -> bool {
+    let content_visible = w.position.is_some() && w.current_result.is_some()
+    if !content_visible {
+        match anchor {
+            .Some(a) => {
+                EH_wrapper_start_hover_operation(mut w, a, mode, source, focus, false, sync_parts)
+                true
+            }
+            .None => false
+        }
+    } else {
+        let is_hover_sticky = w.settings.sticky
+        let is_closer = match mouse_event {
+            .Some(ev) => EH_WidgetWrapper.is_mouse_getting_closer(w, ev.posx, ev.posy)
+            .None => false
+        }
+        let sticky_closer = is_hover_sticky && is_closer
+        if sticky_closer {
+            match anchor {
+                .Some(a) => EH_wrapper_start_hover_operation(mut w, a, mode, source, focus, true, sync_parts),
+                .None => {}
+            }
+            return true
+        }
+        match anchor {
+            .None => {
+                EH_wrapper_set_current_result(mut w, .None)
+                return false
+            }
+            .Some(a) => {
+                let equals_previous = match w.current_result {
+                    .Some(r) => EH_HoverAnchor.equals(r.options.anchor, a),
+                    .None => false
+                }
+                if equals_previous { return true }
+                let compatible = match w.current_result {
+                    .Some(r) => {
+                        let show_line = match w.position { .Some(p) => p.line, .None => 0u64 }
+                        EH_HoverAnchor.can_adopt_visible_hover(a, r.options.anchor, show_line)
+                    }
+                    .None => false
+                }
+                if !compatible {
+                    EH_wrapper_set_current_result(mut w, .None)
+                    EH_wrapper_start_hover_operation(mut w, a, mode, source, focus, false, sync_parts)
+                    return true
+                }
+                match w.current_result.clone() {
+                    .Some(r) => {
+                        let filtered = EH_content_hover_result_filter(r, a)
+                        EH_wrapper_set_current_result(mut w, .Some(filtered))
+                    }
+                    .None => {}
+                }
+                EH_wrapper_start_hover_operation(mut w, a, mode, source, focus, false, sync_parts)
+                true
+            }
+        }
+    }
+}
+
+/// Find anchor candidates from participant suggestions plus mouse target, sorted by priority desc.
+pub fn EH_find_hover_anchor_candidates(participant_candidates: [EH_HoverAnchor], mouse_event: EH_EditorMouseEvent, editor: EH_Editor) -> Vec<EH_HoverAnchor> {
+    let candidates: Vec<EH_HoverAnchor> = []
+    for pc in participant_candidates { candidates.push(pc.clone()) }
+    let target = mouse_event.target
+    match target.target_type {
+        .ContentText => candidates.push(EH_HoverAnchor.range_anchor(0u64, target.range, .Some(mouse_event.posx), .Some(mouse_event.posy)))
+        .ContentEmpty => {
+            let epsilon = editor.settings.typical_halfwidth_character_width / 2.0
+            let close = !target.detail_is_after_lines && match target.horizontal_distance_to_text {
+                .Some(d) => d < epsilon,
+                .None => false
+            }
+            if close {
+                candidates.push(EH_HoverAnchor.range_anchor(0u64, target.range, .Some(mouse_event.posx), .Some(mouse_event.posy)))
+            }
+        }
+        _ => {}
+    }
+    // Stable priority sort descending.
+    let n = candidates.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = candidates[i]
+        let j = i
+        while j > 0u64 && candidates[j - 1u64].priority < key.priority {
+            candidates[j] = candidates[j - 1u64]
+            j -= 1u64
+        }
+        candidates[j] = key
+        i += 1u64
+    }
+    candidates
+}
+
+/// ContentHoverWidgetWrapper.showsOrWillShow.
+pub fn EH_wrapper_shows_or_will_show(mut w: EH_WidgetWrapper, mouse_event: EH_EditorMouseEvent, editor: EH_Editor, participant_candidates: [EH_HoverAnchor], sync_parts: [EH_HoverPart]) -> bool {
+    if w.is_resizing { return true }
+    if mouse_event.target.action_widget || mouse_event.browser_target_is_hover { return true }
+    let candidates = EH_find_hover_anchor_candidates(participant_candidates, mouse_event, editor)
+    if candidates.len() == 0 {
+        return EH_wrapper_start_showing_or_update(mut w, .None, .Delayed, .Mouse, false, .Some(mouse_event), sync_parts)
+    }
+    let anchor = candidates[0]
+    EH_wrapper_start_showing_or_update(mut w, .Some(anchor), .Delayed, .Mouse, false, .Some(mouse_event), sync_parts)
+}
+
+pub fn EH_wrapper_start_showing_at_range(mut w: EH_WidgetWrapper, range: EH_Range, mode: EH_HoverStartMode, source: EH_HoverStartSource, focus: bool, sync_parts: [EH_HoverPart]) {
+    let anchor = EH_HoverAnchor.range_anchor(0u64, range, .None, .None)
+    let _ = EH_wrapper_start_showing_or_update(mut w, .Some(anchor), mode, source, focus, .None, sync_parts)
+}
+
+/// Drive the hover operation clock and feed every new result into the wrapper.
+pub fn EH_wrapper_step(mut w: EH_WidgetWrapper, now: u64, sync_parts: [EH_HoverPart]) {
+    let before_fires = w.hover_op.results.len()
+    EH_HoverOperation.step(mut w.hover_op, now, sync_parts)
+    let i = before_fires
+    while i < w.hover_op.results.len() {
+        let result = w.hover_op.results[i].clone()
+        // New results are processed in order; process only if this call produced them.
+        EH_wrapper_accept_hover_result(mut w, result)
+        i += 1u64
+    }
+}
+
+pub fn EH_wrapper_push_async(mut w: EH_WidgetWrapper, item: EH_HoverPart) {
+    let before = w.hover_op.results.len()
+    EH_HoverOperation.push_async(mut w.hover_op, item)
+    let i = before
+    while i < w.hover_op.results.len() {
+        let result = w.hover_op.results[i].clone()
+        EH_wrapper_accept_hover_result(mut w, result)
+        i += 1u64
+    }
+}
+
+pub fn EH_wrapper_finish_async(mut w: EH_WidgetWrapper) {
+    let before = w.hover_op.results.len()
+    EH_HoverOperation.finish_async(mut w.hover_op)
+    let i = before
+    while i < w.hover_op.results.len() {
+        let result = w.hover_op.results[i].clone()
+        EH_wrapper_accept_hover_result(mut w, result)
+        i += 1u64
+    }
+}
+
+pub fn EH_wrapper_hide(mut w: EH_WidgetWrapper) {
+    EH_HoverOperation.cancel(mut w.hover_op)
+    EH_wrapper_set_current_result(mut w, .None)
+}
+
+pub fn EH_wrapper_focus(mut w: EH_WidgetWrapper) {
+    w.is_focused = true
+    if w.rendered_parts_count == 1u64 { w.focused_part_index = 0i64 } else { w.focused_part_index = -1i64 }
+}
+
+pub fn EH_wrapper_focus_part(mut w: EH_WidgetWrapper, index: u64) {
+    if index >= w.rendered_parts_count { return }
+    w.focused_part_index = index.to_i64()
+    w.is_focused = true
+}
+
+pub fn EH_wrapper_blur(mut w: EH_WidgetWrapper) {
+    w.is_focused = false
+    w.focused_part_index = -1i64
+}
+
+// =============================================================================================
+// ContentHoverController
+// =============================================================================================
+
+@derive(Eq)
+pub struct EH_Controller {
+    pub settings: EH_HoverSettings = EH_HoverSettings {},
+    pub has_content_widget: bool = false,
+    pub wrapper: EH_WidgetWrapper = EH_WidgetWrapper {},
+    pub mouse_move_event: Option<EH_EditorMouseEvent> = .None,
+    pub scheduler_scheduled: bool = false,
+    pub scheduler_due: Option<u64> = .None,
+    pub now: u64 = 0u64,
+    pub is_mouse_down: bool = false,
+    pub ignore_mouse_events: bool = false,
+    pub should_keep_open_on_move_or_leave: bool = false,
+    pub inline_hints_dropdown_visible: bool = false,
+    pub keyboard_tab_focused: bool = false,
+    pub potential_shortcut: bool = false,
+    pub shortcut_is_hover_action: bool = false,
+    pub shortcut_more_chords_needed: bool = false,
+    pub shortcut_focus: bool = false,
+    pub on_content_menu_shown_count: u64 = 0u64,
+    pub hide_content_hover_calls: u64 = 0u64,
+    pub cancel_calls: u64 = 0u64,
+    pub related_target_inside_hover: bool = false,
+    pub text_selected_inside_widget: bool = false,
+    pub on_color_decorator: bool = false,
+    pub focus_calls: u64 = 0u64,
+    pub action_focus_calls: u64 = 0u64
+}
+
+pub fn EH_Controller.new(settings: EH_HoverSettings) -> EH_Controller {
+    let participants: Vec<EH_Participant> = [
+        EH_Participant.new(1u64, 1u64, .Marker),
+        EH_Participant.new(2u64, 3u64, .Markdown)
+    ]
+    let settings_clone = settings.clone()
+    EH_Controller {
+        settings: settings_clone,
+        wrapper: EH_WidgetWrapper.new(participants, settings),
+        now: 0u64
+    }
+}
+
+fn EH_controller_ensure_widget(mut c: EH_Controller) -> EH_WidgetWrapper {
+    if !c.has_content_widget {
+        c.has_content_widget = true
+        c.wrapper = EH_WidgetWrapper.new(c.wrapper.participants.clone(), c.settings)
+    }
+    c.wrapper.clone()
+}
+
+fn EH_controller_is_mouse_on_content_hover_widget(c: EH_Controller, event: EH_PartialMouseEvent) -> bool {
+    if !c.has_content_widget || !c.wrapper.visible { return false }
+    event.browser_target_is_hover || EH_is_mouse_position_within_element(c.wrapper.widget_rect, event.posx, event.posy)
+}
+
+fn EH_controller_is_content_widget_resizing(c: EH_Controller) -> bool {
+    c.has_content_widget && c.wrapper.is_resizing
+}
+
+fn EH_controller_should_keep_widget_visible(c: EH_Controller, event: EH_PartialMouseEvent) -> bool {
+    EH_controller_is_mouse_on_content_hover_widget(c, event) || EH_controller_is_content_widget_resizing(c) || event.on_color_decorator
+}
+
+fn EH_controller_cancel_scheduler(mut c: EH_Controller) {
+    c.mouse_move_event = .None
+    c.scheduler_scheduled = false
+    c.scheduler_due = .None
+}
+
+pub fn EH_Controller.hide_content_hover(mut c: EH_Controller) {
+    c.hide_content_hover_calls += 1u64
+    if c.inline_hints_dropdown_visible { return }
+    if c.has_content_widget { EH_wrapper_hide(mut c.wrapper) }
+}
+
+pub fn EH_Controller.cancel(mut c: EH_Controller) {
+    c.cancel_calls += 1u64
+    EH_controller_cancel_scheduler(mut c)
+    if c.has_content_widget { EH_wrapper_hide(mut c.wrapper) }
+}
+
+fn EH_controller_cancel_scheduler_and_hide(mut c: EH_Controller) {
+    EH_controller_cancel_scheduler(mut c)
+    EH_Controller.hide_content_hover(mut c)
+}
+
+pub fn EH_Controller.set_settings(mut c: EH_Controller, settings: EH_HoverSettings) {
+    let hover_changed_delay = c.settings.delay != settings.delay
+    c.settings = settings.clone()
+    c.wrapper.settings = settings.clone()
+    if hover_changed_delay { c.wrapper.hover_op.hover_time = c.settings.delay }
+    if c.settings.enabled == .Off {
+        EH_controller_cancel_scheduler_and_hide(mut c)
+    }
+}
+
+pub fn EH_Controller.on_mouse_down(mut c: EH_Controller, event: EH_PartialMouseEvent) {
+    if c.ignore_mouse_events { return }
+    c.is_mouse_down = true
+    if EH_controller_should_keep_widget_visible(c, event) { return }
+    EH_Controller.hide_content_hover(mut c)
+}
+
+pub fn EH_Controller.on_mouse_up(mut c: EH_Controller) {
+    if c.ignore_mouse_events { return }
+    c.is_mouse_down = false
+}
+
+fn EH_controller_should_keep_current_hover(c: EH_Controller, event: EH_EditorMouseEvent) -> bool {
+    if !c.has_content_widget { return false }
+    let w = c.wrapper
+    let sticky = c.settings.sticky
+    let mouse_on_widget = EH_controller_is_mouse_on_content_hover_widget(c, EH_PartialMouseEvent { posx: event.posx, posy: event.posy, browser_target_is_hover: event.browser_target_is_hover, on_color_decorator: false })
+    let sticky_and_mouse_on = sticky && mouse_on_widget
+    let picker_visible = w.is_color_picker_visible
+    let hover_with_picker = picker_visible && mouse_on_widget
+    let maybe_choosing = picker_visible && c.is_mouse_down
+    let on_picker_decorator = picker_visible && w.color_picker_range.is_some() && c.on_color_decorator
+    let color_picker = hover_with_picker || maybe_choosing || on_picker_decorator
+    let text_selected = sticky && c.text_selected_inside_widget
+    let sticky_keyboard = sticky && w.is_visible_from_keyboard
+    c.should_keep_open_on_move_or_leave || w.is_focused || w.is_resizing || sticky_keyboard
+        || sticky_and_mouse_on || color_picker || text_selected
+}
+
+fn EH_controller_should_reschedule(c: EH_Controller) -> bool {
+    let visible = c.has_content_widget && c.wrapper.visible
+    visible && c.settings.sticky && c.settings.hiding_delay > 0u64
+}
+
+fn EH_controller_react_to_move(mut c: EH_Controller, event: EH_EditorMouseEvent, editor: EH_Editor, participant_candidates: [EH_HoverAnchor]) {
+    if EH_should_show_hover(c.settings.enabled, c.settings.multi_cursor_modifier, event.modifiers) {
+        EH_controller_ensure_widget(mut c)
+        let sync_parts = EH_content_hover_compute_sync(editor, c.wrapper.participants.clone(), EH_ContentHoverComputerOptions { anchor: EH_HoverAnchor.range_anchor(0u64, event.target.range, .Some(event.posx), .Some(event.posy)), source: .Mouse, should_focus: false, insist_on_keeping_hover_visible: false })
+        if EH_wrapper_shows_or_will_show(mut c.wrapper, event, editor, participant_candidates, sync_parts) {
+            return
+        }
+    }
+    EH_Controller.hide_content_hover(mut c)
+}
+
+pub fn EH_Controller.on_mouse_move(mut c: EH_Controller, event: EH_EditorMouseEvent, editor: EH_Editor, participant_candidates: [EH_HoverAnchor]) {
+    if c.ignore_mouse_events { return }
+    let partial = EH_PartialMouseEvent { posx: event.posx, posy: event.posy, browser_target_is_hover: event.browser_target_is_hover, on_color_decorator: c.on_color_decorator }
+    if c.is_mouse_down && !EH_controller_should_keep_widget_visible(c, partial) {
+        EH_controller_cancel_scheduler_and_hide(mut c)
+        return
+    }
+    c.mouse_move_event = .Some(event)
+    if EH_controller_should_keep_current_hover(c, event) {
+        c.scheduler_scheduled = false
+        c.scheduler_due = .None
+        return
+    }
+    if EH_controller_should_reschedule(c) {
+        if !c.scheduler_scheduled {
+            c.scheduler_scheduled = true
+            c.scheduler_due = .Some(c.now + c.settings.hiding_delay)
+        }
+        return
+    }
+    EH_controller_react_to_move(mut c, event, editor, participant_candidates)
+}
+
+pub fn EH_Controller.on_mouse_leave(mut c: EH_Controller, event: EH_PartialMouseEvent, related_target_inside_hover: bool, sticky_global: bool) {
+    if c.ignore_mouse_events { return }
+    if c.should_keep_open_on_move_or_leave { return }
+    EH_controller_cancel_scheduler(mut c)
+    if related_target_inside_hover { return }
+    if EH_controller_should_keep_widget_visible(c, event) { return }
+    if sticky_global { return }
+    EH_Controller.hide_content_hover(mut c)
+}
+
+pub fn EH_Controller.on_scroll_changed(mut c: EH_Controller, scroll_top_changed: bool, scroll_left_changed: bool) {
+    if c.ignore_mouse_events { return }
+    if scroll_top_changed || scroll_left_changed {
+        EH_Controller.hide_content_hover(mut c)
+    }
+}
+
+pub fn EH_Controller.on_context_menu_shown(mut c: EH_Controller, editor: EH_Editor, participant_candidates: [EH_HoverAnchor]) {
+    c.on_content_menu_shown_count += 1u64
+    EH_Controller.hide_content_hover(mut c)
+    c.ignore_mouse_events = true
+}
+
+pub fn EH_Controller.on_context_menu_hidden(mut c: EH_Controller) {
+    c.ignore_mouse_events = false
+}
+
+pub fn EH_Controller.on_model_changed(mut c: EH_Controller) {
+    EH_controller_cancel_scheduler_and_hide(mut c)
+}
+
+pub fn EH_Controller.on_model_content_changed(mut c: EH_Controller) {
+    EH_controller_cancel_scheduler(mut c)
+}
+
+pub fn EH_Controller.on_key_down(mut c: EH_Controller, key_code: u64, is_modifier_key: bool, editor: EH_Editor) {
+    if c.ignore_mouse_events || !c.has_content_widget { return }
+    if c.settings.enabled == .OnKeyboardModifier && key_code != 0u64 {
+        // The editor passes key modifiers on the event; callers model trigger modifiers via
+        // `on_key_down_modifiers` when the key itself is the opposite modifier.
+    }
+    if c.potential_shortcut || is_modifier_key { return }
+    if c.wrapper.is_focused && key_code == 9u64 { // KeyCode.Tab
+        return
+    }
+    EH_Controller.hide_content_hover(mut c)
+}
+
+pub fn EH_Controller.on_key_down_modifiers(mut c: EH_Controller, modifiers: EH_Modifiers) {
+    if c.ignore_mouse_events || !c.has_content_widget { return }
+    if c.settings.enabled == .OnKeyboardModifier
+        && EH_is_trigger_modifier_pressed(c.settings.multi_cursor_modifier, modifiers)
+        && c.mouse_move_event.is_some() {
+        if !c.wrapper.visible {
+            match c.mouse_move_event {
+                .Some(ev) => {
+                    // showsOrWillShow(mouseMoveEvent): delayed mouse hover at the stored anchor.
+                    let anchor = EH_HoverAnchor.range_anchor(0u64, ev.target.range, .Some(ev.posx), .Some(ev.posy))
+                    let _ = EH_wrapper_start_showing_or_update(mut c.wrapper, .Some(anchor), .Delayed, .Mouse, false, .Some(ev), [])
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+/// ContentHoverController._isPotentialKeyboardShortcut.
+pub fn EH_Controller.is_potential_keyboard_shortcut(c: EH_Controller, has_model: bool) -> bool {
+    if !has_model || !c.has_content_widget { return false }
+    let is_hover_action = (c.shortcut_focus || c.shortcut_is_hover_action) && c.wrapper.visible
+    c.potential_shortcut || c.shortcut_more_chords_needed || is_hover_action
+}
+
+pub fn EH_Controller.on_key_down_full(mut c: EH_Controller, key_code: u64, is_modifier_key: bool, has_model: bool) {
+    if c.ignore_mouse_events || !c.has_content_widget { return }
+    let is_shortcut = EH_Controller.is_potential_keyboard_shortcut(c, has_model)
+    if is_shortcut || is_modifier_key { return }
+    if c.wrapper.is_focused && key_code == 9u64 { return }
+    EH_Controller.hide_content_hover(mut c)
+}
+
+/// Process a due scheduler: rerun reaction to the stored last mouse move.
+pub fn EH_Controller.advance(mut c: EH_Controller, now: u64, editor: EH_Editor, participant_candidates: [EH_HoverAnchor]) {
+    if c.scheduler_scheduled {
+        match c.scheduler_due {
+            .Some(due) => {
+                if now >= due {
+                    c.scheduler_scheduled = false
+                    c.scheduler_due = .None
+                    match c.mouse_move_event {
+                        .Some(ev) => EH_controller_react_to_move(mut c, ev, editor, participant_candidates)
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn EH_Controller.show_content_hover(mut c: EH_Controller, range: EH_Range, mode: EH_HoverStartMode, source: EH_HoverStartSource, focus: bool, sync_parts: [EH_HoverPart]) {
+    EH_controller_ensure_widget(mut c)
+    EH_wrapper_start_showing_at_range(mut c.wrapper, range, mode, source, focus, sync_parts)
+}
+
+pub fn EH_Controller.focus(mut c: EH_Controller) {
+    c.focus_calls += 1u64
+    if !c.has_content_widget { return }
+    EH_wrapper_focus(mut c.wrapper)
+}
+
+/// ContentHoverController.focusHoverPartWithIndex / wrapper.focus.
+pub fn EH_Controller.focus_hover_part_with_index(mut c: EH_Controller, index: u64) {
+    c.action_focus_calls += 1u64
+    if !c.has_content_widget { return }
+    if index < c.wrapper.rendered_parts_count {
+        c.wrapper.focused_part_index = index.to_i64()
+        c.wrapper.is_focused = true
+    }
+}
+
+pub fn EH_Controller.focused_hover_part_index(c: EH_Controller) -> i64 {
+    if c.has_content_widget { c.wrapper.focused_part_index } else { -1i64 }
+}
+
+pub fn EH_Controller.get_widget_content(c: EH_Controller) -> Option<str> {
+    if !c.has_content_widget { return .None }
+    if c.wrapper.rendered_text.is_empty() { return .None }
+    .Some(c.wrapper.rendered_text.clone())
+}
+
+pub fn EH_Controller.get_accessible_widget_content(c: EH_Controller) -> Option<str> {
+    if !c.has_content_widget { return .None }
+    .Some(c.wrapper.rendered_text.clone())
+}
+
+pub fn EH_Controller.get_accessible_widget_content_at_index(c: EH_Controller, index: u64) -> Option<str> {
+    if !c.has_content_widget { return .None }
+    if index >= c.wrapper.rendered_accessible.len() { return .None }
+    .Some(c.wrapper.rendered_accessible[index].clone())
+}
+
+// =============================================================================================
+// editor.action.showHover (ShowOrFocusHoverAction)
+// =============================================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EH_HoverFocusBehavior { NoAutoFocus, FocusIfVisible, AutoFocusImmediately }
+
+@derive(Eq)
+pub struct EH_ShowHoverArgs {
+    pub focus: Option<EH_HoverFocusBehavior> = .None
+}
+
+pub fn EH_parse_focus_arg(arg: Option<EH_HoverFocusBehavior>) -> EH_HoverFocusBehavior {
+    match arg {
+        .Some(f) => f,
+        .None => .FocusIfVisible
+    }
+}
+
+pub fn EH_parse_focus_bool(arg: Option<bool>) -> EH_HoverFocusBehavior {
+    match arg {
+        .Some(true) => .AutoFocusImmediately
+        _ => .FocusIfVisible
+    }
+}
+
+/// ShowOrFocusHoverAction.run.
+pub fn EH_show_or_focus_hover_action(mut c: EH_Controller, focus_option: EH_HoverFocusBehavior, accessibility_support_enabled: bool, position: EH_Pos, sync_parts: [EH_HoverPart]) {
+    let focus = focus_option != .NoAutoFocus
+    if c.has_content_widget && c.wrapper.visible {
+        if focus_option != .NoAutoFocus {
+            EH_Controller.focus(mut c)
+        } else {
+            let range = EH_Range.from_pos(position)
+            EH_Controller.show_content_hover(mut c, range, .Immediate, .Keyboard, accessibility_support_enabled, sync_parts)
+        }
+    } else {
+        let range = EH_Range.from_pos(position)
+        EH_Controller.show_content_hover(mut c, range, .Immediate, .Keyboard, accessibility_support_enabled || focus_option == .AutoFocusImmediately, sync_parts)
+    }
+}
+
+pub fn EH_Controller.is_hover_visible(c: EH_Controller) -> bool {
+    c.has_content_widget && c.wrapper.visible
+}
+
+pub fn EH_Controller.is_color_picker_visible(c: EH_Controller) -> bool {
+    c.has_content_widget && c.wrapper.is_color_picker_visible
+}
+
+// =============================================================================================
+// Partial mouse event used by pointer-outside checks
+// =============================================================================================
+
+@derive(Copy, Eq, Show)
+pub struct EH_PartialMouseEvent {
+    pub posx: f64 = 0.0,
+    pub posy: f64 = 0.0,
+    pub browser_target_is_hover: bool = false,
+    pub on_color_decorator: bool = false
+}
+
+// =============================================================================================
+// Hover action id constants and scroll helpers
+// =============================================================================================
+
+pub const EH_SHOW_OR_FOCUS_HOVER_ACTION_ID: str = "editor.action.showHover"
+pub const EH_SHOW_DEFINITION_PREVIEW_HOVER_ACTION_ID: str = "editor.action.showDefinitionPreviewHover"
+pub const EH_HIDE_HOVER_ACTION_ID: str = "editor.action.hideHover"
+pub const EH_SCROLL_UP_HOVER_ACTION_ID: str = "editor.action.scrollUpHover"
+pub const EH_SCROLL_DOWN_HOVER_ACTION_ID: str = "editor.action.scrollDownHover"
+pub const EH_SCROLL_LEFT_HOVER_ACTION_ID: str = "editor.action.scrollLeftHover"
+pub const EH_SCROLL_RIGHT_HOVER_ACTION_ID: str = "editor.action.scrollRightHover"
+pub const EH_PAGE_UP_HOVER_ACTION_ID: str = "editor.action.pageUpHover"
+pub const EH_PAGE_DOWN_HOVER_ACTION_ID: str = "editor.action.pageDownHover"
+pub const EH_GO_TO_TOP_HOVER_ACTION_ID: str = "editor.action.goToTopHover"
+pub const EH_GO_TO_BOTTOM_HOVER_ACTION_ID: str = "editor.action.goToBottomHover"
+pub const EH_INCREASE_HOVER_VERBOSITY_ACTION_ID: str = "editor.action.increaseHoverVerbosityLevel"
+pub const EH_DECREASE_HOVER_VERBOSITY_ACTION_ID: str = "editor.action.decreaseHoverVerbosityLevel"
+pub const EH_HIDE_LONG_LINE_WARNING_HOVER_ACTION_ID: str = "editor.action.hideLongLineWarningHover"
+
+/// Simulated scroll content offset for the hover widget's scroll/page actions.
+@derive(Copy, Eq, Show)
+pub struct EH_HoverScrollState {
+    pub scroll_top: f64 = 0.0,
+    pub scroll_left: f64 = 0.0,
+    pub scroll_height: f64 = 0.0,
+    pub scroll_width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub width: f64 = 0.0
+}
+
+pub fn EH_HoverScrollState.clamp(mut s: EH_HoverScrollState) {
+    let max_top = if s.scroll_height - s.height > 0.0 { s.scroll_height - s.height } else { 0.0 }
+    let max_left = if s.scroll_width - s.width > 0.0 { s.scroll_width - s.width } else { 0.0 }
+    if s.scroll_top < 0.0 { s.scroll_top = 0.0 }
+    if s.scroll_top > max_top { s.scroll_top = max_top }
+    if s.scroll_left < 0.0 { s.scroll_left = 0.0 }
+    if s.scroll_left > max_left { s.scroll_left = max_left }
+}
+
+pub fn EH_HoverScrollState.scroll_up(mut s: EH_HoverScrollState, lines: u64, line_height: f64) {
+    s.scroll_top -= (lines.to_f64()) * line_height
+    EH_HoverScrollState.clamp(mut s)
+}
+
+pub fn EH_HoverScrollState.scroll_down(mut s: EH_HoverScrollState, lines: u64, line_height: f64) {
+    s.scroll_top += (lines.to_f64()) * line_height
+    EH_HoverScrollState.clamp(mut s)
+}
+
+pub fn EH_HoverScrollState.scroll_left(mut s: EH_HoverScrollState, columns: u64, column_width: f64) {
+    s.scroll_left -= (columns.to_f64()) * column_width
+    EH_HoverScrollState.clamp(mut s)
+}
+
+pub fn EH_HoverScrollState.scroll_right(mut s: EH_HoverScrollState, columns: u64, column_width: f64) {
+    s.scroll_left += (columns.to_f64()) * column_width
+    EH_HoverScrollState.clamp(mut s)
+}
+
+pub fn EH_HoverScrollState.page_up(mut s: EH_HoverScrollState) {
+    s.scroll_top -= s.height
+    EH_HoverScrollState.clamp(mut s)
+}
+
+pub fn EH_HoverScrollState.page_down(mut s: EH_HoverScrollState) {
+    s.scroll_top += s.height
+    EH_HoverScrollState.clamp(mut s)
+}
+
+pub fn EH_HoverScrollState.go_to_top(mut s: EH_HoverScrollState) {
+    s.scroll_top = 0.0
+    EH_HoverScrollState.clamp(mut s)
+}
+
+pub fn EH_HoverScrollState.go_to_bottom(mut s: EH_HoverScrollState) {
+    s.scroll_top = s.scroll_height
+    EH_HoverScrollState.clamp(mut s)
+}

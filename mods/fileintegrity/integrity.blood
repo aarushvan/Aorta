@@ -1,0 +1,370 @@
+/// Headless large-file integrity harness for Aorta's current file layer and the future text engine.
+///
+/// Opt-in only. Run through tools\Test-FileIntegrity.ps1 (or `tools\hb.ps1 -Lane fileintegrity
+/// test mods/fileintegrity --engine native`). Every fixture is generated into a fresh std TempDir
+/// and removed afterwards; nothing here opens a window, touches the clipboard, or edits production
+/// files.
+///
+/// What each case checks:
+/// - current file layer: `aorta.encoding.decode` -> text -> `encode` (byte-identical identity)
+///   -> `aorta.disk_save_encoded` -> reload, then a Unicode/CRLF edit saved and reloaded, then a
+///   stale-baseline save refused as `.Conflict` without changing the file or leaving temp files.
+/// - future text engine (when requested): `aorta.rope.Rope` byte-offset splices with undo/redo,
+///   and `aorta.editorcore.TextModel` load, line/byte-column edits through the undo stack,
+///   undo/redo, flatten, save through the current file layer, and reload into both engines.
+namespace aorta.fileintegrity
+
+/// Hard floor from the request: 20 MiB. Fixtures are built a little larger than this.
+const MIN_BYTES: u64 = 20_971_520
+/// Text generation target; the finished file is larger once the final repeated block is appended.
+const TARGET_TEXT_BYTES: u64 = 21_500_000
+
+priv fn fixture_block() -> str {
+    let b = ""
+    // All-CRLF, mixed-width Unicode including BMP combining marks, CJK, interior U+FEFF and non-BMP.
+    b.push("row | caf\u{e9} | e\u{301} | \u{1f333} | \u{6f22}\u{5b57} | \u{feff}interior | tab\tend | crlf\r\n")
+    b.push("ascii row 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz _-+=[]{}()<>.,:;!?/\\|@#$%^&*\r\n")
+    b.push("emoji \u{1f680} \u{1f469}\u{200d}\u{1f4bb} combining a\u{0308} oe\u{153} greek \u{3b1}\u{3b2}\u{3b3} cyrillic \u{416} math \u{1d11e}\r\n")
+    b.push("wide \u{ff21}\u{ff22} hangul \u{d55c}\u{ae00} arabic \u{645}\u{631}\u{62d}\u{628}\u{627} hebrew \u{5e9}\u{5dc}\u{5d5}\u{5dd} end\r\n")
+    b
+}
+
+priv fn fixture_header() -> str {
+    "HEADER UNIQ_A \u{1f333} caf\u{e9} UNIQ_B e\u{301} \u{6f22}\u{5b57}\r\n"
+}
+
+priv fn fixture_footer() -> str {
+    "FOOTER END_MARKER \u{1f333}\r\n"
+}
+
+/// A deterministic, valid UTF-8 text larger than 20 MiB made only of CRLF lines and printable
+/// Unicode (plus tabs), so every supported encoding accepts it without loss.
+priv fn fixture_text() -> str {
+    let block = fixture_block()
+    let header = fixture_header()
+    let footer = fixture_footer()
+    let out = ""
+    std.text.reserve(mut out, TARGET_TEXT_BYTES + block.len() + header.len() + footer.len() + 16u64)
+    out.push(header.clone())
+    while out.len() < TARGET_TEXT_BYTES {
+        out.push(block.clone())
+    }
+    out.push(footer.clone())
+    out
+}
+
+/// First byte offset of `needle` in `hay`, or `hay.len()` when absent. ASCII needles only.
+priv fn find_sub(hay: str, needle: str) -> u64 {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while i + m <= n {
+        let j = std.bytes.find_byte(hay, i, n, needle.byte(0u64))
+        if j + m > n { return n }
+        let equal = true
+        let k: u64 = 0u64
+        while k < m {
+            if hay.byte(j + k) != needle.byte(k) { equal = false; break }
+            k += 1u64
+        }
+        if equal { return j }
+        i = j + 1u64
+    }
+    n
+}
+
+priv fn ref_splice(src: str, at: u64, end: u64, ins: str) -> str {
+    let out = src[0..at].clone()
+    out.push(ins.clone())
+    out.push(src[end..])
+    out
+}
+
+/// 1-based line and byte column of a byte offset in CRLF text.
+priv fn line_col(text: str, at: u64) -> (u64, u64) {
+    let line: u64 = 1u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < at {
+        if text.byte(i) == 10u8 {
+            line += 1u64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    (line, at - start + 1u64)
+}
+
+priv fn enc_must(text: str, enc: aorta.encoding.Encoding) -> Vec<u8> {
+    let out: Vec<u8> = try { aorta.encoding.encode(text, enc)? } catch { e => {
+        dbg(e)
+        assert false
+        []
+    } }
+    out
+}
+
+priv fn dec_must(bytes: [u8]) -> aorta.encoding.Decoded {
+    let out: aorta.encoding.Decoded = try { aorta.encoding.decode(bytes)? } catch { e => {
+        dbg(e)
+        assert false
+        aorta.encoding.Decoded { encoding: .Utf8, text: "" }
+    } }
+    out
+}
+
+priv fn save_must(path: str, expected: [u8], bytes: [u8]) -> aorta.DiskSaved needs { std.sys.Fs } {
+    let out: aorta.DiskSaved = try { aorta.disk_save_encoded(path, expected, bytes)? } catch { e => {
+        dbg(e)
+        assert false
+        aorta.DiskSaved { durable: false }
+    } }
+    out
+}
+
+/// True only when the save was refused with `.Conflict`; any other outcome is false.
+priv fn conflict_refused(path: str, expected: [u8], bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let refused = try {
+        let _ = aorta.disk_save_encoded(path, expected, bytes)?
+        false
+    } catch {
+        e => e is aorta.DiskSaveError.Conflict
+    }
+    refused
+}
+
+/// Every line in the fixtures ends CRLF: strip the CR of that ending for line-content assertions.
+priv fn first_line_text(text: str) -> str {
+    let i = std.bytes.find_byte(text, 0u64, text.len(), 10u8)
+    if i >= text.len() || i == 0u64 { return text.clone() }
+    if text.byte(i - 1u64) == 13u8 { return text[0u64..i - 1u64].clone() }
+    text[0u64..i].clone()
+}
+
+priv fn has_bom(raw: [u8], enc: aorta.encoding.Encoding) -> bool {
+    if enc is .Utf8 { return true }
+    if enc is .Utf8Bom { return raw.len() >= 3u64 && raw[0] == 239u8 && raw[1] == 187u8 && raw[2] == 191u8 }
+    if enc is .Utf16Le { return raw.len() >= 2u64 && raw[0] == 255u8 && raw[1] == 254u8 }
+    raw.len() >= 2u64 && raw[0] == 254u8 && raw[1] == 255u8
+}
+
+priv fn edited_first_line() -> str {
+    "HEADER EDIT_A_\u{1f333}_caf\u{e9}_e\u{301} \u{1f333} caf\u{e9} EDIT_B_\u{6f22}\u{5b57}"
+}
+
+/// Runs one full load/edit/save/reload case inside `dir_path`. `engine` also drives the Rope and
+/// TextModel through the same edit and reload.
+priv fn run_case(dir_path: str, enc: aorta.encoding.Encoding, engine: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir_path, "big_crlf.txt")
+    let text = fixture_text()
+    assert text.len() >= MIN_BYTES
+    assert std.bytes.count_byte(text, 10u8) == std.bytes.count_byte(text, 13u8)
+
+    let raw0 = enc_must(text.clone(), enc)
+    assert raw0.len() >= MIN_BYTES
+    assert has_bom(raw0.view_of(), enc)
+
+    // --- Load: write the fixture bytes, read them back, decode through the current file layer.
+    std.sys.Fs.write(path, raw0.clone())?
+    let loaded_raw = std.sys.Fs.read(path)?
+    assert loaded_raw == raw0
+    let decoded = dec_must(loaded_raw.view_of())
+    assert decoded.encoding == enc
+    assert decoded.text == text
+
+    // --- Identity save: encode reproduces the exact bytes, and saving that baseline is durable.
+    let identity = enc_must(decoded.text.clone(), decoded.encoding)
+    assert identity == raw0
+    let saved_same = save_must(path, raw0.view_of(), identity.view_of())
+    assert saved_same.durable
+    let after_identity = std.sys.Fs.read(path)?
+    assert after_identity == raw0
+
+    // Anchors are ASCII inside the unique header line, so byte offsets are also byte columns.
+    let a_off = find_sub(text, "UNIQ_A")
+    let b_off = find_sub(text, "UNIQ_B")
+    assert a_off < 64u64 && b_off > a_off && b_off + 6u64 < text.len()
+    let rep_a = "EDIT_A_\u{1f333}_caf\u{e9}_e\u{301}"
+    let rep_b = "EDIT_B_\u{6f22}\u{5b57}\r\nINSERTED_CRLF_LINE_\u{1f680}\r\n"
+    let edited_ref = ref_splice(text, b_off, b_off + 6u64, rep_b)
+    let edited_ref = ref_splice(edited_ref, a_off, a_off + 6u64, rep_a)
+    let expected_lines = std.bytes.count_byte(edited_ref, 10u8) + 1u64
+    assert expected_lines == std.bytes.count_byte(text, 10u8) + 3u64
+    assert first_line_text(edited_ref) == edited_first_line()
+
+    // --- Future text engine, part 1: the chunked Rope accepts the same byte-offset splices.
+    if engine {
+        let rope = aorta.rope.Rope.new(text.clone())
+        assert rope.len() == text.len()
+        assert rope.line_count() == std.bytes.count_byte(text, 10u8) + 1u64
+        assert rope.chunk_count() > 1u64
+        let d1 = rope.replace(b_off, b_off + 6u64, rep_b.clone())
+        assert d1 is .Some
+        let d2 = rope.replace(a_off, a_off + 6u64, rep_a.clone())
+        assert d2 is .Some
+        assert rope.to_str() == edited_ref
+        assert rope.line_count() == expected_lines
+        assert rope.line_text(0u64) == .Some(edited_first_line())
+        assert rope.line_count() == std.bytes.count_byte(rope.to_str(), 10u8) + 1u64
+        while rope.undo_len() > 0u64 { assert rope.undo() is .Some }
+        assert rope.to_str() == text
+        while rope.redo_len() > 0u64 { assert rope.redo() is .Some }
+        assert rope.to_str() == edited_ref
+        assert rope.line_count() == expected_lines
+    }
+
+    // --- Future text engine, part 2: TextModel loads CRLF, edits via undo stack, undoes/redoes.
+    if engine {
+        let m = aorta.editorcore.TextModel.new(text.clone())
+        assert m.eol() == "\r\n"
+        assert m.bom() == ""
+        assert m.line_count() == std.bytes.count_byte(text, 10u8) + 1u64
+        assert m.value() == text
+        let saved_version = m.alternative_version_id()
+        let (la, ca) = line_col(text, a_off)
+        let (lb, cb) = line_col(text, b_off)
+        let no_cursor: Vec<aorta.editorcore.Range> = []
+        let edits: Vec<aorta.editorcore.EditOp> = []
+        edits.push(aorta.editorcore.edit(aorta.editorcore.rng(la, ca, la, ca + 6u64), rep_a.clone()))
+        edits.push(aorta.editorcore.edit(aorta.editorcore.rng(lb, cb, lb, cb + 6u64), rep_b.clone()))
+        let inverse = m.push_edit_operations(no_cursor, move edits)
+        assert inverse is .Some
+        m.push_stack_element()
+        assert m.value() == edited_ref
+        assert m.line_count() == expected_lines
+        assert m.alternative_version_id() != saved_version
+        assert m.undo() is .Some
+        assert m.value() == text
+        assert m.alternative_version_id() == saved_version
+        assert m.redo() is .Some
+        assert m.value() == edited_ref
+        assert m.alternative_version_id() != saved_version
+    }
+
+    // --- Edit via the current file layer: encode the edited Unicode/CRLF text, save over the
+    // original baseline, and reload both raw bytes and decoded text.
+    let edited_bytes = enc_must(edited_ref.clone(), enc)
+    let saved_edit = save_must(path, raw0.view_of(), edited_bytes.view_of())
+    assert saved_edit.durable
+    let raw1 = std.sys.Fs.read(path)?
+    assert raw1 == edited_bytes
+    assert raw1.len() != raw0.len()
+    let dec1 = dec_must(raw1.view_of())
+    assert dec1.encoding == enc
+    assert dec1.text == edited_ref
+    assert has_bom(raw1.view_of(), enc)
+
+    // Reload the saved edit into fresh engine instances when the engine is under test.
+    if engine {
+        let rope2 = aorta.rope.Rope.new(dec1.text.clone())
+        assert rope2.to_str() == edited_ref
+        assert rope2.line_count() == expected_lines
+        assert rope2.line_text(0u64) == .Some(edited_first_line())
+        let m2 = aorta.editorcore.TextModel.new(dec1.text.clone())
+        assert m2.eol() == "\r\n"
+        assert m2.value() == edited_ref
+        assert m2.line_count() == expected_lines
+    }
+
+    // --- Safety: the previous baseline is now stale and must be refused without changing the file.
+    assert conflict_refused(path, raw0.view_of(), identity.view_of())
+    assert std.sys.Fs.read(path)? == raw1
+    // A wrong expected baseline of the same length is refused too.
+    let stale_same_len = raw1.clone()
+    stale_same_len[0u64] = if stale_same_len[0u64] == 65u8 { 66u8 } else { 65u8 }
+    assert conflict_refused(path, stale_same_len.view_of(), identity.view_of())
+    assert std.sys.Fs.read(path)? == raw1
+
+    // No `.blood-tmp-*` residue: the directory holds exactly the one fixture file.
+    assert std.sys.Fs.list(dir_path)?.len() == 1u64
+}
+
+priv fn run_encoding_case(enc: aorta.encoding.Encoding, engine: bool) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("aorta-fileintegrity-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    run_case(dir.path(), enc, engine)?
+}
+
+// ---- Current file layer: four encodings, each a 20+ MiB Unicode CRLF fixture ----
+
+test "fileintegrity 20+ MiB UTF-8 load edit save reload" {
+    provide { std.sys.Host } {
+        run_encoding_case(.Utf8, false)?
+    }
+}
+
+test "fileintegrity 20+ MiB UTF-8 BOM load edit save reload" {
+    provide { std.sys.Host } {
+        run_encoding_case(.Utf8Bom, false)?
+    }
+}
+
+test "fileintegrity 20+ MiB UTF-16 LE load edit save reload" {
+    provide { std.sys.Host } {
+        run_encoding_case(.Utf16Le, false)?
+    }
+}
+
+test "fileintegrity 20+ MiB UTF-16 BE load edit save reload" {
+    provide { std.sys.Host } {
+        run_encoding_case(.Utf16Be, false)?
+    }
+}
+
+// ---- Future text engine: Rope and TextModel over the same 20+ MiB fixture ----
+
+test "fileintegrity 20+ MiB text engine UTF-8 load edit undo redo save reload" {
+    provide { std.sys.Host } {
+        run_encoding_case(.Utf8, true)?
+    }
+}
+
+test "fileintegrity 20+ MiB text engine UTF-8 BOM load edit undo redo save reload" {
+    provide { std.sys.Host } {
+        run_encoding_case(.Utf8Bom, true)?
+    }
+}
+
+test "fileintegrity 20+ MiB text engine UTF-16 LE load edit undo redo save reload" {
+    provide { std.sys.Host } {
+        run_encoding_case(.Utf16Le, true)?
+    }
+}
+
+test "fileintegrity 20+ MiB text engine UTF-16 BE load edit undo redo save reload" {
+    provide { std.sys.Host } {
+        run_encoding_case(.Utf16Be, true)?
+    }
+}
+
+// ---- Small, fast sanity check of the harness helpers themselves ----
+
+test "fileintegrity fixture helpers are consistent on a small scale" {
+    let text = "HEADER UNIQ_A x UNIQ_B\r\nsecond caf\u{e9} e\u{301} \u{1f333}\r\n"
+    let a_off = find_sub(text, "UNIQ_A")
+    let b_off = find_sub(text, "UNIQ_B")
+    assert a_off == 7u64 && b_off == 16u64
+    assert find_sub(text, "ABSENT") == text.len()
+    let rep_a = "EDIT_A_\u{1f333}_caf\u{e9}_e\u{301}"
+    let rep_b = "EDIT_B_\u{6f22}\u{5b57}\r\nINSERTED_CRLF_LINE_\u{1f680}\r\n"
+    let edited = ref_splice(text, b_off, b_off + 6u64, rep_b)
+    let edited = ref_splice(edited, a_off, a_off + 6u64, rep_a)
+    assert first_line_text(edited) == "HEADER EDIT_A_\u{1f333}_caf\u{e9}_e\u{301} x EDIT_B_\u{6f22}\u{5b57}"
+    let (line, col) = line_col(text, b_off)
+    assert line == 1u64 && col == 17u64
+    let m = aorta.editorcore.TextModel.new(text.clone())
+    assert m.value() == text
+    let edits: Vec<aorta.editorcore.EditOp> = []
+    edits.push(aorta.editorcore.edit(aorta.editorcore.rng(1u64, 17u64, 1u64, 23u64), rep_b))
+    edits.push(aorta.editorcore.edit(aorta.editorcore.rng(1u64, 8u64, 1u64, 14u64), rep_a))
+    let no_cursor: Vec<aorta.editorcore.Range> = []
+    let inverse = m.push_edit_operations(no_cursor, move edits)
+    assert inverse is .Some
+    m.push_stack_element()
+    assert m.value() == edited
+    assert m.undo() is .Some
+    assert m.value() == text
+    assert m.redo() is .Some
+    assert m.value() == edited
+}

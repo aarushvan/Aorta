@@ -1,0 +1,408 @@
+/// Headless in-memory clipboard service ported from VS Code 1.151.0.
+///
+/// Sources:
+///   upstream/vscode/src/vs/platform/clipboard/common/clipboardService.ts
+///   upstream/vscode/src/vs/platform/clipboard/browser/clipboardService.ts
+///   upstream/vscode/src/vs/platform/clipboard/test/common/testClipboardService.ts
+///
+/// Copyright (c) Microsoft Corporation. MIT License. License text: THIRD-PARTY-NOTICES.md.
+///
+/// The service is pure owned data and never touches the operating system clipboard, native
+/// handles, files, processes or windows. It keeps every piece of clipboard state in memory:
+/// - plain text for two independent buffers: `.Clipboard` (the normal clipboard) and
+///   `.Selection` (the primary-selection clipboard). Writing or clearing one buffer never
+///   changes the other.
+/// - typed text entries (`writeText(text, type)` / `readText(type)`), scoped per buffer and
+///   tag. Writing a plain value does not disturb typed values, matching BrowserClipboardService's
+///   in-memory `mapTextToType`.
+/// - find pasteboard text (`writeFindText` / `readFindText`), independent from both buffers.
+/// - a resource URI list (`writeResources` / `readResources` / `hasResources`). The list is
+///   overwritten wholesale; an empty write clears it and `hasResources` is true only for a
+///   non-empty list.
+/// - PNG image bytes (`writeImage` / `readImage`). `readImage` returns an empty byte vector when
+///   no image was written (or an empty image was written), as BrowserClipboardService does, and
+///   `writtenImage` exposes the optional stored bytes like TestClipboardService.
+///
+/// Clear semantics:
+/// - `clear()` resets the standard clipboard: clipboard text, clipboard typed text, resources
+///   and image. The selection buffer and find text are separate clipboards and are untouched.
+/// - `clear_buffer(buffer)` clears one text buffer (its plain and typed text); clearing
+///   `.Clipboard` is the same as `clear()`, clearing `.Selection` leaves everything else alone.
+/// - `clear_all()` resets both text buffers, resources, image and find text.
+/// - `clear_internal_state()` is BrowserClipboardService's resource-state reset: it drops only
+///   the in-memory resource list.
+namespace aorta.paste
+
+/// Which in-memory clipboard buffer an operation addresses.
+/// `.Clipboard` is the ordinary clipboard; `.Selection` is the separate primary selection.
+@derive(Copy, Eq, Show)
+pub enum Buffer {
+    Clipboard
+    Selection
+}
+
+/// Minimal `URI` value for resource lists: scheme, authority, path, query and fragment.
+@derive(Eq)
+pub struct ClipboardUri {
+    pub scheme: str = ""
+    pub authority: str = ""
+    pub path: str = ""
+    pub query: str = ""
+    pub fragment: str = ""
+}
+
+/// `URI.from({ scheme, authority, path, query, fragment })`.
+pub fn ClipboardUri.new(scheme: str, authority: str, path: str, query: str, fragment: str) -> ClipboardUri {
+    ClipboardUri {
+        scheme: scheme.clone()
+        authority: authority.clone()
+        path: path.clone()
+        query: query.clone()
+        fragment: fragment.clone()
+    }
+}
+
+/// `URI.file(path)`: a `file` URI with an empty authority.
+pub fn ClipboardUri.file(path: str) -> ClipboardUri {
+    ClipboardUri { scheme: "file", authority: "", path: path.clone(), query: "", fragment: "" }
+}
+
+/// `URI.parse`: parses `scheme://authority/path?query#fragment` and `scheme:path`.
+/// Text without a scheme becomes a scheme-less path URI, as the other Aorta URI ports do.
+pub fn ClipboardUri.parse(input: str) -> ClipboardUri {
+    let n = input.len()
+    let colon = n
+    let i: u64 = 0
+    while i < n {
+        let b = input.byte(i)
+        if b == 58u8 { colon = i; break }
+        if b == 47u8 || b == 63u8 || b == 35u8 { break }
+        i += 1
+    }
+    let scheme = if colon < n { input[0..colon].clone() } else { "" }
+    let rest_start = if colon < n { colon + 1 } else { 0 }
+    let frag_start = n
+    i = rest_start
+    while i < n {
+        if input.byte(i) == 35u8 { frag_start = i; break }
+        i += 1
+    }
+    let query_start = frag_start
+    i = rest_start
+    while i < frag_start {
+        if input.byte(i) == 63u8 { query_start = i; break }
+        i += 1
+    }
+    let query = if query_start < frag_start { input[query_start + 1..frag_start].clone() } else { "" }
+    let fragment = if frag_start < n { input[frag_start + 1..n].clone() } else { "" }
+    let authority = ""
+    let path = ""
+    if rest_start + 1 < query_start && input.byte(rest_start) == 47u8 && input.byte(rest_start + 1) == 47u8 {
+        let auth_start = rest_start + 2
+        let auth_end = auth_start
+        while auth_end < query_start && input.byte(auth_end) != 47u8 { auth_end += 1 }
+        authority = input[auth_start..auth_end].clone()
+        path = input[auth_end..query_start].clone()
+    } else {
+        path = input[rest_start..query_start].clone()
+    }
+    ClipboardUri { scheme: scheme, authority: authority, path: path, query: query, fragment: fragment }
+}
+
+/// `URI.toString`: the inverse of [[ClipboardUri.parse]] for hierarchical URIs.
+pub fn ClipboardUri.to_string(u: ClipboardUri) -> str {
+    let out = ""
+    if !u.scheme.is_empty() {
+        out.push(u.scheme.clone())
+        out.push(":")
+    }
+    if u.scheme.is_empty() {
+        out.push(u.path.clone())
+    } else if !u.authority.is_empty() || u.path.starts_with("/") {
+        out.push("//")
+        out.push(u.authority.clone())
+        out.push(u.path.clone())
+    } else {
+        out.push(u.path.clone())
+    }
+    if !u.query.is_empty() {
+        out.push("?")
+        out.push(u.query.clone())
+    }
+    if !u.fragment.is_empty() {
+        out.push("#")
+        out.push(u.fragment.clone())
+    }
+    out
+}
+
+/// One typed-text entry: `writeText(text, type)` stored in a specific buffer.
+@derive(Eq)
+struct TypedText {
+    buffer: Buffer
+    tag: str
+    text: str
+}
+
+/// In-memory `IClipboardService` with separate clipboard/selection text buffers.
+pub struct ClipboardService {
+    priv clipboard_text: Option<str> = .None
+    priv selection_text: Option<str> = .None
+    priv typed: Vec<TypedText> = []
+    priv find_text: str = ""
+    priv resources: Vec<ClipboardUri> = []
+    priv image: Option<Vec<u8>> = .None
+    /// Number of `trigger_paste` calls, observable in headless tests.
+    pub paste_triggers: u64 = 0
+}
+
+/// A fresh clipboard with every buffer empty.
+pub fn ClipboardService.new() -> ClipboardService {
+    ClipboardService {}
+}
+
+// ---------------------------------------------------------------------------
+// Text and selection buffers
+// ---------------------------------------------------------------------------
+
+/// Writes plain text to the standard clipboard buffer (overwrites its previous plain text).
+pub fn ClipboardService.write_text(mut s: ClipboardService, text: str) {
+    s.write_text_in(.Clipboard, text)
+}
+
+/// Reads plain text from the standard clipboard buffer; empty when nothing was written.
+pub fn ClipboardService.read_text(s: ClipboardService) -> str {
+    s.read_text_in(.Clipboard)
+}
+
+/// Writes plain text to the separate primary-selection buffer.
+pub fn ClipboardService.write_selection_text(mut s: ClipboardService, text: str) {
+    s.write_text_in(.Selection, text)
+}
+
+/// Reads plain text from the primary-selection buffer.
+pub fn ClipboardService.read_selection_text(s: ClipboardService) -> str {
+    s.read_text_in(.Selection)
+}
+
+/// Writes plain text into `buffer`, replacing only that buffer's plain text.
+pub fn ClipboardService.write_text_in(mut s: ClipboardService, buffer: Buffer, text: str) {
+    match buffer {
+        .Clipboard => { s.clipboard_text = .Some(text.clone()) }
+        .Selection => { s.selection_text = .Some(text.clone()) }
+    }
+}
+
+/// Reads plain text from `buffer`; empty string when that buffer is empty.
+pub fn ClipboardService.read_text_in(s: ClipboardService, buffer: Buffer) -> str {
+    let stored = match buffer {
+        .Clipboard => s.clipboard_text.clone()
+        .Selection => s.selection_text.clone()
+    }
+    match stored {
+        .Some(text) => text
+        .None => ""
+    }
+}
+
+/// `writeText(text, type)`: stores text under `type` (a non-empty tag) in the standard buffer.
+/// A plain write (`tag == ""`) is forwarded to [[ClipboardService.write_text]].
+pub fn ClipboardService.write_text_typed(mut s: ClipboardService, tag: str, text: str) {
+    s.write_typed_in(.Clipboard, tag, text)
+}
+
+/// `readText(type)`: reads the typed entry `tag` from the standard buffer, or `""`.
+pub fn ClipboardService.read_text_typed(s: ClipboardService, tag: str) -> str {
+    s.read_typed_in(.Clipboard, tag)
+}
+
+/// Typed write into `buffer`; the same `(buffer, tag)` entry is overwritten in place.
+pub fn ClipboardService.write_typed_in(mut s: ClipboardService, buffer: Buffer, tag: str, text: str) {
+    if tag.is_empty() {
+        s.write_text_in(buffer, text)
+        return
+    }
+    let found = false
+    let i: u64 = 0
+    while i < s.typed.len() {
+        if s.typed[i].buffer == buffer && s.typed[i].tag == tag {
+            s.typed[i].text = text.clone()
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        s.typed.push(TypedText { buffer: buffer, tag: tag.clone(), text: text.clone() })
+    }
+}
+
+/// Typed read from `buffer`; `""` when `(buffer, tag)` has never been written.
+pub fn ClipboardService.read_typed_in(s: ClipboardService, buffer: Buffer, tag: str) -> str {
+    if tag.is_empty() { return s.read_text_in(buffer) }
+    let i: u64 = 0
+    while i < s.typed.len() {
+        if s.typed[i].buffer == buffer && s.typed[i].tag == tag {
+            return s.typed[i].text.clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Whether `buffer` currently holds plain text (including an explicitly written `""`).
+pub fn ClipboardService.has_text(s: ClipboardService, buffer: Buffer) -> bool {
+    match buffer {
+        .Clipboard => match s.clipboard_text { .Some(_) => true, .None => false }
+        .Selection => match s.selection_text { .Some(_) => true, .None => false }
+    }
+}
+
+/// Whether `(buffer, tag)` has a typed entry.
+pub fn ClipboardService.has_typed_text(s: ClipboardService, buffer: Buffer, tag: str) -> bool {
+    if tag.is_empty() { return s.has_text(buffer) }
+    let i: u64 = 0
+    while i < s.typed.len() {
+        if s.typed[i].buffer == buffer && s.typed[i].tag == tag { return true }
+        i += 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Find pasteboard
+// ---------------------------------------------------------------------------
+
+/// `writeFindText`: replaces the find pasteboard text (independent of clipboard/selection).
+pub fn ClipboardService.write_find_text(mut s: ClipboardService, text: str) {
+    s.find_text = text.clone()
+}
+
+/// `readFindText`: the last written find text, or `""`.
+pub fn ClipboardService.read_find_text(s: ClipboardService) -> str {
+    s.find_text.clone()
+}
+
+/// Clears only the find pasteboard.
+pub fn ClipboardService.clear_find_text(mut s: ClipboardService) {
+    s.find_text = ""
+}
+
+// ---------------------------------------------------------------------------
+// Resources
+// ---------------------------------------------------------------------------
+
+/// `writeResources`: replaces the resource list wholesale. An empty list clears it.
+pub fn ClipboardService.write_resources(mut s: ClipboardService, resources: Vec<ClipboardUri>) {
+    s.resources = resources.clone()
+}
+
+/// `readResources`: a copy of the stored URI list, or `[]` when none are stored.
+pub fn ClipboardService.read_resources(s: ClipboardService) -> Vec<ClipboardUri> {
+    s.resources.clone()
+}
+
+/// `hasResources`: true only when the stored resource list is non-empty.
+pub fn ClipboardService.has_resources(s: ClipboardService) -> bool {
+    s.resources.len() > 0
+}
+
+/// Number of stored resource URIs.
+pub fn ClipboardService.resource_count(s: ClipboardService) -> u64 {
+    s.resources.len()
+}
+
+// ---------------------------------------------------------------------------
+// Images
+// ---------------------------------------------------------------------------
+
+/// `writeImage`: replaces the PNG bytes. Writing an empty byte vector leaves no image.
+pub fn ClipboardService.write_image(mut s: ClipboardService, data: Vec<u8>) {
+    s.image = .Some(data.clone())
+}
+
+/// `readImage`: a copy of the PNG bytes, or an empty vector when no image is stored.
+pub fn ClipboardService.read_image(s: ClipboardService) -> Vec<u8> {
+    match s.image.clone() {
+        .Some(bytes) => bytes
+        .None => Vec.with_capacity<u8>(0)
+    }
+}
+
+/// `writtenImage` from `TestClipboardService`: the optional stored bytes, even when empty.
+pub fn ClipboardService.written_image(s: ClipboardService) -> Option<Vec<u8>> {
+    s.image.clone()
+}
+
+/// Whether a non-empty image is stored.
+pub fn ClipboardService.has_image(s: ClipboardService) -> bool {
+    match s.image.clone() {
+        .Some(bytes) => bytes.len() > 0
+        .None => false
+    }
+}
+
+/// Number of stored image bytes (0 when no image is stored).
+pub fn ClipboardService.image_size(s: ClipboardService) -> u64 {
+    match s.image.clone() {
+        .Some(bytes) => bytes.len()
+        .None => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clear / overwrite semantics and paste trigger
+// ---------------------------------------------------------------------------
+
+/// Removes plain and typed text from one buffer. Clearing `.Clipboard` also drops resources
+/// and the image (see [[ClipboardService.clear]]); clearing `.Selection` leaves them alone.
+pub fn ClipboardService.clear_buffer(mut s: ClipboardService, buffer: Buffer) {
+    match buffer {
+        .Clipboard => s.clear()
+        .Selection => clear_text_only(mut s, .Selection)
+    }
+}
+
+/// Resets the standard clipboard: clipboard plain text, clipboard typed entries, resources and
+/// image. The selection buffer and find pasteboard are separate and stay intact.
+pub fn ClipboardService.clear(mut s: ClipboardService) {
+    clear_text_only(mut s, .Clipboard)
+    s.resources = []
+    s.image = .None
+}
+
+/// Clears both text buffers (plain and typed), resources, image and find text.
+pub fn ClipboardService.clear_all(mut s: ClipboardService) {
+    clear_text_only(mut s, .Clipboard)
+    clear_text_only(mut s, .Selection)
+    s.resources = []
+    s.image = .None
+    s.find_text = ""
+}
+
+/// `BrowserClipboardService.clearInternalState`: forgets only the in-memory resource list.
+pub fn ClipboardService.clear_internal_state(mut s: ClipboardService) {
+    s.resources = []
+}
+
+/// `triggerPaste`: in this headless model a paste is always accepted synchronously.
+pub fn ClipboardService.trigger_paste(mut s: ClipboardService) -> bool {
+    s.paste_triggers += 1
+    true
+}
+
+priv fn clear_text_only(mut s: ClipboardService, buffer: Buffer) {
+    match buffer {
+        .Clipboard => { s.clipboard_text = .None }
+        .Selection => { s.selection_text = .None }
+    }
+    let kept: Vec<TypedText> = []
+    let i: u64 = 0
+    while i < s.typed.len() {
+        if s.typed[i].buffer != buffer {
+            kept.push(s.typed[i].clone())
+        }
+        i += 1
+    }
+    s.typed = kept
+}

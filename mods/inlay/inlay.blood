@@ -1,0 +1,1202 @@
+/// Language server inlay hints: protocol positions in UTF-8/UTF-16/UTF-32, byte anchors,
+/// virtual-space layout in display cells, screen rectangles and hit testing.
+///
+/// The editor speaks UTF-8 byte offsets and draws a monospaced grid of display cells. Hints are
+/// not in the document: [[layout]] places each label between graphemes, pushes the text after it
+/// to the right by the label's cell width (plus padding) and records where both the box and the
+/// label sit in view coordinates. Every offset here is a UTF-8 byte offset; every line and column
+/// in a [[Spot]] is zero-based and counted in the negotiated [[Encoding]].
+namespace aorta.inlay
+
+/// Display columns one tab advances by, matching `app/buffer.blood`.
+pub const TAB_COLS: u64 = 4
+
+// ---- Protocol positions and Unicode offsets ------------------------------------------------
+
+/// The unit a language server counts columns in.
+@derive(Copy, Eq, Show)
+pub enum Encoding { Utf8, Utf16, Utf32 }
+
+/// A server position. Meaningless without the text and [[Encoding]] it was made for.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub line: u64 = 0, pub col: u64 = 0 }
+
+/// Offsets where lines start. Aorta rows split on LF only, so CRLF ends a row after the LF and
+/// a trailing CR before LF (or at the end of the text) belongs to the line ending, exactly as
+/// `Buffer.row_span` treats it. A lone CR stays inside its row.
+pub fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == 10u8 { out.push(i + 1u64) }
+        i += 1u64
+    }
+    out
+}
+
+/// End of row `row` without its line ending. Past the last row means the end of the text.
+pub fn line_end(text: str, starts: Vec<u64>, row: u64) -> u64 {
+    if row >= starts.len() { return text.len() }
+    if row + 1u64 < starts.len() {
+        let hi = starts[row + 1u64] - 1u64
+        if hi > starts[row] && text.byte(hi - 1u64) == 13u8 { return hi - 1u64 }
+        return hi
+    }
+    let n = text.len()
+    if n > starts[row] && text.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+}
+
+/// Row of a byte offset (clamped past the end to the last row).
+pub fn row_of(starts: Vec<u64>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while hi - lo > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        if starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// End of the UTF-8 scalar at `i`, stopping at `hi` (a line end, always a boundary).
+priv fn scalar_end(text: str, i: u64, hi: u64) -> u64 {
+    let j = i + 1u64
+    while j < hi && !text.is_char_boundary(j) { j += 1u64 }
+    j
+}
+
+/// End of the grapheme cluster starting at `i` on the row ending at `hi`.
+priv fn cluster_end(text: str, i: u64, hi: u64) -> u64 {
+    let g = std.text.next_grapheme(text, i)
+    if g > hi { hi } else { g }
+}
+
+/// Column units of one grapheme cluster: bytes for UTF-8, 1 or 2 per scalar for UTF-16,
+/// one per scalar for UTF-32.
+priv fn cluster_units(text: str, i: u64, g: u64, enc: Encoding) -> u64 {
+    if enc is .Utf8 { return g - i }
+    let n: u64 = 0
+    let p = i
+    while p < g {
+        let q = scalar_end(text, p, g)
+        n += match enc {
+            .Utf8 => q - p
+            .Utf16 => if q - p >= 4u64 { 2u64 } else { 1u64 }
+            .Utf32 => 1u64
+        }
+        p = q
+    }
+    n
+}
+
+/// Byte offset of a server position. Columns past the end of a row mean the end of that row and
+/// a row past the last means the end of the text. A column inside a character or grapheme cluster
+/// snaps back to the start of that cluster, so an anchor never splits a user-perceived character.
+pub fn to_byte(text: str, starts: Vec<u64>, at: Spot, enc: Encoding) -> u64 {
+    if at.line >= starts.len() { return text.len() }
+    let lo = starts[at.line]
+    let hi = line_end(text, starts, at.line)
+    let i = lo
+    let col: u64 = 0
+    while i < hi {
+        let g = cluster_end(text, i, hi)
+        let u = cluster_units(text, i, g, enc)
+        if col + u > at.col { return i }
+        col += u
+        i = g
+    }
+    hi
+}
+
+/// Server position of a byte offset. An offset past the end, inside a character, inside a
+/// grapheme cluster or inside a line ending moves back to the nearest valid place before it.
+pub fn to_spot(text: str, starts: Vec<u64>, at: u64, enc: Encoding) -> Spot {
+    if starts.is_empty() { return Spot {} }
+    let n = text.len()
+    let pos = if at > n { n } else { at }
+    let row = row_of(starts, pos)
+    let lo = starts[row]
+    let hi = line_end(text, starts, row)
+    let stop = if pos < hi { pos } else { hi }
+    let i = lo
+    let col: u64 = 0
+    while i < hi {
+        let g = cluster_end(text, i, hi)
+        if g > stop { break }
+        col += cluster_units(text, i, g, enc)
+        i = g
+    }
+    Spot { line: row, col }
+}
+
+// ---- Display cells -------------------------------------------------------------------------
+
+/// Screen columns one grapheme takes when it begins at `col`: a tab advances to the next tab
+/// stop, ASCII is one cell, and anything else is its Unicode display width (zero-width clusters
+/// such as a lone combining mark still take one cell, as in `Buffer.col_of`).
+pub fn cell_cols(cluster: str, col: u64) -> u64 {
+    if cluster.is_empty() { return 0u64 }
+    let first = cluster.byte(0)
+    if first == 9u8 { return TAB_COLS - col % TAB_COLS }
+    if first < 128u8 { return 1u64 }
+    let w = cluster.str_width()
+    if w == 0u64 { 1u64 } else { w }
+}
+
+/// Display column of a byte offset on its row, counting graphemes from the start of the row. An
+/// offset inside a grapheme cluster snaps back to the start of the cluster.
+pub fn col_of(text: str, starts: Vec<u64>, at: u64) -> u64 {
+    if starts.is_empty() { return 0u64 }
+    let n = text.len()
+    let pos = if at > n { n } else { at }
+    let row = row_of(starts, pos)
+    let hi = line_end(text, starts, row)
+    let stop = if pos < hi { pos } else { hi }
+    let i = starts[row]
+    let col: u64 = 0
+    while i < stop {
+        let g = cluster_end(text, i, hi)
+        if g > stop { break }
+        col += cell_cols(text[i..g], col)
+        i = g
+    }
+    col
+}
+
+/// Byte offset on `row` nearest to display column `want`. A wide character is entered on the
+/// right half when `want` is in its second half; a tab contains no interior byte offset. A row
+/// past the last returns the end of the text.
+pub fn at_col(text: str, starts: Vec<u64>, row: u64, want: u64) -> u64 {
+    if row >= starts.len() { return text.len() }
+    let hi = line_end(text, starts, row)
+    let i = starts[row]
+    let col: u64 = 0
+    while i < hi {
+        let g = cluster_end(text, i, hi)
+        let w = cell_cols(text[i..g], col)
+        if col + w > want {
+            if w > 1u64 && (want - col) * 2u64 >= w { return g }
+            return i
+        }
+        col += w
+        i = g
+    }
+    hi
+}
+
+/// Display cells `label` takes when drawn in the monospaced cell grid.
+pub fn label_cells(label: str) -> u64 {
+    let n = label.len()
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < n {
+        let g = std.text.next_grapheme(label, i)
+        col += cell_cols(label[i..g], col)
+        i = g
+    }
+    col
+}
+
+/// One-line form of a hint label: tabs expand to the next 4-cell tab stop, and CR/LF become
+/// single spaces. Labels without tabs or line breaks come back unchanged.
+pub fn clean_label(label: str) -> str {
+    let n = label.len()
+    let needs_clean = false
+    let scan: u64 = 0
+    while scan < n {
+        let b = label.byte(scan)
+        if b == 9u8 || b == 10u8 || b == 13u8 { needs_clean = true; break }
+        scan += 1u64
+    }
+    if !needs_clean { return label.clone() }
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < n {
+        let g = std.text.next_grapheme(label, i)
+        let first = label.byte(i)
+        if first == 9u8 {
+            let next = col + (TAB_COLS - col % TAB_COLS)
+            while col < next {
+                out.push_byte(32u8)
+                col += 1u64
+            }
+        } else if first == 10u8 || first == 13u8 {
+            out.push_byte(32u8)
+            col += 1u64
+        } else {
+            out.push_str(label[i..g])
+            col += cell_cols(label[i..g], col)
+        }
+        i = g
+    }
+    out.finish()
+}
+
+/// Byte offset of the grapheme boundary at or before `raw`, clamped to the text and to the end of
+/// its row. Offsets inside a line ending move to the last content byte before it.
+fn snap_back(text: str, starts: Vec<u64>, raw: u64) -> u64 {
+    let n = text.len()
+    let pos = if raw > n { n } else { raw }
+    let row = row_of(starts, pos)
+    let lo = starts[row]
+    let hi = line_end(text, starts, row)
+    if pos <= lo { return lo }
+    if pos >= hi { return hi }
+    let i = lo
+    while i < hi {
+        let g = cluster_end(text, i, hi)
+        if g >= pos {
+            if g == pos { return g }
+            return i
+        }
+        i = g
+    }
+    hi
+}
+
+// ---- Hints and protocol decoding -----------------------------------------------------------
+
+/// What an inlay hint shows, when the server says. `1` is a type, `2` a parameter.
+@derive(Copy, Eq, Show)
+pub enum Kind { Type, Parameter }
+
+/// One part of an inlay hint label. A plain string label becomes a single part. Parts can carry
+/// their own tooltip, a command to run on click, or a location to jump to.
+pub struct LabelPart {
+    pub label: str = ""
+    /// Plain text or MarkupContent `value`; empty when the server gave none.
+    pub tooltip: str = ""
+    /// Command id for `labelPart.command.id`; empty when there is no command.
+    pub command: str = ""
+    pub command_title: str = ""
+    pub has_location: bool = false
+    pub location_uri: str = ""
+    pub location_line: u64 = 0
+    pub location_col: u64 = 0
+}
+
+/// True when clicking the part does something: it has a command or a location.
+pub fn LabelPart.is_clickable(p: LabelPart) -> bool {
+    p.command.len() > 0u64 || p.has_location
+}
+
+/// One inlay hint anchored at UTF-8 byte offset `at` in the text it was decoded for.
+pub struct Hint {
+    /// UTF-8 byte offset where the label is inserted; always at a grapheme boundary after layout.
+    pub at: u64 = 0
+    pub label: str = ""
+    pub kind: Option<Kind> = .None
+    /// Ask for one cell of space before the label.
+    pub pad_left: bool = false
+    /// Ask for one cell of space after the label.
+    pub pad_right: bool = false
+    /// Plain text or MarkupContent `value`; empty when the server gave none.
+    pub tooltip: str = ""
+    /// Label parts; empty means the label is one plain part without tooltip/command/location.
+    pub parts: Vec<LabelPart> = []
+    /// True when the protocol hint carried non-empty `textEdits` (double-click to insert).
+    pub has_edits: bool = false
+}
+
+/// The hint's label parts, synthesizing one plain part from `label` when `parts` is empty.
+pub fn Hint.parts_list(h: Hint) -> Vec<LabelPart> {
+    if !h.parts.is_empty() { return h.parts.clone() }
+    let out: Vec<LabelPart> = []
+    if !h.label.is_empty() { out.push(LabelPart { label: h.label.clone() }) }
+    out
+}
+
+priv fn text_field(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+
+priv fn num_field(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_u64()
+}
+
+priv fn flag_field(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.as_bool() ?? false
+}
+
+priv struct Loc {
+    has_location: bool = false
+    uri: str = ""
+    line: u64 = 0
+    col: u64 = 0
+}
+
+priv fn location_field(v: std.json.Value) -> Loc {
+    let .Some(l) = v.get_view("location") else { return Loc {} }
+    if !l.is_object() { return Loc {} }
+    let uri = text_field(l, "uri") ?? text_field(l, "targetUri") ?? ""
+    if uri.is_empty() { return Loc {} }
+    let .Some(sel) = l.get_view("targetSelectionRange") else {
+        let .Some(r) = l.get_view("range") else {
+            let .Some(t) = l.get_view("targetRange") else { return Loc { has_location: true, uri: uri.clone(), line: 0u64, col: 0u64 } }
+            return range_loc(t, uri)
+        }
+        return range_loc(r, uri)
+    }
+    range_loc(sel, uri)
+}
+
+priv fn range_loc(r: std.json.Value, uri: str) -> Loc {
+    let .Some(st) = r.get_view("start") else { return Loc { has_location: true, uri: uri.clone(), line: 0u64, col: 0u64 } }
+    Loc {
+        has_location: true,
+        uri: uri.clone(),
+        line: num_field(st, "line") ?? 0u64,
+        col: num_field(st, "character") ?? 0u64,
+    }
+}
+
+/// Decode one `InlayHintLabelPart` object. Missing/empty `value` makes the part invalid.
+priv fn parse_part(v: std.json.Value) -> Option<LabelPart> {
+    if !v.is_object() { return .None }
+    let .Some(raw) = text_field(v, "value") else { return .None }
+    let tooltip = tooltip_field(v)
+    let command = match v.get_view("command") {
+        .Some(c) => text_field(c, "id") ?? ""
+        .None => ""
+    }
+    let command_title = match v.get_view("command") {
+        .Some(c) => text_field(c, "title") ?? ""
+        .None => ""
+    }
+    let loc = location_field(v)
+    let has_location = loc.has_location
+    let location_uri = loc.uri
+    let location_line = loc.line
+    let location_col = loc.col
+    .Some(LabelPart {
+        label: clean_label(raw),
+        tooltip,
+        command,
+        command_title,
+        has_location,
+        location_uri,
+        location_line,
+        location_col,
+    })
+}
+
+/// `label` is a string or an array of `{ value }` parts. Returns the cleaned joined label and
+/// its parts; parts without a string value are skipped. Anything else is not a hint label.
+priv fn label_field(v: std.json.Value) -> Option<(str, Vec<LabelPart>)> {
+    let .Some(x) = v.get_view("label") else { return .None }
+    if x.as_str() is .Some(s) {
+        let cleaned = clean_label(s)
+        let parts: Vec<LabelPart> = [LabelPart { label: cleaned.clone() }]
+        return .Some((cleaned, parts))
+    }
+    if x.is_array() {
+        let raw = ""
+        let parts: Vec<LabelPart> = []
+        for i in 0..x.len() {
+            let .Some(part) = x.at_view(i) else { continue }
+            let .Some(p) = parse_part(part) else { continue }
+            raw.push(p.label.clone())
+            parts.push(p)
+        }
+        return .Some((clean_label(raw), parts))
+    }
+    .None
+}
+
+/// Tooltip text: a plain string or a MarkupContent object's `value`.
+priv fn tooltip_field(v: std.json.Value) -> str {
+    let .Some(t) = v.get_view("tooltip") else { return "" }
+    if t.as_str() is .Some(s) { return s.clone() }
+    if text_field(t, "value") is .Some(s) { return s }
+    ""
+}
+
+priv fn kind_field(v: std.json.Value) -> Option<Kind> {
+    let .Some(k) = v.get_view("kind") else { return .None }
+    if k.as_u64() is .Some(n) {
+        if n == 1u64 { return .Some(.Type) }
+        if n == 2u64 { return .Some(.Parameter) }
+    }
+    .None
+}
+
+/// Decode the `result` of a `textDocument/inlayHint` reply into byte-anchored hints. `value`
+/// must be the JSON array of `InlayHint` objects; entries without a valid `position` or label are
+/// skipped, unknown kinds become `.None`, positions are clamped as in [[to_byte]], and labels are
+/// cleaned with [[clean_label]]. Protocol order is kept; [[layout]] does the sorting.
+pub fn decode(text: str, value: std.json.Value, enc: Encoding) -> Vec<Hint> {
+    let out: Vec<Hint> = []
+    if !value.is_array() { return out }
+    let starts = line_starts(text)
+    for i in 0..value.len() {
+        let .Some(item) = value.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let .Some(pos) = item.get_view("position") else { continue }
+        let .Some(line) = num_field(pos, "line") else { continue }
+        let .Some(col) = num_field(pos, "character") else { continue }
+        let .Some(pair) = label_field(item) else { continue }
+        let (label, parts) = pair
+        if label.is_empty() { continue }
+        let at = to_byte(text, starts, Spot { line, col }, enc)
+        let has_edits = match item.get_view("textEdits") {
+            .Some(e) => e.is_array() && e.len() > 0u64
+            .None => false
+        }
+        out.push(Hint {
+            at,
+            label,
+            kind: kind_field(item),
+            pad_left: flag_field(item, "paddingLeft"),
+            pad_right: flag_field(item, "paddingRight"),
+            tooltip: tooltip_field(item),
+            parts,
+            has_edits,
+        })
+    }
+    out
+}
+
+/// Parse a JSON array of `InlayHint` objects and call [[decode]]. Returns `.None` for malformed
+/// JSON or when the root is not an array.
+pub fn parse_hints(text: str, json: str, enc: Encoding) -> Option<Vec<Hint>> {
+    let root = try { std.json.Value.parse(json)? } catch { std.json.Bad { .. } => return .None }
+    if !root.is_array() { return .None }
+    .Some(decode(text, root, enc))
+}
+
+// ---- Hint state ----------------------------------------------------------------------------
+
+/// Hints the app keeps for one open document, tied to the document revision they were computed
+/// for. Plain owned data with no handles, so it fits in the `S` type of `ui.app.Runner.next`.
+pub struct Inlays {
+    priv have: bool
+    priv rev: u64
+    priv shown: bool
+    priv hints: Vec<Hint>
+}
+
+pub fn Inlays.new() -> Inlays {
+    Inlays { have: false, rev: 0, shown: true, hints: [] }
+}
+
+/// Store the hints for document revision `rev`. An older revision than the one already stored is
+/// stale and is refused with `false`, leaving the state untouched. Same-revision answers replace
+/// the list; a newer revision always replaces it, even with an empty list. Pass the buffer
+/// revision that was sent with the request.
+pub fn Inlays.accept(mut i: Inlays, rev: u64, move hints: Vec<Hint>) -> bool {
+    if i.have && rev < i.rev { return false }
+    i.hints = move hints
+    i.rev = rev
+    i.have = true
+    true
+}
+
+/// Drop the stored hints and forget the revision. Visibility is kept.
+pub fn Inlays.clear(mut i: Inlays) {
+    i.hints.clear()
+    i.have = false
+    i.rev = 0
+}
+
+/// Show or hide all hints without dropping them.
+pub fn Inlays.show(mut i: Inlays, on: bool) { i.shown = on }
+
+/// Flip visibility and return the new state.
+pub fn Inlays.toggle(mut i: Inlays) -> bool {
+    i.shown = !i.shown
+    i.shown
+}
+
+pub fn Inlays.is_shown(i: Inlays) -> bool { i.shown }
+
+/// True when hints for exactly revision `rev` are stored. Layout shows nothing otherwise.
+pub fn Inlays.is_current(i: Inlays, rev: u64) -> bool { i.have && i.rev == rev }
+
+pub fn Inlays.rev(i: Inlays) -> u64 { i.rev }
+
+pub fn Inlays.len(i: Inlays) -> u64 { i.hints.len() }
+
+pub fn Inlays.is_empty(i: Inlays) -> bool { i.hints.is_empty() }
+
+/// A copy of the stored hints in protocol order.
+pub fn Inlays.hints(i: Inlays) -> Vec<Hint> { i.hints.clone() }
+
+/// Tooltip of the stored hint at input index `index` (the value [[Layout.hit]] returns), or an
+/// empty string when the index is out of range.
+pub fn Inlays.tooltip(i: Inlays, index: u64) -> str {
+    if index < i.hints.len() { i.hints[index].tooltip.clone() } else { "" }
+}
+
+// ---- Settings and controller visibility ----------------------------------------------------
+
+/// `editor.inlayHints.enabled`: on, off, or visible only while (or unless) the trigger modifier
+/// (Ctrl+Alt, without Shift/Meta) is held.
+@derive(Copy, Eq, Show)
+pub enum Enabled { On, Off, OffUnlessPressed, OnUnlessPressed }
+
+/// Parse an `editor.inlayHints.enabled` string. Unknown values fall back to `.On`, like the
+/// editor option's `stringSet` default.
+pub fn parse_enabled(s: str) -> Enabled {
+    if s == "off" { return .Off }
+    if s == "offUnlessPressed" { return .OffUnlessPressed }
+    if s == "onUnlessPressed" { return .OnUnlessPressed }
+    .On
+}
+
+/// True when Ctrl+Alt is held without Shift or Meta, the trigger modifier of the enabled modes.
+pub fn trigger_modifier(alt: bool, ctrl: bool, shift: bool, meta: bool) -> bool {
+    alt && ctrl && !(shift || meta)
+}
+
+/// Whether hints are visible under `e` with the given modifier keys held.
+pub fn Enabled.shows(e: Enabled, alt: bool, ctrl: bool, shift: bool, meta: bool) -> bool {
+    let pressed = trigger_modifier(alt, ctrl, shift, meta)
+    match e {
+        .On => true
+        .Off => false
+        .OnUnlessPressed => !pressed
+        .OffUnlessPressed => pressed
+    }
+}
+
+/// Editor inlay hint options (`editor.inlayHints.*`), with the editor option defaults.
+pub struct Settings {
+    pub enabled: Enabled = .On
+    /// 0 or out-of-range (below 5, above the editor font size) uses the editor font size.
+    pub font_size: f32 = 0.0
+    /// Empty uses the editor font family.
+    pub font_family: str = ""
+    pub padding: bool = false
+    /// Maximum label length per line in UTF-16 units before truncation; 0 never truncates.
+    pub maximum_length: u64 = 43
+}
+
+/// Effective typography and padding computed from [[Settings]] and the editor's own font.
+pub struct LayoutInfo {
+    pub font_size: f32 = 0.0
+    pub font_family: str = ""
+    pub padding: bool = false
+    pub is_uniform: bool = false
+    pub editor_font_size: f32 = 0.0
+    pub editor_font_family: str = ""
+    /// Horizontal background padding in pixels added on each side when `padding` is on.
+    pub pad_px: f32 = 0.0
+}
+
+/// Resolve [[Settings]] against the editor font, matching the controller's `_getLayoutInfo`:
+/// a font size of 0, below 5 or above the editor size falls back to the editor size; an empty
+/// family falls back to the editor family; uniform means no padding and both fonts match.
+pub fn Settings.layout_info(s: Settings, editor_font_size: f32, editor_font_family: str) -> LayoutInfo {
+    let size = s.font_size
+    if size == 0.0 || size < 5.0 || size > editor_font_size { size = editor_font_size }
+    let family = if s.font_family.is_empty() { editor_font_family.clone() } else { s.font_family.clone() }
+    let uniform = !s.padding && family == editor_font_family && size == editor_font_size
+    let pad_px = 0.0
+    if s.padding {
+        let raw = (size / 4.0).to_u64()
+        pad_px = if raw < 1u64 { 1.0 } else { raw.to_f32() }
+    }
+    LayoutInfo {
+        font_size: size,
+        font_family: family,
+        padding: s.padding,
+        is_uniform: uniform,
+        editor_font_size,
+        editor_font_family: editor_font_family.clone(),
+        pad_px,
+    }
+}
+
+/// Per-session LRU cache of decoded hints keyed by document URI and version, like the editor's
+/// `InlayHintsCache` (capacity 50). Entries are plain values, so a cached hint list can be
+/// restored while the server recomputes after switching documents or undo/redo.
+pub struct CacheEntry {
+    pub uri: str = ""
+    pub version: u64 = 0
+    pub hints: Vec<Hint> = []
+}
+
+pub struct HintCache {
+    priv cap: u64
+    priv entries: Vec<CacheEntry>
+}
+
+pub fn HintCache.new() -> HintCache { HintCache { cap: 50u64, entries: [] } }
+
+pub fn HintCache.with_capacity(cap: u64) -> HintCache {
+    HintCache { cap: if cap == 0u64 { 1u64 } else { cap }, entries: [] }
+}
+
+/// Cached hints for `(uri, version)`, or `.None`. A hit moves the entry to most-recently-used.
+pub fn HintCache.get(mut c: HintCache, uri: str, version: u64) -> Option<Vec<Hint>> {
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].uri == uri && c.entries[i].version == version {
+            let hit = CacheEntry {}
+            try {
+                hit = c.entries.remove(i)?
+            } catch { std.NotFound { .. } => () }
+            let out = hit.hints.clone()
+            let _ = try { c.entries.insert(0u64, hit)? } catch { std.NotFound { .. } => () }
+            return .Some(out)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Store `hints` for `(uri, version)` as most-recently-used, replacing an existing entry and
+/// evicting the least-recently-used entries past the capacity.
+pub fn HintCache.set(mut c: HintCache, uri: str, version: u64, hints: Vec<Hint>) {
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].uri == uri && c.entries[i].version == version {
+            let _ = try { c.entries.remove(i)? } catch { std.NotFound { .. } => CacheEntry {} }
+        } else { i += 1u64 }
+    }
+    let _ = try { c.entries.insert(0u64, CacheEntry { uri: uri.clone(), version, hints: hints.clone() })? } catch { std.NotFound { .. } => () }
+    while c.entries.len() > c.cap {
+        let _ = try { c.entries.remove(c.entries.len() - 1u64)? } catch { std.NotFound { .. } => CacheEntry {} }
+    }
+}
+
+/// Drop the entry for `(uri, version)`, if any.
+pub fn HintCache.remove(mut c: HintCache, uri: str, version: u64) {
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].uri == uri && c.entries[i].version == version {
+            let _ = try { c.entries.remove(i)? } catch { std.NotFound { .. } => CacheEntry {} }
+        } else { i += 1u64 }
+    }
+}
+
+pub fn HintCache.clear(mut c: HintCache) { c.entries.clear() }
+
+pub fn HintCache.len(c: HintCache) -> u64 { c.entries.len() }
+
+pub fn HintCache.capacity(c: HintCache) -> u64 { c.cap }
+
+// ---- Layout and hit testing ----------------------------------------------------------------
+
+/// The code area in view coordinates. `x`/`y` are where document column 0 of row 0 sits when
+/// `left`/`top` are zero (`x` is the gutter width; hints start at the text origin). `w`/`h` are
+/// the visible size of the code area. Screen x of a cell column is `x - left + col * cell`, and
+/// screen y of a row is `y - top + row * row_h`.
+@derive(Copy)
+pub struct Frame {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub top: f32 = 0.0
+    pub left: f32 = 0.0
+    pub row_h: f32 = 20.0
+    pub cell: f32 = 7.2
+}
+
+/// One label part placed on the screen, with its own hit rectangle and click/tooltip info.
+pub struct PlacedPart {
+    /// Index of the part inside the hint (0 for a plain string label).
+    pub index: u64 = 0
+    pub label: str = ""
+    /// Width of the (possibly truncated) part text in cells.
+    pub cells: u64 = 0
+    pub x: f32 = 0.0
+    pub w: f32 = 0.0
+    pub info: LabelPart = LabelPart {}
+}
+
+/// One hint placed on the screen. Cell columns (`col`, `cells`, `pad_left`, `pad_right`,
+/// `total_cells`) are in the editor's monospaced grid; `x`, `y`, `w`, `h`, `label_x` and `label_w`
+/// are view points. The padded box is `[x, x + w)` by `[y, y + h)`; the label text is drawn at
+/// `label_x` with width `label_w`.
+pub struct Placed {
+    /// Index in the hint list given to [[layout]]; this is what [[Layout.hit]] returns.
+    pub index: u64 = 0
+    pub row: u64 = 0
+    /// Byte anchor after snapping to a grapheme boundary and clamping to the row.
+    pub at: u64 = 0
+    /// Display cell column of the anchor in the original, unshifted text.
+    pub col: u64 = 0
+    pub label: str = ""
+    /// Width of `label` in cells.
+    pub cells: u64 = 0
+    /// Cells of padding before and after the label (0 or 1).
+    pub pad_left: u64 = 0
+    pub pad_right: u64 = 0
+    /// Total cells the hint occupies in the shifted line.
+    pub total_cells: u64 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub label_x: f32 = 0.0
+    pub label_w: f32 = 0.0
+    /// True when the box intersects the visible `Frame` rectangle.
+    pub visible: bool = false
+    pub kind: Option<Kind> = .None
+    pub tooltip: str = ""
+    pub has_edits: bool = false
+    /// True when `maximumLength` cut the label; `label` then ends with an ellipsis.
+    pub truncated: bool = false
+    /// Horizontal padding in pixels added on each side of the box by `padding: true`.
+    pub pad_px: f32 = 0.0
+    /// Placed label parts in drawing order.
+    pub parts: Vec<PlacedPart> = []
+}
+
+/// Result of [[Layout.hit_part]]: input hint index and part index within that hint.
+@derive(Copy, Eq, Show)
+pub struct PartHit {
+    pub hint: u64 = 0
+    pub part: u64 = 0
+}
+
+/// Hints on one row: range in `Layout.items` and the total cells the row's hints add to text.
+@derive(Copy, Eq, Show)
+pub struct RowInfo {
+    pub row: u64 = 0
+    pub first: u64 = 0
+    pub count: u64 = 0
+    pub shift: u64 = 0
+}
+
+/// Result of [[layout]]: placed hints sorted by row, anchor column and input index, plus one
+/// [[RowInfo]] per row that has hints.
+pub struct Layout {
+    pub frame: Frame = Frame {}
+    pub items: Vec<Placed> = []
+    priv rows: Vec<RowInfo> = []
+}
+
+/// An empty layout for `frame`: no hints, no rows, all geometry queries answer nothing or zero.
+pub fn empty_layout(frame: Frame) -> Layout {
+    Layout { frame, items: [], rows: [] }
+}
+
+priv struct Work {
+    index: u64
+    at: u64
+    row: u64
+    label: str
+    pad_left: bool
+    pad_right: bool
+    kind: Option<Kind>
+    tooltip: str
+    has_edits: bool
+    parts: Vec<LabelPart>
+}
+
+priv fn utf16_units(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    let out: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b < 128u8 { out += 1u64; i += 1u64 }
+        else if b < 224u8 { out += 1u64; i += 2u64 }
+        else if b < 240u8 { out += 1u64; i += 3u64 }
+        else { out += 2u64; i += 4u64 }
+    }
+    out
+}
+
+/// Prefix of `s` that fits in `keep` UTF-16 code units without splitting a scalar.
+priv fn prefix_units(s: str, keep: u64) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    let used: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        let w: u64 = if b < 128u8 { 1u64 } else if b < 224u8 { 1u64 } else if b < 240u8 { 1u64 } else { 2u64 }
+        let next = if b < 128u8 { i + 1u64 } else if b < 224u8 { i + 2u64 } else if b < 240u8 { i + 3u64 } else { i + 4u64 }
+        if used + w > keep { break }
+        out.push_str(s[i..next])
+        used += w
+        i = next
+    }
+    out.finish()
+}
+
+/// Cut `over` UTF-16 units from the end of `s` and append an ellipsis, like the controller.
+priv fn truncate_ellipsis(s: str, over: u64) -> str {
+    let total = utf16_units(s)
+    let keep = if over >= total { 0u64 } else { total - over }
+    let out = std.text.Builder.with_capacity(s.len())
+    out.push_str(prefix_units(s, keep))
+    let _ = out.push_scalar(0x2026u32)
+    out.finish()
+}
+
+priv fn layout_core(text: str, hints: Vec<Hint>, frame: Frame, max_len: u64, pad_px: f32) -> Layout {
+    if hints.is_empty() { return empty_layout(frame) }
+    let starts = line_starts(text)
+    let work: Vec<Work> = []
+    let index: u64 = 0
+    for h in hints {
+        let at = snap_back(text, starts, h.at)
+        let label = clean_label(h.label)
+        if !label.is_empty() {
+            let ps = h.parts_list()
+            let cleaned_parts: Vec<LabelPart> = []
+            for pi in 0..ps.len() {
+                let p = ps[pi].clone()
+                let pl = clean_label(p.label)
+                cleaned_parts.push(LabelPart {
+                    label: pl,
+                    tooltip: p.tooltip,
+                    command: p.command,
+                    command_title: p.command_title,
+                    has_location: p.has_location,
+                    location_uri: p.location_uri,
+                    location_line: p.location_line,
+                    location_col: p.location_col,
+                })
+            }
+            work.push(Work {
+                index, at, row: row_of(starts, at), label,
+                pad_left: h.pad_left, pad_right: h.pad_right,
+                kind: h.kind, tooltip: h.tooltip.clone(), has_edits: h.has_edits,
+                parts: cleaned_parts,
+            })
+        }
+        index += 1u64
+    }
+    work.sort_by { a: Work, b: Work =>
+        if a.at != b.at { a.at.cmp(b.at) } else { a.index.cmp(b.index) }
+    }
+    let items: Vec<Placed> = []
+    let rows: Vec<RowInfo> = []
+    let gi: u64 = 0
+    while gi < work.len() {
+        let row = work[gi].row
+        let gend = gi + 1u64
+        while gend < work.len() && work[gend].row == row { gend += 1u64 }
+        let hit = line_end(text, starts, row)
+        let scan = starts[row]
+        let col: u64 = 0
+        let offset: u64 = 0
+        let row_shift: u64 = 0
+        let line_len: u64 = 0
+        let first = items.len()
+        let y = frame.y - frame.top + row.to_f32() * frame.row_h
+        for k in gi..gend {
+            let w = work[k]
+            if max_len != 0u64 && line_len > max_len { continue }
+            // Truncate parts against the line's running length.
+            let rendered: Vec<LabelPart> = []
+            let truncated: bool = false
+            for wi in 0..w.parts.len() {
+                let part = w.parts[wi].clone()
+                let units = utf16_units(part.label)
+                line_len += units
+                let text_part = part.label.clone()
+                let too_long = false
+                if max_len != 0u64 && line_len > max_len {
+                    let over = line_len - max_len
+                    text_part = truncate_ellipsis(text_part, over)
+                    too_long = true
+                }
+                rendered.push(LabelPart {
+                    label: text_part.clone(),
+                    tooltip: part.tooltip,
+                    command: part.command,
+                    command_title: part.command_title,
+                    has_location: part.has_location,
+                    location_uri: part.location_uri,
+                    location_line: part.location_line,
+                    location_col: part.location_col,
+                })
+                if too_long { truncated = true; break }
+            }
+            let joined = std.text.Builder.with_capacity(w.label.len())
+            let cells: u64 = 0
+            for ri in 0..rendered.len() {
+                let plabel = rendered[ri].label.clone()
+                joined.push_str(plabel.clone())
+                cells += label_cells(plabel)
+            }
+            let label = joined.finish()
+            while scan < w.at {
+                let g = cluster_end(text, scan, hit)
+                if g > w.at { break }
+                col += cell_cols(text[scan..g], col)
+                scan = g
+            }
+            let pl: u64 = if w.pad_left { 1u64 } else { 0u64 }
+            let pr: u64 = if w.pad_right { 1u64 } else { 0u64 }
+            let total = pl + cells + pr
+            let x_cells = col + offset
+            offset += total
+            row_shift += total
+            let x = frame.x - frame.left + x_cells.to_f32() * frame.cell
+            let base_w = total.to_f32() * frame.cell
+            let wpx = base_w + 2.0 * pad_px
+            let label_x = x + pl.to_f32() * frame.cell + pad_px
+            let label_w = cells.to_f32() * frame.cell
+            let visible = total > 0u64 && frame.w > 0.0 && frame.h > 0.0
+                && x + wpx > frame.x && x < frame.x + frame.w
+                && y + frame.row_h > frame.y && y < frame.y + frame.h
+            let placed_parts: Vec<PlacedPart> = []
+            let part_cells: u64 = 0
+            let pi: u64 = 0
+            for ri in 0..rendered.len() {
+                let part = rendered[ri].clone()
+                let pcells = label_cells(part.label)
+                placed_parts.push(PlacedPart {
+                    index: pi,
+                    label: part.label.clone(),
+                    cells: pcells,
+                    x: label_x + part_cells.to_f32() * frame.cell,
+                    w: pcells.to_f32() * frame.cell,
+                    info: part,
+                })
+                part_cells += pcells
+                pi += 1u64
+            }
+            items.push(Placed {
+                index: w.index,
+                row,
+                at: w.at,
+                col,
+                label,
+                cells,
+                pad_left: pl,
+                pad_right: pr,
+                total_cells: total,
+                x,
+                y,
+                w: wpx,
+                h: frame.row_h,
+                label_x,
+                label_w,
+                visible,
+                kind: w.kind,
+                tooltip: w.tooltip,
+                has_edits: w.has_edits,
+                truncated,
+                pad_px,
+                parts: placed_parts,
+            })
+        }
+        let count = items.len() - first
+        if count > 0u64 {
+            rows.push(RowInfo { row, first, count, shift: row_shift })
+        }
+        gi = gend
+    }
+    Layout { frame, items, rows }
+}
+
+/// Place `hints` into `text` for `frame`. Hints with an empty label are dropped. Remaining hints
+/// are ordered by byte anchor and then input order. At one anchor hints are placed one after
+/// another; a hint anchored later is placed after all earlier hints plus the text between them,
+/// so labels never overlap and text after an anchor moves right by every label and padding
+/// inserted at or before it. No truncation and no background padding are applied; use
+/// [[layout_with]] for editor settings.
+pub fn layout(text: str, hints: Vec<Hint>, frame: Frame) -> Layout {
+    layout_core(text, hints, frame, 0u64, 0.0)
+}
+
+/// Place `hints` with editor [[Settings]]: `maximumLength` truncation per line (UTF-16 units,
+/// ending in an ellipsis, later hints skipped once the line is over the limit, 0 disables) and
+/// background padding computed from the effective fontSize against `editor_font_size`.
+pub fn layout_with(text: str, hints: Vec<Hint>, frame: Frame, settings: Settings, editor_font_size: f32, editor_font_family: str) -> Layout {
+    let info = settings.layout_info(editor_font_size, editor_font_family)
+    layout_core(text, hints, frame, settings.maximum_length, info.pad_px)
+}
+
+/// Layout the hints stored in `i` for document revision `rev`; yields an empty layout when hints
+/// are hidden or `rev` is not the revision they were computed for.
+pub fn layout_inlays(i: Inlays, text: str, rev: u64, frame: Frame) -> Layout {
+    if !i.shown || !i.is_current(rev) { return empty_layout(frame) }
+    layout(text, i.hints, frame)
+}
+
+pub fn Inlays.layout(i: Inlays, text: str, rev: u64, frame: Frame) -> Layout {
+    layout_inlays(i, text, rev, frame)
+}
+
+/// Layout respecting both `Inlays` visibility/revision and the editor `enabled` mode with the
+/// given modifier keys held (see [[Enabled.shows]]).
+pub fn layout_inlays_visible(i: Inlays, text: str, rev: u64, frame: Frame, enabled: Enabled, alt: bool, ctrl: bool, shift: bool, meta: bool) -> Layout {
+    if !i.shown || !enabled.shows(alt, ctrl, shift, meta) || !i.is_current(rev) {
+        return empty_layout(frame)
+    }
+    layout(text, i.hints, frame)
+}
+
+pub fn Inlays.layout_visible(i: Inlays, text: str, rev: u64, frame: Frame, enabled: Enabled, alt: bool, ctrl: bool, shift: bool, meta: bool) -> Layout {
+    layout_inlays_visible(i, text, rev, frame, enabled, alt, ctrl, shift, meta)
+}
+
+/// Layout with full editor settings: visibility (enabled mode plus modifiers), `maximumLength`
+/// truncation and background `padding`, measured against the editor font.
+pub fn layout_inlays_settings(i: Inlays, text: str, rev: u64, frame: Frame, settings: Settings, editor_font_size: f32, editor_font_family: str, alt: bool, ctrl: bool, shift: bool, meta: bool) -> Layout {
+    if !i.shown || !settings.enabled.shows(alt, ctrl, shift, meta) || !i.is_current(rev) {
+        return empty_layout(frame)
+    }
+    layout_with(text, i.hints, frame, settings, editor_font_size, editor_font_family)
+}
+
+pub fn Inlays.layout_settings(i: Inlays, text: str, rev: u64, frame: Frame, settings: Settings, editor_font_size: f32, editor_font_family: str, alt: bool, ctrl: bool, shift: bool, meta: bool) -> Layout {
+    layout_inlays_settings(i, text, rev, frame, settings, editor_font_size, editor_font_family, alt, ctrl, shift, meta)
+}
+
+/// Copy of the stored hint at input index `index`, or `.None`.
+pub fn Inlays.hint_at(i: Inlays, index: u64) -> Option<Hint> {
+    if index < i.hints.len() { .Some(i.hints[index].clone()) } else { .None }
+}
+
+/// Part `part` of stored hint `index` (0-based within the hint's label parts), or `.None`.
+pub fn Inlays.part(i: Inlays, index: u64, part: u64) -> Option<LabelPart> {
+    if index >= i.hints.len() { return .None }
+    let ps = i.hints[index].parts_list()
+    if part < ps.len() { .Some(ps[part].clone()) } else { .None }
+}
+
+/// Tooltip of label part `part` of hint `index`, or an empty string.
+pub fn Inlays.part_tooltip(i: Inlays, index: u64, part: u64) -> str {
+    match i.part(index, part) {
+        .Some(p) => p.tooltip
+        .None => ""
+    }
+}
+
+/// All hover texts for a part hit, in the controller's order: the hint tooltip first (when
+/// non-empty), then the label part tooltip (when non-empty).
+pub fn Inlays.tooltips(i: Inlays, hit: PartHit) -> Vec<str> {
+    let out: Vec<str> = []
+    if hit.hint < i.hints.len() {
+        let tip = i.hints[hit.hint].tooltip.clone()
+        if !tip.is_empty() { out.push(tip) }
+    }
+    let p = i.part_tooltip(hit.hint, hit.part)
+    if !p.is_empty() { out.push(p) }
+    out
+}
+
+/// Tooltips joined by a newline for a single hover surface; empty when there are none.
+pub fn Inlays.tooltip_at(i: Inlays, hit: PartHit) -> str {
+    let tips = i.tooltips(hit)
+    let out = ""
+    for k in 0..tips.len() {
+        if k > 0u64 { out.push("\n") }
+        out.push(tips[k].clone())
+    }
+    out
+}
+
+/// Screen x of display cell column `cells` (in the original text grid, before hint shifts).
+pub fn x_of(lay: Layout, cells: u64) -> f32 {
+    lay.frame.x - lay.frame.left + cells.to_f32() * lay.frame.cell
+}
+
+/// Screen y of the top of row `row`.
+pub fn y_of(lay: Layout, row: u64) -> f32 {
+    lay.frame.y - lay.frame.top + row.to_f32() * lay.frame.row_h
+}
+
+pub fn Layout.is_empty(lay: Layout) -> bool { lay.items.is_empty() }
+
+pub fn Layout.len(lay: Layout) -> u64 { lay.items.len() }
+
+/// A copy of placed hint number `i` in layout order (row, anchor column, input index).
+pub fn Layout.item(lay: Layout, i: u64) -> Option<Placed> {
+    if i < lay.items.len() { .Some(lay.items[i].clone()) } else { .None }
+}
+
+/// The row's entry in the layout, or `.None` when the row has no hints.
+pub fn Layout.row_info(lay: Layout, row: u64) -> Option<RowInfo> {
+    let lo: u64 = 0
+    let hi = lay.rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let r = lay.rows[mid].row
+        if r == row { return .Some(lay.rows[mid]) }
+        if r < row { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// The placed hints of `row` in drawing order. Empty when the row has none.
+pub fn Layout.row_hints(lay: Layout, row: u64) -> Vec<Placed> {
+    let out: Vec<Placed> = []
+    if lay.row_info(row) is .Some(info) {
+        for i in info.first..info.first + info.count { out.push(lay.items[i].clone()) }
+    }
+    out
+}
+
+/// Cells inserted before text at display column `col` of `row`: the total width of that row's
+/// hints whose anchor column is at or before `col`. Text at `col` should be drawn at
+/// `col + shift_before(row, col)` cells so it flows after any hint anchored there.
+pub fn Layout.shift_before(lay: Layout, row: u64, col: u64) -> u64 {
+    let info = match lay.row_info(row) {
+        .Some(v) => v
+        .None => return 0u64
+    }
+    let total: u64 = 0
+    for i in info.first..info.first + info.count {
+        if lay.items[i].col <= col { total += lay.items[i].total_cells } else { break }
+    }
+    total
+}
+
+/// Input index of the visible hint under view point `(x, y)`, or `.None`. Only the box of a hint
+/// ([x, x + w) by [y, y + h), padding included) counts, so edges are half-open: the right or
+/// bottom edge of one hint belongs to the next hint or to nothing.
+pub fn Layout.hit(lay: Layout, x: f32, y: f32) -> Option<u64> {
+    let f = lay.frame
+    if f.w <= 0.0 || f.h <= 0.0 || f.row_h <= 0.0 { return .None }
+    if x < f.x || x >= f.x + f.w { return .None }
+    if y < f.y || y >= f.y + f.h { return .None }
+    let rel = y - f.y + f.top
+    if rel < 0.0 { return .None }
+    let row = (rel / f.row_h).to_u64()
+    let info = match lay.row_info(row) {
+        .Some(v) => v
+        .None => return .None
+    }
+    for i in info.first..info.first + info.count {
+        let p = lay.items[i]
+        if p.visible && x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h {
+            return .Some(p.index)
+        }
+    }
+    .None
+}
+
+/// The hint and label part under view point `(x, y)`. The point must be inside a placed part's
+/// text rectangle (padding cells and background padding belong to the hint box, not to any
+/// part), inside the visible frame, and on a visible hint row.
+pub fn Layout.hit_part(lay: Layout, x: f32, y: f32) -> Option<PartHit> {
+    let f = lay.frame
+    if f.w <= 0.0 || f.h <= 0.0 || f.row_h <= 0.0 { return .None }
+    if x < f.x || x >= f.x + f.w { return .None }
+    if y < f.y || y >= f.y + f.h { return .None }
+    let rel = y - f.y + f.top
+    if rel < 0.0 { return .None }
+    let row = (rel / f.row_h).to_u64()
+    let info = match lay.row_info(row) {
+        .Some(v) => v
+        .None => return .None
+    }
+    for i in info.first..info.first + info.count {
+        let p = lay.items[i]
+        if !p.visible { continue }
+        if y < p.y || y >= p.y + p.h { continue }
+        for k in 0..p.parts.len() {
+            let part = p.parts[k]
+            if x >= part.x && x < part.x + part.w {
+                return .Some(PartHit { hint: p.index, part: part.index })
+            }
+        }
+    }
+    .None
+}

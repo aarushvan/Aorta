@@ -1,0 +1,1174 @@
+/// VS Code 1.151.0 `platform/lifecycle` port.
+///
+/// Source of truth:
+/// - `upstream/vscode/src/vs/platform/lifecycle/common/lifecycle.ts` (`handleVetos`)
+/// - `upstream/vscode/src/vs/platform/lifecycle/electron-main/lifecycleMainService.ts`
+///   (`LifecycleMainPhase`, `ShutdownReason`, `LifecycleMainService`)
+/// - `upstream/vscode/src/vs/platform/window/electron-main/window.ts` (`UnloadReason`, `LoadReason`)
+///
+/// The upstream service is asynchronous because it drives Electron's `app` and `window` events.
+/// This port models the same state machine deterministically and synchronously: the host/tests
+/// invoke the Electron event entry points (`fire_before_quit`, `request_window_close`,
+/// `request_aux_window_close`, `window_will_load`) and the service records every emitted event,
+/// veto, close ordering and deferred shutdown joiner. No Electron, process or GUI is touched.
+///
+/// Mirrored behaviours:
+/// - monotonic lifecycle phase transitions with per-phase barriers (`when`) and the exact
+///   "Lifecycle cannot go backwards" rejection
+/// - `wasRestarted` resolved from and consumed from the `lifecycle.quitAndRestart` state marker
+/// - window registration and close handling: `close` is prevented, unload is attempted, veto
+///   leaves the window open, otherwise `onBeforeCloseWindow` fires before the window closes
+/// - unload always uses `QUIT` while a quit is requested, and unready windows unload without a veto
+/// - unload veto resolves a pending quit with veto and resets `quitRequested` / `willRestart`
+/// - `onBeforeShutdown` fires once per request before any window closes; `onWillShutdown` fires
+///   once with `QUIT` or `KILL`, waits for all `join`ed work, then flushes/closes state
+/// - macOS keeps running after the last window closes unless quit was requested
+/// - `kill` skips window unload/vetoes, fires `onWillShutdown(KILL)`, destroys all windows and
+///   records the exit code after shutdown joiners finish
+/// - `relaunch` builds args (`addArgs`, first-occurrence `removeArgs`), consults the relaunch
+///   handler at the `quit` event, and relaunches only when quit was not vetoed
+/// - auxiliary windows refuse their close event while quit is requested
+namespace aorta.history
+
+/// State-service key marking that the next startup is a restart.
+pub const QUIT_AND_RESTART_KEY: str = "lifecycle.quitAndRestart"
+
+/// Host platform subset that changes lifecycle behaviour (`isMacintosh` / `isWindows`).
+@derive(Copy, Eq, Show)
+pub enum LifecyclePlatform {
+    Windows,
+    Macintosh,
+    Linux,
+}
+
+pub fn lifecycle_platform_str(p: LifecyclePlatform) -> str {
+    match p {
+        .Windows => "windows"
+        .Macintosh => "macintosh"
+        .Linux => "linux"
+    }
+}
+
+/// Port of upstream `LifecycleMainPhase` (numeric values 1..4).
+@derive(Copy, Eq, Show)
+pub enum LifecycleMainPhase {
+    Starting,
+    Ready,
+    AfterWindowOpen,
+    Eventually,
+}
+
+pub fn lifecycle_main_phase_value(p: LifecycleMainPhase) -> u64 {
+    match p {
+        .Starting => 1u64
+        .Ready => 2u64
+        .AfterWindowOpen => 3u64
+        .Eventually => 4u64
+    }
+}
+
+pub fn lifecycle_main_phase_from_value(v: u64) -> Option<LifecycleMainPhase> {
+    match v {
+        1u64 => .Some(.Starting)
+        2u64 => .Some(.Ready)
+        3u64 => .Some(.AfterWindowOpen)
+        4u64 => .Some(.Eventually)
+        _ => .None
+    }
+}
+
+pub fn lifecycle_main_phase_str(p: LifecycleMainPhase) -> str {
+    match p {
+        .Starting => "Starting"
+        .Ready => "Ready"
+        .AfterWindowOpen => "AfterWindowOpen"
+        .Eventually => "Eventually"
+    }
+}
+
+/// Port of upstream `ShutdownReason` (QUIT = 1, KILL = 2).
+@derive(Copy, Eq, Show)
+pub enum ShutdownReason {
+    Quit,
+    Kill,
+}
+
+pub fn shutdown_reason_value(r: ShutdownReason) -> u64 {
+    match r {
+        .Quit => 1u64
+        .Kill => 2u64
+    }
+}
+
+pub fn shutdown_reason_str(r: ShutdownReason) -> str {
+    match r {
+        .Quit => "quit"
+        .Kill => "kill"
+    }
+}
+
+/// Port of upstream `UnloadReason` (CLOSE = 1, QUIT = 2, RELOAD = 3, LOAD = 4).
+@derive(Copy, Eq, Show)
+pub enum UnloadReason {
+    Close,
+    Quit,
+    Reload,
+    Load,
+}
+
+pub fn unload_reason_value(r: UnloadReason) -> u64 {
+    match r {
+        .Close => 1u64
+        .Quit => 2u64
+        .Reload => 3u64
+        .Load => 4u64
+    }
+}
+
+pub fn unload_reason_str(r: UnloadReason) -> str {
+    match r {
+        .Close => "close"
+        .Quit => "quit"
+        .Reload => "reload"
+        .Load => "load"
+    }
+}
+
+/// Port of upstream `LoadReason` (INITIAL = 1, LOAD = 2, RELOAD = 3).
+@derive(Copy, Eq, Show)
+pub enum LoadReason {
+    Initial,
+    Load,
+    Reload,
+}
+
+pub fn load_reason_value(r: LoadReason) -> u64 {
+    match r {
+        .Initial => 1u64
+        .Load => 2u64
+        .Reload => 3u64
+    }
+}
+
+/// Argument to the `onWillLoadWindow` event (upstream `WindowLoadEvent`).
+@derive(Eq, Show)
+pub struct WindowLoadEvent {
+    pub window_id: u64
+    pub workspace: Option<str>
+    pub reason: LoadReason
+}
+
+/// Event payload for `onWillShutdown`, including the ids joined by registered listeners.
+@derive(Eq, Show)
+pub struct WillShutdownEvent {
+    pub reason: ShutdownReason
+    pub joiner_ids: Vec<str>
+}
+
+/// Record of a relaunch handler call (`IRelaunchHandler.handleRelaunch`).
+@derive(Eq, Show)
+pub struct RelaunchCall {
+    pub add_args: Vec<str>
+    pub remove_args: Vec<str>
+    pub handled: bool
+}
+
+/// Result of the synchronous quit entry point. `.Pending` means `onWillShutdown` is waiting for
+/// at least one joined operation; the eventual result is exposed by `take_quit_resolution`.
+@derive(Copy, Eq, Show)
+pub enum QuitOutcome {
+    Completed,
+    Vetoed,
+    Pending,
+}
+
+/// Result of `kill`. `.Pending` means shutdown joiners must finish before windows are destroyed.
+@derive(Copy, Eq, Show)
+pub enum KillOutcome {
+    Exited,
+    Pending,
+}
+
+/// Auxiliary-window close event record.
+@derive(Copy, Eq, Show)
+pub struct AuxCloseRecord {
+    pub window_id: u64
+    pub prevented: bool
+}
+
+@derive(Eq, Show)
+priv struct LifecycleWindow {
+    id: u64
+    ready: bool
+    veto_unload: bool
+    closed: bool
+    destroyed: bool
+    close_requests: u64
+    vetoed_unloads: u64
+    will_unload_reasons: Vec<UnloadReason>
+}
+
+@derive(Eq, Show)
+priv struct WillShutdownJoiner {
+    id: str
+    done: bool
+}
+
+@derive(Eq, Show)
+priv struct WillShutdownListener {
+    joiner_ids: Vec<str>
+}
+
+@derive(Eq, Show)
+priv struct PendingRelaunch {
+    args: Vec<str>
+    add_args: Vec<str>
+    remove_args: Vec<str>
+}
+
+/// Port of upstream `LifecycleMainService` (minus the Electron IPC transport, which is replaced
+/// by the explicit `WindowState.veto_unload` flag and direct event entry points).
+pub struct LifecycleMainService {
+    priv platform: LifecyclePlatform
+
+    // phase + phaseWhen barriers
+    priv phase_value: u64 = 1u64
+    priv phase_waiters: Vec<u64> = []
+
+    // _quitRequested / _wasRestarted / _willRestart
+    priv quit_requested: bool = false
+    priv was_restarted: bool = false
+    priv will_restart: bool = false
+
+    // IStateService.QUIT_AND_RESTART_KEY model
+    priv restart_marker_present: bool = false
+
+    // event listeners / observed events
+    priv before_shutdown_listener_count: u64 = 0
+    priv will_shutdown_listeners: Vec<WillShutdownListener> = []
+    priv before_shutdown_fires: u64 = 0
+    priv will_shutdown_events: Vec<WillShutdownEvent> = []
+    priv will_load_events: Vec<WindowLoadEvent> = []
+    priv before_close_window_events: Vec<u64> = []
+
+    // windows
+    priv windows: Vec<LifecycleWindow> = []
+    priv window_counter: u64 = 0
+    priv window_to_close_request: Vec<u64> = []
+    priv aux_windows: Vec<u64> = []
+    priv aux_close_events: Vec<AuxCloseRecord> = []
+
+    // shutdown promise model
+    priv will_shutdown_started: bool = false
+    priv will_shutdown_settled: bool = false
+    priv pending_will_shutdown: bool = false
+    priv pending_joiners: Vec<WillShutdownJoiner> = []
+    priv state_close_count: u64 = 0
+
+    // quit promise model
+    priv pending_quit_exists: bool = false
+    priv pending_quit_resolution: Option<bool> = .None
+    priv quit_resolutions: Vec<bool> = []
+
+    // relaunch
+    priv process_args: Vec<str> = []
+    priv relaunch_handler: Option<bool> = .None
+    priv relaunch_handler_calls: Vec<RelaunchCall> = []
+    priv app_relaunch_calls: Vec<Vec<str>> = []
+    priv pending_relaunch: Option<PendingRelaunch> = .None
+
+    // kill
+    priv pending_kill: bool = false
+    priv pending_kill_code: Option<u64> = .None
+    priv exit_code: Option<u64> = .None
+    priv kill_count: u64 = 0
+    priv destroyed_window_count: u64 = 0
+
+    // app / window action logs
+    priv app_quit_calls: u64 = 0
+    priv reload_calls: Vec<u64> = []
+    priv closed_window_order: Vec<u64> = []
+    priv trace_log: Vec<str> = []
+}
+
+pub fn LifecycleMainService.new(restart_marker: bool, platform: LifecyclePlatform) -> LifecycleMainService {
+    let no_args: Vec<str> = []
+    LifecycleMainService.new_with_args(restart_marker, platform, no_args)
+}
+
+/// Creates the service with a modelled `process.argv.slice(1)` for `relaunch`.
+pub fn LifecycleMainService.new_with_args(restart_marker: bool, platform: LifecyclePlatform,
+    process_args: Vec<str>) -> LifecycleMainService {
+    let svc = LifecycleMainService {
+        platform,
+        process_args: process_args.clone(),
+    }
+    svc.resolve_restarted(restart_marker)
+    svc
+}
+
+/// Mirrors `resolveRestarted()`: reads the marker, and removes it immediately when found.
+priv fn LifecycleMainService.resolve_restarted(mut svc: LifecycleMainService, marker_in_state: bool) {
+    svc.was_restarted = marker_in_state
+    if marker_in_state {
+        svc.restart_marker_present = false
+        svc.trace_log.push("lifecycle: consumed quitAndRestart marker".clone())
+    } else {
+        svc.restart_marker_present = false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Observable state
+
+pub fn LifecycleMainService.phase(svc: LifecycleMainService) -> LifecycleMainPhase {
+    match lifecycle_main_phase_from_value(svc.phase_value) {
+        .Some(p) => p
+        .None => .Starting
+    }
+}
+
+pub fn LifecycleMainService.phase_value(svc: LifecycleMainService) -> u64 {
+    svc.phase_value
+}
+
+pub fn LifecycleMainService.quit_requested(svc: LifecycleMainService) -> bool {
+    svc.quit_requested
+}
+
+pub fn LifecycleMainService.was_restarted(svc: LifecycleMainService) -> bool {
+    svc.was_restarted
+}
+
+pub fn LifecycleMainService.will_restart(svc: LifecycleMainService) -> bool {
+    svc.will_restart
+}
+
+pub fn LifecycleMainService.restart_marker_present(svc: LifecycleMainService) -> bool {
+    svc.restart_marker_present
+}
+
+pub fn LifecycleMainService.window_counter(svc: LifecycleMainService) -> u64 {
+    svc.window_counter
+}
+
+pub fn LifecycleMainService.window_count(svc: LifecycleMainService) -> u64 {
+    svc.windows.len()
+}
+
+pub fn LifecycleMainService.before_shutdown_fires(svc: LifecycleMainService) -> u64 {
+    svc.before_shutdown_fires
+}
+
+pub fn LifecycleMainService.will_shutdown_events(svc: LifecycleMainService) -> Vec<WillShutdownEvent> {
+    svc.will_shutdown_events.clone()
+}
+
+pub fn LifecycleMainService.will_shutdown_started(svc: LifecycleMainService) -> bool {
+    svc.will_shutdown_started
+}
+
+pub fn LifecycleMainService.will_shutdown_settled(svc: LifecycleMainService) -> bool {
+    svc.will_shutdown_settled
+}
+
+pub fn LifecycleMainService.will_shutdown_pending(svc: LifecycleMainService) -> bool {
+    svc.pending_will_shutdown
+}
+
+pub fn LifecycleMainService.pending_joiner_ids(svc: LifecycleMainService) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in svc.pending_joiners {
+        if !j.done { out.push(j.id.clone()) }
+    }
+    out
+}
+
+pub fn LifecycleMainService.state_close_count(svc: LifecycleMainService) -> u64 {
+    svc.state_close_count
+}
+
+pub fn LifecycleMainService.quit_pending(svc: LifecycleMainService) -> bool {
+    svc.pending_quit_exists
+}
+
+/// Returns and clears the resolution of a quit that returned `.Pending`.
+pub fn LifecycleMainService.take_quit_resolution(mut svc: LifecycleMainService) -> Option<bool> {
+    let out = svc.pending_quit_resolution
+    svc.pending_quit_resolution = .None
+    out
+}
+
+pub fn LifecycleMainService.quit_resolutions(svc: LifecycleMainService) -> Vec<bool> {
+    svc.quit_resolutions.clone()
+}
+
+pub fn LifecycleMainService.will_load_events(svc: LifecycleMainService) -> Vec<WindowLoadEvent> {
+    svc.will_load_events.clone()
+}
+
+pub fn LifecycleMainService.before_close_window_events(svc: LifecycleMainService) -> Vec<u64> {
+    svc.before_close_window_events.clone()
+}
+
+pub fn LifecycleMainService.closed_window_order(svc: LifecycleMainService) -> Vec<u64> {
+    svc.closed_window_order.clone()
+}
+
+pub fn LifecycleMainService.reload_calls(svc: LifecycleMainService) -> Vec<u64> {
+    svc.reload_calls.clone()
+}
+
+pub fn LifecycleMainService.aux_close_events(svc: LifecycleMainService) -> Vec<AuxCloseRecord> {
+    svc.aux_close_events.clone()
+}
+
+pub fn LifecycleMainService.app_quit_calls(svc: LifecycleMainService) -> u64 {
+    svc.app_quit_calls
+}
+
+pub fn LifecycleMainService.relaunch_handler_calls(svc: LifecycleMainService) -> Vec<RelaunchCall> {
+    svc.relaunch_handler_calls.clone()
+}
+
+pub fn LifecycleMainService.app_relaunch_calls(svc: LifecycleMainService) -> Vec<Vec<str>> {
+    svc.app_relaunch_calls.clone()
+}
+
+pub fn LifecycleMainService.exit_code(svc: LifecycleMainService) -> Option<u64> {
+    svc.exit_code
+}
+
+pub fn LifecycleMainService.kill_count(svc: LifecycleMainService) -> u64 {
+    svc.kill_count
+}
+
+pub fn LifecycleMainService.destroyed_window_count(svc: LifecycleMainService) -> u64 {
+    svc.destroyed_window_count
+}
+
+pub fn LifecycleMainService.trace_log(svc: LifecycleMainService) -> Vec<str> {
+    svc.trace_log.clone()
+}
+
+pub fn LifecycleMainService.is_mac(svc: LifecycleMainService) -> bool {
+    svc.platform is .Macintosh
+}
+
+pub fn LifecycleMainService.is_windows(svc: LifecycleMainService) -> bool {
+    svc.platform is .Windows
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase transitions and barriers (`set phase`, `when`)
+
+/// Mirrors `set phase(value)`. Returns `.None` on success (including no-op same phase) and
+/// `.Some("Lifecycle cannot go backwards")` when `value` is lower than the current phase.
+pub fn LifecycleMainService.set_phase(mut svc: LifecycleMainService, phase: LifecycleMainPhase) -> Option<str> {
+    let value = lifecycle_main_phase_value(phase)
+    if value < svc.phase_value {
+        return .Some("Lifecycle cannot go backwards")
+    }
+    if svc.phase_value == value {
+        return .None
+    }
+    svc.trace_log.push("lifecycle (main): phase changed (value: ${value})")
+    svc.phase_value = value
+    // Upstream opens only the barrier keyed by the exact new phase.
+    let kept: Vec<u64> = []
+    let i: u64 = 0
+    while i < svc.phase_waiters.len() {
+        let waiting_phase = svc.phase_waiters[i]
+        if waiting_phase == value {
+            svc.trace_log.push("lifecycle: phase barrier opened (${value})")
+        } else {
+            kept.push(waiting_phase)
+        }
+        i += 1u64
+    }
+    svc.phase_waiters = kept
+    .None
+}
+
+/// Mirrors `when(phase)`: returns true immediately when the phase has already been reached;
+/// otherwise registers a waiter and returns false until `set_phase` reaches that exact phase.
+pub fn LifecycleMainService.when(mut svc: LifecycleMainService, phase: LifecycleMainPhase) -> bool {
+    let target = lifecycle_main_phase_value(phase)
+    if target <= svc.phase_value {
+        return true
+    }
+    let found = false
+    for w in svc.phase_waiters {
+        if w == target { found = true }
+    }
+    if !found {
+        svc.phase_waiters.push(target)
+    }
+    false
+}
+
+pub fn LifecycleMainService.is_waiting(svc: LifecycleMainService, phase: LifecycleMainPhase) -> bool {
+    let target = lifecycle_main_phase_value(phase)
+    for w in svc.phase_waiters {
+        if w == target { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Listener registration
+
+/// Registers an `onBeforeShutdown` listener. Returns the listener count.
+pub fn LifecycleMainService.add_before_shutdown_listener(mut svc: LifecycleMainService) -> u64 {
+    svc.before_shutdown_listener_count += 1u64
+    svc.before_shutdown_listener_count
+}
+
+/// Registers an `onWillShutdown` listener that joins the given ids when shutdown fires.
+pub fn LifecycleMainService.add_will_shutdown_listener(mut svc: LifecycleMainService,
+    joiner_ids: Vec<str>) -> u64 {
+    svc.will_shutdown_listeners.push(WillShutdownListener { joiner_ids: joiner_ids.clone() })
+    svc.will_shutdown_listeners.len()
+}
+
+pub fn LifecycleMainService.before_shutdown_listener_count(svc: LifecycleMainService) -> u64 {
+    svc.before_shutdown_listener_count
+}
+
+// ---------------------------------------------------------------------------------------------
+// Window registration / load / unload / close
+
+/// Mirrors `registerWindow(window)`: tracks the window count and makes the window known.
+/// Returns false when a window with the same id is already registered.
+pub fn LifecycleMainService.register_window(mut svc: LifecycleMainService, id: u64,
+    ready: bool) -> bool {
+    for w in svc.windows {
+        if w.id == id { return false }
+    }
+    svc.windows.push(LifecycleWindow {
+        id,
+        ready,
+        veto_unload: false,
+        closed: false,
+        destroyed: false,
+        close_requests: 0u64,
+        vetoed_unloads: 0u64,
+        will_unload_reasons: [],
+    })
+    svc.window_counter += 1u64
+    svc.trace_log.push("lifecycle: window registered ${id}".clone())
+    true
+}
+
+pub fn LifecycleMainService.register_aux_window(mut svc: LifecycleMainService, id: u64) -> bool {
+    for w in svc.aux_windows {
+        if w == id { return false }
+    }
+    svc.aux_windows.push(id)
+    svc.trace_log.push("lifecycle: aux window registered ${id}".clone())
+    true
+}
+
+pub fn LifecycleMainService.window_is_registered(svc: LifecycleMainService, id: u64) -> bool {
+    for w in svc.windows {
+        if w.id == id { return true }
+    }
+    false
+}
+
+pub fn LifecycleMainService.window_is_closed(svc: LifecycleMainService, id: u64) -> bool {
+    for w in svc.windows {
+        if w.id == id { return w.closed }
+    }
+    false
+}
+
+pub fn LifecycleMainService.window_is_destroyed(svc: LifecycleMainService, id: u64) -> bool {
+    for w in svc.windows {
+        if w.id == id { return w.destroyed }
+    }
+    false
+}
+
+pub fn LifecycleMainService.window_is_ready(svc: LifecycleMainService, id: u64) -> bool {
+    for w in svc.windows {
+        if w.id == id { return w.ready }
+    }
+    false
+}
+
+pub fn LifecycleMainService.set_window_ready(mut svc: LifecycleMainService, id: u64, ready: bool) -> bool {
+    for i in 0..svc.windows.len() {
+        if svc.windows[i].id == id {
+            svc.windows[i].ready = ready
+            return true
+        }
+    }
+    false
+}
+
+/// Test/renderer hook controlling whether `onBeforeUnload` replies cancel (veto) for this window.
+pub fn LifecycleMainService.set_window_veto_unload(mut svc: LifecycleMainService, id: u64,
+    veto: bool) -> bool {
+    for i in 0..svc.windows.len() {
+        if svc.windows[i].id == id {
+            svc.windows[i].veto_unload = veto
+            return true
+        }
+    }
+    false
+}
+
+pub fn LifecycleMainService.window_will_unload_reasons(svc: LifecycleMainService,
+    id: u64) -> Vec<UnloadReason> {
+    for w in svc.windows {
+        if w.id == id { return w.will_unload_reasons.clone() }
+    }
+    []
+}
+
+pub fn LifecycleMainService.window_close_requests(svc: LifecycleMainService, id: u64) -> u64 {
+    for w in svc.windows {
+        if w.id == id { return w.close_requests }
+    }
+    0u64
+}
+
+pub fn LifecycleMainService.window_vetoed_unloads(svc: LifecycleMainService, id: u64) -> u64 {
+    for w in svc.windows {
+        if w.id == id { return w.vetoed_unloads }
+    }
+    0u64
+}
+
+/// Mirrors `window.onWillLoad` forwarding to `onWillLoadWindow`.
+pub fn LifecycleMainService.window_will_load(mut svc: LifecycleMainService, id: u64,
+    workspace: Option<str>, reason: LoadReason) {
+    svc.will_load_events.push(WindowLoadEvent {
+        window_id: id,
+        workspace: workspace.clone(),
+        reason,
+    })
+}
+
+/// Mirrors `unload(window, reason)`: unready windows unload immediately without a veto; ready
+/// windows consult the renderer's before-unload veto, then record the will-unload reason.
+pub fn LifecycleMainService.unload(mut svc: LifecycleMainService, window_id: u64,
+    reason: UnloadReason) -> bool {
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < svc.windows.len() {
+        if svc.windows[i].id == window_id {
+            idx = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    match idx {
+        .None => return false
+        .Some(wi) => {
+            if !svc.windows[wi].ready {
+                return false
+            }
+            let effective = if svc.quit_requested { UnloadReason.Quit } else { reason }
+            let veto = svc.windows[wi].veto_unload
+            svc.trace_log.push("Lifecycle#unload() - window ID ${window_id}".clone())
+            if veto {
+                svc.windows[wi].vetoed_unloads += 1u64
+                svc.trace_log.push("Lifecycle#unload() - veto in renderer (window ID ${window_id})".clone())
+                return svc.handle_window_unload_veto()
+            }
+            svc.windows[wi].will_unload_reasons.push(effective)
+            return false
+        }
+    }
+}
+
+/// Mirrors `handleWindowUnloadVeto(true)`: resolves a pending quit with veto and resets flags.
+priv fn LifecycleMainService.handle_window_unload_veto(mut svc: LifecycleMainService) -> bool {
+    svc.resolve_pending_quit(true)
+    svc.quit_requested = false
+    svc.will_restart = false
+    true
+}
+
+priv fn LifecycleMainService.resolve_pending_quit(mut svc: LifecycleMainService, veto: bool) {
+    if svc.pending_quit_exists {
+        svc.pending_quit_exists = false
+        svc.pending_quit_resolution = .Some(veto)
+        svc.quit_resolutions.push(veto)
+    }
+}
+
+/// Mirrors `reload(window, cli)`: unloads with `RELOAD` and reloads only when not vetoed.
+pub fn LifecycleMainService.reload(mut svc: LifecycleMainService, window_id: u64) -> bool {
+    let veto = svc.unload(window_id, UnloadReason.Reload)
+    if !veto {
+        svc.reload_calls.push(window_id)
+        svc.trace_log.push("Lifecycle#reload() - window ID ${window_id}".clone())
+    }
+    veto
+}
+
+/// Mirrors Electron's `win.on('close')`, including the acknowledged second close:
+/// 1. preventDefault; 2. `unload(window, CLOSE)`; 3. veto leaves window open;
+/// 4. otherwise mark close requested, fire `onBeforeCloseWindow`, close the window, and let the
+///    `closed` listener decrement the counter and (when appropriate) fire `onWillShutdown`.
+/// Returns true when the close was vetoed.
+pub fn LifecycleMainService.request_window_close(mut svc: LifecycleMainService, window_id: u64) -> bool {
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < svc.windows.len() {
+        if svc.windows[i].id == window_id {
+            idx = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    match idx {
+        .None => return false
+        .Some(wi) => {
+            if svc.windows[wi].closed || svc.windows[wi].destroyed {
+                return false
+            }
+            // The window already acknowledged to be closed.
+            if svc.window_to_close_request_remove(window_id) {
+                svc.close_window_now(wi)
+                return false
+            }
+            svc.windows[wi].close_requests += 1u64
+            svc.trace_log.push("Lifecycle#window.on('close') - window ID ${window_id}".clone())
+            let veto = svc.unload(window_id, UnloadReason.Close)
+            if veto {
+                let _ = svc.window_to_close_request_remove(window_id)
+                return true
+            }
+            svc.window_to_close_request.push(window_id)
+            svc.trace_log.push("Lifecycle#onBeforeCloseWindow.fire() - window ID ${window_id}".clone())
+            svc.before_close_window_events.push(window_id)
+            // window.close(): Electron re-emits 'close' with the acknowledgement, then 'closed'.
+            let _ = svc.window_to_close_request_remove(window_id)
+            svc.close_window_now(wi)
+            false
+        }
+    }
+}
+
+priv fn LifecycleMainService.window_to_close_request_remove(mut svc: LifecycleMainService,
+    window_id: u64) -> bool {
+    let found = false
+    let kept: Vec<u64> = []
+    for id in svc.window_to_close_request {
+        if id == window_id && !found {
+            found = true
+        } else {
+            kept.push(id)
+        }
+    }
+    svc.window_to_close_request = kept
+    found
+}
+
+/// Mirrors the `closed` listener: marks closed, decrements windowCounter, clears listeners, and
+/// fires `onWillShutdown(QUIT)` when the last window closed (unless macOS without quit request).
+priv fn LifecycleMainService.close_window_now(mut svc: LifecycleMainService, wi: u64) {
+    if svc.windows[wi].closed || svc.windows[wi].destroyed { return }
+    let id = svc.windows[wi].id
+    svc.windows[wi].closed = true
+    svc.closed_window_order.push(id)
+    if svc.window_counter > 0u64 {
+        svc.window_counter -= 1u64
+    }
+    svc.trace_log.push("Lifecycle#window.on('closed') - window ID ${id}".clone())
+    if svc.window_counter == 0u64 && (!svc.is_mac() || svc.quit_requested) {
+        let _ = svc.fire_on_will_shutdown(ShutdownReason.Quit)
+    }
+}
+
+/// Mirrors `registerAuxWindow`'s close handler: while quit is requested, auxiliary windows
+/// prevent their close event so state can still be stored on shutdown.
+pub fn LifecycleMainService.request_aux_window_close(mut svc: LifecycleMainService,
+    id: u64) -> bool {
+    let prevented = svc.quit_requested
+    svc.aux_close_events.push(AuxCloseRecord { window_id: id, prevented })
+    if prevented {
+        svc.trace_log.push("Lifecycle#auxWindow.on('close') - preventDefault() because quit requested".clone())
+    }
+    prevented
+}
+
+// ---------------------------------------------------------------------------------------------
+// onBeforeShutdown / onWillShutdown
+
+/// Mirrors Electron's `app.on('before-quit')` listener. Returns true if it fired this time
+/// (upstream ignores duplicate before-quit events once `quitRequested` is set).
+pub fn LifecycleMainService.fire_before_quit(mut svc: LifecycleMainService) -> bool {
+    if svc.quit_requested {
+        return false
+    }
+    svc.trace_log.push("Lifecycle#app.on(before-quit)".clone())
+    svc.quit_requested = true
+    svc.before_shutdown_fires += 1u64
+    svc.trace_log.push("Lifecycle#onBeforeShutdown.fire()".clone())
+    if svc.is_mac() && svc.window_counter == 0u64 {
+        let _ = svc.fire_on_will_shutdown(ShutdownReason.Quit)
+    }
+    true
+}
+
+/// Mirrors `fireOnWillShutdown(reason)`. Starts once; returns false when shutdown was already
+/// started. Registered listeners contribute their joiner ids; with no joiners the shutdown
+/// settles synchronously (state closed), otherwise it remains pending until every joiner finishes.
+pub fn LifecycleMainService.fire_on_will_shutdown(mut svc: LifecycleMainService,
+    reason: ShutdownReason) -> bool {
+    if svc.will_shutdown_started {
+        return false
+    }
+    svc.will_shutdown_started = true
+    svc.trace_log.push("Lifecycle#onWillShutdown.fire()".clone())
+    let ids: Vec<str> = []
+    let li: u64 = 0
+    while li < svc.will_shutdown_listeners.len() {
+        let ji_count = svc.will_shutdown_listeners[li].joiner_ids.len()
+        let ji: u64 = 0
+        while ji < ji_count {
+            let id = svc.will_shutdown_listeners[li].joiner_ids[ji].clone()
+            ids.push(id.clone())
+            svc.pending_joiners.push(WillShutdownJoiner { id: id.clone(), done: false })
+            ji += 1u64
+        }
+        li += 1u64
+    }
+    svc.will_shutdown_events.push(WillShutdownEvent { reason, joiner_ids: ids.clone() })
+    if svc.pending_joiners.len() == 0u64 {
+        svc.settle_will_shutdown()
+    } else {
+        svc.pending_will_shutdown = true
+        svc.trace_log.push("Lifecycle#onWillShutdown - waiting for ${svc.pending_joiners.len()} joiners".clone())
+    }
+    true
+}
+
+/// Marks a pending joiner complete. Returns false when no unfinished joiner with this id exists.
+pub fn LifecycleMainService.complete_will_shutdown_joiner(mut svc: LifecycleMainService,
+    id: str) -> bool {
+    let found = false
+    let i: u64 = 0
+    while i < svc.pending_joiners.len() {
+        if !found && !svc.pending_joiners[i].done && svc.pending_joiners[i].id == id {
+            svc.pending_joiners[i].done = true
+            found = true
+            svc.trace_log.push("Lifecycle#onWillShutdown - end '${id}'".clone())
+        }
+        i += 1u64
+    }
+    if found && svc.pending_will_shutdown && svc.all_joiners_done() {
+        svc.settle_will_shutdown()
+    }
+    found
+}
+
+/// Convenience for tests: completes every unfinished joiner in registration order.
+pub fn LifecycleMainService.complete_all_will_shutdown_joiners(mut svc: LifecycleMainService) -> u64 {
+    let n = 0u64
+    let count = svc.pending_joiners.len()
+    let i: u64 = 0
+    while i < count {
+        if !svc.pending_joiners[i].done {
+            let id = svc.pending_joiners[i].id.clone()
+            if svc.complete_will_shutdown_joiner(id) { n += 1u64 }
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn LifecycleMainService.all_joiners_done(svc: LifecycleMainService) -> bool {
+    for j in svc.pending_joiners {
+        if !j.done { return false }
+    }
+    true
+}
+
+/// Settles shutdown: all joiners done, state closed/flushed, pending quit resolved without veto,
+/// deferred relaunch fired, and deferred kill completed.
+priv fn LifecycleMainService.settle_will_shutdown(mut svc: LifecycleMainService) {
+    if !svc.pending_will_shutdown && svc.will_shutdown_settled { return }
+    svc.pending_will_shutdown = false
+    svc.will_shutdown_settled = true
+    svc.state_close_count += 1u64
+    svc.trace_log.push("Lifecycle#onWillShutdown - state service closed".clone())
+
+    svc.resolve_pending_quit(false)
+
+    // `quit` event listener: relaunch after quit (unless vetoed, which never settles here).
+    match svc.pending_relaunch.clone() {
+        .Some(pr) => {
+            svc.pending_relaunch = .None
+            svc.fire_relaunch_event(pr.args, pr.add_args, pr.remove_args)
+        }
+        .None => {}
+    }
+
+    if svc.pending_kill {
+        let code = svc.pending_kill_code
+        svc.pending_kill_code = .None
+        svc.finish_kill(code)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quit / update restart
+
+/// Mirrors `doQuit(willRestart)`: returning an existing pending quit promise is represented by
+/// `.Pending`. With no veto and no joiners this runs the complete quit cascade synchronously:
+/// before-quit → close each live window in registration order (unload/close events) →
+/// window-all-closed → onWillShutdown(QUIT) → state close.
+pub fn LifecycleMainService.quit(mut svc: LifecycleMainService, will_restart: bool) -> QuitOutcome {
+    if svc.pending_quit_exists {
+        svc.trace_log.push("Lifecycle#quit() - returning pending quit promise".clone())
+        return .Pending
+    }
+    svc.pending_quit_resolution = .None
+    svc.trace_log.push("Lifecycle#quit() - begin (willRestart: ${will_restart})".clone())
+    if will_restart {
+        svc.will_restart = true
+        svc.restart_marker_present = true
+        svc.trace_log.push("lifecycle: state.setItem(${QUIT_AND_RESTART_KEY}, true)".clone())
+    }
+    svc.pending_quit_exists = true
+
+    // app.quit() begins with before-quit.
+    let _ = svc.fire_before_quit()
+    svc.app_quit_calls += 1u64
+    svc.trace_log.push("Lifecycle#quit() - calling app.quit()".clone())
+
+    // Electron closes each opened window; any veto cancels the quit.
+    let i: u64 = 0
+    while i < svc.windows.len() {
+        let id = svc.windows[i].id
+        if !svc.windows[i].closed && !svc.windows[i].destroyed {
+            let vetoed = svc.request_window_close(id)
+            if vetoed {
+                // handle_window_unload_veto already resolved the pending quit with veto.
+                return .Vetoed
+            }
+        }
+        i += 1u64
+    }
+
+    // windows/Linux or macOS-with-no-windows: if no window closed callback fired shutdown yet,
+    // will-quit still fires onWillShutdown(QUIT).
+    if !svc.will_shutdown_started {
+        let _ = svc.fire_on_will_shutdown(ShutdownReason.Quit)
+    }
+
+    if svc.will_shutdown_settled {
+        // If settlement happened during fire, resolve pending quit (already done) and return.
+        if svc.pending_quit_exists {
+            svc.resolve_pending_quit(false)
+        }
+        .Completed
+    } else {
+        .Pending
+    }
+}
+
+/// Update-coordination alias: an update restart is `quit(true)` so `willRestart` is true and the
+/// `lifecycle.quitAndRestart` marker is stored for the next launch.
+pub fn LifecycleMainService.restart_for_update(mut svc: LifecycleMainService) -> QuitOutcome {
+    svc.quit(true)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Relaunch
+
+pub fn LifecycleMainService.set_relaunch_handler(mut svc: LifecycleMainService, handles: bool) {
+    svc.relaunch_handler = .Some(handles)
+}
+
+pub fn LifecycleMainService.clear_relaunch_handler(mut svc: LifecycleMainService) {
+    svc.relaunch_handler = .None
+}
+
+/// Mirrors `relaunch(options)`: builds the process args, arranges the app `quit` listener, then
+/// quits with `willRestart = true`. On veto the listener is removed and nothing relaunches.
+pub fn LifecycleMainService.relaunch(mut svc: LifecycleMainService, add_args: Vec<str>,
+    remove_args: Vec<str>) -> QuitOutcome {
+    svc.trace_log.push("Lifecycle#relaunch()".clone())
+    let args = build_relaunch_args(svc.process_args, add_args.clone(), remove_args.clone())
+    let outcome = svc.quit(true)
+    match outcome {
+        .Vetoed => .Vetoed
+        .Completed => {
+            svc.fire_relaunch_event(args, add_args, remove_args)
+            .Completed
+        }
+        .Pending => {
+            svc.pending_relaunch = .Some(PendingRelaunch {
+                args,
+                add_args: add_args.clone(),
+                remove_args: remove_args.clone(),
+            })
+            .Pending
+        }
+    }
+}
+
+/// Builds `args` like upstream: slice base, append addArgs, remove the first occurrence of each
+/// removeArgs entry.
+pub fn build_relaunch_args(base_args: Vec<str>, add_args: Vec<str>,
+    remove_args: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = base_args.clone()
+    for a in add_args {
+        args.push(a.clone())
+    }
+    for a in remove_args {
+        let idx: Option<u64> = .None
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == a {
+                idx = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        match idx {
+            .Some(at) => {
+                let next: Vec<str> = []
+                let j: u64 = 0
+                while j < args.len() {
+                    if j != at { next.push(args[j].clone()) }
+                    j += 1u64
+                }
+                args = next
+            }
+            .None => {}
+        }
+    }
+    args
+}
+
+priv fn LifecycleMainService.fire_relaunch_event(mut svc: LifecycleMainService, args: Vec<str>,
+    add_args: Vec<str>, remove_args: Vec<str>) {
+    match svc.relaunch_handler {
+        .Some(handled) => {
+            svc.relaunch_handler_calls.push(RelaunchCall {
+                add_args: add_args.clone(),
+                remove_args: remove_args.clone(),
+                handled,
+            })
+            if !handled {
+                svc.trace_log.push("Lifecycle#relaunch() - calling app.relaunch()".clone())
+                svc.app_relaunch_calls.push(args.clone())
+            }
+        }
+        .None => {
+            svc.trace_log.push("Lifecycle#relaunch() - calling app.relaunch()".clone())
+            svc.app_relaunch_calls.push(args.clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Kill
+
+/// Mirrors `kill(code)`: does not fire before-shutdown or window unload/vetoes; fires
+/// `onWillShutdown(KILL)`, waits for joiners, destroys every open window without unloading, and
+/// records the app exit code. Returns `.Pending` while shutdown joiners are still running.
+pub fn LifecycleMainService.kill(mut svc: LifecycleMainService, code: Option<u64>) -> KillOutcome {
+    svc.trace_log.push("Lifecycle#kill()".clone())
+    let _ = svc.fire_on_will_shutdown(ShutdownReason.Kill)
+    if svc.pending_will_shutdown {
+        svc.pending_kill = true
+        svc.pending_kill_code = code
+        return .Pending
+    }
+    if !svc.will_shutdown_settled {
+        // Shutdown was already started and is still pending (should be covered above), or an
+        // earlier quit left it unsettled.
+        svc.pending_kill = true
+        svc.pending_kill_code = code
+        return .Pending
+    }
+    svc.finish_kill(code)
+    .Exited
+}
+
+priv fn LifecycleMainService.finish_kill(mut svc: LifecycleMainService,
+    code: Option<u64>) {
+    svc.pending_kill = false
+    // Destroy every opened window without an unload/veto chance.
+    let i: u64 = 0
+    while i < svc.windows.len() {
+        if !svc.windows[i].destroyed && !svc.windows[i].closed {
+            svc.windows[i].destroyed = true
+            svc.windows[i].closed = true
+            if svc.window_counter > 0u64 {
+                svc.window_counter -= 1u64
+            }
+            svc.destroyed_window_count += 1u64
+            svc.trace_log.push("Lifecycle#kill() - destroyed window ${svc.windows[i].id}".clone())
+        } else if !svc.windows[i].destroyed && svc.windows[i].closed {
+            svc.windows[i].destroyed = true
+        }
+        i += 1u64
+    }
+    svc.exit_code = .Some(match code { .Some(c) => c, .None => 0u64 })
+    svc.kill_count += 1u64
+    svc.trace_log.push("Lifecycle#kill() - app.exit()".clone())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared veto handling from `common/lifecycle.ts`
+
+/// Pure port of `handleVetos`: an immediate `true` wins immediately; asynchronous failures are
+/// treated as a veto and reported through `errored` indices. This sync model expresses each
+/// entry as a `VetoInput` (immediate, resolved, rejected).
+@derive(Copy, Eq, Show)
+pub enum VetoInput {
+    ImmediateFalse,
+    ImmediateTrue,
+    ResolvedFalse,
+    ResolvedTrue,
+    Rejected,
+}
+
+@derive(Eq, Show)
+pub struct VetoResult {
+    pub vetoed: bool
+    pub errored_indices: Vec<u64>,
+    pub short_circuited: bool,
+}
+
+pub fn handle_vetos(vetos: Vec<VetoInput>) -> VetoResult {
+    let errored: Vec<u64> = []
+    let lazy = false
+    let i: u64 = 0
+    while i < vetos.len() {
+        match vetos[i] {
+            .ImmediateTrue => {
+                return VetoResult {
+                    vetoed: true,
+                    errored_indices: errored,
+                    short_circuited: true,
+                }
+            }
+            .Rejected => {
+                errored.push(i)
+                lazy = true
+            }
+            .ResolvedTrue => {
+                lazy = true
+            }
+            .ResolvedFalse => {}
+            .ImmediateFalse => {}
+        }
+        i += 1u64
+    }
+    VetoResult {
+        vetoed: lazy,
+        errored_indices: errored,
+        short_circuited: false,
+    }
+}

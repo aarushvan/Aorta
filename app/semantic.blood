@@ -1,0 +1,452 @@
+/// LSP semantic token highlighting (`aorta.semantic`) and incremental Blood syntax
+/// highlighting (`aorta.highlight`) integration for the editor surface.
+///
+/// All state kept on `App` is plain owned `std.Storable` data. Replies are decoded and
+/// validated strictly against the document revision and legend; stale or invalid replies
+/// are discarded without mutating the active token layer.
+namespace aorta.app
+
+/// Semantic token state kept inside `App` (`std.Storable`).
+pub struct SemanticDoc {
+    pub enabled: bool = true
+    pub legend: Option<aorta.semantic.Legend> = .None
+    pub can_delta: bool = false
+    pub enc: aorta.semantic.Encoding = .Utf16
+    /// Raw server base for delta replies; kept across local edits until replaced or reset.
+    pub state: aorta.semantic.State = aorta.semantic.State {}
+    /// Validated byte ranges for `(placed_buf, placed_rev)` only.
+    pub placed: Vec<aorta.semantic.Placed> = []
+    pub placed_buf: u64 = 0
+    pub placed_rev: u64 = 0
+    /// In-flight LSP request tracking.
+    pub requested_buf: u64 = 0
+    pub requested_rev: u64 = 0
+    pub ticket: Option<u64> = .None
+    /// Incremental Blood lexer cache used with `aorta.semantic.merge_rows`.
+    pub hl: Option<aorta.highlight.Highlight> = .None
+    pub hl_buf: u64 = 0
+    pub hl_rev: u64 = 0
+}
+
+pub fn SemanticDoc.new() -> SemanticDoc { SemanticDoc {} }
+
+/// Map the LSP client's negotiated position encoding onto `aorta.semantic.Encoding`.
+pub fn sem_encoding(enc: aorta.lsp.Encoding) -> aorta.semantic.Encoding {
+    match enc {
+        .Utf8 => .Utf8
+        .Utf16 => .Utf16
+        .Utf32 => .Utf32
+    }
+}
+
+/// Map `aorta.highlight.Tone` to the app theme's `ToneId`.
+pub fn sem_tone_id(t: aorta.highlight.Tone) -> aorta.themes.ToneId {
+    match t {
+        .Plain => .Plain
+        .Keyword => .Keyword
+        .Type => .Type
+        .Number => .Number
+        .StringLit => .StringLit
+        .Comment => .Comment
+        .Operator => .Operator
+    }
+}
+
+/// Reset all semantic token and lexer state (called on folder change or server stop).
+pub fn App.sem_reset(mut s: App) {
+    s.sem = SemanticDoc.new()
+}
+
+/// Clear cached semantic tokens and highlight state for the current document while keeping
+/// the server legend and encoding.
+pub fn App.sem_clear_buffer(mut s: App) {
+    s.sem.state = aorta.semantic.State.new()
+    s.sem.placed.clear()
+    s.sem.placed_buf = 0
+    s.sem.placed_rev = 0
+    s.sem.requested_buf = 0
+    s.sem.requested_rev = 0
+    s.sem.ticket = .None
+    s.sem.hl = .None
+    s.sem.hl_buf = 0
+    s.sem.hl_rev = 0
+}
+
+/// Install a semantic token legend directly (used by capability capture and tests).
+pub fn App.sem_set_legend(mut s: App, move legend: aorta.semantic.Legend, can_delta: bool, enc: aorta.semantic.Encoding) {
+    s.sem.legend = .Some(move legend)
+    s.sem.can_delta = can_delta
+    s.sem.enc = enc
+}
+
+/// Capture `semanticTokensProvider` legend, delta flag and encoding from the LSP client.
+pub fn App.sem_capture_caps(mut s: App) {
+    if !s.lsp.started || !(s.lsp.client.status() is .Ready) { return }
+    let raw = s.lsp.client.semantic_legend_json()
+    if raw.is_empty() {
+        if s.sem.legend.is_some() { s.sem_reset() }
+        return
+    }
+    let parsed = std.json.Value.parse(raw) ?? .Null
+    match aorta.semantic.Legend.parse(parsed) {
+        .Ok(legend) => {
+            s.sem.legend = .Some(move legend)
+            s.sem.can_delta = s.lsp.client.semantic_delta()
+            s.sem.enc = sem_encoding(s.lsp.client.enc())
+        }
+        .Err(_) => {
+            s.sem.legend = .None
+            s.sem.can_delta = false
+        }
+    }
+}
+
+/// Invalidate validated byte ranges when the active document changes. The delta base in
+/// `s.sem.state` is kept so the next `.../full/delta` reply can apply cleanly.
+pub fn App.sem_document_changed(mut s: App, path: str, rev: u64) {
+    if s.buf_index_of_path(path) is .Some(i) {
+        let id = s.bufs[i].id
+        if s.sem.placed_buf == id && s.sem.placed_rev != rev {
+            s.sem.placed.clear()
+            s.sem.placed_rev = 0
+            s.sem.ticket = .None
+        }
+    }
+}
+
+/// Drop semantic token state when the tracked document is closed.
+pub fn App.sem_closed_path(mut s: App, path: str) {
+    if s.buf_index_of_path(path) is .Some(i) {
+        let id = s.bufs[i].id
+        if s.sem.placed_buf == id || s.sem.hl_buf == id {
+            s.sem_clear_buffer()
+        }
+    }
+}
+
+/// Incrementally update the cached `aorta.highlight.Highlight` for `buf_id` after a byte
+/// splice `[lo, hi)` -> `inserted`. Returns true when the highlight cache was updated.
+pub fn App.sem_apply_edit(mut s: App, buf_id: u64, lo: u64, hi: u64, inserted: str) -> bool {
+    if s.sem.hl_buf != buf_id { return false }
+    let .Some(hl) = s.sem.hl.clone() else { return false }
+    let changed = hl.replace(lo, hi, inserted)
+    s.sem.hl = .Some(move hl)
+    if s.index_of(buf_id) is .Some(i) {
+        s.sem.hl_rev = s.bufs[i].rev()
+    }
+    changed
+}
+
+/// Ensure `s.sem.hl` matches the active buffer when it is a Blood buffer or holds semantic
+/// tokens, so `aorta.semantic.merge_rows` can overlay tokens onto the incremental lexer.
+pub fn App.sem_sync_highlight(mut s: App) {
+    if !s.has_file() || !s.sem.enabled { return }
+    let b = s.bufs[s.active]
+    let need_hl = (b.lang == "blood" && s.sem_has_tokens_for(b))
+    if !need_hl { return }
+    let rev = b.rev()
+    if s.sem.hl.is_some() && s.sem.hl_buf == b.id && s.sem.hl_rev == rev { return }
+    s.sem.hl = .Some(aorta.highlight.Highlight.new(b.full_text()))
+    s.sem.hl_buf = b.id
+    s.sem.hl_rev = rev
+}
+
+/// Decode, validate and commit a JSON semantic tokens reply (`data` or `edits`) for `(buf_id, rev)`.
+/// On a stale revision or any fault, returns `false` and clears the active placed overlay.
+pub fn App.sem_receive_json(mut s: App, buf_id: u64, rev: u64, json_text: str) -> bool {
+    if !s.sem.enabled { return false }
+    let .Some(legend) = s.sem.legend.clone() else { return false }
+    let .Some(i) = s.index_of(buf_id) else { return false }
+    if s.bufs[i].rev() != rev { return false }
+    let v = std.json.Value.parse(json_text) ?? .Null
+    let text = s.bufs[i].full_text()
+    if s.sem.placed_buf != buf_id {
+        s.sem.state = aorta.semantic.State.new()
+        s.sem.placed.clear()
+        s.sem.placed_buf = buf_id
+    }
+    match s.sem.state.receive_json(v, text.clone(), s.sem.enc, legend) {
+        .Ok(placed) => {
+            s.sem.placed = move placed
+            s.sem.placed_buf = buf_id
+            s.sem.placed_rev = rev
+            if s.bufs[i].lang == "blood" {
+                s.sem.hl = .Some(aorta.highlight.Highlight.new(move text))
+                s.sem.hl_buf = buf_id
+                s.sem.hl_rev = rev
+            }
+            true
+        }
+        .Err(_) => {
+            s.sem.state = aorta.semantic.State.new()
+            s.sem.placed.clear()
+            s.sem.placed_rev = 0
+            false
+        }
+    }
+}
+
+/// Request semantic tokens for the active open file when the server offers them and the
+/// current revision has not been requested or populated yet.
+pub fn App.sem_poll_request(mut s: App, now: u64) {
+    if !s.sem.enabled || !s.lsp.started || !s.lsp.client.offers(.SemanticTokens) { return }
+    if !s.has_file() || s.is_welcome_active() || s.is_trust_active() { return }
+    if s.sem.legend.is_none() { s.sem_capture_caps() }
+    if s.sem.legend.is_none() { return }
+    let b = s.bufs[s.active]
+    let .Some(path) = b.path.clone() else { return }
+    let rev = b.rev()
+    if s.sem.placed_buf == b.id && s.sem.placed_rev == rev { return }
+    if s.sem.ticket.is_some() && s.sem.requested_buf == b.id && s.sem.requested_rev == rev { return }
+    let prev_id: Option<str> = if s.sem.can_delta && s.sem.state.has_base && s.sem.placed_buf == b.id {
+        s.sem.state.result_id.clone()
+    } else {
+        .None
+    }
+    if s.lsp.client.ask(path, .SemanticTokens { previous_id: prev_id }, now) is .Some(ticket) {
+        s.sem.ticket = .Some(ticket)
+        s.sem.requested_buf = b.id
+        s.sem.requested_rev = rev
+    }
+}
+
+/// True when validated semantic tokens are ready for buffer `b`'s current revision.
+pub fn App.sem_has_tokens_for(s: App, b: Buffer) -> bool {
+    s.sem.enabled && s.sem.legend.is_some()
+        && s.sem.placed_buf == b.id && s.sem.placed_rev == b.rev()
+        && !s.sem.placed.is_empty()
+}
+
+/// Resolve `(rgb, font_bits)` for a semantic token using the active theme's
+/// `semanticTokenColors` rules first, falling back to `aorta.semantic.tone_of` palette tones.
+pub fn App.sem_style_for_token(s: App, kind: u64, mods: u64, lang: str) -> (u32, u32) {
+    let fallback_fg = s.pal.text.to_u32()
+    let .Some(legend) = s.sem.legend.clone() else { return (fallback_fg, 0u32) }
+    let name = legend.type_name(kind)
+    let mod_names = legend.modifier_names(mods)
+    let resolved = s.syntax_theme.semantic_style(name, mod_names, lang)
+    let fg = if resolved.fg != aorta.textmate.STYLE_NONE {
+        resolved.fg
+    } else {
+        let tone = aorta.semantic.tone_of(legend, kind)
+        if tone is .Plain { fallback_fg } else { s.pal.tone(sem_tone_id(tone)).to_u32() }
+    }
+    let font = if resolved.font != aorta.textmate.FONT_NONE {
+        resolved.font
+    } else {
+        0u32
+    }
+    (fg, font)
+}
+
+/// Convert a semantic token run `[lo, hi)` (row-relative) into a `textmate.Span` for `surface_draw_row`.
+priv fn sem_span(start: u64, end: u64, fg: u32, font: u32) -> aorta.textmate.Span {
+    aorta.textmate.Span { start, end, dark: fg, light: fg, scope: 0u32, font, dyn: 0u32, path: 0u32, bracket: 0u32 }
+}
+
+/// Overlay validated semantic tokens onto row `row` (document byte span `[a, z)`), writing
+/// row-relative `aorta.textmate.Span` entries into `out`.
+///
+/// For Blood buffers with an up-to-date `aorta.highlight.Highlight` cache, merges via
+/// `aorta.semantic.merge_rows`. Otherwise overlays semantic spans directly onto `base_rich`
+/// (splitting overlapped TextMate spans so semantic tokens always win).
+/// Returns true when `out` was populated and should be passed to `surface_draw_row`.
+pub fn App.sem_overlay_row(
+    s: App,
+    b: Buffer,
+    row: u64,
+    a: u64,
+    z: u64,
+    base_rich: [aorta.textmate.Span],
+    mut out: Vec<aorta.textmate.Span>,
+) -> bool {
+    if !s.sem_has_tokens_for(b) || z <= a { return false }
+    out.clear()
+    if b.lang == "blood" && s.sem.hl_buf == b.id && s.sem.hl_rev == b.rev() {
+        if s.sem.hl is .Some(hl) {
+            let runs: Vec<aorta.semantic.Run> = []
+            let count = aorta.semantic.merge_rows(hl, row, row + 1u64, s.sem.placed, mut runs)
+            if count == 0u64 { return false }
+            for run in runs {
+                if run.end <= a || run.start >= z { continue }
+                let lo = (if run.start > a { run.start } else { a }) - a
+                let hi = (if run.end < z { run.end } else { z }) - a
+                if hi <= lo { continue }
+                match run.style {
+                    .Lexer { tone } => {
+                        let fg = s.pal.tone(sem_tone_id(tone)).to_u32()
+                        out.push(sem_span(lo, hi, fg, 0u32))
+                    }
+                    .Semantic { kind, mods } => {
+                        let (fg, font) = s.sem_style_for_token(kind, mods, b.lang)
+                        out.push(sem_span(lo, hi, fg, font))
+                    }
+                }
+            }
+            return !out.is_empty()
+        }
+    }
+    // Generic path: overlay semantic tokens on top of `base_rich` (TextMate spans), clipping
+    // any base span overlapped by a semantic token.
+    let sem_row: Vec<aorta.textmate.Span> = []
+    for p in s.sem.placed {
+        if p.end <= a { continue }
+        if p.start >= z { break }
+        let lo = (if p.start > a { p.start } else { a }) - a
+        let hi = (if p.end < z { p.end } else { z }) - a
+        if hi <= lo { continue }
+        let (fg, font) = s.sem_style_for_token(p.token.kind, p.token.mods, b.lang)
+        sem_row.push(sem_span(lo, hi, fg, font))
+    }
+    if sem_row.is_empty() { return false }
+    let bi: u64 = 0
+    let si: u64 = 0
+    let pos: u64 = 0
+    while bi < base_rich.len() || si < sem_row.len() {
+        if si >= sem_row.len() {
+            let br = base_rich[bi]
+            let s0 = if pos > br.start { pos } else { br.start }
+            if s0 < br.end {
+                out.push(aorta.textmate.Span { start: s0, end: br.end, dark: br.dark, light: br.light, scope: br.scope, font: br.font, dyn: br.dyn, path: br.path, bracket: br.bracket })
+            }
+            bi += 1
+            continue
+        }
+        let sp = sem_row[si]
+        if bi >= base_rich.len() {
+            out.push(sp)
+            si += 1
+            continue
+        }
+        let br = base_rich[bi]
+        if pos < br.start { pos = br.start }
+        if pos >= br.end { bi += 1; continue }
+        if sp.end <= pos {
+            out.push(sp)
+            si += 1
+            continue
+        }
+        if sp.start >= br.end {
+            out.push(aorta.textmate.Span { start: pos, end: br.end, dark: br.dark, light: br.light, scope: br.scope, font: br.font, dyn: br.dyn, path: br.path, bracket: br.bracket })
+            bi += 1
+            pos = br.end
+            continue
+        }
+        if sp.start > pos {
+            out.push(aorta.textmate.Span { start: pos, end: sp.start, dark: br.dark, light: br.light, scope: br.scope, font: br.font, dyn: br.dyn, path: br.path, bracket: br.bracket })
+            pos = sp.start
+            continue
+        }
+        out.push(sp)
+        si += 1
+        while bi < base_rich.len() && base_rich[bi].end <= sp.end { bi += 1 }
+        pos = sp.end
+    }
+    !out.is_empty()
+}
+
+// ---- Tests ----
+
+test "semantic tokens decode, validate, merge with Blood highlight, and resolve theme styles" {
+    let s = App {}
+    let src = "fn demo(count: u64) {\n    let x = count\n}\n"
+    s.bufs.push(Buffer.new(1, .Some("C:\\proj\\demo.blood"), "demo.blood", src.clone()))
+    let b = s.bufs[0]
+    let rev = b.rev()
+
+    let legend = aorta.semantic.Legend {
+        types: ["function", "parameter", "variable", "keyword"]
+        modifiers: ["declaration", "readonly"]
+    }
+    s.sem_set_legend(move legend, true, .Utf16)
+
+    // Wire a custom semanticTokenColors rule into the active TextMate matcher.
+    let sem_rules: Vec<aorta.vscode.SemanticRule> = [
+        aorta.vscode.SemanticRule {
+            selector: "parameter"
+            foreground: .Some(aorta.vscode.Color { r: 0xAA, g: 0xBB, b: 0xCC, a: 255 })
+            background: .None
+            font_style: .Some("italic")
+        }
+    ]
+    s.syntax_theme = aorta.textmate.ThemeMatcher.from_parts([], sem_rules, "Test", 0xEEEEEEu32)
+
+    // Tokens: line 0 col 3 len 4 ("demo", function+decl), line 0 col 8 len 5 ("count", param),
+    // line 1 col 12 len 5 ("count", param).
+    let full_json = "{\"resultId\":\"v1\",\"data\":[0,3,4,0,1, 0,5,5,1,0, 1,12,5,1,0]}"
+    assert s.sem_receive_json(b.id, rev, full_json)
+    assert s.sem_has_tokens_for(b)
+    assert s.sem.state.result_id == .Some("v1")
+    assert s.sem.hl.is_some() && s.sem.hl_buf == b.id && s.sem.hl_rev == rev
+
+    // Semantic token style picks semanticTokenColors rule (0xAABBCC, italic=1).
+    let (fg, font) = s.sem_style_for_token(1u64, 0u64, "blood")
+    assert fg == 0xAABBCCu32 && font == 1u32
+
+    // Row 0 overlay merges semantic tokens with Blood highlight lexer runs.
+    let (a0, z0) = b.row_span(0)
+    let out0: Vec<aorta.textmate.Span> = []
+    assert s.sem_overlay_row(b, 0u64, a0, z0, [], mut out0)
+    let saw_kw = false
+    let saw_param = false
+    for sp in out0 {
+        if sp.start == 0u64 && sp.end == 2u64 { saw_kw = true }
+        if sp.start == 8u64 && sp.end == 13u64 && sp.dark == 0xAABBCCu32 && sp.font == 1u32 { saw_param = true }
+    }
+    assert saw_kw && saw_param
+
+    // Stale revision reply is rejected without disturbing current overlay.
+    assert !s.sem_receive_json(b.id, rev + 1u64, "{\"resultId\":\"v2\",\"data\":[]}")
+    assert s.sem.state.result_id == .Some("v1")
+
+    // Delta reply applies cleanly against base "v1".
+    let delta_json = "{\"resultId\":\"v2\",\"edits\":[{\"start\":10,\"deleteCount\":5,\"data\":[1,12,5,2,2]}]}"
+    assert s.sem_receive_json(b.id, rev, delta_json)
+    assert s.sem.state.result_id == .Some("v2")
+    assert s.sem.placed.len() == 3u64 && s.sem.placed[2].token.kind == 2u64
+
+    // Local edit invalidates placed overlay while preserving delta base.
+    s.bufs[0].insert("x")
+    s.sem_document_changed("C:\\proj\\demo.blood", s.bufs[0].rev())
+    assert !s.sem_has_tokens_for(s.bufs[0])
+    assert s.sem.state.has_base
+}
+
+test "semantic overlay splits TextMate base spans cleanly so semantic tokens win" {
+    let s = App {}
+    let src = "let alpha = beta\n"
+    s.bufs.push(Buffer.new(1, .Some("C:\\proj\\a.rs"), "a.rs", src))
+    let b = s.bufs[0]
+    let legend = aorta.semantic.Legend { types: ["variable"], modifiers: [] }
+    s.sem_set_legend(move legend, false, .Utf16)
+    let sem_rules: Vec<aorta.vscode.SemanticRule> = [
+        aorta.vscode.SemanticRule {
+            selector: "variable"
+            foreground: .Some(aorta.vscode.Color { r: 0x11, g: 0x22, b: 0x33, a: 255 })
+            background: .None
+            font_style: .None
+        }
+    ]
+    s.syntax_theme = aorta.textmate.ThemeMatcher.from_parts([], sem_rules, "Test", 0xEEEEEEu32)
+    assert s.sem_receive_json(b.id, b.rev(), "{\"data\":[0,4,5,0,0]}")
+    // Single wide TextMate span [0, 16) split around semantic token [4, 9).
+    let base: Vec<aorta.textmate.Span> = [sem_span(0u64, 16u64, 0x999999u32, 0u32)]
+    let out: Vec<aorta.textmate.Span> = []
+    assert s.sem_overlay_row(b, 0u64, 0u64, 16u64, base, mut out)
+    assert out.len() == 3u64
+    assert out[0].start == 0u64 && out[0].end == 4u64 && out[0].dark == 0x999999u32
+    assert out[1].start == 4u64 && out[1].end == 9u64 && out[1].dark == 0x112233u32
+    assert out[2].start == 9u64 && out[2].end == 16u64 && out[2].dark == 0x999999u32
+}
+
+test "incremental Blood highlight replaces cleanly in App state" {
+    let s = App {}
+    s.bufs.push(Buffer.new(1, .Some("C:\\proj\\h.blood"), "h.blood", "let a = 1\nlet b = 2\n"))
+    let b = s.bufs[0]
+    let legend = aorta.semantic.Legend { types: ["variable"], modifiers: [] }
+    s.sem_set_legend(move legend, false, .Utf16)
+    assert s.sem_receive_json(b.id, b.rev(), "{\"data\":[0,4,1,0,0]}")
+    assert s.sem.hl is .Some(h0) && h0.rows() == 3u64
+    assert s.sem_apply_edit(b.id, 8u64, 9u64, "42")
+    assert s.sem.hl is .Some(h1) && h1.text() == "let a = 42\nlet b = 2\n"
+}

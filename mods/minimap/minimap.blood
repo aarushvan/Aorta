@@ -1,0 +1,337 @@
+/// Document overview rows for the minimap: deterministic, byte-oriented downsampling of
+/// lines into indent, ink density, extent, token count and dominant line kind, plus viewport
+/// and pointer mapping for rendering and input.
+///
+/// Everything here is pure computation over a `str` and plain integers. Columns are byte
+/// columns (a tab advances to the next multiple of `TAB_COLS`; every other non-whitespace
+/// byte counts as one column), which keeps the scan safe on any UTF-8 and fast on large files.
+namespace aorta.minimap
+
+/// Default target height in map rows and default width in columns.
+pub const DEFAULT_ROWS: u64 = 96
+pub const DEFAULT_COLS: u64 = 48
+/// Tab stop width in columns, matching the editor's `TAB_COLS`.
+pub const TAB_COLS: u64 = 4
+
+/// Coarse colour class of a line or block. Ranked Blank < Comment < String < Code, and a block
+/// takes the highest rank of any line it covers.
+@derive(Copy, Eq, Show)
+pub enum Kind { Blank, Comment, String, Code }
+
+/// One minimap row summarizing one or more document rows.
+@derive(Copy, Eq, Show)
+pub struct Block {
+    /// First document row covered, 0-based.
+    pub first: u64
+    /// Number of document rows covered (always at least 1).
+    pub lines: u64
+    /// Width in columns the block was measured against; `indent`, `extent` and `fill` are <= cols.
+    pub cols: u64
+    /// Smallest leading indent among non-blank lines, clamped to cols; 0 when every line is blank.
+    pub indent: u64
+    /// Largest column just past the last non-whitespace byte among its lines, clamped to cols.
+    pub extent: u64
+    /// Mean non-whitespace columns per line, rounded up and clamped to cols (bar length).
+    pub fill: u64
+    /// Total non-whitespace runs (tokens) over all lines in the block.
+    pub tokens: u64
+    /// Dominant kind: highest-ranked kind among the lines covered.
+    pub kind: Kind
+}
+
+/// Cached minimap for one document. `rows` and `cols` are public configuration; the rest is
+/// cache state maintained by `sync`. Every field is plain data, so `Minimap` meets
+/// `std.Storable` and fits in the `S` type of `ui.app.Runner.next`.
+pub struct Minimap {
+    /// Target map rows; 0 is treated as 1. A document shorter than this gets one block per row.
+    pub rows: u64 = DEFAULT_ROWS
+    /// Width in columns used to clamp indent, extent and fill; 0 is treated as 1.
+    pub cols: u64 = DEFAULT_COLS
+    rev: u64 = 0
+    built: bool = false
+    built_rows: u64 = 0
+    built_cols: u64 = 0
+    rows_total: u64 = 0
+    items: Vec<Block> = []
+}
+
+/// An empty, unbuilt minimap with the default 96 x 48 configuration.
+pub fn Minimap.new() -> Minimap { Minimap {} }
+
+/// An unbuilt minimap with explicit target rows and columns.
+pub fn Minimap.with(rows: u64, cols: u64) -> Minimap { Minimap { rows, cols } }
+
+/// Rank used to pick a block's dominant kind.
+priv fn rank(k: Kind) -> u64 {
+    match k {
+        .Blank => 0
+        .Comment => 1
+        .String => 2
+        .Code => 3
+    }
+}
+
+priv fn kind_at(text: str, i: u64, n: u64) -> Kind {
+    if i >= n { return .Blank }
+    let c = text.byte(i)
+    if c == 47u8 {
+        if i + 1 < n {
+            let d = text.byte(i + 1)
+            if d == 47u8 || d == 42u8 { return .Comment }
+        }
+        return .Code
+    }
+    if c == 35u8 { return .Comment }
+    if c == 45u8 {
+        if i + 1 < n && text.byte(i + 1) == 45u8 { return .Comment }
+        return .Code
+    }
+    if c == 60u8 {
+        if i + 3 < n && text.byte(i + 1) == 33u8 && text.byte(i + 2) == 45u8 && text.byte(i + 3) == 45u8 {
+            return .Comment
+        }
+        return .Code
+    }
+    if c == 42u8 {
+        if i + 1 >= n { return .Comment }
+        let d = text.byte(i + 1)
+        if d == 32u8 || d == 9u8 || d == 47u8 { return .Comment }
+        return .Code
+    }
+    if c == 34u8 || c == 39u8 || c == 96u8 { return .String }
+    .Code
+}
+
+/// Classify one line (without its newline) from its first non-whitespace bytes.
+///
+/// - Blank: only spaces, tabs, CR or empty.
+/// - Comment: starts with `//`, `/*`, `#`, `--`, `<!--`, `*/`, a lone `*`, or `*` followed by
+///   space, tab or `/`.
+/// - String: starts with `"`, `'` or a backtick.
+/// - Code: anything else, including `*ptr`, `-x`, `/ x` and `;` statements.
+pub fn kind_of(line: str) -> Kind {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 { i += 1 } else { break }
+    }
+    kind_at(line, i, n)
+}
+
+/// Running totals for the block being filled.
+@derive(Copy)
+priv struct Acc {
+    lines: u64 = 0
+    ink: u64 = 0
+    tokens: u64 = 0
+    indent: u64 = 0
+    nonblank: bool = false
+    extent: u64 = 0
+    kind: Kind = .Blank
+}
+
+priv fn Acc.add(mut a: Acc, indent: u64, ink: u64, extent: u64, tokens: u64, kind: Kind, cols: u64) {
+    a.lines += 1
+    a.ink += ink
+    a.tokens += tokens
+    let ci = if indent > cols { cols } else { indent }
+    let ce = if extent > cols { cols } else { extent }
+    if kind != .Blank {
+        if !a.nonblank || ci < a.indent { a.indent = ci }
+        a.nonblank = true
+    }
+    if ce > a.extent { a.extent = ce }
+    if rank(kind) > rank(a.kind) { a.kind = kind }
+}
+
+priv fn Acc.finish(a: Acc, first: u64, cols: u64) -> Block {
+    let fill = (a.ink + a.lines - 1) / a.lines
+    Block {
+        first, lines: a.lines, cols
+        indent: if a.nonblank { a.indent } else { 0 }
+        extent: a.extent
+        fill: if fill > cols { cols } else { fill }
+        tokens: a.tokens
+        kind: a.kind
+    }
+}
+
+/// Rebuild `m` only when `rev`, `rows` or `cols` differ from the cached build, or after
+/// `invalidate`. Returns true when the blocks were rebuilt.
+///
+/// The caller owns the meaning of `rev`: pass a value that changes whenever `text` changes
+/// (for a `ui.doc.Document`, `doc.rev()`). One rebuild is two linear scans of the bytes: one
+/// to count rows, one to measure every line into its block; nothing is rescanned per block.
+pub fn Minimap.sync(mut m: Minimap, text: str, rev: u64) -> bool {
+    let rows = if m.rows == 0 { 1 } else { m.rows }
+    let cols = if m.cols == 0 { 1 } else { m.cols }
+    if m.built && m.rev == rev && m.built_rows == rows && m.built_cols == cols { return false }
+
+    let n = text.len()
+    let rows_total: u64 = std.bytes.count_byte(text, 10u8) + 1u64
+    let want = if rows < rows_total { rows } else { rows_total }
+    let items = Vec.with_capacity<Block>(want)
+
+    let acc = Acc {}
+    let cur: u64 = 0
+    let next_row: u64 = 0
+    let pos: u64 = 0
+    let row: u64 = 0
+    while row < rows_total {
+        let start = pos
+        let end = std.bytes.find_byte(text, start, n, 10u8)
+        let line_end = if end > start && text.byte(end - 1) == 13u8 { end - 1 } else { end }
+
+        let i = start
+        let col: u64 = 0
+        let indent: u64 = 0
+        let ink: u64 = 0
+        let extent: u64 = 0
+        let tokens: u64 = 0
+        let first_nb: u64 = line_end
+        let content = false
+        let token = false
+        while i < line_end {
+            let c = text.byte(i)
+            if c == 9u8 {
+                col += TAB_COLS - col % TAB_COLS
+                token = false
+            } else if c == 32u8 || c == 13u8 {
+                col += 1
+                token = false
+            } else {
+                if !content {
+                    content = true
+                    indent = col
+                    first_nb = i
+                }
+                col += 1
+                ink += 1
+                extent = col
+                if !token {
+                    tokens += 1
+                    token = true
+                }
+            }
+            i += 1
+        }
+        let kind = kind_at(text, first_nb, line_end)
+
+        let bucket = row * want / rows_total
+        if bucket != cur {
+            items.push(acc.finish(next_row, cols))
+            acc = Acc {}
+            next_row = row
+            cur = bucket
+        }
+        acc.add(indent, ink, extent, tokens, kind, cols)
+
+        pos = if end < n { end + 1 } else { end }
+        row += 1
+    }
+    items.push(acc.finish(next_row, cols))
+
+    m.items = items
+    m.rev = rev
+    m.rows_total = rows_total
+    m.built_rows = rows
+    m.built_cols = cols
+    m.built = true
+    true
+}
+
+/// Drop the cached blocks so the next `sync` rebuilds even if the revision is unchanged.
+pub fn Minimap.invalidate(mut m: Minimap) {
+    m.built = false
+}
+
+/// The computed blocks, in document order. Empty until the first `sync`.
+pub fn Minimap.blocks(m: Minimap) -> [Block] { m.items.view_of() }
+
+/// Number of computed blocks (0 before the first `sync`).
+pub fn Minimap.len(m: Minimap) -> u64 { m.items.len() }
+
+/// Number of map rows currently computed; equals `len()`.
+pub fn Minimap.map_rows(m: Minimap) -> u64 { m.items.len() }
+
+/// Document rows in the text last synced (0 before the first `sync`).
+pub fn Minimap.doc_rows(m: Minimap) -> u64 { m.rows_total }
+
+/// Whether blocks match the last synced text, revision and configuration.
+pub fn Minimap.is_built(m: Minimap) -> bool { m.built }
+
+/// The block at `map_row` (0-based), or `.None` when unbuilt or out of range.
+pub fn Minimap.at(m: Minimap, map_row: u64) -> Option<Block> {
+    if map_row < m.items.len() { .Some(m.items[map_row]) } else { .None }
+}
+
+/// Map row that shows `doc_row`: `doc_row * map_rows / doc_rows`, clamped to the last map row.
+/// Returns 0 when unbuilt.
+pub fn Minimap.row_of(m: Minimap, doc_row: u64) -> u64 {
+    if !m.built || m.items.is_empty() { return 0 }
+    let last = m.rows_total - 1
+    let r = if doc_row > last { last } else { doc_row }
+    r * m.items.len() / m.rows_total
+}
+
+/// First document row covered by `map_row`, clamped to the last block. Returns 0 when unbuilt.
+pub fn Minimap.doc_row_at(m: Minimap, map_row: u64) -> u64 {
+    if !m.built || m.items.is_empty() { return 0 }
+    let last = m.items.len() - 1
+    let r = if map_row > last { last } else { map_row }
+    m.items[r].first
+}
+
+/// The band of map rows covered by document rows `top .. top + visible`, as `(start, end)`
+/// with `end` exclusive, for highlighting the viewport. Uses the last synced document.
+pub fn Minimap.band(m: Minimap, top: u64, visible: u64) -> (u64, u64) {
+    if !m.built || m.items.is_empty() { return (0, 0) }
+    viewport(top, visible, m.rows_total, m.items.len())
+}
+
+/// Document top row that brings the map row under pointer offset `y` (pixels from the top of
+/// the minimap, height `height`) to the top of the editor, clamped so the viewport does not
+/// run past the end. Pass the editor's visible row count as `visible`. Returns 0 when unbuilt.
+pub fn Minimap.scroll_to(m: Minimap, y: f32, height: f32, visible: u64) -> u64 {
+    if !m.built || m.items.is_empty() { return 0 }
+    let mr = hit(m.items.len(), y, height)
+    clamp_top(m.doc_row_at(mr), visible, m.rows_total)
+}
+
+/// Map row index (0..map_rows) under pointer offset `y` in a minimap `height` pixels tall.
+/// Off-map and degenerate inputs clamp to 0 or the last row; 0 when `map_rows` is 0.
+pub fn hit(map_rows: u64, y: f32, height: f32) -> u64 {
+    if map_rows == 0 || height <= 0.0 { return 0 }
+    if y <= 0.0 { return 0 }
+    if y >= height { return map_rows - 1 }
+    let r = (y / height * map_rows.to_f32()).to_u64()
+    if r >= map_rows { map_rows - 1 } else { r }
+}
+
+/// Clamp a document row so a viewport of `visible` rows starting there stays inside a document
+/// of `doc_rows` rows. A viewport as tall as the document, or a document of 0 rows, gives 0.
+pub fn clamp_top(doc_row: u64, visible: u64, doc_rows: u64) -> u64 {
+    if doc_rows == 0 { return 0 }
+    let max = if visible >= doc_rows { 0 } else { doc_rows - visible }
+    let r = if doc_row > doc_rows - 1 { doc_rows - 1 } else { doc_row }
+    if r > max { max } else { r }
+}
+
+/// Band of map rows `(start, end)` (end exclusive) covering document rows
+/// `top .. top + visible` in a document of `doc_rows` rows drawn as `map_rows` map rows.
+///
+/// `map_rows` is clamped to `doc_rows` (a short document uses one map row per line).
+/// `top` past the end is pulled back to the last row. `visible == 0` gives an empty band at
+/// `start`; otherwise the band always covers at least one map row and is clamped to the map.
+pub fn viewport(top: u64, visible: u64, doc_rows: u64, map_rows: u64) -> (u64, u64) {
+    if doc_rows == 0 || map_rows == 0 { return (0, 0) }
+    let m = if map_rows < doc_rows { map_rows } else { doc_rows }
+    let first = if top < doc_rows { top } else { doc_rows - 1 }
+    let start = first * m / doc_rows
+    if visible == 0 { return (start, start) }
+    let last_excl = if visible > doc_rows - first { doc_rows } else { first + visible }
+    let raw = (last_excl * m + doc_rows - 1) / doc_rows
+    let end = if raw <= start { start + 1 } else if raw > m { m } else { raw }
+    (start, end)
+}

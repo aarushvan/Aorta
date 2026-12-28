@@ -1,0 +1,688 @@
+/// One repository: discovery, status, and the actions that change it.
+namespace aorta.git
+
+pub struct Repo {
+    git: Git
+    /// Top of the working tree, as Git reports it.
+    root: str
+    /// The folder the editor opened, and where it sits below `root` ("" or "sub/dir/").
+    folder: str
+    prefix: str
+    /// `-c` overrides that keep reads from starting programs named by an untrusted repository.
+    priv guards: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Head {
+    /// Branch name, or a short commit id when detached.
+    branch: str
+    detached: bool = false
+    /// The branch has no commits yet.
+    unborn: bool = false
+    upstream: Option<str> = .None
+    ahead: u64 = 0
+    behind: u64 = 0
+    /// An upstream is configured but no longer exists.
+    gone: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Group { Conflicted, Staged, Changed, Untracked }
+
+@derive(Eq, Show)
+pub struct FileItem {
+    /// Path from the repository root, with `/` separators.
+    path: str
+    /// Old path of a rename or copy.
+    orig: Option<str> = .None
+    /// Git's status letter in this group: M, A, D, R, C, T, U or ?.
+    code: u8
+}
+
+@derive(Eq, Show)
+pub struct Status {
+    head: Head
+    conflicted: Vec<FileItem> = []
+    staged: Vec<FileItem> = []
+    changed: Vec<FileItem> = []
+    untracked: Vec<FileItem> = []
+}
+
+@derive(Eq, Show)
+pub struct Branch { name: str, current: bool, upstream: Option<str> = .None }
+
+/// Find the repository that holds `folder`. `trusted` is the user's answer about this folder; without
+/// it, filter programs named in the repository's own config stay off while reading.
+pub fn discover(g: Git, folder: str, trusted: bool) -> Repo needs { std.sys.Process } fails { Problem } {
+    let r = g.run(folder, .Read, ["rev-parse", "--show-toplevel"])?
+    if r.code != 0u8 {
+        if r.err.contains("not a git repository") || r.err.contains("must be run in a work tree") { fail .NoRepo }
+        fail .Failed { message: r.message() }
+    }
+    let root = one_line(r.text()?)
+    if root.is_empty() { fail .NoRepo }
+    let prefix = one_line(g.ok(folder, .Read, ["rev-parse", "--show-prefix"])?.text()?)
+    let guards = if trusted { [] } else { filter_guards(g, folder)? }
+    Repo { git: g.clone(), root, folder: folder.clone(), prefix, guards }
+}
+
+/// Drop the one newline Git ends a line with. A path may itself end in spaces.
+fn one_line(s: str) -> str {
+    let n = s.len()
+    if n > 0 && s.byte(n - 1) == 10u8 { n -= 1 }
+    s[0..n].clone()
+}
+
+priv fn filter_guards(g: Git, folder: str) -> Vec<str> needs { std.sys.Process } fails { Problem } {
+    let r = g.run(folder, .Read, ["config", "--null", "--show-scope", "--name-only", "--get-regexp", "^filter\\."])?
+    // Code 1 means no such keys.
+    if r.code == 1u8 { return [] }
+    if r.code != 0u8 { fail .Failed { message: r.message() } }
+    let out: Vec<str> = []
+    let fields = r.text()?.split("\0")
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let mine = fields[i] == "local" || fields[i] == "worktree"
+        let key = fields[i + 1].clone()
+        i += 2
+        if !mine { continue }
+        if key.contains("=") { fail .Failed { message: "This repository's filter settings cannot be read safely." } }
+        let low = std.text.ascii_lower_str(key)
+        out.push("-c")
+        if low.ends_with(".required") { out.push("$key=false") } else { out.push("$key=") }
+    }
+    out
+}
+
+fn Repo.read(r: Repo, args: Vec<str>) -> Ran needs { std.sys.Process } fails { Problem } {
+    let all = r.guards.clone()
+    for a in args { all.push(a.clone()) }
+    r.git.run(r.root, .Read, all)?
+}
+
+/// Exact paths: `*`, `[` and a leading `:` in a file name mean themselves.
+fn Repo.write_paths(r: Repo, args: Vec<str>, paths: Vec<str>) needs { std.sys.Process } fails { Problem } {
+    // Windows limits a command line to 32767 characters.
+    let at: u64 = 0
+    while at < paths.len() {
+        let all: Vec<str> = ["--literal-pathspecs"]
+        for a in args { all.push(a.clone()) }
+        all.push("--")
+        let size: u64 = 0
+        while at < paths.len() && (size == 0 || size + paths[at].len() < 16_000) {
+            size += paths[at].len() + 3
+            all.push(paths[at].clone())
+            at += 1
+        }
+        let _ = r.git.ok(r.root, .Write, all)?
+    }
+}
+
+/// Repository path for a file the editor has open, or `.None` when it lies outside.
+pub fn Repo.rel(r: Repo, file: str) -> Option<str> {
+    if under(r.folder, file) is .Some(rest) { return .Some("${r.prefix}$rest") }
+    under(r.root, file)
+}
+
+priv fn under(dir: str, file: str) -> Option<str> {
+    let win = std.os.target() is .Windows
+    let d = if win { dir.replace("\\", "/") } else { dir.clone() }
+    let f = if win { file.replace("\\", "/") } else { file.clone() }
+    if !d.ends_with("/") { d.push("/") }
+    if f.len() <= d.len() || !f.is_char_boundary(d.len()) { return .None }
+    let head = f[0..d.len()].clone()
+    let same = head == d || (win && std.text.lower(head) == std.text.lower(d))
+    if same { .Some(f[d.len()..f.len()].clone()) } else { .None }
+}
+
+/// Full path for a repository path.
+pub fn Repo.abs(r: Repo, rel: str) -> str {
+    let base = if r.root.ends_with("/") { r.root.clone() } else { "${r.root}/" }
+    base.push(rel)
+    if std.os.target() is .Windows { base.replace("/", "\\") } else { base }
+}
+
+// ---- Status ----
+
+priv fn parse_head(line: str) -> Head {
+    for lead in ["No commits yet on ", "Initial commit on "] {
+        if line.starts_with(lead) {
+            let name = line[lead.len()..line.len()].clone()
+            let cut = name.find("...") ?? name.len()
+            return Head { branch: name[0..cut].clone(), unborn: true }
+        }
+    }
+    if line == "HEAD (no branch)" { return Head { branch: "", detached: true } }
+    // A branch name holds neither spaces nor "..".
+    let names_end = line.find(" [") ?? line.len()
+    let names = line[0..names_end].clone()
+    let h = Head { branch: names.clone() }
+    if (try names.find("...")) is .Ok(dots) {
+        h.branch = names[0..dots].clone()
+        h.upstream = .Some(names[dots + 3..names.len()].clone())
+    }
+    if names_end + 2 < line.len() && line.ends_with("]") {
+        let note = line[names_end + 2..line.len() - 1].clone()
+        for part in note.split(", ") {
+            if part == "gone" { h.gone = true }
+            if part.starts_with("ahead ") { h.ahead = std.num.parse_u64(part[6..part.len()]) ?? 0 }
+            if part.starts_with("behind ") { h.behind = std.num.parse_u64(part[7..part.len()]) ?? 0 }
+        }
+    }
+    h
+}
+
+/// Sort porcelain entries into the groups the panel shows. A file can be staged and changed at once.
+pub fn group_entries(head: Head, entries: Vec<aorta.GitStatusEntry>) -> Status {
+    let s = Status { head: head.clone() }
+    for e in entries {
+        let (x, y) = (e.index, e.worktree)
+        if x == '!' { continue }
+        if x == '?' {
+            s.untracked.push(FileItem { path: e.path.clone(), code: x })
+            continue
+        }
+        if x == 'U' || y == 'U' || (x == y && (x == 'A' || x == 'D')) {
+            s.conflicted.push(FileItem { path: e.path.clone(), code: 'U' })
+            continue
+        }
+        if x != ' ' {
+            let orig: Option<str> = if x == 'R' || x == 'C' { e.orig_path.clone() } else { .None }
+            s.staged.push(FileItem { path: e.path.clone(), orig, code: x })
+        }
+        if y != ' ' {
+            let orig: Option<str> = if y == 'R' || y == 'C' { e.orig_path.clone() } else { .None }
+            s.changed.push(FileItem { path: e.path.clone(), orig, code: y })
+        }
+    }
+    s
+}
+
+priv fn parse_status(text: str) -> Status fails { Problem } {
+    let end = text.find("\0") ?? text.len()
+    if !text.starts_with("## ") || end == text.len() {
+        fail .Failed { message: "Git returned a status Aorta does not understand." }
+    }
+    let head = parse_head(text[3..end])
+    let entries = try { aorta.gitstatus_parse(text[end + 1..text.len()])? } catch {
+        _ => fail .Failed { message: "Git returned a status Aorta does not understand." }
+    }
+    group_entries(head, entries)
+}
+
+pub fn Repo.status(r: Repo) -> Status needs { std.sys.Process } fails { Problem } {
+    let got = r.read(["status", "--porcelain=v1", "--branch", "--ahead-behind", "-z", "-uall", "--ignore-submodules=dirty"])?
+    if got.code != 0u8 { fail .Failed { message: got.message() } }
+    let s = parse_status(got.text()?)?
+    if s.head.detached {
+        s.head.branch = one_line(r.git.ok(r.root, .Read, ["rev-parse", "--short", "HEAD"])?.text()?)
+    }
+    s
+}
+
+pub fn Status.count(s: Status) -> u64 {
+    s.conflicted.len() + s.staged.len() + s.changed.len() + s.untracked.len()
+}
+
+pub fn Status.group(s: Status, g: Group) -> [FileItem] {
+    match g {
+        .Conflicted => s.conflicted.view_of()
+        .Staged => s.staged.view_of()
+        .Changed => s.changed.view_of()
+        .Untracked => s.untracked.view_of()
+    }
+}
+
+/// One letter for the Explorer beside a file: conflicts `U`, working changes, untracked `U`,
+/// then staged changes.
+pub fn Status.letter(s: Status, rel: str) -> Option<u8> {
+    for f in s.conflicted { if f.path == rel { return .Some('U') } }
+    for f in s.changed { if f.path == rel { return .Some(f.code) } }
+    for f in s.untracked { if f.path == rel { return .Some('U') } }
+    for f in s.staged { if f.path == rel { return .Some(f.code) } }
+    .None
+}
+
+/// The group a buffer's gutter marks belong to: working changes first, then untracked, conflicts
+/// and finally staged-only files.
+pub fn Status.pick_for(s: Status, rel: str) -> Option<(Group, FileItem)> {
+    for f in s.changed { if f.path == rel { return .Some((.Changed, f.clone())) } }
+    for f in s.untracked { if f.path == rel { return .Some((.Untracked, f.clone())) } }
+    for f in s.conflicted { if f.path == rel { return .Some((.Conflicted, f.clone())) } }
+    for f in s.staged { if f.path == rel { return .Some((.Staged, f.clone())) } }
+    .None
+}
+
+/// The name `path` had in the last commit, when it was renamed since.
+pub fn Status.old_name(s: Status, path: str) -> Option<str> {
+    for f in s.staged { if f.path == path && f.code == 'R' { return f.orig.clone() } }
+    for f in s.changed { if f.path == path && f.code == 'R' { return f.orig.clone() } }
+    .None
+}
+
+// ---- Changing files ----
+
+/// Both names of a rename belong to one action.
+priv fn names(files: Vec<FileItem>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files {
+        out.push(f.path.clone())
+        if f.code == 'R' && f.orig is .Some(o) { out.push(o.clone()) }
+    }
+    out
+}
+
+pub fn Repo.stage(r: Repo, files: Vec<FileItem>) needs { std.sys.Process } fails { Problem } {
+    r.write_paths(["add", "--all"], names(files))?
+}
+
+pub fn Repo.unstage(r: Repo, files: Vec<FileItem>) needs { std.sys.Process } fails { Problem } {
+    r.write_paths(["reset", "--quiet"], names(files))?
+}
+
+/// Throw away one file's unstaged work. Staged content is kept. Refuses unless `confirmed`, and
+/// refuses when the file is no longer in the state the user confirmed.
+pub fn Repo.discard(r: Repo, file: FileItem, group: Group, confirmed: bool) needs { std.sys.Process } fails { Problem } {
+    if !confirmed { fail .Failed { message: "Discarding needs confirmation first." } }
+    if group is .Staged { fail .Failed { message: "Unstage this file before discarding it." } }
+    if group is .Conflicted { fail .Failed { message: "Resolve this conflict instead of discarding it." } }
+    let got = r.read(["--literal-pathspecs", "status", "--porcelain=v1", "--branch", "-z", "-uall", "--", file.path.clone()])?
+    if got.code != 0u8 { fail .Failed { message: got.message() } }
+    let now = parse_status(got.text()?)?
+    let same = false
+    for f in now.group(group) { if f.path == file.path && f.code == file.code { same = true } }
+    if !same { fail .Stale }
+    if group is .Untracked {
+        r.write_paths(["clean", "--force", "--quiet"], [file.path.clone()])?
+        let left = r.read(["--literal-pathspecs", "ls-files", "--others", "-z", "--", file.path.clone()])?
+        if !left.out.is_empty() { fail .Failed { message: "Git left ${file.path} in place." } }
+        return
+    }
+    // An added name with nothing staged has no earlier version; checkout would empty the file.
+    if file.code == 'A' || file.code == 'R' || file.code == 'C' {
+        fail .Failed { message: "Git has no earlier version of this file to go back to." }
+    }
+    let index = r.read(["--literal-pathspecs", "ls-files", "--stage", "-z", "--", file.path.clone()])?
+    if index.code != 0u8 { fail .Failed { message: index.message() } }
+    if index.text()?.starts_with("160000 ") {
+        fail .Failed { message: "Switch the submodule to the desired commit from its own repository." }
+    }
+    r.write_paths(["checkout", "--quiet"], [file.path.clone()])?
+}
+
+// ---- Commits and branches ----
+
+/// Commit what is staged. The message goes through standard input, so any text is safe.
+pub fn Repo.commit(r: Repo, message: str) needs { std.sys.Process } fails { Problem } {
+    if message.trim().is_empty() { fail .Failed { message: "Write a commit message first." } }
+    let _ = r.git.ok(r.root, .Write, ["-c", "i18n.commitEncoding=UTF-8", "commit", "--quiet", "--file=-"], .Some(message.clone()))?
+}
+
+/// Amend the last commit with anything staged. A non-empty message replaces the old message;
+/// an empty one keeps it (`--no-edit`), as VS Code's `commit(message, { amend: true })` does.
+pub fn Repo.amend(r: Repo, message: str) needs { std.sys.Process } fails { Problem } {
+    let args: Vec<str> = ["-c", "i18n.commitEncoding=UTF-8", "commit", "--quiet", "--amend"]
+    if message.trim().is_empty() {
+        args.push("--no-edit")
+        let _ = r.git.ok(r.root, .Write, args)? 
+    } else {
+        args.push("--allow-empty-message")
+        args.push("--file=-")
+        let _ = r.git.ok(r.root, .Write, args, .Some(message.clone()))?
+    }
+}
+
+pub fn Repo.branches(r: Repo) -> Vec<Branch> needs { std.sys.Process } fails { Problem } {
+    let text = r.git.ok(r.root, .Read, [
+        "for-each-ref", "--sort=-committerdate"
+        "--format=%(HEAD)%00%(refname:lstrip=2)%00%(upstream:lstrip=2)", "refs/heads"
+    ])?.text()?
+    let out: Vec<Branch> = []
+    for line in text.lines() {
+        let f = line.split("\0")
+        if f.len() != 3 { continue }
+        out.push(Branch { name: f[1].clone(), current: f[0] == "*", upstream: if f[2].is_empty() { .None } else { .Some(f[2].clone()) } })
+    }
+    out
+}
+
+/// Git accepts "-" and "@{-1}" as ways to name other branches; the panel only takes real names.
+priv fn Repo.check_name(r: Repo, name: str) needs { std.sys.Process } fails { Problem } {
+    let bad = name.is_empty() || name.starts_with("-") || name.contains("@{")
+    if !bad { bad = r.git.run(r.root, .Read, ["check-ref-format", "refs/heads/$name"])?.code != 0u8 }
+    if bad { fail .Failed { message: "\"$name\" cannot be used as a branch name." } }
+}
+
+/// Create a branch at the current commit and move to it.
+pub fn Repo.create_branch(r: Repo, name: str) needs { std.sys.Process } fails { Problem } {
+    r.check_name(name)?
+    let _ = r.git.ok(r.root, .Write, ["switch", "--quiet", "--create", name.clone()])?
+}
+
+/// Move to an existing branch. Git refuses when that would overwrite uncommitted work.
+pub fn Repo.switch_branch(r: Repo, name: str) needs { std.sys.Process } fails { Problem } {
+    r.check_name(name)?
+    let _ = r.git.ok(r.root, .Write, ["switch", "--quiet", "--no-guess", name.clone()])?
+}
+
+// ---- Tests ----
+
+test "branch lines cover unborn detached tracked and gone" {
+    assert parse_head("No commits yet on main") == Head { branch: "main", unborn: true }
+    assert parse_head("HEAD (no branch)") == Head { branch: "", detached: true }
+    assert parse_head("feat/a.b") == Head { branch: "feat/a.b" }
+    assert parse_head("main...origin/main [ahead 12, behind 3]") == Head { branch: "main", upstream: .Some("origin/main"), ahead: 12, behind: 3 }
+    assert parse_head("main...origin/main [gone]") == Head { branch: "main", upstream: .Some("origin/main"), gone: true }
+}
+
+test "a repository with no commits can stage unstage and commit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        assert r.status()?.head == Head { branch: "main", unborn: true }
+        assert r.branches()?.is_empty()
+        put(r, "a b.txt", "one\n")?
+        assert listing(r.status()?) == "new ? a b.txt\n"
+        r.stage(r.status()?.untracked)?
+        assert listing(r.status()?) == "staged A a b.txt\n"
+        assert r.base("a b.txt", .None)? == .Absent
+        r.unstage(r.status()?.staged)?
+        assert listing(r.status()?) == "new ? a b.txt\n"
+        r.stage(r.status()?.untracked)?
+        assert problem_of(try r.commit("  \n")) is .Some(.Failed { .. })
+        r.commit("First \"quoted\" $(line)\n\n# kept\n-- \u{e9}")?
+        assert r.status()?.count() == 0
+        let log = r.git.ok(r.root, .Read, ["log", "-1", "--format=%B"])?.text()?
+        assert log.trim() == "First \"quoted\" $(line)\n\n# kept\n-- \u{e9}"
+        assert r.base("a b.txt", .None)? == .Text("one\n")
+        // Nothing staged: Git says so and nothing is committed.
+        assert problem_of(try r.commit("empty")) is .Some(.Failed { .. })
+    }
+}
+
+test "amend folds staged changes into the last commit and keeps or replaces its message" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        put(r, "a.txt", "one\n")?
+        save_all(r, "first")?
+        put(r, "a.txt", "two\n")?
+        r.stage(r.status()?.changed)?
+        r.amend("")?
+        let count = r.git.ok(r.root, .Read, ["rev-list", "--count", "HEAD"])?.text()?
+        assert count.trim() == "1"
+        let kept = r.git.ok(r.root, .Read, ["log", "-1", "--format=%B"])?.text()?
+        assert kept.trim() == "first"
+        assert r.status()?.count() == 0 && r.base("a.txt", .None)? == .Text("two\n")
+        put(r, "a.txt", "three\n")?
+        r.stage(r.status()?.changed)?
+        r.amend("first, reworded")?
+        let reworded = r.git.ok(r.root, .Read, ["log", "-1", "--format=%B"])?.text()?
+        assert reworded.trim() == "first, reworded"
+        assert r.base("a.txt", .None)? == .Text("three\n")
+    }
+}
+
+test "paths with spaces symbols and other scripts stay exact" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        std.sys.Fs.make_dir_all(r.abs("d\u{e9}p \u{65e5}\u{672c}"))?
+        let odd = "d\u{e9}p \u{65e5}\u{672c}/\u{1f600} [a].txt"
+        put(r, odd, "x\n")?
+        put(r, "d\u{e9}p \u{65e5}\u{672c}/\u{1f600} a.txt", "x\n")?
+        put(r, "--force", "x\n")?
+        put(r, "[ab].txt", "x\n")?
+        put(r, "a.txt", "x\n")?
+        // The bracket name must not act as a pattern that also stages a.txt.
+        r.stage([FileItem { path: "[ab].txt", code: '?' }, FileItem { path: odd.clone(), code: '?' }, FileItem { path: "--force", code: '?' }])?
+        let s = r.status()?
+        assert s.staged.len() == 3 && s.untracked.len() == 2
+        r.commit("odd names")?
+        put(r, odd, "y\n")?
+        assert listing(r.status()?).starts_with("changed M $odd\n")
+        let d = r.diff(r.status()?.changed[0], .Changed)?
+        assert d.path == odd && d.hunks.len() == 1
+        r.move_hunk(r.status()?.changed[0], .Changed, d.hunks[0])?
+        assert staged_text(r, odd)? == "y\n"
+        assert r.rel(r.abs(odd)) == .Some(odd)
+        assert r.rel("${r.root}x/a.txt") is .None
+    }
+}
+
+test "opening a subfolder finds the repository above it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        let sub = r.abs("in ner/deep")
+        std.sys.Fs.make_dir_all(sub)?
+        let inner = discover(r.git, sub, false)?
+        assert inner.root == r.root && inner.prefix == "in ner/deep/"
+        assert inner.rel(std.path.join(sub, "f.txt")) == .Some("in ner/deep/f.txt")
+        put(inner, "top.txt", "1\n")?
+        assert listing(inner.status()?) == "new ? top.txt\n"
+    }
+}
+
+test "a plain folder and a missing git are reported plainly" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = test_git(t.path())?
+        let plain = std.path.join(t.path(), "plain")
+        std.sys.Fs.make_dir_all(plain)?
+        assert (try discover(g, plain, false)).err() == .Some(.NoRepo)
+        g.program = std.path.join(t.path(), "no-git.exe")
+        assert (try discover(g, plain, false)).err() == .Some(.Missing)
+        provide { std.sys.Env.Empty } { assert locate() is .None }
+    }
+}
+
+test "discard needs confirmation and only touches the confirmed state" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        put(r, "a.txt", "1\n")?
+        put(r, "gone.txt", "g\n")?
+        save_all(r, "base")?
+        put(r, "a.txt", "2\n")?
+        r.stage(r.status()?.changed)?
+        put(r, "a.txt", "3\n")?
+        put(r, "new file.txt", "n\n")?
+        std.sys.Fs.remove(r.abs("gone.txt"))?
+        assert listing(r.status()?) == "staged M a.txt\nchanged M a.txt\nchanged D gone.txt\nnew ? new file.txt\n"
+        let a = FileItem { path: "a.txt", code: 'M' }
+        assert problem_of(try r.discard(a, .Changed, false)) is .Some(.Failed { .. })
+        assert get(r, "a.txt")? == "3\n"
+        assert problem_of(try r.discard(a, .Staged, true)) is .Some(.Failed { .. })
+        // The staged version is what comes back, not the committed one.
+        r.discard(a, .Changed, true)?
+        assert get(r, "a.txt")? == "2\n"
+        // It is no longer changed, so a second click does nothing.
+        assert problem_of(try r.discard(a, .Changed, true)) == .Some(.Stale)
+        r.discard(FileItem { path: "gone.txt", code: 'D' }, .Changed, true)?
+        assert get(r, "gone.txt")? == "g\n"
+        // A file staged after the user confirmed deleting it is kept.
+        let n = FileItem { path: "new file.txt", code: '?' }
+        r.stage([n.clone()])?
+        assert problem_of(try r.discard(n, .Untracked, true)) == .Some(.Stale)
+        assert std.sys.Fs.exists(r.abs("new file.txt"))?
+        r.unstage([n.clone()])?
+        assert problem_of(try r.discard(n, .Untracked, false)) is .Some(.Failed { .. })
+        r.discard(n, .Untracked, true)?
+        assert !std.sys.Fs.exists(r.abs("new file.txt"))?
+    }
+}
+
+test "a rename stages unstages and keeps its history" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        put(r, "old name.txt", "1\n2\n3\n4\n5\n6\n7\n8\n")?
+        save_all(r, "base")?
+        std.sys.Fs.rename(r.abs("old name.txt"), r.abs("n\u{e9}w.txt"))?
+        put(r, "n\u{e9}w.txt", "1\n2\n3\n4\n5\n6\n7\nEIGHT\n")?
+        setup(r.git, r.root, ["add", "--all"])?
+        let s = r.status()?
+        assert listing(s) == "staged R n\u{e9}w.txt < old name.txt\n"
+        assert s.old_name("n\u{e9}w.txt") == .Some("old name.txt")
+        assert r.base("n\u{e9}w.txt", s.old_name("n\u{e9}w.txt"))? == .Text("1\n2\n3\n4\n5\n6\n7\n8\n")
+        let d = r.diff(s.staged[0], .Staged)?
+        assert !d.whole && d.hunks.len() == 1 && d.hunks[0].added() == 1
+        // One hunk goes back while the rename stays staged.
+        r.move_hunk(s.staged[0], .Staged, d.hunks[0])?
+        assert listing(r.status()?) == "staged R n\u{e9}w.txt < old name.txt\nchanged M n\u{e9}w.txt\n"
+        assert staged_text(r, "n\u{e9}w.txt")? == "1\n2\n3\n4\n5\n6\n7\n8\n"
+        r.unstage(r.status()?.staged)?
+        assert listing(r.status()?) == "changed D old name.txt\nnew ? n\u{e9}w.txt\n"
+    }
+}
+
+test "branches are created listed and switched without losing work" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        put(r, "a.txt", "main\n")?
+        save_all(r, "base")?
+        r.create_branch("feat/\u{e9}t\u{e9}")?
+        assert r.status()?.head.branch == "feat/\u{e9}t\u{e9}"
+        put(r, "a.txt", "feature\n")?
+        save_all(r, "feature")?
+        r.switch_branch("main")?
+        assert get(r, "a.txt")? == "main\n"
+        put(r, "a.txt", "unsaved work\n")?
+        assert problem_of(try r.switch_branch("feat/\u{e9}t\u{e9}")) is .Some(.Failed { .. })
+        assert get(r, "a.txt")? == "unsaved work\n" && r.status()?.head.branch == "main"
+        let all = r.branches()?
+        assert all.len() == 2
+        for b in all { assert b.current == (b.name == "main") }
+        for bad in ["", "-", "--force", "a b", "a..b", "@{-1}", "main"] {
+            assert problem_of(try r.create_branch(bad)) is .Some(.Failed { .. })
+        }
+        assert problem_of(try r.switch_branch("missing")) is .Some(.Failed { .. })
+        setup(r.git, r.root, ["checkout", "--quiet", "--force", "--detach"])?
+        let h = r.status()?.head
+        assert h.detached && h.branch.len() >= 4
+    }
+}
+
+test "ahead and behind follow the upstream branch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        put(r, "a.txt", "1\n")?
+        save_all(r, "base")?
+        r.create_branch("work")?
+        put(r, "b.txt", "1\n")?
+        save_all(r, "ours one")?
+        put(r, "b.txt", "2\n")?
+        save_all(r, "ours two")?
+        r.switch_branch("main")?
+        put(r, "c.txt", "1\n")?
+        save_all(r, "theirs")?
+        r.switch_branch("work")?
+        setup(r.git, r.root, ["branch", "--quiet", "--set-upstream-to=main"])?
+        let h = r.status()?.head
+        assert h.ahead == 2 && h.behind == 1 && h.upstream == .Some("main")
+        setup(r.git, r.root, ["branch", "--quiet", "-D", "main"])?
+        assert r.status()?.head.gone
+    }
+}
+
+test "conflicts are grouped apart and staging resolves them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        put(r, "a.txt", "base\n")?
+        save_all(r, "base")?
+        r.create_branch("side")?
+        put(r, "a.txt", "side\n")?
+        save_all(r, "side")?
+        r.switch_branch("main")?
+        put(r, "a.txt", "main\n")?
+        save_all(r, "main")?
+        assert r.git.run(r.root, .Write, ["merge", "side"])?.code != 0u8
+        let s = r.status()?
+        assert listing(s) == "conflict U a.txt\n"
+        assert problem_of(try r.discard(s.conflicted[0], .Conflicted, true)) is .Some(.Failed { .. })
+        assert r.diff(s.conflicted[0], .Conflicted)?.hunks.len() == 1
+        put(r, "a.txt", "both\n")?
+        r.stage(s.conflicted)?
+        assert listing(r.status()?) == "staged M a.txt\n"
+        r.commit("merged")?
+        assert r.status()?.count() == 0
+    }
+}
+
+test "reading an untrusted repository starts none of its programs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = test_repo(t.path())?
+        put(r, ".gitattributes", "*.txt filter=evil diff=evil\n")?
+        put(r, "a.txt", "1\n")?
+        save_all(r, "base")?
+        // Each of these writes a file named after itself if Git ever runs it.
+        for key in ["core.fsmonitor", "filter.evil.clean", "filter.evil.process", "diff.evil.textconv", "diff.external", "diff.evil.command"] {
+            setup(r.git, r.root, ["config", key.clone(), "echo ran > ran-$key; cat"])?
+        }
+        setup(r.git, r.root, ["config", "filter.evil.required", "true"])?
+        let open = discover(r.git, r.root, false)?
+        put(open, "a.txt", "2\n")?
+        let s = open.status()?
+        assert listing(s) == "changed M a.txt\n"
+        assert open.diff(s.changed[0], .Changed)?.hunks.len() == 1
+        let _ = open.branches()?
+        assert open.base("a.txt", .None)? == .Text("1\n")
+        for e in std.sys.Fs.list(r.root)? { assert !e.name.starts_with("ran-") }
+    }
+}
+test "discovery preserves a POSIX worktree path ending in carriage return" {
+    provide { std.sys.Host } {
+        if !(std.os.target() is .Windows) {
+            let t = std.r#test.TempDir.with_prefix("aorta-git")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let g = test_git(t.path())?
+            let root = std.path.join(t.path(), "work \u{e9}\r")
+            std.sys.Fs.make_dir_all(root)?
+            setup(g, root, ["init", "--quiet", "--initial-branch=main"])?
+            let r = discover(g, root, false)?
+            assert r.root.ends_with("/work \u{e9}\r")
+            assert r.status()?.head.unborn
+        }
+    }
+}
+
+test "discard reports a changed submodule instead of claiming it was restored" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-git-submodule")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let parent = test_repo(t.path())?
+        let nested = parent.abs("sub")
+        std.sys.Fs.make_dir_all(nested)?
+        setup(parent.git, nested, ["init", "--quiet", "--initial-branch=main"])?
+        setup(parent.git, nested, ["config", "user.name", "Test Person"])?
+        setup(parent.git, nested, ["config", "user.email", "test@example.invalid"])?
+        let sub = discover(parent.git, nested, false)?
+        put(sub, "note", "base")?
+        save_all(sub, "base")?
+        setup(parent.git, parent.root, ["add", "--", "sub"])?
+        parent.commit("submodule base")?
+        put(sub, "note", "changed")?
+        save_all(sub, "changed")?
+        let state = parent.status()?
+        assert state.changed.len() == 1u64 && state.changed[0].path == "sub"
+        let outcome = problem_of(try parent.discard(state.changed[0], .Changed, true))
+        assert outcome is .Some(.Failed { message: "Switch the submodule to the desired commit from its own repository." })
+        assert get(sub, "note")? == "changed"
+    }
+}

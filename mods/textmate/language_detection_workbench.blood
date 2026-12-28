@@ -1,0 +1,1541 @@
+/// VS Code 1.151.0 workbench `services/languageDetection` port.
+///
+/// Source of truth:
+/// - `upstream/vscode/src/vs/workbench/services/languageDetection/common/languageDetectionWorkerService.ts`
+///   (`ILanguageDetectionService`, `LanguageDetectionHintConfig`, telemetry ids and payloads)
+/// - `upstream/vscode/src/vs/workbench/services/languageDetection/browser/languageDetectionWorkerServiceImpl.ts`
+///   (`LanguageDetectionService`, `LanguageDetectionWorkerClient`, config keys, bias weights, LRU history)
+/// - `upstream/vscode/src/vs/workbench/services/languageDetection/browser/languageDetectionWebWorker.ts`
+///   (`LanguageDetectionWorker`, confidence adjustment buckets, relative confidence threshold,
+///    neural/history resolution order, regexp bias bitmasking, 10,000-char text sample cap)
+/// - `upstream/vscode/src/vs/workbench/browser/workbench.contribution.ts`
+///   (`workbench.editor.languageDetection`, `historyBasedLanguageDetection`,
+///    `preferHistoryBasedLanguageDetection`, `languageDetectionHints` defaults)
+///
+/// Pure Blood, synchronous, headless, no GUI or worker handles.
+/// Neural ML scores can be supplied directly through `detect_language_with_model` /
+/// `detect_language_detail` so thresholding, confidence adjustment, caching, and fallback
+/// behavior are completely deterministic and testable offline.
+namespace aorta.textmate
+
+// ---------------------------------------------------------------------------------------------
+// Upstream constants (common/languageDetectionWorkerService.ts, browser/*.ts, workbench.contribution.ts)
+
+pub const LANGUAGE_DETECTION_LANGUAGE_EVENT_SOURCE: str = "languageDetection"
+pub const AUTOMATIC_LANGUAGE_DETECTION_LIKELY_WRONG_ID: str = "automaticlanguagedetection.likelywrong"
+pub const LANGUAGE_DETECTION_STATS_ID: str = "automaticlanguagedetection.stats"
+pub const LANGUAGE_DETECTION_PERF_ID: str = "automaticlanguagedetection.perf"
+
+pub const ENABLEMENT_SETTING_KEY: str = "workbench.editor.languageDetection"
+pub const HISTORY_BASED_ENABLEMENT_CONFIG: str = "workbench.editor.historyBasedLanguageDetection"
+pub const PREFER_HISTORY_CONFIG: str = "workbench.editor.preferHistoryBasedLanguageDetection"
+pub const HINTS_CONFIG_KEY: str = "workbench.editor.languageDetectionHints"
+pub const WORKSPACE_OPENED_LANGUAGES_STORAGE_KEY: str = "workbench.editor.languageDetectionOpenedLanguages.workspace"
+pub const GLOBAL_OPENED_LANGUAGES_STORAGE_KEY: str = "workbench.editor.languageDetectionOpenedLanguages.global"
+
+pub const DEFAULT_LANGUAGE_DETECTION_ENABLED: bool = true
+pub const DEFAULT_HISTORY_BASED_ENABLED: bool = true
+pub const DEFAULT_PREFER_HISTORY: bool = false
+pub const DEFAULT_HINT_UNTITLED_EDITORS: bool = true
+pub const DEFAULT_HINT_NOTEBOOK_EDITORS: bool = true
+
+pub const TOP_LANG_COUNTS: u64 = 12
+pub const MAX_DETECTION_SAMPLE_CHARS: u64 = 10000
+
+pub const EXPECTED_RELATIVE_CONFIDENCE: f64 = 0.2
+pub const POSITIVE_CONFIDENCE_CORRECTION_BUCKET_1: f64 = 0.05
+pub const POSITIVE_CONFIDENCE_CORRECTION_BUCKET_2: f64 = 0.025
+pub const NEGATIVE_CONFIDENCE_CORRECTION: f64 = 0.5
+
+pub const BIAS_SESSION_OPENED: i64 = 7
+pub const BIAS_WORKSPACE_EXT: i64 = 5
+pub const BIAS_HISTORICAL_WORKSPACE: i64 = 3
+pub const BIAS_HISTORICAL_GLOBAL: i64 = 1
+
+// ---------------------------------------------------------------------------------------------
+// Types & telemetry payloads
+
+/// Origin of a language detection decision.
+@derive(Copy, Eq, Show)
+pub enum DetectionSource {
+    Path
+    Shebang
+    Neural
+    History
+    Heuristic
+}
+
+/// Mirrors `LanguageDetectionHintConfig` (`workbench.editor.languageDetectionHints`).
+@derive(Copy, Eq, Show)
+pub struct LanguageDetectionHintConfig {
+    pub untitled_editors: bool = true
+    pub notebook_editors: bool = true
+}
+
+pub fn LanguageDetectionHintConfig.default() -> LanguageDetectionHintConfig {
+    LanguageDetectionHintConfig {
+        untitled_editors: DEFAULT_HINT_UNTITLED_EDITORS
+        notebook_editors: DEFAULT_HINT_NOTEBOOK_EDITORS
+    }
+}
+
+/// Consolidated configuration mirroring the four `workbench.editor.*languageDetection*` settings
+/// and the worker's relative confidence threshold.
+@derive(Copy)
+pub struct LanguageDetectionConfig {
+    pub enabled: bool = true
+    pub history_based_enabled: bool = true
+    pub prefer_history: bool = false
+    pub hints: LanguageDetectionHintConfig = LanguageDetectionHintConfig {
+        untitled_editors: true
+        notebook_editors: true
+    }
+    pub expected_relative_confidence: f64 = 0.2
+}
+
+pub fn LanguageDetectionConfig.default() -> LanguageDetectionConfig {
+    LanguageDetectionConfig {
+        enabled: DEFAULT_LANGUAGE_DETECTION_ENABLED
+        history_based_enabled: DEFAULT_HISTORY_BASED_ENABLED
+        prefer_history: DEFAULT_PREFER_HISTORY
+        hints: LanguageDetectionHintConfig.default()
+        expected_relative_confidence: EXPECTED_RELATIVE_CONFIDENCE
+    }
+}
+
+/// One raw or adjusted score from `@vscode/vscode-languagedetection` (`ModelResult`).
+pub struct ModelResult {
+    pub language_id: str
+    pub confidence: f64
+}
+
+/// Detailed detection result including the winning source and score.
+pub struct DetectionResult {
+    pub language_id: str
+    pub confidence: f64
+    pub source: DetectionSource
+}
+
+/// Mirrors `IAutomaticLanguageDetectionLikelyWrongData`.
+@derive(Eq, Show)
+pub struct AutomaticLanguageDetectionLikelyWrongData {
+    pub current_language_id: str
+    pub next_language_id: str
+    pub line_count: u64
+    pub model_preference: str
+}
+
+/// Mirrors `ILanguageDetectionStats`.
+@derive(Eq, Show)
+pub struct LanguageDetectionStats {
+    pub languages: str
+    pub confidences: str
+    pub time_spent_us: u64
+}
+
+/// Mirrors `ILanguageDetectionPerf` from `LanguageDetectionWorkerClient.detectLanguage`.
+@derive(Eq, Show)
+pub struct LanguageDetectionPerf {
+    pub time_spent_us: u64
+    pub detection: str
+}
+
+/// One cached language bias entry (`Record<string, number>`).
+@derive(Eq, Show)
+pub struct LanguageBiasEntry {
+    pub language_id: str
+    pub weight: i64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Low-level pure Blood string/slice helpers
+
+priv fn ld_lower_ascii(text: str) -> str {
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            let idx = (b - 65u8).to_u64()
+            out.push(text[from..i])
+            out.push(letters[idx..idx + 1u64])
+            from = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+priv fn ld_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn ld_trim(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() && ld_is_ws(text.byte(start)) {
+        start += 1u64
+    }
+    let end: u64 = text.len()
+    while end > start && ld_is_ws(text.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    text[start..end].clone()
+}
+
+priv fn ld_first_line(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 10u8 || b == 13u8 { break }
+        i += 1u64
+    }
+    text[0..i].clone()
+}
+
+priv fn ld_contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn ld_push_unique(mut items: Vec<str>, value: str) {
+    if value.len() == 0u64 { return }
+    if !ld_contains_str(items, value) {
+        items.push(value.clone())
+    }
+}
+
+priv fn ld_clone_strs(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { out.push(item.clone()) }
+    out
+}
+
+priv fn ld_join_comma(items: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(items[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn ld_clamp01(v: f64) -> f64 {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    v
+}
+
+priv fn ld_fmt_u64(n: u64) -> str {
+    let digits = "0123456789"
+    if n == 0u64 { return "0" }
+    let rev: Vec<u64> = []
+    let x = n
+    while x > 0u64 {
+        rev.push(x % 10u64)
+        x = x / 10u64
+    }
+    let out: str = ""
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        let d = rev[i]
+        out.push(digits[d..d + 1u64])
+    }
+    out
+}
+
+/// Format confidence as fixed 3-decimal text (e.g. `0.850`, `-0.125`) for stats telemetry.
+priv fn ld_fmt_confidence(v: f64) -> str {
+    let out: str = ""
+    let x = v
+    if x < 0.0 {
+        out.push("-")
+        x = 0.0 - x
+    }
+    let scaled_f = x * 1000.0 + 0.5
+    let scaled: u64 = scaled_f.to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    out.push(ld_fmt_u64(whole))
+    out.push(".")
+    if frac < 100u64 { out.push("0") }
+    if frac < 10u64 { out.push("0") }
+    out.push(ld_fmt_u64(frac))
+    out
+}
+
+priv fn ld_join_confidences(values: Vec<f64>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < values.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(ld_fmt_confidence(values[i]))
+        i += 1u64
+    }
+    out
+}
+
+/// Extract URI scheme prefix before `:` (lowercased), or empty string if absent.
+/// Treats Windows single-letter drive paths like `C:\foo.py` as no scheme.
+pub fn uri_scheme(resource: str) -> str {
+    let i: u64 = 0
+    while i < resource.len() {
+        let b = resource.byte(i)
+        if b == 58u8 {
+            if i == 1u64 {
+                let c = resource.byte(0)
+                if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+                    return ""
+                }
+            }
+            return ld_lower_ascii(resource[0..i].clone())
+        }
+        if b == 47u8 || b == 92u8 || b == 63u8 || b == 35u8 {
+            return ""
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Strip `?query` and `#fragment` and return the final path segment (lowercased).
+priv fn ld_basename_lower(resource: str) -> str {
+    let end = resource.len()
+    let i: u64 = 0
+    while i < end {
+        let b = resource.byte(i)
+        if b == 63u8 || b == 35u8 {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let start: u64 = 0
+    let j: u64 = 0
+    while j < end {
+        let b = resource.byte(j)
+        if b == 47u8 || b == 92u8 {
+            start = j + 1u64
+        }
+        j += 1u64
+    }
+    if start == 0u64 {
+        let scheme = uri_scheme(resource[0..end].clone())
+        if scheme.len() > 0u64 {
+            start = scheme.len() + 1u64
+        }
+    }
+    ld_lower_ascii(resource[start..end].clone())
+}
+
+/// Return lowercased extension after the last `.` (excluding leading dot-only names like `.gitignore`).
+priv fn ld_extension_lower(base: str) -> str {
+    let i = base.len()
+    while i > 0u64 {
+        i -= 1u64
+        if base.byte(i) == 46u8 {
+            if i == 0u64 { return "" }
+            return base[i + 1u64..base.len()].clone()
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bounded LRU cache matching VS Code `LRUCache<string, true>(TOP_LANG_COUNTS)`
+
+/// Bounded LRU set keeping keys ordered from oldest (index 0) to most recently used (last).
+pub struct LanguageLruCache {
+    pub limit: u64 = TOP_LANG_COUNTS
+    priv entries: Vec<str> = []
+}
+
+pub fn LanguageLruCache.new(limit: u64) -> LanguageLruCache {
+    let effective = if limit == 0u64 { 1u64 } else { limit }
+    LanguageLruCache { limit: effective, entries: [] }
+}
+
+pub fn LanguageLruCache.len(c: LanguageLruCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn LanguageLruCache.has(c: LanguageLruCache, key: str) -> bool {
+    ld_contains_str(c.entries, key)
+}
+
+pub fn LanguageLruCache.keys(c: LanguageLruCache) -> Vec<str> {
+    ld_clone_strs(c.entries)
+}
+
+pub fn LanguageLruCache.clear(mut c: LanguageLruCache) {
+    c.entries = []
+}
+
+/// Mark `key` as most recently used, evicting the oldest entry if the cache exceeds `limit`.
+pub fn LanguageLruCache.set(mut c: LanguageLruCache, key: str) {
+    if key.len() == 0u64 { return }
+    let kept: Vec<str> = []
+    for existing in c.entries {
+        if existing != key { kept.push(existing.clone()) }
+    }
+    kept.push(key.clone())
+    while kept.len() > c.limit {
+        let trimmed: Vec<str> = []
+        let i: u64 = 1
+        while i < kept.len() {
+            trimmed.push(kept[i].clone())
+            i += 1u64
+        }
+        kept = trimmed
+    }
+    c.entries = kept
+}
+
+/// Serialize matching `LRUCache.toJSON()` (`[["python",true],["go",true]]`).
+pub fn LanguageLruCache.to_json(c: LanguageLruCache) -> str {
+    let out: str = "["
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("[\"")
+        out.push(c.entries[i].clone())
+        out.push("\",true]")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+/// Deserialize `[["python",true],...]` (or flat `["python",...]`).
+/// Returns `false` and preserves existing entries if the payload is not a valid JSON array.
+pub fn LanguageLruCache.from_json(mut c: LanguageLruCache, raw: str) -> bool {
+    let s = ld_trim(raw)
+    if s.len() < 2u64 || s.byte(0) != 91u8 || s.byte(s.len() - 1u64) != 93u8 {
+        return false
+    }
+    let parsed: Vec<str> = []
+    let i: u64 = 1
+    let end = s.len() - 1u64
+    while i < end {
+        while i < end && (ld_is_ws(s.byte(i)) || s.byte(i) == 44u8) {
+            i += 1u64
+        }
+        if i >= end { break }
+        if s.byte(i) == 91u8 {
+            // Tuple entry: ["lang", true]
+            i += 1u64
+            while i < end && ld_is_ws(s.byte(i)) { i += 1u64 }
+            if i >= end || s.byte(i) != 34u8 { return false }
+            i += 1u64
+            let kstart = i
+            while i < end && s.byte(i) != 34u8 {
+                if s.byte(i) == 92u8 { i += 1u64 }
+                i += 1u64
+            }
+            if i >= end { return false }
+            let key = s[kstart..i].clone()
+            i += 1u64
+            while i < end && s.byte(i) != 93u8 { i += 1u64 }
+            if i >= end { return false }
+            i += 1u64
+            parsed.push(key)
+        } else if s.byte(i) == 34u8 {
+            // Flat string entry: "lang"
+            i += 1u64
+            let kstart = i
+            while i < end && s.byte(i) != 34u8 {
+                if s.byte(i) == 92u8 { i += 1u64 }
+                i += 1u64
+            }
+            if i >= end { return false }
+            parsed.push(s[kstart..i].clone())
+            i += 1u64
+        } else {
+            return false
+        }
+    }
+    c.entries = []
+    for k in parsed {
+        c.set(k)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text sampling & confidence math (browser/languageDetectionWebWorker.ts)
+
+/// Slice document text to at most `MAX_DETECTION_SAMPLE_CHARS` (10,000), matching
+/// `LanguageDetectionWorker.getTextForDetection`. Backs off from UTF-8 continuation bytes.
+pub fn sample_text_for_detection(content: str) -> str {
+    if content.len() <= MAX_DETECTION_SAMPLE_CHARS {
+        return content.clone()
+    }
+    let cut = MAX_DETECTION_SAMPLE_CHARS
+    while cut > 0u64 {
+        let b = content.byte(cut)
+        // UTF-8 continuation bytes have the form 10xxxxxx (0x80..=0xBF).
+        if (b & 0xC0u8) != 0x80u8 { break }
+        cut -= 1u64
+    }
+    content[0..cut].clone()
+}
+
+/// Port of `LanguageDetectionWorker.adjustLanguageConfidence`.
+/// Boosts commonly used VS Code languages and penalizes syntaxes prone to false positives.
+pub fn adjust_language_confidence(model_result: ModelResult) -> ModelResult {
+    let id = model_result.language_id
+    let conf = model_result.confidence
+    if id == "js" || id == "html" || id == "json" || id == "ts"
+        || id == "css" || id == "py" || id == "xml" || id == "php" {
+        conf = conf + POSITIVE_CONFIDENCE_CORRECTION_BUCKET_1
+    } else if id == "cpp" || id == "sh" || id == "java" || id == "cs" || id == "c" {
+        conf = conf + POSITIVE_CONFIDENCE_CORRECTION_BUCKET_2
+    } else if id == "bat" || id == "ini" || id == "makefile"
+        || id == "sql" || id == "csv" || id == "toml" {
+        conf = conf - NEGATIVE_CONFIDENCE_CORRECTION
+    }
+    ModelResult { language_id: id.clone(), confidence: conf }
+}
+
+/// Port of `LanguageDetectionWorker.detectLanguagesImpl`.
+///
+/// Enforces:
+/// 1. Empty list or raw `results[0].confidence < threshold` returns empty immediately.
+/// 2. Adjusted `results[0].confidence < threshold` returns empty immediately.
+/// 3. Tracks candidates within `threshold` of the preceding accepted item, flushing when the
+///    gap reaches `>= threshold`, and aborting without yielding when a close runner-up falls
+///    at or below `threshold` (ambiguous top guess).
+pub fn filter_model_results(model_results: Vec<ModelResult>, threshold: f64) -> Vec<ModelResult> {
+    let out: Vec<ModelResult> = []
+    if model_results.len() == 0u64 { return out }
+    if model_results[0].confidence < threshold { return out }
+
+    let first = adjust_language_confidence(ModelResult {
+        language_id: model_results[0].language_id.clone()
+        confidence: model_results[0].confidence
+    })
+    if first.confidence < threshold { return out }
+
+    let possible: Vec<ModelResult> = [first]
+    let i: u64 = 1
+    while i < model_results.len() {
+        let cur = adjust_language_confidence(ModelResult {
+            language_id: model_results[i].language_id.clone()
+            confidence: model_results[i].confidence
+        })
+        let highest = possible[possible.len() - 1u64].confidence
+        if highest - cur.confidence >= threshold {
+            for p in possible {
+                out.push(ModelResult {
+                    language_id: p.language_id.clone()
+                    confidence: p.confidence
+                })
+            }
+            possible = []
+            if cur.confidence > threshold {
+                possible.push(cur)
+                i += 1u64
+                continue
+            }
+            return out
+        } else {
+            if cur.confidence > threshold {
+                possible.push(cur)
+                i += 1u64
+                continue
+            }
+            return out
+        }
+    }
+
+    // Completed without an ambiguous runner-up at/below threshold (e.g. concise synthetic lists).
+    for p in possible {
+        out.push(ModelResult {
+            language_id: p.language_id.clone()
+            confidence: p.confidence
+        })
+    }
+    out
+}
+
+/// Port of the bias-bitmask step in `LanguageDetectionWorker.runRegexpModel`:
+/// when `supported_langs` is non-empty, languages inside it become `1` and all others `0`.
+pub fn prepare_regexp_biases(biases: Vec<LanguageBiasEntry>, supported_langs: Vec<str>) -> Vec<LanguageBiasEntry> {
+    let out: Vec<LanguageBiasEntry> = []
+    if supported_langs.len() == 0u64 {
+        for b in biases {
+            out.push(LanguageBiasEntry {
+                language_id: b.language_id.clone()
+                weight: b.weight
+            })
+        }
+        return out
+    }
+    for b in biases {
+        let allowed = ld_contains_str(supported_langs, b.language_id)
+        out.push(LanguageBiasEntry {
+            language_id: b.language_id.clone()
+            weight: if allowed { 1i64 } else { 0i64 }
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Language id resolution, URI/extension guessing, shebang & first-line detection
+
+/// Map ML model shorthand ids and common extensions to VS Code core language ids.
+pub fn resolve_model_language_id(model_id_or_ext: str) -> Option<str> {
+    let key = ld_lower_ascii(ld_trim(model_id_or_ext))
+    if key.len() == 0u64 { return .None }
+    if key == "js" || key == "mjs" || key == "cjs" || key == "javascript" { return .Some("javascript") }
+    if key == "jsx" || key == "javascriptreact" { return .Some("javascriptreact") }
+    if key == "ts" || key == "mts" || key == "cts" || key == "typescript" { return .Some("typescript") }
+    if key == "tsx" || key == "typescriptreact" { return .Some("typescriptreact") }
+    if key == "py" || key == "pyw" || key == "pyi" || key == "python" { return .Some("python") }
+    if key == "rs" || key == "rust" { return .Some("rust") }
+    if key == "go" { return .Some("go") }
+    if key == "c" || key == "h" { return .Some("c") }
+    if key == "cpp" || key == "cc" || key == "cxx" || key == "hpp" || key == "hh" || key == "hxx" { return .Some("cpp") }
+    if key == "cs" || key == "csharp" { return .Some("csharp") }
+    if key == "java" { return .Some("java") }
+    if key == "html" || key == "htm" || key == "xhtml" { return .Some("html") }
+    if key == "css" { return .Some("css") }
+    if key == "scss" { return .Some("scss") }
+    if key == "less" { return .Some("less") }
+    if key == "json" { return .Some("json") }
+    if key == "jsonc" { return .Some("jsonc") }
+    if key == "xml" || key == "svg" || key == "xsl" || key == "xsd" { return .Some("xml") }
+    if key == "yaml" || key == "yml" { return .Some("yaml") }
+    if key == "toml" { return .Some("toml") }
+    if key == "ini" || key == "cfg" || key == "conf" { return .Some("ini") }
+    if key == "properties" { return .Some("properties") }
+    if key == "md" || key == "markdown" { return .Some("markdown") }
+    if key == "sh" || key == "bash" || key == "zsh" || key == "ksh" || key == "shell" || key == "shellscript" { return .Some("shellscript") }
+    if key == "bat" || key == "cmd" || key == "batch" { return .Some("bat") }
+    if key == "ps1" || key == "psm1" || key == "psd1" || key == "pwsh" || key == "powershell" { return .Some("powershell") }
+    if key == "sql" { return .Some("sql") }
+    if key == "csv" { return .Some("csv") }
+    if key == "php" { return .Some("php") }
+    if key == "rb" || key == "ruby" { return .Some("ruby") }
+    if key == "pl" || key == "pm" || key == "perl" { return .Some("perl") }
+    if key == "lua" { return .Some("lua") }
+    if key == "r" { return .Some("r") }
+    if key == "swift" { return .Some("swift") }
+    if key == "dart" { return .Some("dart") }
+    if key == "kt" || key == "kts" || key == "kotlin" { return .Some("kotlin") }
+    if key == "scala" { return .Some("scala") }
+    if key == "groovy" { return .Some("groovy") }
+    if key == "jl" || key == "julia" { return .Some("julia") }
+    if key == "clj" || key == "cljs" || key == "cljc" || key == "clojure" { return .Some("clojure") }
+    if key == "fs" || key == "fsx" || key == "fsi" || key == "fsharp" { return .Some("fsharp") }
+    if key == "tex" || key == "latex" { return .Some("latex") }
+    if key == "makefile" || key == "make" || key == "mk" { return .Some("makefile") }
+    if key == "dockerfile" { return .Some("dockerfile") }
+    if key == "diff" || key == "patch" { return .Some("diff") }
+    if key == "objc" || key == "objectivec" || key == "objective-c" { return .Some("objective-c") }
+    if key == "objective-cpp" { return .Some("objective-cpp") }
+    if key == "plaintext" || key == "txt" { return .Some("plaintext") }
+    if key == "blood" { return .Some("blood") }
+    .None
+}
+
+priv fn ld_default_registered_languages() -> Vec<str> {
+    [
+        "javascript", "javascriptreact", "typescript", "typescriptreact",
+        "python", "rust", "go", "c", "cpp", "csharp", "java",
+        "html", "css", "scss", "less", "json", "jsonc", "xml",
+        "yaml", "toml", "ini", "properties", "markdown", "shellscript",
+        "bat", "powershell", "sql", "csv", "php", "ruby", "perl",
+        "lua", "r", "swift", "dart", "kotlin", "scala", "groovy",
+        "julia", "clojure", "fsharp", "latex", "makefile", "dockerfile",
+        "diff", "objective-c", "objective-cpp", "plaintext", "blood"
+    ]
+}
+
+/// Quick guess from a resource URI or file path (matches `_guessLanguageIdByUri` filepath rules).
+pub fn guess_language_id_by_uri(resource: str) -> Option<str> {
+    if resource.len() == 0u64 { return .None }
+    let scheme = uri_scheme(resource)
+    if scheme == "untitled" { return .None }
+    let base = ld_basename_lower(resource)
+    if base.len() == 0u64 { return .None }
+
+    if base == "dockerfile" || base == "containerfile" { return .Some("dockerfile") }
+    if base == "makefile" || base == "gnumakefile" { return .Some("makefile") }
+    if base == "cargo.toml" || base == "pyproject.toml" { return .Some("toml") }
+    if base == "package.json" || base == "tsconfig.json" { return .Some("jsonc") }
+    if base == ".gitignore" || base == ".editorconfig" || base == ".env" { return .Some("ini") }
+    if base == "cmakelists.txt" { return .Some("cmake") }
+    if base == "go.mod" || base == "go.sum" { return .Some("go.mod") }
+    if base == "gemfile" || base == "rakefile" { return .Some("ruby") }
+
+    let ext = ld_extension_lower(base)
+    if ext.len() == 0u64 { return .None }
+    resolve_model_language_id(ext)
+}
+
+/// Parse interpreter from a `#!` shebang first line.
+pub fn guess_language_id_by_shebang(content: str) -> Option<str> {
+    let line = ld_trim(ld_first_line(content))
+    if line.len() < 3u64 || line.byte(0) != 35u8 || line.byte(1) != 33u8 {
+        return .None
+    }
+    let rest = ld_lower_ascii(ld_trim(line[2..line.len()].clone()))
+    if rest.len() == 0u64 { return .None }
+
+    // Tokenize on ASCII whitespace.
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < rest.len() {
+        while i < rest.len() && ld_is_ws(rest.byte(i)) { i += 1u64 }
+        let start = i
+        while i < rest.len() && !ld_is_ws(rest.byte(i)) { i += 1u64 }
+        if i > start {
+            tokens.push(rest[start..i].clone())
+        }
+    }
+    if tokens.len() == 0u64 { return .None }
+
+    let bin = ld_basename_lower(tokens[0].clone())
+    if bin == "env" {
+        let k: u64 = 1
+        while k < tokens.len() {
+            let tok = tokens[k].clone()
+            if tok.byte(0) == 45u8 || tok.contains("=") {
+                k += 1u64
+                continue
+            }
+            bin = ld_basename_lower(tok)
+            break
+        }
+    }
+
+    if bin == "python" || bin == "python3" || bin == "python2" || bin.contains("python") {
+        return .Some("python")
+    }
+    if bin == "node" || bin == "nodejs" || bin == "deno" || bin == "bun" {
+        return .Some("javascript")
+    }
+    if bin == "ts-node" || bin == "tsx" { return .Some("typescript") }
+    if bin == "sh" || bin == "bash" || bin == "zsh" || bin == "dash" || bin == "ksh" || bin == "ash" {
+        return .Some("shellscript")
+    }
+    if bin == "ruby" || bin == "rb" { return .Some("ruby") }
+    if bin == "perl" { return .Some("perl") }
+    if bin == "php" { return .Some("php") }
+    if bin == "pwsh" || bin == "powershell" { return .Some("powershell") }
+    if bin == "lua" { return .Some("lua") }
+    if bin == "julia" { return .Some("julia") }
+    if bin == "rscript" { return .Some("r") }
+    if bin == "awk" || bin == "gawk" { return .Some("awk") }
+    if bin == "go" { return .Some("go") }
+    .None
+}
+
+/// Inspect the first line for shebangs and unambiguous leading headers (`<?xml`, `<!doctype html`, `<?php`).
+pub fn guess_language_id_by_first_line(content: str) -> Option<str> {
+    if guess_language_id_by_shebang(content) is .Some(lang) {
+        return .Some(lang)
+    }
+    let line = ld_lower_ascii(ld_trim(ld_first_line(content)))
+    if line.len() == 0u64 { return .None }
+    if line.len() >= 5u64 && line[0..5] == "<?xml" { return .Some("xml") }
+    if line.len() >= 14u64 && line[0..14] == "<!doctype html" { return .Some("html") }
+    if line.len() >= 5u64 && line[0..5] == "<?php" { return .Some("php") }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lightweight heuristic / history-biased regexp model fallback
+
+priv fn ld_bias_lookup(biases: Vec<LanguageBiasEntry>, language_id: str) -> i64 {
+    for b in biases {
+        if b.language_id == language_id { return b.weight }
+    }
+    0i64
+}
+
+priv fn ld_heuristic_score(language_id: str, text: str, lower: str) -> i64 {
+    let score: i64 = 0
+    if language_id == "python" {
+        if text.contains("def ") { score += 4i64 }
+        if text.contains("import ") { score += 2i64 }
+        if text.contains("from ") && text.contains(" import ") { score += 4i64 }
+        if text.contains("elif ") { score += 4i64 }
+        if text.contains("print(") { score += 3i64 }
+        if text.contains("if __name__") { score += 6i64 }
+        if text.contains("self.") { score += 3i64 }
+    } else if language_id == "javascript" {
+        if text.contains("const ") { score += 3i64 }
+        if text.contains("let ") { score += 2i64 }
+        if text.contains("function ") { score += 3i64 }
+        if text.contains("console.log(") { score += 5i64 }
+        if text.contains("module.exports") { score += 6i64 }
+        if text.contains("=>") { score += 2i64 }
+        if text.contains("require(") { score += 4i64 }
+    } else if language_id == "typescript" {
+        if text.contains("interface ") { score += 5i64 }
+        if text.contains("export type ") { score += 5i64 }
+        if text.contains(": string") { score += 4i64 }
+        if text.contains(": number") { score += 4i64 }
+        if text.contains(": boolean") { score += 4i64 }
+        if text.contains("readonly ") { score += 3i64 }
+        if text.contains("const ") { score += 2i64 }
+    } else if language_id == "go" {
+        if text.contains("package ") { score += 4i64 }
+        if text.contains("func ") { score += 4i64 }
+        if text.contains("fmt.Println(") { score += 6i64 }
+        if text.contains(":=") { score += 3i64 }
+        if text.contains("defer ") { score += 3i64 }
+    } else if language_id == "rust" {
+        if text.contains("fn main()") { score += 6i64 }
+        if text.contains("let mut ") { score += 5i64 }
+        if text.contains("println!(") { score += 6i64 }
+        if text.contains("impl ") { score += 3i64 }
+        if text.contains("pub struct ") { score += 4i64 }
+        if text.contains("match ") && text.contains("=>") { score += 3i64 }
+    } else if language_id == "html" {
+        if lower.contains("<html") { score += 6i64 }
+        if lower.contains("<div") { score += 4i64 }
+        if lower.contains("</body>") { score += 5i64 }
+        if lower.contains("<!doctype html") { score += 7i64 }
+        if lower.contains("<head>") { score += 4i64 }
+        if lower.contains("<script") { score += 3i64 }
+    } else if language_id == "css" {
+        if text.contains("color:") { score += 3i64 }
+        if text.contains("margin:") { score += 3i64 }
+        if text.contains("padding:") { score += 3i64 }
+        if text.contains("display:") { score += 3i64 }
+        if text.contains("font-size:") { score += 4i64 }
+        if text.contains("background:") { score += 3i64 }
+    } else if language_id == "json" {
+        let trimmed = ld_trim(text)
+        if trimmed.len() >= 2u64 && trimmed.byte(0) == 123u8 && trimmed.byte(trimmed.len() - 1u64) == 125u8 {
+            if trimmed.contains("\":") { score += 6i64 }
+            if trimmed.contains("\": ") { score += 3i64 }
+        } else if trimmed.len() >= 2u64 && trimmed.byte(0) == 91u8 && trimmed.byte(trimmed.len() - 1u64) == 93u8 {
+            if trimmed.contains("\":") { score += 5i64 }
+        }
+    } else if language_id == "sql" {
+        if lower.contains("select ") && lower.contains(" from ") { score += 7i64 }
+        if lower.contains("insert into ") { score += 6i64 }
+        if lower.contains("create table ") { score += 6i64 }
+        if lower.contains(" where ") { score += 2i64 }
+        if lower.contains("order by ") { score += 3i64 }
+    } else if language_id == "shellscript" {
+        if text.contains("echo ") { score += 3i64 }
+        if text.contains("export ") && text.contains("=") { score += 3i64 }
+        if text.contains("fi\n") || text.contains("; then") { score += 5i64 }
+        if text.contains("if [ ") { score += 5i64 }
+        if text.contains("done\n") { score += 4i64 }
+    } else if language_id == "markdown" {
+        if text.contains("## ") { score += 4i64 }
+        if text.contains("### ") { score += 4i64 }
+        if text.contains("```") { score += 5i64 }
+        if text.contains("**") { score += 2i64 }
+        if text.contains("](") { score += 3i64 }
+    } else if language_id == "c" {
+        if text.contains("#include <stdio.h>") { score += 7i64 }
+        if text.contains("#include <stdlib.h>") { score += 6i64 }
+        if text.contains("printf(") { score += 4i64 }
+        if text.contains("int main(") { score += 4i64 }
+    } else if language_id == "cpp" {
+        if text.contains("#include <iostream>") { score += 7i64 }
+        if text.contains("std::cout") { score += 6i64 }
+        if text.contains("std::vector") { score += 6i64 }
+        if text.contains("namespace ") { score += 3i64 }
+    } else if language_id == "java" {
+        if text.contains("public class ") { score += 5i64 }
+        if text.contains("System.out.println(") { score += 7i64 }
+        if text.contains("public static void main(") { score += 8i64 }
+    } else if language_id == "csharp" {
+        if text.contains("using System;") { score += 7i64 }
+        if text.contains("Console.WriteLine(") { score += 7i64 }
+        if text.contains("namespace ") && text.contains("public class ") { score += 4i64 }
+    } else if language_id == "yaml" {
+        if text.contains("\n  ") && text.contains(": ") { score += 3i64 }
+        if text.contains("---") { score += 2i64 }
+    } else if language_id == "toml" {
+        if text.contains("[dependencies]") { score += 7i64 }
+        if text.contains("[package]") { score += 6i64 }
+    } else if language_id == "dockerfile" {
+        if text.contains("FROM ") && (text.contains("RUN ") || text.contains("COPY ") || text.contains("CMD ")) {
+            score += 8i64
+        }
+    } else if language_id == "xml" {
+        if lower.contains("<?xml") { score += 7i64 }
+        if text.contains("</") && text.contains("xmlns") { score += 5i64 }
+    } else if language_id == "php" {
+        if lower.contains("<?php") { score += 8i64 }
+        if text.contains("$$_GET") || text.contains("$$_POST") { score += 6i64 }
+    } else if language_id == "ruby" {
+        if text.contains("puts ") { score += 4i64 }
+        if text.contains("def ") && text.contains("end") { score += 5i64 }
+        if text.contains("require '") { score += 4i64 }
+    }
+    score
+}
+
+priv fn ld_heuristic_candidates() -> Vec<str> {
+    [
+        "python", "javascript", "typescript", "go", "rust",
+        "html", "css", "json", "sql", "shellscript",
+        "markdown", "c", "cpp", "java", "csharp",
+        "yaml", "toml", "dockerfile", "xml", "php", "ruby"
+    ]
+}
+
+/// Run the lightweight history-biased heuristic/regexp detector.
+/// Mirrors `LanguageDetectionWorker.runRegexpModel`:
+/// - Only languages matching `supported_langs` (when non-empty) are eligible.
+/// - Biases are transformed via `prepare_regexp_biases` before scoring.
+/// - A tie without bias returns `.None`.
+pub fn run_regexp_model(content: str, biases: Vec<LanguageBiasEntry>, supported_langs: Vec<str>) -> Option<DetectionResult> {
+    if content.len() == 0u64 { return .None }
+    let effective_biases = prepare_regexp_biases(biases, supported_langs)
+    let lower = ld_lower_ascii(content)
+    let candidates = ld_heuristic_candidates()
+    let has_filter = supported_langs.len() > 0u64
+
+    let best_lang: str = ""
+    let best_base: i64 = 0
+    let best_total: i64 = 0
+    let second_total: i64 = 0
+    let sum_base: i64 = 0
+
+    for lang in candidates {
+        if has_filter && !ld_contains_str(supported_langs, lang) {
+            continue
+        }
+        let base = ld_heuristic_score(lang, content, lower)
+        if base <= 0i64 { continue }
+        sum_base += base
+        let bonus = ld_bias_lookup(effective_biases, lang)
+        let total = base + bonus
+        if total > best_total {
+            second_total = best_total
+            best_total = total
+            best_base = base
+            best_lang = lang.clone()
+        } else if total > second_total {
+            second_total = total
+        }
+    }
+
+    if best_lang.len() == 0u64 || best_base < 3i64 {
+        return .None
+    }
+    if best_total == second_total {
+        return .None
+    }
+
+    let denom = if sum_base > 0i64 { sum_base.to_f64() } else { 1.0 }
+    let conf = ld_clamp01(best_base.to_f64() / denom)
+    let has_history_boost = ld_bias_lookup(effective_biases, best_lang) > 0i64
+    let source: DetectionSource = if has_history_boost { .History } else { .Heuristic }
+    .Some(DetectionResult {
+        language_id: best_lang
+        confidence: conf
+        source: source
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// LanguageDetectionService (browser/languageDetectionWorkerServiceImpl.ts)
+
+/// Pure Blood headless port of VS Code's `LanguageDetectionService` and worker client/host.
+pub struct LanguageDetectionService {
+    pub enabled: bool = true
+    pub history_based_enabled: bool = true
+    pub prefer_history: bool = false
+    pub hints: LanguageDetectionHintConfig = LanguageDetectionHintConfig {
+        untitled_editors: true
+        notebook_editors: true
+    }
+    pub expected_relative_confidence: f64 = 0.2
+
+    priv language_overrides: Map<str, bool> = Map.new<str, bool>()
+    priv registered_languages: Map<str, bool> = Map.new<str, bool>()
+
+    priv has_resolved_workspace_language_ids: bool = false
+    priv workspace_language_ids: Vec<str> = []
+    priv session_opened_language_ids: Vec<str> = []
+    priv historical_global_opened_language_ids: LanguageLruCache = LanguageLruCache {
+        limit: TOP_LANG_COUNTS
+        entries: []
+    }
+    priv historical_workspace_opened_language_ids: LanguageLruCache = LanguageLruCache {
+        limit: TOP_LANG_COUNTS
+        entries: []
+    }
+
+    priv dirty_biases: bool = true
+    priv lang_biases: Vec<LanguageBiasEntry> = []
+    priv bias_recomputes: u64 = 0
+
+    priv model_id_to_core_id: Map<str, str> = Map.new<str, str>()
+    priv model_load_failed: bool = false
+    priv regexp_load_failed: bool = false
+
+    priv stats: Vec<LanguageDetectionStats> = []
+    priv perf: Vec<LanguageDetectionPerf> = []
+    priv likely_wrong: Vec<AutomaticLanguageDetectionLikelyWrongData> = []
+}
+
+pub fn LanguageDetectionService.new() -> LanguageDetectionService {
+    LanguageDetectionService.with_config(LanguageDetectionConfig.default())
+}
+
+pub fn LanguageDetectionService.with_config(cfg: LanguageDetectionConfig) -> LanguageDetectionService {
+    let reg = Map.new<str, bool>()
+    for lang in ld_default_registered_languages() {
+        reg.insert(lang.clone(), true)
+    }
+    LanguageDetectionService {
+        enabled: cfg.enabled
+        history_based_enabled: cfg.history_based_enabled
+        prefer_history: cfg.prefer_history
+        hints: cfg.hints
+        expected_relative_confidence: ld_clamp01(cfg.expected_relative_confidence)
+        language_overrides: Map.new<str, bool>()
+        registered_languages: reg
+        has_resolved_workspace_language_ids: false
+        workspace_language_ids: []
+        session_opened_language_ids: []
+        historical_global_opened_language_ids: LanguageLruCache.new(TOP_LANG_COUNTS)
+        historical_workspace_opened_language_ids: LanguageLruCache.new(TOP_LANG_COUNTS)
+        dirty_biases: true
+        lang_biases: []
+        bias_recomputes: 0
+        model_id_to_core_id: Map.new<str, str>()
+        model_load_failed: false
+        regexp_load_failed: false
+        stats: []
+        perf: []
+        likely_wrong: []
+    }
+}
+
+// --- Configuration gating (`workbench.editor.languageDetection*`) ---
+
+pub fn LanguageDetectionService.set_enabled(mut s: LanguageDetectionService, enabled: bool) {
+    s.enabled = enabled
+}
+
+pub fn LanguageDetectionService.set_language_enabled(mut s: LanguageDetectionService, language_id: str, enabled: bool) {
+    if language_id.len() == 0u64 { return }
+    s.language_overrides.insert(language_id.clone(), enabled)
+}
+
+pub fn LanguageDetectionService.clear_language_overrides(mut s: LanguageDetectionService) {
+    s.language_overrides = Map.new<str, bool>()
+}
+
+pub fn LanguageDetectionService.set_history_based_enabled(mut s: LanguageDetectionService, enabled: bool) {
+    s.history_based_enabled = enabled
+}
+
+pub fn LanguageDetectionService.set_prefer_history(mut s: LanguageDetectionService, prefer: bool) {
+    s.prefer_history = prefer
+}
+
+pub fn LanguageDetectionService.set_hints(mut s: LanguageDetectionService, untitled_editors: bool, notebook_editors: bool) {
+    s.hints = LanguageDetectionHintConfig {
+        untitled_editors: untitled_editors
+        notebook_editors: notebook_editors
+    }
+}
+
+pub fn LanguageDetectionService.hints_config(s: LanguageDetectionService) -> LanguageDetectionHintConfig {
+    s.hints
+}
+
+pub fn LanguageDetectionService.set_expected_relative_confidence(mut s: LanguageDetectionService, threshold: f64) {
+    s.expected_relative_confidence = ld_clamp01(threshold)
+}
+
+pub fn LanguageDetectionService.set_model_load_failed(mut s: LanguageDetectionService, failed: bool) {
+    s.model_load_failed = failed
+}
+
+pub fn LanguageDetectionService.set_regexp_load_failed(mut s: LanguageDetectionService, failed: bool) {
+    s.regexp_load_failed = failed
+}
+
+/// Mirrors `LanguageDetectionService.isEnabledForLanguage(languageId)`.
+/// Returns `false` for empty `language_id`, then checks `[language_id]` override,
+/// then falls back to `workbench.editor.languageDetection`.
+pub fn LanguageDetectionService.is_enabled_for_language(s: LanguageDetectionService, language_id: str) -> bool {
+    if language_id.len() == 0u64 { return false }
+    if s.language_overrides.lookup(language_id) is .Some(override_val) {
+        return override_val == true
+    }
+    s.enabled
+}
+
+/// Mirrors `workbench.editor.languageDetectionHints` gating for status-bar Quick Fix hints.
+pub fn LanguageDetectionService.should_show_hint(s: LanguageDetectionService, scheme: str, is_notebook: bool) -> bool {
+    if is_notebook { return s.hints.notebook_editors }
+    if ld_lower_ascii(scheme) == "untitled" { return s.hints.untitled_editors }
+    false
+}
+
+/// Look up boolean workbench configuration keys by exact upstream setting id.
+pub fn LanguageDetectionService.config_bool_value(s: LanguageDetectionService, key: str, override_language: str) -> Option<bool> {
+    if key == ENABLEMENT_SETTING_KEY {
+        if override_language.len() > 0u64 {
+            return .Some(s.is_enabled_for_language(override_language))
+        }
+        return .Some(s.enabled)
+    }
+    if key == HISTORY_BASED_ENABLEMENT_CONFIG {
+        return .Some(s.history_based_enabled)
+    }
+    if key == PREFER_HISTORY_CONFIG {
+        return .Some(s.prefer_history)
+    }
+    .None
+}
+
+// --- Language registry & model-id cache ---
+
+pub fn LanguageDetectionService.register_language_id(mut s: LanguageDetectionService, language_id: str) {
+    if language_id.len() == 0u64 { return }
+    s.registered_languages.insert(ld_lower_ascii(language_id), true)
+}
+
+pub fn LanguageDetectionService.is_registered_language_id(s: LanguageDetectionService, language_id: str) -> bool {
+    if language_id.len() == 0u64 { return false }
+    if s.registered_languages.lookup(ld_lower_ascii(language_id)) is .Some(ok) {
+        return ok == true
+    }
+    false
+}
+
+/// Mirrors `LanguageDetectionWorkerClient.getLanguageId(languageIdOrExt)`.
+pub fn LanguageDetectionService.get_language_id(s: LanguageDetectionService, language_id_or_ext: str) -> Option<str> {
+    if language_id_or_ext.len() == 0u64 { return .None }
+    let key = ld_lower_ascii(ld_trim(language_id_or_ext))
+    if key.len() == 0u64 { return .None }
+    if s.is_registered_language_id(key) {
+        return .Some(key)
+    }
+    if guess_language_id_by_uri("file.${key}") is .Some(guessed) {
+        if guessed != "unknown" && s.is_registered_language_id(guessed) {
+            return .Some(guessed)
+        }
+        if guessed != "unknown" {
+            return .Some(guessed)
+        }
+    }
+    .None
+}
+
+priv fn ld_resolve_and_cache_model_id(mut s: LanguageDetectionService, model_id: str) -> Option<str> {
+    if s.model_id_to_core_id.lookup(model_id) is .Some(cached) {
+        if cached.len() == 0u64 { return .None }
+        return .Some(cached.clone())
+    }
+    let resolved: Option<str> = match resolve_model_language_id(model_id) {
+        .Some(id) => .Some(id)
+        .None => s.get_language_id(model_id)
+    }
+    match resolved {
+        .Some(core_id) => {
+            s.model_id_to_core_id.insert(model_id.clone(), core_id.clone())
+            .Some(core_id)
+        }
+        .None => {
+            s.model_id_to_core_id.insert(model_id.clone(), "")
+            .None
+        }
+    }
+}
+
+pub fn LanguageDetectionService.cached_model_id(s: LanguageDetectionService, model_id: str) -> Option<str> {
+    if s.model_id_to_core_id.lookup(model_id) is .Some(cached) {
+        if cached.len() == 0u64 { return .None }
+        return .Some(cached.clone())
+    }
+    .None
+}
+
+// --- History, workspace extensions, and bias cache ---
+
+/// Mirrors `resolveWorkspaceLanguageIds()`: runs once until `reset_workspace_resolution()`.
+pub fn LanguageDetectionService.resolve_workspace_extensions(mut s: LanguageDetectionService, extensions: Vec<str>) {
+    if s.has_resolved_workspace_language_ids { return }
+    s.has_resolved_workspace_language_ids = true
+    let count: u64 = 0
+    for ext in extensions {
+        if s.get_language_id(ext) is .Some(lang_id) {
+            if count < TOP_LANG_COUNTS {
+                ld_push_unique(mut s.workspace_language_ids, lang_id)
+                count += 1u64
+                if count >= TOP_LANG_COUNTS { break }
+            }
+        }
+    }
+    s.dirty_biases = true
+}
+
+pub fn LanguageDetectionService.reset_workspace_resolution(mut s: LanguageDetectionService) {
+    s.has_resolved_workspace_language_ids = false
+    s.workspace_language_ids = []
+    s.dirty_biases = true
+}
+
+/// Mirrors `initEditorOpenedListeners` active editor change handler.
+/// Untitled editors and empty language ids are ignored.
+pub fn LanguageDetectionService.record_active_editor(mut s: LanguageDetectionService, scheme: str, language_id: str) {
+    if language_id.len() == 0u64 { return }
+    if ld_lower_ascii(scheme) == "untitled" { return }
+    ld_push_unique(mut s.session_opened_language_ids, language_id)
+    s.historical_global_opened_language_ids.set(language_id)
+    s.historical_workspace_opened_language_ids.set(language_id)
+    s.dirty_biases = true
+}
+
+pub fn LanguageDetectionService.save_global_history(s: LanguageDetectionService) -> str {
+    s.historical_global_opened_language_ids.to_json()
+}
+
+pub fn LanguageDetectionService.load_global_history(mut s: LanguageDetectionService, json: str) -> bool {
+    let ok = s.historical_global_opened_language_ids.from_json(json)
+    if ok { s.dirty_biases = true }
+    ok
+}
+
+pub fn LanguageDetectionService.save_workspace_history(s: LanguageDetectionService) -> str {
+    s.historical_workspace_opened_language_ids.to_json()
+}
+
+pub fn LanguageDetectionService.load_workspace_history(mut s: LanguageDetectionService, json: str) -> bool {
+    let ok = s.historical_workspace_opened_language_ids.from_json(json)
+    if ok { s.dirty_biases = true }
+    ok
+}
+
+pub fn LanguageDetectionService.session_languages(s: LanguageDetectionService) -> Vec<str> {
+    ld_clone_strs(s.session_opened_language_ids)
+}
+
+pub fn LanguageDetectionService.workspace_languages(s: LanguageDetectionService) -> Vec<str> {
+    ld_clone_strs(s.workspace_language_ids)
+}
+
+pub fn LanguageDetectionService.historical_workspace_languages(s: LanguageDetectionService) -> Vec<str> {
+    s.historical_workspace_opened_language_ids.keys()
+}
+
+pub fn LanguageDetectionService.historical_global_languages(s: LanguageDetectionService) -> Vec<str> {
+    s.historical_global_opened_language_ids.keys()
+}
+
+priv fn ld_add_bias(mut entries: Vec<LanguageBiasEntry>, language_id: str, delta: i64) {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].language_id == language_id {
+            let updated = entries[i].weight + delta
+            entries[i] = LanguageBiasEntry {
+                language_id: language_id.clone()
+                weight: updated
+            }
+            return
+        }
+        i += 1u64
+    }
+    entries.push(LanguageBiasEntry {
+        language_id: language_id.clone()
+        weight: delta
+    })
+}
+
+/// Mirrors `LanguageDetectionService.getLanguageBiases()` with dirty-flag caching.
+/// Weights: session (+7), workspace (+5), historical workspace (+3), historical global (+1).
+pub fn LanguageDetectionService.get_language_biases(mut s: LanguageDetectionService) -> Vec<LanguageBiasEntry> {
+    if !s.dirty_biases {
+        let copy: Vec<LanguageBiasEntry> = []
+        for e in s.lang_biases {
+            copy.push(LanguageBiasEntry { language_id: e.language_id.clone(), weight: e.weight })
+        }
+        return copy
+    }
+
+    let computed: Vec<LanguageBiasEntry> = []
+    for lang in s.session_opened_language_ids {
+        ld_add_bias(mut computed, lang, BIAS_SESSION_OPENED)
+    }
+    for lang in s.workspace_language_ids {
+        ld_add_bias(mut computed, lang, BIAS_WORKSPACE_EXT)
+    }
+    for lang in s.historical_workspace_opened_language_ids.keys() {
+        ld_add_bias(mut computed, lang, BIAS_HISTORICAL_WORKSPACE)
+    }
+    for lang in s.historical_global_opened_language_ids.keys() {
+        ld_add_bias(mut computed, lang, BIAS_HISTORICAL_GLOBAL)
+    }
+
+    s.lang_biases = computed
+    s.dirty_biases = false
+    s.bias_recomputes += 1u64
+
+    let copy: Vec<LanguageBiasEntry> = []
+    for e in s.lang_biases {
+        copy.push(LanguageBiasEntry { language_id: e.language_id.clone(), weight: e.weight })
+    }
+    copy
+}
+
+pub fn LanguageDetectionService.get_language_bias(mut s: LanguageDetectionService, language_id: str) -> i64 {
+    let biases = s.get_language_biases()
+    ld_bias_lookup(biases, language_id)
+}
+
+pub fn LanguageDetectionService.is_biases_dirty(s: LanguageDetectionService) -> bool {
+    s.dirty_biases
+}
+
+pub fn LanguageDetectionService.bias_recompute_count(s: LanguageDetectionService) -> u64 {
+    s.bias_recomputes
+}
+
+// --- Detection pipeline ---
+
+priv fn ld_run_neural(mut s: LanguageDetectionService, model_results: Vec<ModelResult>, supported_langs: Vec<str>) -> Option<DetectionResult> {
+    if s.model_load_failed || model_results.len() == 0u64 {
+        return .None
+    }
+    let filtered = filter_model_results(model_results, s.expected_relative_confidence)
+    if filtered.len() == 0u64 {
+        return .None
+    }
+    let languages: Vec<str> = []
+    let confidences: Vec<f64> = []
+    let has_filter = supported_langs.len() > 0u64
+
+    for item in filtered {
+        if ld_resolve_and_cache_model_id(mut s, item.language_id) is .Some(core_id) {
+            if !has_filter || ld_contains_str(supported_langs, core_id) {
+                languages.push(core_id.clone())
+                confidences.push(item.confidence)
+            }
+        }
+    }
+
+    if languages.len() > 0u64 {
+        s.stats.push(LanguageDetectionStats {
+            languages: ld_join_comma(languages)
+            confidences: ld_join_confidences(confidences)
+            time_spent_us: 0u64
+        })
+        return .Some(DetectionResult {
+            language_id: languages[0].clone()
+            confidence: confidences[0]
+            source: .Neural
+        })
+    }
+    .None
+}
+
+priv fn ld_run_history_or_heuristic(s: LanguageDetectionService, sample: str, biases: Vec<LanguageBiasEntry>, supported_langs: Vec<str>) -> Option<DetectionResult> {
+    if s.regexp_load_failed { return .None }
+    run_regexp_model(sample, biases, supported_langs)
+}
+
+priv fn ld_record_perf(mut s: LanguageDetectionService, detected: str) {
+    let label = if detected.len() == 0u64 { "unknown" } else { detected.clone() }
+    s.perf.push(LanguageDetectionPerf {
+        time_spent_us: 0u64
+        detection: label
+    })
+}
+
+/// Full detection pipeline returning `DetectionResult` with source and confidence.
+///
+/// Order mirrors `LanguageDetectionService.detectLanguage` + `LanguageDetectionWorker.$detectLanguage`:
+/// 1. Quick URI filepath guess (extension / special basename).
+/// 2. First-line shebang / header guess (`#!`, `<?xml`, `<!doctype html`, `<?php`).
+/// 3. Sample text up to `MAX_DETECTION_SAMPLE_CHARS` (10,000); empty returns `.None`.
+/// 4. If `prefer_history`: history/heuristic model first, then neural model.
+///    Otherwise: neural model first, then history/heuristic model.
+pub fn LanguageDetectionService.detect_language_detail(
+    mut s: LanguageDetectionService,
+    resource: str,
+    content: str,
+    model_results: Vec<ModelResult>,
+    supported_langs: Vec<str>
+) -> Option<DetectionResult> {
+    if guess_language_id_by_uri(resource) is .Some(quick_uri) {
+        return .Some(DetectionResult {
+            language_id: quick_uri
+            confidence: 1.0
+            source: .Path
+        })
+    }
+
+    if guess_language_id_by_shebang(content) is .Some(shebang_lang) {
+        return .Some(DetectionResult {
+            language_id: shebang_lang
+            confidence: 1.0
+            source: .Shebang
+        })
+    }
+
+    if guess_language_id_by_first_line(content) is .Some(header_lang) {
+        return .Some(DetectionResult {
+            language_id: header_lang
+            confidence: 1.0
+            source: .Heuristic
+        })
+    }
+
+    let sample = sample_text_for_detection(content)
+    if sample.len() == 0u64 {
+        ld_record_perf(mut s, "")
+        return .None
+    }
+
+    let biases: Vec<LanguageBiasEntry> = []
+    if s.history_based_enabled {
+        biases = s.get_language_biases()
+    }
+
+    let picked: Option<DetectionResult> = .None
+    if s.prefer_history {
+        picked = ld_run_history_or_heuristic(s, sample, biases, supported_langs)
+        if picked is .None {
+            picked = ld_run_neural(mut s, model_results, supported_langs)
+        }
+    } else {
+        picked = ld_run_neural(mut s, model_results, supported_langs)
+        if picked is .None {
+            picked = ld_run_history_or_heuristic(s, sample, biases, supported_langs)
+        }
+    }
+
+    match picked {
+        .Some(res) => {
+            ld_record_perf(mut s, res.language_id)
+            .Some(res)
+        }
+        .None => {
+            ld_record_perf(mut s, "")
+            .None
+        }
+    }
+}
+
+/// Mirrors `ILanguageDetectionService.detectLanguage(resource, supportedLangs)` with neural scores.
+pub fn LanguageDetectionService.detect_language_with_model(
+    mut s: LanguageDetectionService,
+    resource: str,
+    content: str,
+    model_results: Vec<ModelResult>,
+    supported_langs: Vec<str>
+) -> Option<str> {
+    match s.detect_language_detail(resource, content, model_results, supported_langs) {
+        .Some(res) => .Some(res.language_id)
+        .None => .None
+    }
+}
+
+/// Mirrors `ILanguageDetectionService.detectLanguage(resource, supportedLangs)` without external ML scores.
+pub fn LanguageDetectionService.detect_language(
+    mut s: LanguageDetectionService,
+    resource: str,
+    content: str,
+    supported_langs: Vec<str>
+) -> Option<str> {
+    let empty: Vec<ModelResult> = []
+    s.detect_language_with_model(resource, content, empty, supported_langs)
+}
+
+/// Record user correction telemetry (`automaticlanguagedetection.likelywrong`).
+pub fn LanguageDetectionService.record_likely_wrong(
+    mut s: LanguageDetectionService,
+    current_language_id: str,
+    next_language_id: str,
+    line_count: u64
+) {
+    let pref = if s.prefer_history { "preferHistory" } else { "neural" }
+    s.likely_wrong.push(AutomaticLanguageDetectionLikelyWrongData {
+        current_language_id: current_language_id.clone()
+        next_language_id: next_language_id.clone()
+        line_count: line_count
+        model_preference: pref
+    })
+}
+
+pub fn LanguageDetectionService.stats_log(s: LanguageDetectionService) -> Vec<LanguageDetectionStats> {
+    let out: Vec<LanguageDetectionStats> = []
+    for item in s.stats {
+        out.push(LanguageDetectionStats {
+            languages: item.languages.clone()
+            confidences: item.confidences.clone()
+            time_spent_us: item.time_spent_us
+        })
+    }
+    out
+}
+
+pub fn LanguageDetectionService.perf_log(s: LanguageDetectionService) -> Vec<LanguageDetectionPerf> {
+    let out: Vec<LanguageDetectionPerf> = []
+    for item in s.perf {
+        out.push(LanguageDetectionPerf {
+            time_spent_us: item.time_spent_us
+            detection: item.detection.clone()
+        })
+    }
+    out
+}
+
+pub fn LanguageDetectionService.likely_wrong_log(s: LanguageDetectionService) -> Vec<AutomaticLanguageDetectionLikelyWrongData> {
+    let out: Vec<AutomaticLanguageDetectionLikelyWrongData> = []
+    for item in s.likely_wrong {
+        out.push(AutomaticLanguageDetectionLikelyWrongData {
+            current_language_id: item.current_language_id.clone()
+            next_language_id: item.next_language_id.clone()
+            line_count: item.line_count
+            model_preference: item.model_preference.clone()
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// ILanguageDetectionService facade matching common/languageDetectionWorkerService.ts
+
+/// Minimal interface facade mirroring VS Code's `ILanguageDetectionService`.
+pub struct ILanguageDetectionService {
+    pub service: LanguageDetectionService
+}
+
+pub fn ILanguageDetectionService.new() -> ILanguageDetectionService {
+    ILanguageDetectionService { service: LanguageDetectionService.new() }
+}
+
+pub fn ILanguageDetectionService.from_service(move service: LanguageDetectionService) -> ILanguageDetectionService {
+    ILanguageDetectionService { service: service }
+}
+
+pub fn ILanguageDetectionService.is_enabled_for_language(iface: ILanguageDetectionService, language_id: str) -> bool {
+    iface.service.is_enabled_for_language(language_id)
+}
+
+pub fn ILanguageDetectionService.detect_language(
+    mut iface: ILanguageDetectionService,
+    resource: str,
+    content: str,
+    supported_langs: Vec<str>
+) -> Option<str> {
+    iface.service.detect_language(resource, content, supported_langs)
+}

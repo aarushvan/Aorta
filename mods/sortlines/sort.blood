@@ -1,0 +1,447 @@
+/// Natural line sorting and dedupe over a selected line range.
+///
+/// A line is its content plus its terminator (`\n`, `\r\n`, `\r` or none at end of text). Text
+/// ending in a terminator has no extra empty line after it. Only lines in `[start, end)` are
+/// reordered or removed; every other byte is kept. Terminators stay with their slot, except that
+/// the last line of the range takes the terminator the last selected line had, so whether the
+/// file ends in a newline never changes and CRLF outside or inside the range is not converted.
+namespace aorta.sortlines
+
+/// Letter case handling for sorting and dedupe. Only ASCII `A`..`Z` fold; other bytes compare raw.
+@derive(Copy, Eq, Show)
+pub enum Case {
+    Sensitive
+    Insensitive
+}
+
+@derive(Copy, Eq, Show)
+pub enum Order {
+    Ascending
+    Descending
+}
+
+/// Dedupe mode. Equality is byte-exact (after trimming) under `Case.Sensitive`, and ASCII
+/// case-folded under `Case.Insensitive`; digit runs are always compared as text here.
+@derive(Copy, Eq, Show)
+pub enum Dedupe {
+    None
+    /// Keep the first occurrence in the current order, dropping every later one.
+    Global
+    /// Drop a line only when it equals the line kept right before it.
+    Adjacent
+}
+
+@derive(Copy, Eq, Show)
+pub enum Term {
+    Lf
+    CrLf
+    Cr
+    None
+}
+
+/// Sort and cleanup settings. Plain data: fits in the app's `S` (`std.Storable`).
+@derive(Copy, Eq)
+pub struct Options {
+    /// Direction of the natural sort. Ignored when `shuffle` is set.
+    pub order: Order = .Ascending
+    pub case: Case = .Insensitive
+    /// Compare runs of ASCII digits by numeric value rather than as text.
+    pub numeric: bool = true
+    /// Trim leading and trailing whitespace from each selected line before sorting.
+    pub trim: bool = false
+    pub dedupe: Dedupe = .None
+    /// Reverse the ordered lines after sorting or shuffling.
+    pub reverse: bool = false
+    /// Replace sorting with a deterministic Fisher-Yates shuffle driven by `seed`.
+    pub shuffle: bool = false
+    pub seed: u64 = 0
+}
+
+/// A byte range in the new text. For pure deletions `lo == hi` is the insertion point.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub lo: u64
+    pub hi: u64
+}
+
+/// Result of an operation. `start`/`end` are the selected line range in the new text
+/// (`end` is exclusive and shrinks when dedupe removes lines). `span` is the shortest byte range
+/// of the new text that differs from the old text, empty when `changed` is false.
+@derive(Eq)
+pub struct Outcome {
+    pub text: str
+    pub start: u64
+    pub end: u64
+    pub changed: bool
+    pub span: Span
+}
+
+priv struct Line {
+    content: str
+    term: Term
+}
+
+priv fn digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn fold(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn cmp_bytes(a: str, b: str, insensitive: bool) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let ca = if insensitive { fold(a.byte(i)) } else { a.byte(i) }
+        let cb = if insensitive { fold(b.byte(i)) } else { b.byte(i) }
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+        i += 1
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+/// Compare two digit runs starting at `as`/`bs` and ending at `ae`/`be`.
+/// Runs compare by value without overflow: significant length first, then digits. Numerically
+/// equal runs put the one with fewer leading zeros first, so `1` precedes `01` and `0` precedes `00`.
+priv fn cmp_digits(a: str, as: u64, ae: u64, b: str, bs: u64, be: u64) -> Ordering {
+    let az: u64 = 0
+    while as + az < ae && a.byte(as + az) == 48u8 { az += 1 }
+    let bz: u64 = 0
+    while bs + bz < be && b.byte(bs + bz) == 48u8 { bz += 1 }
+    let alen = (ae - as) - az
+    let blen = (be - bs) - bz
+    if alen < blen { return .Less }
+    if alen > blen { return .Greater }
+    let k: u64 = 0
+    while k < alen {
+        let ca = a.byte(as + az + k)
+        let cb = b.byte(bs + bz + k)
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+        k += 1
+    }
+    if az < bz { .Less } else if az > bz { .Greater } else { .Equal }
+}
+
+priv fn natural_fold(a: str, b: str, numeric: bool, insensitive: bool) -> Ordering {
+    let ia: u64 = 0
+    let ib: u64 = 0
+    loop {
+        if ia >= a.len() && ib >= b.len() { return .Equal }
+        if ia >= a.len() { return .Less }
+        if ib >= b.len() { return .Greater }
+        let ca = a.byte(ia)
+        let cb = b.byte(ib)
+        if numeric && digit(ca) && digit(cb) {
+            let ae = ia
+            while ae < a.len() && digit(a.byte(ae)) { ae += 1 }
+            let be = ib
+            while be < b.len() && digit(b.byte(be)) { be += 1 }
+            let c = cmp_digits(a, ia, ae, b, ib, be)
+            if c is .Less { return .Less }
+            if c is .Greater { return .Greater }
+            ia = ae
+            ib = be
+            continue
+        }
+        let fa = if insensitive { fold(ca) } else { ca }
+        let fb = if insensitive { fold(cb) } else { cb }
+        if fa < fb { return .Less }
+        if fa > fb { return .Greater }
+        ia += 1
+        ib += 1
+    }
+}
+
+/// Natural comparison. Digit runs compare numerically when `numeric` is true; ASCII letters fold
+/// under `Case.Insensitive`. Ties under folding fall back to raw byte order, so `A` precedes `a`
+/// and the order is total (and reversed exactly by `Order.Descending`). Non-ASCII bytes are not
+/// case-folded.
+pub fn compare(a: str, b: str, numeric: bool, case: Case) -> Ordering {
+    if case is .Sensitive {
+        return natural_fold(a, b, numeric, false)
+    }
+    let folded = natural_fold(a, b, numeric, true)
+    if folded is .Equal { cmp_bytes(a, b, false) } else { folded }
+}
+
+/// Natural ascending comparison with defaults (`numeric: true`, `Case.Insensitive`).
+pub fn natural_cmp(a: str, b: str) -> Ordering {
+    compare(a, b, true, .Insensitive)
+}
+
+/// Whether two lines count as the same for dedupe: byte-equal, or ASCII case-folded when
+/// `case` is `.Insensitive`.
+pub fn same_line(a: str, b: str, case: Case) -> bool {
+    cmp_bytes(a, b, case is .Insensitive) is .Equal
+}
+
+/// Number of physical lines. `""` has 0 lines, `"a"` and `"a\n"` each have 1, `"\n"` has 1.
+pub fn count(text: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    let len = text.len()
+    while i < len {
+        let b = text.byte(i)
+        if b == 13u8 {
+            if i + 1 < len && text.byte(i + 1) == 10u8 { i += 1 }
+            n += 1
+        } else if b == 10u8 {
+            n += 1
+        }
+        i += 1
+    }
+    if n == 0 || !last_terminated(text) { if len > 0 { n += 1 } }
+    n
+}
+
+priv fn last_terminated(text: str) -> bool {
+    let len = text.len()
+    if len == 0 { return false }
+    let b = text.byte(len - 1)
+    b == 10u8 || b == 13u8
+}
+
+priv fn parse(text: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let len = text.len()
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < len {
+        let b = text.byte(at)
+        if b == 10u8 {
+            let c: str = text[start..at].clone()
+            out.push(Line { content: c, term: .Lf })
+            at += 1
+            start = at
+        } else if b == 13u8 {
+            if at + 1 < len && text.byte(at + 1) == 10u8 {
+                let c: str = text[start..at].clone()
+                out.push(Line { content: c, term: .CrLf })
+                at += 2
+                start = at
+            } else {
+                let c: str = text[start..at].clone()
+                out.push(Line { content: c, term: .Cr })
+                at += 1
+                start = at
+            }
+        } else {
+            at += 1
+        }
+    }
+    if start < len {
+        let c: str = text[start..len].clone()
+        out.push(Line { content: c, term: .None })
+    }
+    out
+}
+
+priv fn push_term(mut b: std.text.Builder, term: Term) {
+    match term {
+        .Lf => b.push_byte(10u8)
+        .CrLf => { b.push_byte(13u8); b.push_byte(10u8) }
+        .Cr => b.push_byte(13u8)
+        .None => {}
+    }
+}
+
+priv fn before(a: str, b: str, o: Options) -> bool {
+    let c = compare(a, b, o.numeric, o.case)
+    if o.order is .Descending { c is .Greater } else { c is .Less }
+}
+
+/// Stable bottom-up merge sort of indices into `keys`; equal keys keep their input order.
+priv fn stable_sort(mut idx: Vec<u64>, keys: Vec<str>, o: Options) {
+    let n = idx.len()
+    if n < 2 { return }
+    let buf: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0
+    while i < n { buf.push(0); i += 1 }
+    let width: u64 = 1
+    while width < n {
+        let base: u64 = 0
+        while base < n {
+            let mid = if base + width < n { base + width } else { n }
+            let hi = if base + 2 * width < n { base + 2 * width } else { n }
+            let l = base
+            let r = mid
+            let w = base
+            while l < mid && r < hi {
+                if before(keys[idx[r]], keys[idx[l]], o) {
+                    buf[w] = idx[r]
+                    r += 1
+                } else {
+                    buf[w] = idx[l]
+                    l += 1
+                }
+                w += 1
+            }
+            while l < mid { buf[w] = idx[l]; l += 1; w += 1 }
+            while r < hi { buf[w] = idx[r]; r += 1; w += 1 }
+            base += 2 * width
+        }
+        i = 0
+        while i < n { idx[i] = buf[i]; i += 1 }
+        width *= 2
+    }
+}
+
+@overflow(wrap)
+priv fn splitmix(mut state: u64) -> u64 {
+    state = state + 0x9E3779B97F4A7C15u64
+    let z = state
+    let z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    let z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+
+/// Deterministic Fisher-Yates shuffle of `idx` using SplitMix64 seeded with `seed`.
+/// The same input order and seed always produce the same output order.
+priv fn shuffle(mut idx: Vec<u64>, seed: u64) {
+    let n = idx.len()
+    if n < 2 { return }
+    let state = seed
+    let i: u64 = n - 1
+    while i > 0 {
+        let r = splitmix(mut state)
+        let j = r % (i + 1)
+        let t = idx[i]
+        idx[i] = idx[j]
+        idx[j] = t
+        i -= 1
+    }
+}
+
+priv fn same_at(keys: Vec<str>, a: u64, b: u64, case: Case) -> bool {
+    same_line(keys[a], keys[b], case)
+}
+
+/// Shortest byte span of `new_text` that differs from `old`. Offsets stay on UTF-8 boundaries.
+priv fn diff_span(old: str, new_text: str, changed: bool) -> Span {
+    if !changed { return Span { lo: 0, hi: 0 } }
+    let lim = if old.len() < new_text.len() { old.len() } else { new_text.len() }
+    let p: u64 = 0
+    while p < lim && old.byte(p) == new_text.byte(p) { p += 1 }
+    p = new_text.floor_char_boundary(p)
+    let rem = if old.len() - p < new_text.len() - p { old.len() - p } else { new_text.len() - p }
+    let c: u64 = 0
+    while c < rem && old.byte(old.len() - 1 - c) == new_text.byte(new_text.len() - 1 - c) { c += 1 }
+    let hi = new_text.len() - c
+    if hi < p { hi = p }
+    while hi < new_text.len() && !new_text.is_char_boundary(hi) { hi += 1 }
+    Span { lo: p, hi: hi }
+}
+
+/// Apply the enabled operations to lines `[start, end)` of `text`.
+///
+/// Pipeline: clamp the range to `[0, count]`; trim each selected line if asked; `.Global`
+/// dedupe removes later duplicates in original order so the first occurrence survives; stable
+/// natural sort (ascending or descending), or a seeded Fisher-Yates shuffle when `shuffle` is
+/// set; reverse the ordered lines if `reverse` is set; `.Adjacent` dedupe then drops a line equal
+/// to the line kept right before it. Out-of-range ends clamp, and an empty range returns the text
+/// unchanged. Text outside the range is copied byte for byte.
+pub fn apply(text: str, start: u64, end: u64, o: Options) -> Outcome {
+    let lines = parse(text)
+    let n = lines.len()
+    let s = if start < n { start } else { n }
+    let e = if end < n { end } else { n }
+    if s >= e {
+        return Outcome { text: text.clone(), start: s, end: s, changed: false, span: Span { lo: 0, hi: 0 } }
+    }
+    let m0 = e - s
+    let trimmed: Vec<str> = Vec.with_capacity<str>(m0)
+    for i in s..e {
+        let c = lines[i].content
+        let t: str = if o.trim { c.trim().clone() } else { c.clone() }
+        trimmed.push(t)
+    }
+    let work: Vec<str> = if o.dedupe is .Global {
+        let seen: Set<str> = Set.new<str>()
+        let uniq: Vec<str> = Vec.with_capacity<str>(m0)
+        for k in 0..m0 {
+            let key = if o.case is .Insensitive { ascii_fold(trimmed[k]) } else { trimmed[k].clone() }
+            if !seen.contains(key) {
+                seen.insert(move key)
+                uniq.push(trimmed[k].clone())
+            }
+        }
+        uniq
+    } else {
+        trimmed
+    }
+    let m = work.len()
+    let idx: Vec<u64> = Vec.with_capacity<u64>(m)
+    for i in 0..m { idx.push(i) }
+    if o.shuffle {
+        shuffle(mut idx, o.seed)
+    } else {
+        stable_sort(mut idx, work, o)
+    }
+    if o.reverse {
+        let lo: u64 = 0
+        let hi: u64 = m
+        while lo + 1 < hi {
+            hi -= 1
+            let t = idx[lo]
+            idx[lo] = idx[hi]
+            idx[hi] = t
+            lo += 1
+        }
+    }
+    let kept: Vec<u64> = Vec.with_capacity<u64>(m)
+    if o.dedupe is .Adjacent {
+        let prev: Option<u64> = .None
+        for k in 0..m {
+            let cur = idx[k]
+            if prev is .Some(p) && same_at(work, p, cur, o.case) {
+                continue
+            }
+            kept.push(cur)
+            prev = .Some(cur)
+        }
+    } else {
+        for k in 0..m { kept.push(idx[k]) }
+    }
+    let m2 = kept.len()
+    let out: std.text.Builder = std.text.Builder.with_capacity(text.len() + 16)
+    for i in 0..n {
+        if i < s || i >= e {
+            out.push_str(lines[i].content)
+            push_term(mut out, lines[i].term)
+        } else {
+            let slot = i - s
+            if slot < m2 {
+                out.push_str(work[kept[slot]])
+                let term = if slot + 1 == m2 { lines[e - 1].term } else { lines[s + slot].term }
+                // A blank LF row after a lone CR would otherwise fuse with it into one CRLF.
+                if term is .Lf && out.len() > 0 && out.byte(out.len() - 1) == 13u8 {
+                    out.push_byte(13u8)
+                }
+                push_term(mut out, term)
+            }
+        }
+    }
+    let new_text = out.finish()
+    let changed = text != new_text
+    let span = diff_span(text, new_text, changed)
+    Outcome { text: move new_text, start: s, end: s + m2, changed: changed, span: span }
+}
+
+priv fn ascii_fold(s: str) -> str {
+    // Rebuilt with byte chunks so non-ASCII UTF-8 stays intact.
+    let folded = std.text.Builder.with_capacity(s.len())
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            if from < i { folded.push_str(s[from..i]) }
+            folded.push_byte(b + 32u8)
+            from = i + 1
+        }
+        i += 1
+    }
+    if from < s.len() { folded.push_str(s[from..s.len()]) }
+    folded.finish()
+}

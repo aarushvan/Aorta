@@ -1,0 +1,440 @@
+/// JSON state file storage mirroring VS Code's `platform/state` (`FileStorage`, `StateReadonlyService`,
+/// `StateService`, `SaveStrategy`).
+///
+/// Compare against:
+/// - `../upstream/vscode/src/vs/platform/state/node/state.ts`
+/// - `../upstream/vscode/src/vs/platform/state/node/stateService.ts`
+/// - `../upstream/vscode/src/vs/platform/state/test/node/state.test.ts`
+///
+/// The upstream implementation is asynchronous and throttles delayed saves with a
+/// `ThrottledDelayer`. This port is synchronous: `Immediate` writes on each mutation, `Delayed`
+/// buffers until `flush`/`close`, and `close` always flushes at most once. Writes use
+/// `std.sys.Fs.write_atomic` (sibling staging file + rename), matching upstream's atomic write.
+/// Unreadable/corrupt JSON is logged and treated as an empty state file. A legacy state file can
+/// be imported explicitly with `migrate_legacy`.
+namespace aorta.store
+
+/// Whether mutations are written to disk immediately or buffered until close/flush.
+/// Mirrors upstream `SaveStrategy.IMMEDIATE` / `SaveStrategy.DELAYED`.
+@derive(Copy, Eq)
+pub enum SaveStrategy {
+    Immediate,
+    Delayed,
+}
+
+/// One item for `set_items`. `data: .None` is upstream `undefined` (remove); `.Some(.Null)` is
+/// upstream `null` (also removes).
+pub struct StateEntry {
+    key: str
+    data: Option<std.json.Value> = .None
+}
+
+/// Convenience constructors for the JSON values accepted by state storage.
+pub fn state_str(value: str) -> std.json.Value { std.json.Value.Str { value: value.clone() } }
+pub fn state_bool(value: bool) -> std.json.Value { std.json.Value.Bool { value } }
+pub fn state_int(value: i64) -> std.json.Value {
+    let s: str = ""
+    s.push_i64(value)
+    std.json.Value.Number { value: std.json.Number { text: s } }
+}
+pub fn state_json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+pub fn state_entry(key: str, data: Option<std.json.Value>) -> StateEntry {
+    StateEntry { key: key.clone(), data: data.clone() }
+}
+
+/// Port of upstream `FileStorage`. Owns the in-memory `StorageDatabase` and the last-saved
+/// serialized contents, tracks dirtiness, and persists a pretty-printed JSON object atomically.
+pub struct FileStorage {
+    priv storage_path: str
+    priv save_strategy: SaveStrategy = .Delayed
+    priv storage: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+    priv last_saved_storage_contents: str = ""
+    priv initialized: bool = false
+    priv closing: bool = false
+    priv dirty: bool = false
+    priv errors: Vec<str> = []
+    priv saves: u64 = 0
+}
+
+/// Creates a `FileStorage` for `storage_path` using `save_strategy`.
+pub fn FileStorage.new(storage_path: str, save_strategy: SaveStrategy) -> FileStorage {
+    FileStorage { storage_path: storage_path.clone(), save_strategy }
+}
+
+/// Convenience alias mirroring `new FileStorage(...)`.
+pub fn new_file_storage(storage_path: str, save_strategy: SaveStrategy) -> FileStorage {
+    FileStorage.new(storage_path, save_strategy)
+}
+
+/// Number of logged persistence/parse errors (upstream `ILogService.error` calls).
+pub fn FileStorage.error_count(s: FileStorage) -> u64 { s.errors.len() }
+
+/// The most recent logged error, if any.
+pub fn FileStorage.last_error(s: FileStorage) -> Option<str> {
+    if s.errors.is_empty() { .None } else { .Some(s.errors[s.errors.len() - 1].clone()) }
+}
+
+/// All logged error messages, oldest first.
+pub fn FileStorage.errors(s: FileStorage) -> Vec<str> { s.errors.clone() }
+
+/// True when unsaved mutations are buffered.
+pub fn FileStorage.is_dirty(s: FileStorage) -> bool { s.dirty }
+
+/// True once `close` has been called.
+pub fn FileStorage.is_closed(s: FileStorage) -> bool { s.closing }
+
+/// Number of successful disk writes performed by this instance.
+pub fn FileStorage.save_count(s: FileStorage) -> u64 { s.saves }
+
+priv fn push_error(mut s: FileStorage, message: str) {
+    s.errors.push(message.clone())
+}
+
+/// Upstream `doInit`: read the state file and parse it as a JSON object. A missing file is
+/// silent; any other read/parse problem is logged and leaves the in-memory state unchanged.
+/// Calling `init` again after a successful initialization is a no-op.
+pub fn FileStorage.init(mut s: FileStorage) -> () needs { std.sys.Fs } {
+    if s.initialized { return }
+    s.initialized = true
+    let exists = try { std.sys.Fs.exists(s.storage_path.clone())? } catch { e => {
+        push_error(mut s, "cannot stat state file ${s.storage_path}: ${e.kind.message()}")
+        false
+    } }
+    if !exists {
+        s.initialized = true
+        return
+    }
+    let raw: Option<str> = .None
+    let bytes: Option<std.bytes.Bytes> = .None
+    try { bytes = .Some(std.sys.Fs.read_regular_bounded_nofollow(s.storage_path.clone(), 8_388_608)?) } catch { e => {
+        push_error(mut s, "cannot read state file ${s.storage_path}: ${e.kind.message()}")
+    } }
+    if bytes is .Some(b) { raw = .Some(std.text.from_utf8_lossy(b.view_of())) }
+    let text = raw ?? return
+    // Upstream records lastSavedStorageContents before JSON.parse, so a later save notices the
+    // difference even when the file was empty or corrupt.
+    s.last_saved_storage_contents = text.clone()
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text.clone())?) } catch { e => {
+        push_error(mut s, "cannot parse state file ${s.storage_path}: ${e.format()}")
+        .None
+    } }
+    let value = parsed ?? return
+    match value {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            s.storage.clear()
+            for i in 0..n {
+                let k = keys.get(i).clone()
+                let v = values.get(i).clone()
+                s.storage.insert(k, v)
+            }
+            s.initialized = true
+        },
+        _ => {
+            // Upstream would assign a non-object JSON document to the database; this port keeps
+            // the empty-object fallback and logs the corruption instead.
+            push_error(mut s, "state file ${s.storage_path} is not a JSON object")
+            s.initialized = true
+        }
+    }
+}
+
+/// Upstream `getItem`: returns `.None` for absent keys and JSON `null`, otherwise the stored value.
+pub fn FileStorage.get_item(s: FileStorage, key: str) -> Option<std.json.Value> {
+    let got = s.storage.lookup_str(key) ?? return .None
+    if got is .Null { return .None }
+    .Some(got.clone())
+}
+
+/// Upstream `getItem(key, defaultValue)`: `default_value` is returned when absent or `null`.
+pub fn FileStorage.get_item_or(s: FileStorage, key: str, default_value: std.json.Value) -> std.json.Value {
+    match s.get_item(key) {
+        .Some(v) => v,
+        .None => default_value,
+    }
+}
+
+/// Upstream `setItem(key, data)`. `data: .None` means `undefined`.
+pub fn FileStorage.set_item(mut s: FileStorage, key: str, data: Option<std.json.Value>) needs { std.sys.Fs } {
+    s.set_items([StateEntry { key: key.clone(), data: data.clone() }])
+}
+
+/// Convenience string setter.
+pub fn FileStorage.set_item_str(mut s: FileStorage, key: str, value: str) needs { std.sys.Fs } {
+    s.set_item(key.clone(), .Some(state_str(value)))
+}
+
+/// Upstream `setItems`: skips unchanged values, removes `undefined`/`null` values, and marks the
+/// storage dirty + schedules a save when anything actually changed.
+pub fn FileStorage.set_items(mut s: FileStorage, items: [StateEntry]) needs { std.sys.Fs } {
+    let should_save = false
+    for item in items {
+        let key = item.key.clone()
+        let existing = s.storage.lookup_str(key.clone())
+        // Shortcut for data that did not change (JS strict equality, with undefined mapped to .None).
+        if existing == item.data { continue }
+        let data = item.data.clone()
+        match data {
+            .None | .Some(.Null) => {
+                // Remove items when they are undefined or null, only if the key was not undefined.
+                if existing is .Some(_) {
+                    let _ = s.storage.remove(key.clone())
+                    should_save = true
+                }
+            },
+            .Some(v) => {
+                // Otherwise add/replace the item.
+                let _ = v
+                s.storage.insert(key.clone(), v.clone())
+                should_save = true
+            }
+        }
+    }
+    if should_save { save(mut s) }
+}
+
+/// Upstream `removeItem`: only saves when the key was present.
+pub fn FileStorage.remove_item(mut s: FileStorage, key: str) needs { std.sys.Fs } {
+    if s.storage.lookup_str(key.clone()) is .Some(_) {
+        let _ = s.storage.remove(key.clone())
+        save(mut s)
+    }
+}
+
+priv fn serialize(s: FileStorage) -> str {
+    let keys: Vec<str> = []
+    for (k, _) in s.storage.entries() { keys.push(k.clone()) }
+    keys.sort()
+    let o = std.json.object()
+    for k in keys {
+        let v = s.storage.lookup_str(k.clone()) ?? std.json.Value.Null
+        o.push(k.clone(), v)
+    }
+    let obj = o.finish()
+    std.json.encode_pretty_with<std.json.Value>(obj, std.json.PrettyOptions { indent: 4 })
+}
+
+/// Upstream `save`: no-op once closing; immediate strategy writes now, delayed only marks dirty.
+priv fn save(mut s: FileStorage) needs { std.sys.Fs } {
+    if s.closing { return }
+    s.dirty = true
+    if s.save_strategy is .Immediate {
+        let _ = do_save(mut s)
+    }
+}
+
+/// Upstream `doSave`: requires prior init, skips unchanged serialized contents, writes atomically
+/// and records errors without propagating them.
+pub fn FileStorage.flush(mut s: FileStorage) -> bool needs { std.sys.Fs } {
+    if s.closing { return false }
+    do_save(mut s)
+}
+
+priv fn do_save(mut s: FileStorage) -> bool needs { std.sys.Fs } {
+    // If we never initialized, we should not save our state.
+    if !s.initialized { return false }
+    let serialized = serialize(s)
+    if serialized == s.last_saved_storage_contents {
+        s.dirty = false
+        return false
+    }
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_atomic(s.storage_path.clone(), std.bytes.of_str(serialized.clone()))?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match written {
+        .Ok(_) => {
+            s.last_saved_storage_contents = serialized
+            s.dirty = false
+            s.saves += 1
+            true
+        },
+        .Err(e) => {
+            push_error(mut s, "cannot write state file ${s.storage_path}: ${e.kind.message()}")
+            false
+        }
+    }
+}
+
+/// Upstream `close`: flushes the latest state once as soon as possible. After close, mutations
+/// no longer reach disk (and a second close is a no-op). A close before init writes nothing.
+pub fn FileStorage.close(mut s: FileStorage) needs { std.sys.Fs } {
+    if s.closing { return }
+    s.closing = true
+    let _ = do_save(mut s)
+}
+
+/// Imports a legacy state file into this storage. Supported legacy shapes:
+/// 1. Flat JSON object `{ "key": value, ... }` (old `storage.json`).
+/// 2. JSON array of records `[ { "key": "...", "value": ... }, ... ]` (old storage database
+///    export; `"data"` is accepted as an alias for `"value"`).
+///
+/// Existing non-null keys win; migrated entries are counted and saved according to the configured
+/// save strategy. Returns the number of migrated entries. Missing/corrupt legacy files are
+/// logged and migrate nothing.
+pub fn FileStorage.migrate_legacy(mut s: FileStorage, legacy_path: str) -> u64 needs { std.sys.Fs } {
+    let raw: Option<str> = .None
+    let bytes: Option<std.bytes.Bytes> = .None
+    try { bytes = .Some(std.sys.Fs.read_regular_bounded_nofollow(legacy_path.clone(), 8_388_608)?) } catch { e => {
+        push_error(mut s, "cannot read legacy state file ${legacy_path}: ${e.kind.message()}")
+    } }
+    if bytes is .Some(b) { raw = .Some(std.text.from_utf8_lossy(b.view_of())) }
+    let text = raw ?? return 0
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text.clone())?) } catch { e => {
+        push_error(mut s, "cannot parse legacy state file ${legacy_path}: ${e.format()}")
+        .None
+    } }
+    let value = parsed ?? return 0
+    let count: u64 = 0
+    match value {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i).clone()
+                let v = values.get(i).clone()
+                if v is .Null { continue }
+                if s.storage.lookup_str(k.clone()) is .Some(old) && old is .Null {
+                    s.storage.insert(k.clone(), v.clone())
+                    count += 1
+                } else if s.storage.lookup_str(k.clone()) is .None {
+                    s.storage.insert(k.clone(), v.clone())
+                    count += 1
+                }
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let entry = items.get(i).clone()
+                if entry is .Object { .. } {
+                    let key_opt = std.json.Value.get_view(entry.clone(), "key")
+                    let val_opt = if std.json.Value.get_view(entry.clone(), "value") is .Some(_) {
+                        std.json.Value.get_view(entry.clone(), "value")
+                    } else {
+                        std.json.Value.get_view(entry.clone(), "data")
+                    }
+                    if key_opt is .Some(kv) && val_opt is .Some(vv) {
+                        if kv is .Str { .. } && !(vv is .Null) {
+                            let key = match kv { .Str { value } => value.clone(), _ => "" }
+                            if !key.is_empty() {
+                                if s.storage.lookup_str(key.clone()) is .None {
+                                    s.storage.insert(key.clone(), vv.to_owned())
+                                    count += 1
+                                } else {
+                                    let old = s.storage.lookup_str(key.clone()) ?? std.json.Value.Null
+                                    if old is .Null {
+                                        s.storage.insert(key.clone(), vv.to_owned())
+                                        count += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ => {
+            push_error(mut s, "legacy state file ${legacy_path} has an unsupported shape")
+            return 0
+        }
+    }
+    if count > 0 { save(mut s) }
+    count
+}
+
+/// Upstream `StateReadonlyService`: read-only view over a `FileStorage`.
+pub struct StateReadonlyService {
+    priv file_storage: FileStorage
+}
+
+pub fn StateReadonlyService.new(state_resource: str, save_strategy: SaveStrategy) -> StateReadonlyService {
+    StateReadonlyService { file_storage: FileStorage.new(state_resource, save_strategy) }
+}
+
+pub fn new_state_readonly_service(state_resource: str, save_strategy: SaveStrategy) -> StateReadonlyService {
+    StateReadonlyService.new(state_resource, save_strategy)
+}
+
+pub fn StateReadonlyService.init(mut s: StateReadonlyService) needs { std.sys.Fs } {
+    s.file_storage.init()
+}
+
+pub fn StateReadonlyService.get_item(s: StateReadonlyService, key: str) -> Option<std.json.Value> {
+    s.file_storage.get_item(key)
+}
+
+pub fn StateReadonlyService.get_item_or(s: StateReadonlyService, key: str, default_value: std.json.Value) -> std.json.Value {
+    s.file_storage.get_item_or(key, default_value)
+}
+
+pub fn StateReadonlyService.error_count(s: StateReadonlyService) -> u64 {
+    s.file_storage.error_count()
+}
+
+pub fn StateReadonlyService.last_error(s: StateReadonlyService) -> Option<str> {
+    s.file_storage.last_error()
+}
+
+pub fn StateReadonlyService.is_dirty(s: StateReadonlyService) -> bool {
+    s.file_storage.is_dirty()
+}
+
+/// Upstream `StateService`: full mutable state service over `FileStorage`.
+pub struct StateService {
+    priv file_storage: FileStorage
+}
+
+pub fn StateService.new(state_resource: str, save_strategy: SaveStrategy) -> StateService {
+    StateService { file_storage: FileStorage.new(state_resource, save_strategy) }
+}
+
+pub fn new_state_service(state_resource: str, save_strategy: SaveStrategy) -> StateService {
+    StateService.new(state_resource, save_strategy)
+}
+
+pub fn StateService.init(mut s: StateService) needs { std.sys.Fs } {
+    s.file_storage.init()
+}
+
+pub fn StateService.get_item(s: StateService, key: str) -> Option<std.json.Value> {
+    s.file_storage.get_item(key)
+}
+
+pub fn StateService.get_item_or(s: StateService, key: str, default_value: std.json.Value) -> std.json.Value {
+    s.file_storage.get_item_or(key, default_value)
+}
+
+pub fn StateService.set_item(mut s: StateService, key: str, data: Option<std.json.Value>) needs { std.sys.Fs } {
+    s.file_storage.set_item(key, data)
+}
+
+pub fn StateService.set_item_str(mut s: StateService, key: str, value: str) needs { std.sys.Fs } {
+    s.file_storage.set_item_str(key, value)
+}
+
+pub fn StateService.set_items(mut s: StateService, items: [StateEntry]) needs { std.sys.Fs } {
+    s.file_storage.set_items(items)
+}
+
+pub fn StateService.remove_item(mut s: StateService, key: str) needs { std.sys.Fs } {
+    s.file_storage.remove_item(key)
+}
+
+pub fn StateService.flush(mut s: StateService) -> bool needs { std.sys.Fs } {
+    s.file_storage.flush()
+}
+
+pub fn StateService.close(mut s: StateService) needs { std.sys.Fs } {
+    s.file_storage.close()
+}
+
+pub fn StateService.is_dirty(s: StateService) -> bool { s.file_storage.is_dirty() }
+pub fn StateService.is_closed(s: StateService) -> bool { s.file_storage.is_closed() }
+pub fn StateService.save_count(s: StateService) -> u64 { s.file_storage.save_count() }
+pub fn StateService.error_count(s: StateService) -> u64 { s.file_storage.error_count() }
+pub fn StateService.last_error(s: StateService) -> Option<str> { s.file_storage.last_error() }
+pub fn StateService.errors(s: StateService) -> Vec<str> { s.file_storage.errors() }
+pub fn StateService.migrate_legacy(mut s: StateService, legacy_path: str) -> u64 needs { std.sys.Fs } {
+    s.file_storage.migrate_legacy(legacy_path)
+}

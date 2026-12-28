@@ -1,0 +1,1531 @@
+/// Port of VS Code 1.151.0 `workbench/services/treeSitter/`
+/// (`treeSitterLibraryService.ts`, `treeSitterThemeService.ts`, `treeSitter.contribution.ts`)
+/// together with the feature-gating contract used by `TreeSitterSyntaxTokenBackend`.
+///
+/// Pure Blood implementation with no WASM runtime, async promises, or OS handles:
+/// - `TreeSitterLibraryService`: grammar registration/lookup, alias resolution,
+///   `editor.experimental.preferTreeSitter.<lang>` gating, `.scm` highlight/injection query
+///   caching and metadata extraction, one-off custom query creation, and disposal.
+/// - `TreeSitterThemeService`: capture-name -> token metadata resolution and theme versioning.
+/// - `TreeSitterTokenizationFeature`: coordinates library + theme services and mirrors the
+///   `TreeSitterSyntaxTokenBackend` activation state machine (including `null` vs `undefined`
+///   query semantics and fallback to `aorta.grammars.start`).
+///
+/// Change notifications follow the repository's headless event-queue convention (no stored
+/// callbacks): call `events` / `drain_events` and check `change_version` / `config_version`.
+namespace aorta.grammars
+
+/// Configuration key prefix controlling tree-sitter enablement per language.
+/// Mirrors `EDITOR_EXPERIMENTAL_PREFER_TREESITTER` in upstream `treeSitterLibraryService.ts`.
+pub const EDITOR_EXPERIMENTAL_PREFER_TREESITTER: str = "editor.experimental.preferTreeSitter"
+
+/// Subpath under `node_modules` where `@vscode/tree-sitter-wasm` assets live.
+pub const TREESITTER_MODULE_LOCATION_SUBPATH: str = "@vscode/tree-sitter-wasm/wasm"
+
+/// Filename of the core tree-sitter runtime WASM binary.
+pub const TREESITTER_WASM_FILENAME: str = "tree-sitter.wasm"
+
+/// Node modules path for unbuilt / web environments.
+pub const TREESITTER_NODE_MODULES_PATH: str = "node_modules"
+
+/// Node modules path for built desktop environments (asar unpacked).
+pub const TREESITTER_NODE_MODULES_ASAR_UNPACKED_PATH: str = "node_modules.asar.unpacked"
+
+/// Base path where built-in `.scm` highlight and injection queries reside.
+pub const TREESITTER_QUERIES_BASE_PATH: str = "vs/editor/common/languages"
+
+/// Font style bit flags mirroring VS Code's `FontStyle`.
+pub const TS_FONT_STYLE_NONE: u32 = 0u32
+pub const TS_FONT_STYLE_ITALIC: u32 = 1u32
+pub const TS_FONT_STYLE_BOLD: u32 = 2u32
+pub const TS_FONT_STYLE_UNDERLINE: u32 = 4u32
+pub const TS_FONT_STYLE_STRIKETHROUGH: u32 = 8u32
+
+/// Standard token type codes mirroring VS Code's `StandardTokenType`.
+pub const TS_STANDARD_TOKEN_OTHER: u32 = 0u32
+pub const TS_STANDARD_TOKEN_COMMENT: u32 = 1u32
+pub const TS_STANDARD_TOKEN_STRING: u32 = 2u32
+pub const TS_STANDARD_TOKEN_REGEX: u32 = 3u32
+
+/// Languages in VS Code's `TREESITTER_ALLOWED_SUPPORT` list.
+pub fn treesitter_allowed_support() -> Vec<str> {
+    let list: Vec<str> = []
+    list.push("css".clone())
+    list.push("typescript".clone())
+    list.push("ini".clone())
+    list.push("regex".clone())
+    list
+}
+
+/// True when `language_id` is in `TREESITTER_ALLOWED_SUPPORT` (case-insensitive, trimmed).
+pub fn is_treesitter_allowed_support(language_id: str) -> bool {
+    let norm = ts_norm_id(language_id)
+    if norm.is_empty() { return false }
+    norm == "css" || norm == "typescript" || norm == "ini" || norm == "regex"
+}
+
+/// Environment flags used to resolve WASM asset locations (mirrors `IEnvironmentService` + `isWeb`).
+@derive(Copy, Eq)
+pub struct TreeSitterEnvironment {
+    pub is_built: bool = false
+    pub is_web: bool = false
+    pub is_test: bool = false
+}
+
+pub fn TreeSitterEnvironment.dev() -> TreeSitterEnvironment {
+    TreeSitterEnvironment { is_built: false, is_web: false, is_test: false }
+}
+
+pub fn TreeSitterEnvironment.built_desktop() -> TreeSitterEnvironment {
+    TreeSitterEnvironment { is_built: true, is_web: false, is_test: false }
+}
+
+pub fn TreeSitterEnvironment.web() -> TreeSitterEnvironment {
+    TreeSitterEnvironment { is_built: true, is_web: true, is_test: false }
+}
+
+pub fn TreeSitterEnvironment.testing() -> TreeSitterEnvironment {
+    TreeSitterEnvironment { is_built: false, is_web: false, is_test: true }
+}
+
+/// Mirrors upstream `getModuleLocation(environmentService)`.
+pub fn treesitter_module_location(env: TreeSitterEnvironment) -> str {
+    let root = if env.is_built && !env.is_web {
+        TREESITTER_NODE_MODULES_ASAR_UNPACKED_PATH
+    } else {
+        TREESITTER_NODE_MODULES_PATH
+    }
+    let out = root.clone()
+    out.push("/")
+    out.push(TREESITTER_MODULE_LOCATION_SUBPATH)
+    out
+}
+
+/// Full resource path to `tree-sitter.wasm`.
+pub fn treesitter_wasm_path(env: TreeSitterEnvironment) -> str {
+    let out = treesitter_module_location(env)
+    out.push("/")
+    out.push(TREESITTER_WASM_FILENAME)
+    out
+}
+
+/// URI form of `tree-sitter.wasm` matching upstream `locateFile` (`file://` in test mode,
+/// browser URI otherwise).
+pub fn treesitter_wasm_uri(env: TreeSitterEnvironment) -> str {
+    let out = if env.is_test { "file:///".clone() } else { "vscode-file://vscode-app/".clone() }
+    out.push(treesitter_wasm_path(env))
+    out
+}
+
+/// Grammar package name for a language id (`tree-sitter-<language_id>`).
+pub fn treesitter_grammar_name(language_id: str) -> str {
+    let norm = ts_norm_id(language_id)
+    let out = "tree-sitter-".clone()
+    out.push(norm)
+    out
+}
+
+/// Full resource path to a language grammar WASM file (`<module_location>/tree-sitter-<lang>.wasm`).
+pub fn treesitter_grammar_wasm_path(env: TreeSitterEnvironment, language_id: str) -> str {
+    let out = treesitter_module_location(env)
+    out.push("/")
+    out.push(treesitter_grammar_name(language_id))
+    out.push(".wasm")
+    out
+}
+
+/// Kind of tree-sitter `.scm` query file (mirrors upstream `'highlights' | 'injections'`).
+@derive(Copy, Eq, Show)
+pub enum TreeSitterQueryKind {
+    Highlights,
+    Injections,
+}
+
+pub fn TreeSitterQueryKind.as_str(k: TreeSitterQueryKind) -> str {
+    match k {
+        .Highlights => "highlights",
+        .Injections => "injections",
+    }
+}
+
+/// Resource path to a built-in `.scm` query file (`vs/editor/common/languages/<kind>/<lang>.scm`).
+pub fn treesitter_query_path(language_id: str, kind: TreeSitterQueryKind) -> str {
+    let out = TREESITTER_QUERIES_BASE_PATH.clone()
+    out.push("/")
+    out.push(kind.as_str())
+    out.push("/")
+    out.push(ts_norm_id(language_id))
+    out.push(".scm")
+    out
+}
+
+/// Configuration setting key for a language id: `editor.experimental.preferTreeSitter.<lang>`.
+pub fn treesitter_config_key(language_id: str) -> str {
+    let out = EDITOR_EXPERIMENTAL_PREFER_TREESITTER.clone()
+    out.push(".")
+    out.push(ts_norm_id(language_id))
+    out
+}
+
+/// Error codes returned by tree-sitter registry and query operations.
+@derive(Copy, Eq, Show)
+pub enum TreeSitterError {
+    Disposed,
+    EmptyLanguageId,
+    EmptyGrammarName,
+    UnsupportedLanguage,
+    GrammarNotRegistered,
+    QueryCompilationFailed,
+}
+
+/// Parsed metadata for a tree-sitter `.scm` query source.
+@derive(Eq)
+pub struct TreeSitterQueryMetadata {
+    pub capture_names: Vec<str> = []
+    pub predicates: Vec<str> = []
+    pub injected_languages: Vec<str> = []
+}
+
+/// A compiled/cached query record (mirrors upstream `Query`).
+@derive(Eq)
+pub struct TreeSitterQuery {
+    pub id: u64 = 0u64
+    pub language_id: str = ""
+    pub kind: TreeSitterQueryKind = .Highlights
+    pub source: str = ""
+    pub source_path: str = ""
+    pub capture_names: Vec<str> = []
+    pub predicates: Vec<str> = []
+    pub injected_languages: Vec<str> = []
+    pub is_custom: bool = false
+}
+
+/// Result of querying highlights/injections, preserving upstream's distinction between
+/// `undefined` (`Unavailable`), `null` (`Absent`), and a compiled `Query` (`Loaded`).
+@derive(Eq)
+pub enum TreeSitterQueryLookup {
+    /// Language is unsupported, service is disposed, or the query is not cached yet (`undefined`).
+    Unavailable,
+    /// Language is supported, and the query file is confirmed missing (`null`).
+    Absent,
+    /// Language is supported and the query is loaded and cached.
+    Loaded(TreeSitterQuery),
+}
+
+pub fn TreeSitterQueryLookup.is_loaded(l: TreeSitterQueryLookup) -> bool {
+    match l {
+        .Loaded(_) => true,
+        _ => false,
+    }
+}
+
+pub fn TreeSitterQueryLookup.is_absent(l: TreeSitterQueryLookup) -> bool {
+    match l {
+        .Absent => true,
+        _ => false,
+    }
+}
+
+pub fn TreeSitterQueryLookup.is_unavailable(l: TreeSitterQueryLookup) -> bool {
+    match l {
+        .Unavailable => true,
+        _ => false,
+    }
+}
+
+/// Metadata for a registered tree-sitter grammar (mirrors upstream `Language` entry).
+@derive(Eq)
+pub struct TreeSitterGrammar {
+    pub language_id: str = ""
+    pub grammar_name: str = ""
+    pub wasm_path: str = ""
+    pub aorta_lang: Lang = .Plain
+    pub version: u32 = 1u32
+    pub highlights_path: str = ""
+    pub injections_path: str = ""
+    pub has_highlights: bool = false
+    pub has_injections: bool = false
+}
+
+/// Internal per-language config entry for `editor.experimental.preferTreeSitter.<lang>`.
+@derive(Eq)
+priv struct TreeSitterConfigEntry {
+    language_id: str = ""
+    enabled: bool = false
+}
+
+/// Internal alias mapping (`alias` -> `canonical_language_id`).
+@derive(Eq)
+priv struct TreeSitterAliasEntry {
+    alias: str = ""
+    canonical: str = ""
+}
+
+/// Internal cached query entry keyed by `(language_id, kind)`.
+@derive(Eq)
+priv struct TreeSitterQueryCacheEntry {
+    language_id: str = ""
+    kind: TreeSitterQueryKind = .Highlights
+    /// When `None`, the query file is confirmed missing (upstream `null`).
+    query: Option<TreeSitterQuery> = .None
+}
+
+/// Events emitted by `TreeSitterLibraryService` (queued for headless inspection).
+@derive(Eq)
+pub enum TreeSitterEvent {
+    ConfigChanged(str),
+    GrammarRegistered(str),
+    GrammarUnregistered(str),
+    QueryUpdated(str, TreeSitterQueryKind),
+    QueryInvalidated(str),
+    ParserInitialized,
+    Disposed,
+}
+
+/// Pure Blood port of VS Code's `TreeSitterLibraryService`.
+pub struct TreeSitterLibraryService {
+    priv env: TreeSitterEnvironment = TreeSitterEnvironment.dev()
+    priv parser_initialized: bool = false
+    priv next_query_id: u64 = 1u64
+    priv config_version: u64 = 0u64
+    priv change_version: u64 = 0u64
+    priv disposed: bool = false
+    priv configs: Vec<TreeSitterConfigEntry> = []
+    priv aliases: Vec<TreeSitterAliasEntry> = []
+    priv grammars: Vec<TreeSitterGrammar> = []
+    priv queries: Vec<TreeSitterQueryCacheEntry> = []
+    priv events: Vec<TreeSitterEvent> = []
+}
+
+/// Create an empty `TreeSitterLibraryService` for the given environment.
+pub fn TreeSitterLibraryService.new(env: TreeSitterEnvironment) -> TreeSitterLibraryService {
+    TreeSitterLibraryService {
+        env,
+        parser_initialized: false,
+        next_query_id: 1u64,
+        config_version: 0u64,
+        change_version: 0u64,
+        disposed: false,
+        configs: [],
+        aliases: [],
+        grammars: [],
+        queries: [],
+        events: [],
+    }
+}
+
+/// Create a service pre-populated with VS Code 1.151.0's `TREESITTER_ALLOWED_SUPPORT` grammars
+/// (`css`, `typescript`, `ini`, `regex`), default query paths, and standard aliases.
+/// As in upstream, `editor.experimental.preferTreeSitter.<lang>` remains `false` by default.
+pub fn TreeSitterLibraryService.with_vscode_defaults(env: TreeSitterEnvironment) -> TreeSitterLibraryService {
+    let s = TreeSitterLibraryService.new(env)
+    let allowed = treesitter_allowed_support()
+    let i: u64 = 0u64
+    while i < allowed.len() {
+        let _ = s.register_grammar_default(allowed[i].clone())
+        i += 1u64
+    }
+    let _ = s.register_language_alias("ts", "typescript")
+    let _ = s.register_language_alias("regexp", "regex")
+    let _ = s.register_language_alias("scss", "css")
+    // Mark query absence/presence matching VS Code 1.151.0's bundled `.scm` files:
+    // highlights exist for css, typescript, ini, regex; injections exist for typescript only.
+    let _ = s.register_query_absent("css", .Injections)
+    let _ = s.register_query_absent("ini", .Injections)
+    let _ = s.register_query_absent("regex", .Injections)
+    let _ = s.drain_events()
+    s.change_version = 0u64
+    s
+}
+
+/// Return the current environment descriptor.
+pub fn TreeSitterLibraryService.environment(s: TreeSitterLibraryService) -> TreeSitterEnvironment {
+    s.env
+}
+
+/// Mirrors `TreeSitterLibraryService.isTest`.
+pub fn TreeSitterLibraryService.is_test(s: TreeSitterLibraryService) -> bool {
+    s.env.is_test
+}
+
+pub fn TreeSitterLibraryService.set_test_mode(mut s: TreeSitterLibraryService, is_test: bool) {
+    s.env.is_test = is_test
+}
+
+/// True after `dispose()` has been called.
+pub fn TreeSitterLibraryService.is_disposed(s: TreeSitterLibraryService) -> bool {
+    s.disposed
+}
+
+/// True after `init_parser()` has succeeded (and before `dispose()`).
+pub fn TreeSitterLibraryService.parser_initialized(s: TreeSitterLibraryService) -> bool {
+    s.parser_initialized && !s.disposed
+}
+
+/// Lazily initializes the tree-sitter runtime metadata (mirrors `_treeSitterImport` / `getParserClass`).
+/// Returns the resolved `tree-sitter.wasm` URI. Idempotent once initialized.
+pub fn TreeSitterLibraryService.init_parser(mut s: TreeSitterLibraryService) -> Result<str, TreeSitterError> {
+    if s.disposed { return .Err(.Disposed) }
+    if !s.parser_initialized {
+        s.parser_initialized = true
+        s.push_event(.ParserInitialized)
+    }
+    .Ok(treesitter_wasm_uri(s.env))
+}
+
+/// Monotonic version bumped whenever `editor.experimental.preferTreeSitter.*` changes.
+pub fn TreeSitterLibraryService.config_version(s: TreeSitterLibraryService) -> u64 {
+    s.config_version
+}
+
+/// Monotonic version bumped on any observable state change.
+pub fn TreeSitterLibraryService.change_version(s: TreeSitterLibraryService) -> u64 {
+    s.change_version
+}
+
+/// Copy queued events without clearing them.
+pub fn TreeSitterLibraryService.events(s: TreeSitterLibraryService) -> Vec<TreeSitterEvent> {
+    let out: Vec<TreeSitterEvent> = []
+    let i: u64 = 0u64
+    while i < s.events.len() {
+        out.push(s.events[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Return and clear all queued events.
+pub fn TreeSitterLibraryService.drain_events(mut s: TreeSitterLibraryService) -> Vec<TreeSitterEvent> {
+    let out: Vec<TreeSitterEvent> = []
+    let i: u64 = 0u64
+    while i < s.events.len() {
+        out.push(s.events[i].clone())
+        i += 1u64
+    }
+    s.events.clear()
+    out
+}
+
+/// Dispose the service, clearing all cached grammars, queries, aliases, and configuration flags.
+/// Idempotent: calling twice does not emit a second `Disposed` event.
+pub fn TreeSitterLibraryService.dispose(mut s: TreeSitterLibraryService) {
+    if s.disposed { return }
+    s.disposed = true
+    s.parser_initialized = false
+    s.configs.clear()
+    s.aliases.clear()
+    s.grammars.clear()
+    s.queries.clear()
+    s.push_event(.Disposed)
+}
+
+// =========================================================================
+// Language alias resolution
+// =========================================================================
+
+/// Register an alias pointing to a canonical language id (e.g. `"ts"` -> `"typescript"`).
+pub fn TreeSitterLibraryService.register_language_alias(
+    mut s: TreeSitterLibraryService,
+    alias: str,
+    canonical_language_id: str,
+) -> bool {
+    if s.disposed { return false }
+    let a = ts_norm_id(alias)
+    let c = ts_norm_id(canonical_language_id)
+    if a.is_empty() || c.is_empty() || a == c { return false }
+    let i: u64 = 0u64
+    while i < s.aliases.len() {
+        if s.aliases[i].alias == a {
+            s.aliases[i].canonical = c
+            s.change_version += 1u64
+            return true
+        }
+        i += 1u64
+    }
+    s.aliases.push(TreeSitterAliasEntry { alias: a, canonical: c })
+    s.change_version += 1u64
+    true
+}
+
+/// Resolve a language id or alias to its canonical lowercase id.
+pub fn TreeSitterLibraryService.resolve_language_id(s: TreeSitterLibraryService, language_id: str) -> str {
+    let cur = ts_norm_id(language_id)
+    if cur.is_empty() { return cur }
+    // Bound alias chain traversal to avoid cycles.
+    let hops: u64 = 0u64
+    while hops < 8u64 {
+        let next = s.find_alias_target(cur.clone())
+        match next {
+            .Some(target) => {
+                if target == cur { return cur }
+                cur = target
+            }
+            .None => return cur,
+        }
+        hops += 1u64
+    }
+    cur
+}
+
+// =========================================================================
+// Configuration gating (`editor.experimental.preferTreeSitter.<lang>`)
+// =========================================================================
+
+/// Set `editor.experimental.preferTreeSitter.<language_id>`.
+/// Returns `true` if the value changed.
+pub fn TreeSitterLibraryService.set_prefer_treesitter(
+    mut s: TreeSitterLibraryService,
+    language_id: str,
+    enabled: bool,
+) -> bool {
+    if s.disposed { return false }
+    let key = ts_extract_lang_from_key(language_id)
+    let canon = s.resolve_language_id(key)
+    if canon.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.configs.len() {
+        if s.configs[i].language_id == canon {
+            if s.configs[i].enabled == enabled { return false }
+            s.configs[i].enabled = enabled
+            s.config_version += 1u64
+            s.push_event(.ConfigChanged(canon))
+            return true
+        }
+        i += 1u64
+    }
+    if !enabled {
+        // Default is already false; record explicit false without spuriously emitting change.
+        s.configs.push(TreeSitterConfigEntry { language_id: canon, enabled: false })
+        return false
+    }
+    s.configs.push(TreeSitterConfigEntry { language_id: canon.clone(), enabled: true })
+    s.config_version += 1u64
+    s.push_event(.ConfigChanged(canon))
+    true
+}
+
+/// Remove an explicit override for `language_id` (reverts to default `false`).
+pub fn TreeSitterLibraryService.clear_prefer_treesitter(
+    mut s: TreeSitterLibraryService,
+    language_id: str,
+) -> bool {
+    if s.disposed { return false }
+    let key = ts_extract_lang_from_key(language_id)
+    let canon = s.resolve_language_id(key)
+    let i: u64 = 0u64
+    while i < s.configs.len() {
+        if s.configs[i].language_id == canon {
+            let was_enabled = s.configs[i].enabled
+            let last = s.configs.len() - 1u64
+            if i != last {
+                s.configs[i] = s.configs[last].clone()
+            }
+            try { let _ = s.configs.pop()? } catch { std.NotFound { .. } => {} }
+            if was_enabled {
+                s.config_version += 1u64
+                s.push_event(.ConfigChanged(canon))
+            }
+            return was_enabled
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Set a config entry using either a full `editor.experimental.preferTreeSitter.<lang>` key
+/// or a bare `<lang>` identifier. Rejects unrelated keys.
+pub fn TreeSitterLibraryService.set_config_value(
+    mut s: TreeSitterLibraryService,
+    config_key: str,
+    enabled: bool,
+) -> bool {
+    let prefix = "editor.experimental.prefertreesitter."
+    let norm = ts_norm_id(config_key)
+    if norm.len() <= prefix.len() || !starts_with(norm, 0u64, prefix) {
+        return false
+    }
+    let lang = norm[prefix.len()..norm.len()].clone()
+    s.set_prefer_treesitter(lang, enabled)
+}
+
+/// Read a config entry using a full `editor.experimental.preferTreeSitter.<lang>` key.
+pub fn TreeSitterLibraryService.get_config_value(
+    s: TreeSitterLibraryService,
+    config_key: str,
+) -> bool {
+    let prefix = "editor.experimental.prefertreesitter."
+    let norm = ts_norm_id(config_key)
+    if norm.len() <= prefix.len() || !starts_with(norm, 0u64, prefix) {
+        return false
+    }
+    let lang = norm[prefix.len()..norm.len()].clone()
+    s.supports_language(lang)
+}
+
+/// Mirrors `TreeSitterLibraryService.supportsLanguage(languageId, reader)`.
+/// Returns `true` iff the service is active and `editor.experimental.preferTreeSitter.<lang>` is enabled.
+pub fn TreeSitterLibraryService.supports_language(
+    s: TreeSitterLibraryService,
+    language_id: str,
+) -> bool {
+    if s.disposed { return false }
+    let key = ts_extract_lang_from_key(language_id)
+    let canon = s.resolve_language_id(key)
+    if canon.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.configs.len() {
+        if s.configs[i].language_id == canon {
+            return s.configs[i].enabled
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// List all languages currently enabled via `editor.experimental.preferTreeSitter.<lang>`.
+pub fn TreeSitterLibraryService.enabled_languages(s: TreeSitterLibraryService) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.disposed { return out }
+    let i: u64 = 0u64
+    while i < s.configs.len() {
+        if s.configs[i].enabled {
+            out.push(s.configs[i].language_id.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+// =========================================================================
+// Grammar registration and lookup
+// =========================================================================
+
+/// Register or replace a grammar entry for `language_id`.
+pub fn TreeSitterLibraryService.register_grammar(
+    mut s: TreeSitterLibraryService,
+    language_id: str,
+    grammar_name: str,
+    wasm_path: str,
+) -> Result<TreeSitterGrammar, TreeSitterError> {
+    if s.disposed { return .Err(.Disposed) }
+    let canon = s.resolve_language_id(language_id)
+    if canon.is_empty() { return .Err(.EmptyLanguageId) }
+    let gname = grammar_name.trim().clone()
+    if gname.is_empty() { return .Err(.EmptyGrammarName) }
+    let wpath = if wasm_path.trim().is_empty() {
+        treesitter_grammar_wasm_path(s.env, canon.clone())
+    } else {
+        wasm_path.trim().clone()
+    }
+    let hpath = treesitter_query_path(canon.clone(), .Highlights)
+    let ipath = treesitter_query_path(canon.clone(), .Injections)
+    let hlang = lang_from_name(canon.clone())
+
+    let i: u64 = 0u64
+    while i < s.grammars.len() {
+        if s.grammars[i].language_id == canon {
+            let next_ver = s.grammars[i].version + 1u32
+            let updated = TreeSitterGrammar {
+                language_id: canon.clone(),
+                grammar_name: gname,
+                wasm_path: wpath,
+                aorta_lang: hlang,
+                version: next_ver,
+                highlights_path: hpath,
+                injections_path: ipath,
+                has_highlights: s.grammars[i].has_highlights,
+                has_injections: s.grammars[i].has_injections,
+            }
+            s.grammars[i] = updated.clone()
+            s.push_event(.GrammarRegistered(canon))
+            return .Ok(updated)
+        }
+        i += 1u64
+    }
+
+    let entry = TreeSitterGrammar {
+        language_id: canon.clone(),
+        grammar_name: gname,
+        wasm_path: wpath,
+        aorta_lang: hlang,
+        version: 1u32,
+        highlights_path: hpath,
+        injections_path: ipath,
+        has_highlights: false,
+        has_injections: false,
+    }
+    s.grammars.push(entry.clone())
+    s.push_event(.GrammarRegistered(canon))
+    .Ok(entry)
+}
+
+/// Register a grammar using VS Code's default naming (`tree-sitter-<lang>`) and WASM path.
+pub fn TreeSitterLibraryService.register_grammar_default(
+    mut s: TreeSitterLibraryService,
+    language_id: str,
+) -> Result<TreeSitterGrammar, TreeSitterError> {
+    let norm = ts_norm_id(language_id)
+    if norm.is_empty() { return .Err(.EmptyLanguageId) }
+    s.register_grammar(
+        norm.clone(),
+        treesitter_grammar_name(norm.clone()),
+        treesitter_grammar_wasm_path(s.env, norm),
+    )
+}
+
+/// Unregister a grammar and invalidate any cached queries for it.
+pub fn TreeSitterLibraryService.unregister_grammar(
+    mut s: TreeSitterLibraryService,
+    language_id: str,
+) -> bool {
+    if s.disposed { return false }
+    let canon = s.resolve_language_id(language_id)
+    let i: u64 = 0u64
+    while i < s.grammars.len() {
+        if s.grammars[i].language_id == canon {
+            let last = s.grammars.len() - 1u64
+            if i != last {
+                s.grammars[i] = s.grammars[last].clone()
+            }
+            try { let _ = s.grammars.pop()? } catch { std.NotFound { .. } => {} }
+            let _ = s.remove_queries_for(canon.clone())
+            s.push_event(.GrammarUnregistered(canon))
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True when a grammar is registered for `language_id` (or its alias), regardless of config gate.
+pub fn TreeSitterLibraryService.has_grammar(s: TreeSitterLibraryService, language_id: str) -> bool {
+    if s.disposed { return false }
+    let canon = s.resolve_language_id(language_id)
+    s.find_grammar_index(canon) is .Some(_)
+}
+
+/// Return all registered canonical language ids.
+pub fn TreeSitterLibraryService.registered_languages(s: TreeSitterLibraryService) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.disposed { return out }
+    let i: u64 = 0u64
+    while i < s.grammars.len() {
+        out.push(s.grammars[i].language_id.clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Mirrors `TreeSitterLibraryService.getLanguage(languageId, ignoreSupportsCheck, reader)`.
+pub fn TreeSitterLibraryService.get_language(
+    s: TreeSitterLibraryService,
+    language_id: str,
+    ignore_supports_check: bool,
+) -> Option<TreeSitterGrammar> {
+    if s.disposed { return .None }
+    if !ignore_supports_check && !s.supports_language(language_id.clone()) {
+        return .None
+    }
+    let canon = s.resolve_language_id(language_id)
+    match s.find_grammar_index(canon) {
+        .Some(idx) => .Some(s.grammars[idx].clone()),
+        .None => .None,
+    }
+}
+
+/// Mirrors `TreeSitterLibraryService.getLanguagePromise(languageId)`: ignores `supportsLanguage`
+/// and surfaces registration/disposal errors explicitly.
+pub fn TreeSitterLibraryService.get_language_promise(
+    s: TreeSitterLibraryService,
+    language_id: str,
+) -> Result<TreeSitterGrammar, TreeSitterError> {
+    if s.disposed { return .Err(.Disposed) }
+    let canon = s.resolve_language_id(language_id)
+    if canon.is_empty() { return .Err(.EmptyLanguageId) }
+    match s.find_grammar_index(canon) {
+        .Some(idx) => .Ok(s.grammars[idx].clone()),
+        .None => .Err(.GrammarNotRegistered),
+    }
+}
+
+/// Bridge helper: look up a tree-sitter grammar from an existing `aorta.grammars.Lang`.
+pub fn TreeSitterLibraryService.get_grammar_for_aorta_lang(
+    s: TreeSitterLibraryService,
+    lang: Lang,
+    ignore_supports_check: bool,
+) -> Option<TreeSitterGrammar> {
+    s.get_language(lang_name(lang), ignore_supports_check)
+}
+
+// =========================================================================
+// Queries (highlights, injections, and custom queries)
+// =========================================================================
+
+/// Register and cache `.scm` query source for `(language_id, kind)`.
+pub fn TreeSitterLibraryService.register_query_source(
+    mut s: TreeSitterLibraryService,
+    language_id: str,
+    kind: TreeSitterQueryKind,
+    source: str,
+) -> Result<TreeSitterQuery, TreeSitterError> {
+    if s.disposed { return .Err(.Disposed) }
+    let canon = s.resolve_language_id(language_id)
+    if canon.is_empty() { return .Err(.EmptyLanguageId) }
+    if s.find_grammar_index(canon.clone()) is .None {
+        return .Err(.GrammarNotRegistered)
+    }
+    if !validate_scm_query(source) {
+        return .Err(.QueryCompilationFailed)
+    }
+    let meta = parse_treesitter_query_metadata(source)
+    let id = s.next_query_id
+    s.next_query_id += 1u64
+    let q = TreeSitterQuery {
+        id,
+        language_id: canon.clone(),
+        kind,
+        source: source.clone(),
+        source_path: treesitter_query_path(canon.clone(), kind),
+        capture_names: meta.capture_names,
+        predicates: meta.predicates,
+        injected_languages: meta.injected_languages,
+        is_custom: false,
+    }
+    s.store_query_entry(canon.clone(), kind, .Some(q.clone()))
+    s.set_grammar_query_flag(canon.clone(), kind, true)
+    s.push_event(.QueryUpdated(canon, kind))
+    .Ok(q)
+}
+
+/// Record that no `.scm` query file exists for `(language_id, kind)` (upstream `null` result).
+pub fn TreeSitterLibraryService.register_query_absent(
+    mut s: TreeSitterLibraryService,
+    language_id: str,
+    kind: TreeSitterQueryKind,
+) -> bool {
+    if s.disposed { return false }
+    let canon = s.resolve_language_id(language_id)
+    if canon.is_empty() { return false }
+    s.store_query_entry(canon.clone(), kind, .None)
+    s.set_grammar_query_flag(canon.clone(), kind, false)
+    s.push_event(.QueryUpdated(canon, kind))
+    true
+}
+
+/// Mirrors `TreeSitterLibraryService.getInjectionQueries(languageId, reader)`.
+pub fn TreeSitterLibraryService.get_injection_queries(
+    s: TreeSitterLibraryService,
+    language_id: str,
+) -> TreeSitterQueryLookup {
+    if s.disposed || !s.supports_language(language_id.clone()) {
+        return .Unavailable
+    }
+    s.lookup_cached_query(language_id, .Injections)
+}
+
+/// Mirrors `TreeSitterLibraryService.getHighlightingQueries(languageId, reader)`.
+pub fn TreeSitterLibraryService.get_highlighting_queries(
+    s: TreeSitterLibraryService,
+    language_id: str,
+) -> TreeSitterQueryLookup {
+    if s.disposed || !s.supports_language(language_id.clone()) {
+        return .Unavailable
+    }
+    s.lookup_cached_query(language_id, .Highlights)
+}
+
+/// Look up a cached query ignoring `supportsLanguage` (useful for inspection/diagnostics).
+pub fn TreeSitterLibraryService.get_query_ignore_support(
+    s: TreeSitterLibraryService,
+    language_id: str,
+    kind: TreeSitterQueryKind,
+) -> TreeSitterQueryLookup {
+    if s.disposed { return .Unavailable }
+    s.lookup_cached_query(language_id, kind)
+}
+
+/// Mirrors `TreeSitterLibraryService.createQuery(language, querySource)`:
+/// validates and compiles a one-off query without altering the highlights/injections cache.
+pub fn TreeSitterLibraryService.create_query(
+    mut s: TreeSitterLibraryService,
+    language_id: str,
+    query_source: str,
+) -> Result<TreeSitterQuery, TreeSitterError> {
+    if s.disposed { return .Err(.Disposed) }
+    let canon = s.resolve_language_id(language_id)
+    if canon.is_empty() { return .Err(.EmptyLanguageId) }
+    if s.find_grammar_index(canon.clone()) is .None {
+        return .Err(.GrammarNotRegistered)
+    }
+    if !validate_scm_query(query_source) {
+        return .Err(.QueryCompilationFailed)
+    }
+    let meta = parse_treesitter_query_metadata(query_source)
+    let id = s.next_query_id
+    s.next_query_id += 1u64
+    let kind = if meta.injected_languages.len() > 0u64 {
+        TreeSitterQueryKind.Injections
+    } else {
+        TreeSitterQueryKind.Highlights
+    }
+    .Ok(TreeSitterQuery {
+        id,
+        language_id: canon,
+        kind,
+        source: query_source.clone(),
+        source_path: "".clone(),
+        capture_names: meta.capture_names,
+        predicates: meta.predicates,
+        injected_languages: meta.injected_languages,
+        is_custom: true,
+    })
+}
+
+/// Remove all cached queries for `language_id`. Returns the number of removed cache entries.
+pub fn TreeSitterLibraryService.invalidate_queries(
+    mut s: TreeSitterLibraryService,
+    language_id: str,
+) -> u64 {
+    if s.disposed { return 0u64 }
+    let canon = s.resolve_language_id(language_id)
+    let removed = s.remove_queries_for(canon.clone())
+    if removed > 0u64 {
+        s.set_grammar_query_flag(canon.clone(), .Highlights, false)
+        s.set_grammar_query_flag(canon.clone(), .Injections, false)
+        s.push_event(.QueryInvalidated(canon))
+    }
+    removed
+}
+
+/// Total number of cached query slots (including explicit `Absent` entries).
+pub fn TreeSitterLibraryService.cached_query_count(s: TreeSitterLibraryService) -> u64 {
+    s.queries.len()
+}
+
+// =========================================================================
+// Internal helpers on TreeSitterLibraryService
+// =========================================================================
+
+priv fn TreeSitterLibraryService.find_alias_target(s: TreeSitterLibraryService, alias: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < s.aliases.len() {
+        if s.aliases[i].alias == alias {
+            return .Some(s.aliases[i].canonical.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn TreeSitterLibraryService.find_grammar_index(s: TreeSitterLibraryService, canon: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.grammars.len() {
+        if s.grammars[i].language_id == canon {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn TreeSitterLibraryService.lookup_cached_query(
+    s: TreeSitterLibraryService,
+    language_id: str,
+    kind: TreeSitterQueryKind,
+) -> TreeSitterQueryLookup {
+    let canon = s.resolve_language_id(language_id)
+    let i: u64 = 0u64
+    while i < s.queries.len() {
+        if s.queries[i].language_id == canon && s.queries[i].kind == kind {
+            match s.queries[i].query.clone() {
+                .Some(q) => return .Loaded(q),
+                .None => return .Absent,
+            }
+        }
+        i += 1u64
+    }
+    .Unavailable
+}
+
+priv fn TreeSitterLibraryService.store_query_entry(
+    mut s: TreeSitterLibraryService,
+    canon: str,
+    kind: TreeSitterQueryKind,
+    query: Option<TreeSitterQuery>,
+) {
+    let i: u64 = 0u64
+    while i < s.queries.len() {
+        if s.queries[i].language_id == canon && s.queries[i].kind == kind {
+            s.queries[i].query = query.clone()
+            return
+        }
+        i += 1u64
+    }
+    s.queries.push(TreeSitterQueryCacheEntry { language_id: canon.clone(), kind, query: query.clone() })
+}
+
+priv fn TreeSitterLibraryService.set_grammar_query_flag(
+    mut s: TreeSitterLibraryService,
+    canon: str,
+    kind: TreeSitterQueryKind,
+    present: bool,
+) {
+    match s.find_grammar_index(canon) {
+        .Some(idx) => {
+            match kind {
+                .Highlights => s.grammars[idx].has_highlights = present,
+                .Injections => s.grammars[idx].has_injections = present,
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn TreeSitterLibraryService.remove_queries_for(mut s: TreeSitterLibraryService, canon: str) -> u64 {
+    let removed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.queries.len() {
+        if s.queries[i].language_id == canon {
+            let last = s.queries.len() - 1u64
+            if i != last {
+                s.queries[i] = s.queries[last].clone()
+            }
+            try { let _ = s.queries.pop()? } catch { std.NotFound { .. } => {} }
+            removed += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+priv fn TreeSitterLibraryService.push_event(mut s: TreeSitterLibraryService, ev: TreeSitterEvent) {
+    s.change_version += 1u64
+    s.events.push(ev.clone())
+}
+
+// =========================================================================
+// TreeSitterThemeService (port of `treeSitterThemeService.ts`)
+// =========================================================================
+
+/// Rule mapping a capture name (or dot-separated prefix) to a token tone and font style.
+@derive(Eq)
+pub struct TreeSitterCaptureRule {
+    pub capture_pattern: str = ""
+    pub tone: syntax.Tone = .Plain
+    pub font_style: u32 = TS_FONT_STYLE_NONE
+    pub fg_index: u32 = 0u32
+}
+
+/// Resolved token metadata (mirrors `findMetadata` output fields from `colorThemeData.ts`).
+@derive(Copy, Eq)
+pub struct TreeSitterTokenMetadata {
+    pub language_id: u32 = 0u32
+    pub tone: syntax.Tone = .Plain
+    pub standard_token_type: u32 = TS_STANDARD_TOKEN_OTHER
+    pub font_style: u32 = TS_FONT_STYLE_NONE
+    pub fg_index: u32 = 0u32
+    pub bracket: bool = false
+    pub encoded: u32 = 0u32
+}
+
+/// Pure Blood port of VS Code's `TreeSitterThemeService`.
+pub struct TreeSitterThemeService {
+    priv rules: Vec<TreeSitterCaptureRule> = []
+    priv theme_version: u64 = 0u64
+    priv disposed: bool = false
+}
+
+pub fn TreeSitterThemeService.new() -> TreeSitterThemeService {
+    TreeSitterThemeService {
+        rules: [],
+        theme_version: 0u64,
+        disposed: false,
+    }
+}
+
+pub fn TreeSitterThemeService.is_disposed(s: TreeSitterThemeService) -> bool {
+    s.disposed
+}
+
+pub fn TreeSitterThemeService.theme_version(s: TreeSitterThemeService) -> u64 {
+    s.theme_version
+}
+
+pub fn TreeSitterThemeService.add_rule(mut s: TreeSitterThemeService, rule: TreeSitterCaptureRule) {
+    if s.disposed { return }
+    s.rules.push(rule.clone())
+    s.theme_version += 1u64
+}
+
+pub fn TreeSitterThemeService.clear_rules(mut s: TreeSitterThemeService) {
+    if s.disposed { return }
+    s.rules.clear()
+    s.theme_version += 1u64
+}
+
+pub fn TreeSitterThemeService.notify_theme_change(mut s: TreeSitterThemeService) {
+    if s.disposed { return }
+    s.theme_version += 1u64
+}
+
+pub fn TreeSitterThemeService.dispose(mut s: TreeSitterThemeService) {
+    if s.disposed { return }
+    s.disposed = true
+    s.rules.clear()
+}
+
+/// Mirrors `TreeSitterThemeService.findMetadata(captureNames, languageId, bracket, reader)`.
+/// Picks the longest matching capture rule across `capture_names` (dot-segment prefix matching),
+/// falling back to tone heuristics for common TextMate/tree-sitter scope names.
+pub fn TreeSitterThemeService.find_metadata(
+    s: TreeSitterThemeService,
+    capture_names: Vec<str>,
+    language_id: u32,
+    bracket: bool,
+) -> TreeSitterTokenMetadata {
+    let tone = syntax.Tone.Plain
+    let font_style = TS_FONT_STYLE_NONE
+    let fg_index: u32 = 0u32
+    let matched = false
+    let best_len: u64 = 0u64
+
+    if !s.disposed {
+        let ci: u64 = 0u64
+        while ci < capture_names.len() {
+            let cap = ts_norm_id(capture_names[ci].clone())
+            let ri: u64 = 0u64
+            while ri < s.rules.len() {
+                let pat = ts_norm_id(s.rules[ri].capture_pattern.clone())
+                if ts_scope_matches(cap.clone(), pat.clone()) && pat.len() >= best_len {
+                    best_len = pat.len()
+                    tone = s.rules[ri].tone
+                    font_style = s.rules[ri].font_style
+                    fg_index = s.rules[ri].fg_index
+                    matched = true
+                }
+                ri += 1u64
+            }
+            ci += 1u64
+        }
+    }
+
+    if !matched && capture_names.len() > 0u64 {
+        tone = ts_fallback_tone(capture_names[capture_names.len() - 1u64].clone())
+    }
+
+    let std_tok = if capture_names.len() > 0u64 {
+        ts_standard_token_type(capture_names[capture_names.len() - 1u64].clone())
+    } else {
+        TS_STANDARD_TOKEN_OTHER
+    }
+
+    let encoded = ts_encode_metadata(language_id, std_tok, font_style, fg_index, bracket)
+    TreeSitterTokenMetadata {
+        language_id,
+        tone,
+        standard_token_type: std_tok,
+        font_style,
+        fg_index,
+        bracket,
+        encoded,
+    }
+}
+
+// =========================================================================
+// TreeSitterTokenizationFeature (coordinates library + theme + backend gate)
+// =========================================================================
+
+/// Activation state matching `TreeSitterSyntaxTokenBackend`'s derived dependency chain.
+@derive(Copy, Eq, Show)
+pub enum TreeSitterBackendStatus {
+    Disabled,
+    WaitingForGrammar,
+    WaitingForInjectionQuery,
+    WaitingForHighlightQuery,
+    Active,
+    Disposed,
+}
+
+/// Coordinates `TreeSitterLibraryService` and `TreeSitterThemeService` (matching the eager
+/// singleton pair registered by `workbench/services/treeSitter/browser/treeSitter.contribution.ts`).
+pub struct TreeSitterTokenizationFeature {
+    pub library: TreeSitterLibraryService
+    pub theme: TreeSitterThemeService
+    priv active_languages: Vec<str> = []
+    priv disposed: bool = false
+}
+
+pub fn TreeSitterTokenizationFeature.new(env: TreeSitterEnvironment) -> TreeSitterTokenizationFeature {
+    TreeSitterTokenizationFeature {
+        library: TreeSitterLibraryService.with_vscode_defaults(env),
+        theme: TreeSitterThemeService.new(),
+        active_languages: [],
+        disposed: false,
+    }
+}
+
+pub fn TreeSitterTokenizationFeature.with_services(
+    move library: TreeSitterLibraryService,
+    move theme: TreeSitterThemeService,
+) -> TreeSitterTokenizationFeature {
+    TreeSitterTokenizationFeature {
+        library,
+        theme,
+        active_languages: [],
+        disposed: false,
+    }
+}
+
+pub fn TreeSitterTokenizationFeature.is_disposed(f: TreeSitterTokenizationFeature) -> bool {
+    f.disposed || f.library.is_disposed()
+}
+
+/// True when `editor.experimental.preferTreeSitter.<language_id>` is enabled.
+pub fn TreeSitterTokenizationFeature.should_prefer_treesitter(
+    f: TreeSitterTokenizationFeature,
+    language_id: str,
+) -> bool {
+    if f.disposed { return false }
+    f.library.supports_language(language_id)
+}
+
+/// Activation state for `language_id`, mirroring `TreeSitterSyntaxTokenBackend`:
+/// - `Disabled` when `preferTreeSitter.<lang>` is false
+/// - `WaitingForGrammar` when enabled but grammar not registered
+/// - `WaitingForInjectionQuery` when injection query is `Unavailable` (`undefined`);
+///   `Absent` (`null`) is allowed to proceed!
+/// - `WaitingForHighlightQuery` when highlighting query is not `Loaded`
+/// - `Active` when ready to tokenize with tree-sitter
+pub fn TreeSitterTokenizationFeature.backend_status(
+    f: TreeSitterTokenizationFeature,
+    language_id: str,
+) -> TreeSitterBackendStatus {
+    if f.disposed || f.library.is_disposed() {
+        return .Disposed
+    }
+    if !f.library.supports_language(language_id.clone()) {
+        return .Disabled
+    }
+    if f.library.get_language(language_id.clone(), false) is .None {
+        return .WaitingForGrammar
+    }
+    if f.library.get_injection_queries(language_id.clone()) is .Unavailable {
+        return .WaitingForInjectionQuery
+    }
+    if !f.library.get_highlighting_queries(language_id).is_loaded() {
+        return .WaitingForHighlightQuery
+    }
+    .Active
+}
+
+/// True iff `backend_status(language_id) == .Active`.
+pub fn TreeSitterTokenizationFeature.can_tokenize(
+    f: TreeSitterTokenizationFeature,
+    language_id: str,
+) -> bool {
+    f.backend_status(language_id) == .Active
+}
+
+/// Track a language as actively using tree-sitter tokenization (only succeeds when `can_tokenize`).
+pub fn TreeSitterTokenizationFeature.activate_language(
+    mut f: TreeSitterTokenizationFeature,
+    language_id: str,
+) -> bool {
+    if !f.can_tokenize(language_id.clone()) { return false }
+    let canon = f.library.resolve_language_id(language_id)
+    let i: u64 = 0u64
+    while i < f.active_languages.len() {
+        if f.active_languages[i] == canon { return false }
+        i += 1u64
+    }
+    f.active_languages.push(canon)
+    true
+}
+
+/// Stop tracking a language as active.
+pub fn TreeSitterTokenizationFeature.deactivate_language(
+    mut f: TreeSitterTokenizationFeature,
+    language_id: str,
+) -> bool {
+    if f.disposed { return false }
+    let canon = f.library.resolve_language_id(language_id)
+    let i: u64 = 0u64
+    while i < f.active_languages.len() {
+        if f.active_languages[i] == canon {
+            let last = f.active_languages.len() - 1u64
+            if i != last {
+                f.active_languages[i] = f.active_languages[last].clone()
+            }
+            try { let _ = f.active_languages.pop()? } catch { std.NotFound { .. } => {} }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Return currently active languages.
+pub fn TreeSitterTokenizationFeature.active_languages(f: TreeSitterTokenizationFeature) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.disposed { return out }
+    let i: u64 = 0u64
+    while i < f.active_languages.len() {
+        out.push(f.active_languages[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Obtain the built-in `aorta.grammars.Lexer` fallback when tree-sitter is inactive or unsupported.
+pub fn TreeSitterTokenizationFeature.fallback_lexer(
+    f: TreeSitterTokenizationFeature,
+    language_id: str,
+) -> Lexer {
+    let canon = f.library.resolve_language_id(language_id)
+    start(canon)
+}
+
+/// Dispose the feature, its library service, and its theme service.
+pub fn TreeSitterTokenizationFeature.dispose(mut f: TreeSitterTokenizationFeature) {
+    if f.disposed { return }
+    f.disposed = true
+    f.active_languages.clear()
+    f.library.dispose()
+    f.theme.dispose()
+}
+
+// =========================================================================
+// Pure-Blood `.scm` query validation and metadata parsing
+// =========================================================================
+
+/// Basic structural validator for tree-sitter S-expression `.scm` queries:
+/// rejects empty/comment-only sources, unbalanced `()` / `[]`, and unterminated strings.
+pub fn validate_scm_query(source: str) -> bool {
+    let n = source.len()
+    let i: u64 = 0u64
+    let paren_depth: i64 = 0i64
+    let bracket_depth: i64 = 0i64
+    let saw_token = false
+
+    while i < n {
+        let b = source.byte(i)
+        if b == 59u8 { // ';' comment to EOL
+            while i < n && source.byte(i) != 10u8 { i += 1u64 }
+        } else if b == 34u8 { // '"' string literal
+            saw_token = true
+            i += 1u64
+            let closed = false
+            while i < n {
+                let c = source.byte(i)
+                if c == 92u8 { // '\' escape
+                    i += 2u64
+                } else if c == 34u8 {
+                    closed = true
+                    i += 1u64
+                    break
+                } else {
+                    i += 1u64
+                }
+            }
+            if !closed { return false }
+        } else if b == 40u8 { // '('
+            saw_token = true
+            paren_depth += 1i64
+            i += 1u64
+        } else if b == 41u8 { // ')'
+            paren_depth -= 1i64
+            if paren_depth < 0i64 { return false }
+            i += 1u64
+        } else if b == 91u8 { // '['
+            saw_token = true
+            bracket_depth += 1i64
+            i += 1u64
+        } else if b == 93u8 { // ']'
+            bracket_depth -= 1i64
+            if bracket_depth < 0i64 { return false }
+            i += 1u64
+        } else if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1u64
+        } else {
+            saw_token = true
+            i += 1u64
+        }
+    }
+
+    saw_token && paren_depth == 0i64 && bracket_depth == 0i64
+}
+
+/// Extract capture names (`@foo.bar`), predicate names (`#match?`, `#set!`), and
+/// `injection.language` values from a `.scm` query string, preserving first-seen order.
+pub fn parse_treesitter_query_metadata(source: str) -> TreeSitterQueryMetadata {
+    let captures: Vec<str> = []
+    let predicates: Vec<str> = []
+    let injected: Vec<str> = []
+    let n = source.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = source.byte(i)
+        if b == 59u8 { // ';' comment to EOL
+            while i < n && source.byte(i) != 10u8 { i += 1u64 }
+        } else if b == 34u8 { // '"' skip string literal
+            i += 1u64
+            while i < n {
+                let c = source.byte(i)
+                if c == 92u8 {
+                    i += 2u64
+                } else if c == 34u8 {
+                    i += 1u64
+                    break
+                } else {
+                    i += 1u64
+                }
+            }
+        } else if b == 64u8 { // '@' capture name
+            let start = i + 1u64
+            let j = start
+            while j < n && ts_is_query_ident_byte(source.byte(j)) { j += 1u64 }
+            if j > start {
+                ts_push_unique(mut captures, source[start..j].clone())
+            }
+            i = j
+        } else if b == 35u8 { // '#' predicate name
+            let start = i + 1u64
+            let j = start
+            while j < n && ts_is_predicate_byte(source.byte(j)) { j += 1u64 }
+            if j > start {
+                let pname = source[start..j].clone()
+                ts_push_unique(mut predicates, pname.clone())
+                if pname == "set!" {
+                    let k = ts_skip_ws(source, j)
+                    let key_start = k
+                    while k < n && ts_is_query_ident_byte(source.byte(k)) { k += 1u64 }
+                    if k > key_start && source[key_start..k] == "injection.language" {
+                        let v = ts_skip_ws(source, k)
+                        if v < n && source.byte(v) == 34u8 {
+                            let vs = v + 1u64
+                            let ve = vs
+                            while ve < n && source.byte(ve) != 34u8 { ve += 1u64 }
+                            if ve > vs {
+                                ts_push_unique(mut injected, source[vs..ve].clone())
+                            }
+                            i = if ve < n { ve + 1u64 } else { ve }
+                            continue
+                        }
+                    }
+                    i = k
+                    continue
+                }
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+
+    TreeSitterQueryMetadata {
+        capture_names: captures,
+        predicates,
+        injected_languages: injected,
+    }
+}
+
+// =========================================================================
+// Internal byte/string helpers
+// =========================================================================
+
+priv fn ts_norm_id(s: str) -> str {
+    let t = s.trim()
+    let out = "".clone()
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = ascii_lower(t.byte(i))
+        out.push_byte(b)
+        i += 1u64
+    }
+    out
+}
+
+priv fn ts_extract_lang_from_key(id_or_key: str) -> str {
+    let prefix = "editor.experimental.prefertreesitter."
+    let norm = ts_norm_id(id_or_key)
+    if norm.len() > prefix.len() && starts_with(norm, 0u64, prefix) {
+        return norm[prefix.len()..norm.len()].clone()
+    }
+    norm
+}
+
+priv fn ts_is_query_ident_byte(b: u8) -> bool {
+    is_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8 // '_', '-', '.'
+}
+
+priv fn ts_is_predicate_byte(b: u8) -> bool {
+    is_alnum(b) || b == 95u8 || b == 45u8 || b == 63u8 || b == 33u8 // '_', '-', '?', '!'
+}
+
+priv fn ts_skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i += 1u64 } else { break }
+    }
+    i
+}
+
+priv fn ts_push_unique(mut vec: Vec<str>, val: str) {
+    let i: u64 = 0u64
+    while i < vec.len() {
+        if vec[i] == val { return }
+        i += 1u64
+    }
+    vec.push(val.clone())
+}
+
+priv fn ts_scope_matches(capture: str, pattern: str) -> bool {
+    if pattern.is_empty() { return false }
+    if capture == pattern { return true }
+    if capture.len() > pattern.len() && starts_with(capture, 0u64, pattern) {
+        return capture.byte(pattern.len()) == 46u8 // '.' boundary
+    }
+    false
+}
+
+priv fn ts_standard_token_type(capture: str) -> u32 {
+    let c = ts_norm_id(capture)
+    if starts_with(c, 0u64, "comment") { return TS_STANDARD_TOKEN_COMMENT }
+    if c.contains("regexp") || c.contains("regex") { return TS_STANDARD_TOKEN_REGEX }
+    if starts_with(c, 0u64, "string") { return TS_STANDARD_TOKEN_STRING }
+    TS_STANDARD_TOKEN_OTHER
+}
+
+priv fn ts_fallback_tone(capture: str) -> syntax.Tone {
+    let c = ts_norm_id(capture)
+    if starts_with(c, 0u64, "comment") { return .Comment }
+    if starts_with(c, 0u64, "string") { return .StringLit }
+    if starts_with(c, 0u64, "keyword") || starts_with(c, 0u64, "storage") { return .Keyword }
+    if starts_with(c, 0u64, "constant.numeric") { return .Number }
+    if starts_with(c, 0u64, "constant") { return .Constant }
+    if starts_with(c, 0u64, "entity.name.function") || starts_with(c, 0u64, "support.function") { return .Function }
+    if starts_with(c, 0u64, "entity.name.type") || starts_with(c, 0u64, "support.type") { return .Type }
+    if starts_with(c, 0u64, "variable.parameter") { return .Parameter }
+    if starts_with(c, 0u64, "variable.other.property") || starts_with(c, 0u64, "entity.other.attribute-name") { return .Property }
+    if starts_with(c, 0u64, "variable") { return .Variable }
+    if starts_with(c, 0u64, "punctuation") { return .Punctuation }
+    .Plain
+}
+
+priv fn ts_encode_metadata(
+    language_id: u32,
+    std_tok: u32,
+    font_style: u32,
+    fg_index: u32,
+    bracket: bool,
+) -> u32 {
+    let bracket_bit: u32 = if bracket { 1u32 << 10u32 } else { 0u32 }
+    (language_id & 0xFFu32)
+        | ((std_tok & 0x3u32) << 8u32)
+        | bracket_bit
+        | ((font_style & 0xFu32) << 11u32)
+        | ((fg_index & 0x1FFu32) << 15u32)
+}

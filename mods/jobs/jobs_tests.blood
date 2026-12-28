@@ -1,0 +1,476 @@
+namespace aorta.jobs
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn on_windows() -> bool { std.os.target() is .Windows }
+
+priv fn spin(ms: u64) {
+    let t0 = std.perf.now_ns()
+    let span = ms * 1_000_000
+    while std.perf.now_ns() - t0 < span { }
+}
+
+priv fn shell_program() -> str needs { std.sys.Env } {
+    if on_windows() {
+        std.sys.Env.var("ComSpec") ?? "cmd.exe"
+    } else {
+        "/bin/sh"
+    }
+}
+
+priv fn shell_script(script: str) -> Vec<str> {
+    if on_windows() { ["/d", "/c", script.clone()] } else { ["-c", script.clone()] }
+}
+
+priv fn shell_task(name: str, script: str) -> TaskDef needs { std.sys.Env } {
+    TaskDef { name: name.clone(), program: shell_program(), args: shell_script(script) }
+}
+
+priv fn trusted(ws: str) -> TrustBook {
+    let b = TrustBook.new()
+    let _ = b.trust(ws)
+    b
+}
+
+priv struct Driven {
+    record: Option<Record> = .None
+    stdout: str = ""
+    stderr: str = ""
+    started: u64 = 0
+    finished: u64 = 0
+    output_events: u64 = 0
+}
+
+/// Poll until the job finishes or the budget runs out, collecting deltas.
+priv fn drive(mut jobs: Jobs, job: u64, budget_ms: u64) -> Driven needs { std.sys.Process } {
+    let d = Driven {}
+    let deadline = std.perf.now_ns() + budget_ms * 1_000_000
+    while d.record is .None {
+        let updates = jobs.poll()
+        for u in move updates {
+            match u {
+                .Started { job: id, .. } => if id == job { d.started += 1 },
+                .Output { job: id, stdout, stderr, .. } => if id == job {
+                    d.stdout.push(stdout)
+                    d.stderr.push(stderr)
+                    d.output_events += 1
+                },
+                .Finished { job: id, record } => if id == job {
+                    d.record = .Some(record)
+                    d.finished += 1
+                },
+            }
+        }
+        if d.record is .None {
+            if std.perf.now_ns() >= deadline { break }
+            spin(1)
+        }
+    }
+    d
+}
+
+test "plain runner state is storable" {
+    needs_storable<TaskDef>()
+    needs_storable<Catalog>()
+    needs_storable<TrustBook>()
+    needs_storable<Limits>()
+    needs_storable<Identity>()
+    needs_storable<Refusal>()
+    needs_storable<State>()
+    needs_storable<Record>()
+    needs_storable<Update>()
+    needs_storable<Running>()
+}
+
+test "catalog keeps task definitions by name" {
+    let c = Catalog.new()
+    assert c.len() == 0
+    assert c.add(TaskDef { name: "build", program: "cc", args: ["-O2", "main.c"] })
+    assert c.add(TaskDef { name: "test", program: "cc", args: ["-run"] })
+    assert !c.add(TaskDef { name: "build", program: "other" })
+    assert !c.add(TaskDef { name: "  ", program: "cc" })
+    assert !c.add(TaskDef { name: "empty", program: " " })
+    assert c.len() == 2
+    assert c.names() == ["build", "test"]
+    let .Some(b) = c.find("build") else { assert false; return }
+    assert b.program == "cc" && b.args == ["-O2", "main.c"]
+    assert c.find("missing") is .None
+    assert c.remove("build")
+    assert !c.remove("build")
+    assert c.len() == 1
+    assert c.find("build") is .None
+}
+
+test "workspace keys ignore separators case on windows and trailing slashes" {
+    assert workspace_key("") == ""
+    let a = workspace_key("C:\\Work\\Project\\")
+    let b = workspace_key("c:/work/project")
+    if on_windows() { assert a == b } else { assert !a.is_empty() }
+    let c = workspace_key("C:\\Work\\Other")
+    assert a != c
+}
+
+test "trust gate refuses an untrusted workspace before any process starts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-jobs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = t.path()
+        let marker = std.path.join(ws, "marker.txt")
+        let book = TrustBook.new()
+        let jobs = Jobs.new()
+        let def = shell_task("mark", "echo made>marker.txt")
+        let first = jobs.start(book, def, ws, "doc.md", 1u64, 1u64, Limits.standard())
+        assert first.err() == .Some(.Untrusted { workspace: ws.clone() })
+        assert jobs.active_count() == 0
+        assert jobs.poll().is_empty()
+        spin(40)
+        assert !(std.sys.Fs.exists(marker) ?? false)
+
+        let key = book.trust(ws)
+        assert key.len() > 0
+        assert book.is_trusted(ws)
+        assert !book.is_trusted("")
+        let started = jobs.start(book, def, ws, "doc.md", 1u64, 1u64, Limits.standard())
+        assert started.is_ok()
+        let job = started.ok() ?? 0u64
+        let d = drive(mut jobs, job, 5000)
+        let .Some(rec) = d.record else { assert false; jobs.close(); return }
+        assert rec.state is .Exited
+        assert rec.exit_code == .Some(0u8)
+        assert std.sys.Fs.exists(marker) ?? false
+
+        assert book.revoke(ws)
+        assert !book.is_trusted(ws)
+        let refused = jobs.start(book, def, ws, "doc.md", 2u64, 2u64, Limits.standard())
+        assert refused.err() == .Some(.Untrusted { workspace: ws.clone() })
+        jobs.close()
+    }
+}
+
+test "a task prints stdout and its record carries the full identity" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-jobs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = t.path()
+        let book = trusted(ws)
+        let jobs = Jobs.new()
+        let def = TaskDef {
+            name: "hello"
+            program: shell_program()
+            args: shell_script("echo hello world")
+        }
+        let started = jobs.start(book, def, ws, "notes/todo.md", 7u64, 3u64, Limits.standard())
+        assert started.is_ok()
+        let job = started.ok() ?? 0u64
+        let d = drive(mut jobs, job, 5000)
+        let .Some(rec) = d.record else { assert false; jobs.close(); return }
+        assert d.started == 1 && d.finished == 1
+        assert d.stdout == rec.stdout
+        assert rec.stdout.trim() == "hello world"
+        assert rec.stderr == ""
+        assert rec.task == "hello"
+        assert rec.state is .Exited && rec.exit_code == .Some(0u8) && rec.exit_signal is .None
+        assert rec.stdout_total == rec.stdout.len
+        assert !rec.stdout_truncated && !rec.stderr_truncated
+        assert rec.identity.workspace == ws
+        assert rec.identity.document == "notes/todo.md"
+        assert rec.identity.revision == 7u64 && rec.identity.request == 3u64
+        assert rec.is_current(Identity { workspace: ws.clone(), document: "notes/todo.md", revision: 7u64, request: 3u64 })
+        assert !rec.is_current(Identity { workspace: ws.clone(), document: "notes/todo.md", revision: 8u64, request: 3u64 })
+        assert !rec.is_current(Identity { workspace: ws.clone(), document: "notes/todo.md", revision: 7u64, request: 4u64 })
+        assert !rec.is_current(Identity { workspace: ws.clone(), document: "other.md", revision: 7u64, request: 3u64 })
+        assert !rec.is_current(Identity { workspace: "elsewhere".clone(), document: "notes/todo.md", revision: 7u64, request: 3u64 })
+        assert rec.is_for(ws, "notes/todo.md", 7u64)
+        assert !rec.is_for(ws, "notes/todo.md", 6u64)
+        assert jobs.record(job) == .Some(rec.clone())
+        assert jobs.last() == .Some(rec.clone())
+        assert jobs.records().len() == 1
+        assert !jobs.is_running(job)
+        assert jobs.running().is_empty()
+        jobs.close()
+    }
+}
+
+test "working folder is explicit and exit codes are reported" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-jobs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = t.path()
+        std.sys.Fs.make_dir_all(std.path.join(ws, "sub dir"))?
+        std.sys.write_text(std.path.join(ws, "plain.txt"), "x")?
+        let book = trusted(ws)
+        let jobs = Jobs.new()
+
+        let ok = TaskDef {
+            name: "where"
+            program: shell_program()
+            args: shell_script("pwd")
+            cwd: "sub dir"
+        }
+        let started = jobs.start(book, ok, ws, "", 1u64, 1u64, Limits.standard())
+        assert started.is_ok()
+        let job = started.ok() ?? 0u64
+        let d = drive(mut jobs, job, 5000)
+        let .Some(rec) = d.record else { assert false; jobs.close(); return }
+        assert rec.state is .Exited && rec.exit_code == .Some(0u8)
+        assert workspace_key(rec.stdout.trim()) == workspace_key(std.path.join(ws, "sub dir"))
+
+        let fail = TaskDef { name: "seven", program: shell_program(), args: shell_script("exit 7") }
+        let started = jobs.start(book, fail, ws, "", 1u64, 2u64, Limits.standard())
+        assert started.is_ok()
+        let job = started.ok() ?? 0u64
+        let d = drive(mut jobs, job, 5000)
+        let .Some(rec) = d.record else { assert false; jobs.close(); return }
+        assert rec.state is .Exited && rec.exit_code == .Some(7u8)
+
+        // Refused folders and programs launch nothing.
+        let missing = TaskDef { name: "m", program: shell_program(), args: shell_script("echo no"), cwd: "missing" }
+        assert (jobs.start(book, missing, ws, "", 1u64, 3u64, Limits.standard())).err() is .Some(.MissingCwd { .. })
+        let notdir = TaskDef { name: "n", program: shell_program(), args: shell_script("echo no"), cwd: "plain.txt" }
+        assert (jobs.start(book, notdir, ws, "", 1u64, 4u64, Limits.standard())).err() is .Some(.NotDir { .. })
+        let escape = TaskDef { name: "e", program: shell_program(), args: shell_script("echo no"), cwd: ".." }
+        assert (jobs.start(book, escape, ws, "", 1u64, 5u64, Limits.standard())).err() is .Some(.BadCwd { .. })
+        let absolute = TaskDef { name: "a", program: shell_program(), args: shell_script("echo no"), cwd: ws.clone() }
+        assert (jobs.start(book, absolute, ws, "", 1u64, 6u64, Limits.standard())).err() is .Some(.BadCwd { .. })
+        let empty = TaskDef { name: "z", program: "  ", args: [] }
+        assert (jobs.start(book, empty, ws, "", 1u64, 7u64, Limits.standard())).err() is .Some(.EmptyProgram)
+        let nobook = TrustBook.new()
+        let def = TaskDef { name: "x", program: "definitely-not-a-program-aorta", args: [] }
+        assert (jobs.start(nobook, def, "  ", "", 1u64, 8u64, Limits.standard())).err() is .Some(.EmptyWorkspace)
+        // A trusted workspace with a missing program reports a spawn failure.
+        assert (jobs.start(book, def, ws, "", 1u64, 9u64, Limits.standard())).err() is .Some(.SpawnFailed { .. })
+        assert jobs.active_count() == 0
+        assert jobs.running().is_empty()
+        jobs.close()
+    }
+}
+
+test "output capture is bounded and marks truncation" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-jobs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = t.path()
+        let book = trusted(ws)
+        let jobs = Jobs.new()
+        let script = if on_windows() {
+            "echo abcdef 1>&2 & for /L %i in (1,1,800) do @echo xxxxxxxxxx"
+        } else {
+            "printf 'abcdef' >&2; i=0; while [ $$i -lt 800 ]; do printf 'xxxxxxxxxx\\n'; i=$$((i+1)); done"
+        }
+        let def = shell_task("noisy", script)
+        let limits = Limits { max_stdout: 100u64, max_stderr: 4u64, timeout_ns: DEFAULT_TIMEOUT_NS }
+        let started = jobs.start(book, def, ws, "big.log", 1u64, 1u64, limits)
+        assert started.is_ok()
+        let job = started.ok() ?? 0u64
+        let d = drive(mut jobs, job, 8000)
+        let .Some(rec) = d.record else { assert false; jobs.close(); return }
+        assert rec.state is .Exited && rec.exit_code == .Some(0u8)
+        assert rec.stdout.len == 100u64
+        assert rec.stdout_total > 100u64
+        assert rec.stdout_truncated
+        assert rec.stderr == "abcd"
+        assert rec.stderr_total >= 6u64
+        assert rec.stderr_truncated
+        // Every delta is a prefix piece of the kept record; the total delta length matches it.
+        assert d.stdout.len == 100u64
+        assert rec.stdout.starts_with(d.stdout)
+        assert d.stderr.len == 4u64 && rec.stderr.starts_with(d.stderr)
+        assert d.output_events >= 1
+        jobs.close()
+    }
+}
+
+test "argument array reaches the program literally" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-jobs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = t.path()
+        let book = trusted(ws)
+        let tricky = "a&b|c>nul \"q\" $$HOME"
+        let def = if on_windows() {
+            let script = std.path.join(ws, "echoarg.ps1")
+            std.sys.write_text(script, "[Console]::Out.Write($$args[0])")?
+            TaskDef { name: "args", program: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-File", script.clone(), tricky.clone()] }
+        } else {
+            TaskDef { name: "args", program: "/usr/bin/printf", args: ["%s", tricky.clone()] }
+        }
+        let jobs = Jobs.new()
+        let started = jobs.start(book, def, ws, "doc", 1u64, 1u64, Limits.standard())
+        assert started.is_ok()
+        let job = started.ok() ?? 0u64
+        let d = drive(mut jobs, job, 10000)
+        let .Some(rec) = d.record else { assert false; jobs.close(); return }
+        assert rec.state is .Exited && rec.exit_code == .Some(0u8)
+        assert rec.stdout == tricky
+        jobs.close()
+    }
+}
+
+test "environment overrides are merged and validated" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-jobs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = t.path()
+        let book = trusted(ws)
+        let jobs = Jobs.new()
+        let script = if on_windows() { "echo %AORTA_JOBS_TEST%" } else { "printf '%s' \"$$AORTA_JOBS_TEST\"" }
+        let def = TaskDef {
+            name: "env"
+            program: shell_program()
+            args: shell_script(script)
+            env: ["AORTA_JOBS_TEST=hello world"]
+        }
+        let started = jobs.start(book, def, ws, "doc", 1u64, 1u64, Limits.standard())
+        assert started.is_ok()
+        let job = started.ok() ?? 0u64
+        let d = drive(mut jobs, job, 5000)
+        let .Some(rec) = d.record else { assert false; jobs.close(); return }
+        assert rec.state is .Exited && rec.exit_code == .Some(0u8)
+        assert rec.stdout.trim() == "hello world"
+
+        let bad = TaskDef { name: "bad", program: shell_program(), args: shell_script("echo no"), env: ["NO_EQUALS"] }
+        assert (jobs.start(book, bad, ws, "doc", 1u64, 2u64, Limits.standard())).err() is .Some(.BadEnv { .. })
+        let badkey = TaskDef { name: "bad", program: shell_program(), args: shell_script("echo no"), env: ["=value"] }
+        assert (jobs.start(book, badkey, ws, "doc", 1u64, 3u64, Limits.standard())).err() is .Some(.BadEnv { .. })
+        jobs.close()
+    }
+}
+
+test "cancel stops a running task and its later work never happens" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-jobs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = t.path()
+        let late = std.path.join(ws, "late.txt")
+        let book = trusted(ws)
+        let jobs = Jobs.new()
+        let def = shell_task("slow", if on_windows() { "ping -n 2 127.0.0.1 >nul & echo late>late.txt" } else { "sleep 1; echo late>late.txt" })
+        let started = jobs.start(book, def, ws, "doc", 1u64, 1u64, Limits.standard())
+        assert started.is_ok()
+        let job = started.ok() ?? 0u64
+        let seen = jobs.poll()
+        spin(60)
+        assert jobs.is_running(job)
+        assert jobs.active_count() == 1
+        let running = jobs.running()
+        assert running.len() == 1 && running[0].job == job && running[0].identity.document == "doc"
+        assert running[0].pid != 0u32
+        let cancelled = jobs.cancel(job)
+        assert cancelled is .Some(_)
+        let .Some(cancel_rec) = cancelled else { assert false; jobs.close(); return }
+        assert cancel_rec.state is .Cancelled
+        assert cancel_rec.identity.document == "doc"
+        assert !jobs.is_running(job)
+        assert jobs.active_count() == 0
+        let after = jobs.poll()
+        let finished: u64 = 0
+        for u in move after {
+            match u {
+                .Finished { job: id, record } => if id == job && record.state is .Cancelled { finished += 1 },
+                _ => {}
+            }
+        }
+        assert finished == 1
+        assert jobs.record(job) is .Some(_)
+        assert jobs.cancel(job) is .None
+        spin(1300)
+        assert !(std.sys.Fs.exists(late) ?? false)
+        assert seen.len() >= 0
+        jobs.close()
+    }
+}
+
+test "a task past its time limit is stopped" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-jobs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = t.path()
+        let book = trusted(ws)
+        let jobs = Jobs.new()
+        let def = shell_task("sleepy", if on_windows() { "ping -n 30 127.0.0.1 >nul" } else { "sleep 30" })
+        let limits = Limits { max_stdout: 1024u64, max_stderr: 1024u64, timeout_ns: 200_000_000u64 }
+        let started = jobs.start(book, def, ws, "doc", 2u64, 5u64, limits)
+        assert started.is_ok()
+        let job = started.ok() ?? 0u64
+        let d = drive(mut jobs, job, 5000)
+        let .Some(rec) = d.record else { assert false; jobs.close(); return }
+        assert rec.state is .TimedOut
+        assert rec.exit_code is .None
+        assert rec.elapsed_ns >= 200_000_000u64
+        assert rec.message.len() > 0
+        assert rec.identity.revision == 2u64 && rec.identity.request == 5u64
+        assert !jobs.is_running(job)
+        jobs.close()
+    }
+}
+
+test "a workspace symlink cannot escape the trusted working folder" {
+    if on_windows() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-jobs-link")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let ws = std.path.join(root, "ws")
+        let outside = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(ws.clone())?
+        std.sys.Fs.make_dir_all(outside.clone())?
+        std.sys.Fs.symlink(outside.clone(), std.path.join(ws.clone(), "escape"))?
+        std.sys.Fs.make_dir_all(std.path.join(ws.clone(), "inside"))?
+        std.sys.Fs.symlink(std.path.join(ws.clone(), "inside"), std.path.join(ws.clone(), "ok"))?
+        let book = trusted(ws)
+        let jobs = Jobs.new()
+        let escape = TaskDef { name: "e", program: shell_program(), args: shell_script("echo no"), cwd: "escape" }
+        assert (jobs.start(book, escape, ws.clone(), "", 1u64, 1u64, Limits.standard())).err() is .Some(.BadCwd { .. })
+        let ok = TaskDef { name: "i", program: shell_program(), args: shell_script("echo ok"), cwd: "ok" }
+        let started = jobs.start(book, ok, ws, "", 1u64, 2u64, Limits.standard())
+        assert started.is_ok()
+        let job = started.ok() ?? 0u64
+        let d = drive(mut jobs, job, 5000)
+        let .Some(rec) = d.record else { assert false; jobs.close(); return }
+        assert rec.state is .Exited && rec.stdout.trim() == "ok"
+        jobs.close()
+    }
+}
+
+test "closing stops every remaining process" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("aorta-jobs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ws = t.path()
+        let book = trusted(ws)
+        let jobs = Jobs.new()
+        let def = shell_task("sleepy", if on_windows() { "ping -n 30 127.0.0.1 >nul" } else { "sleep 30" })
+        let a = (jobs.start(book, def, ws, "a", 1u64, 1u64, Limits.standard())).ok() ?? 0u64
+        let b = (jobs.start(book, def, ws, "b", 1u64, 2u64, Limits.standard())).ok() ?? 0u64
+        assert a != b && a != 0u64
+        let _ = jobs.poll()
+        assert jobs.active_count() == 2
+        jobs.close()
+    }
+}
+
+
+test "poll delivers starts in order and visits every live job" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-jobs-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ws = dir.path()
+        let book = trusted(ws)
+        let jobs = Jobs.new()
+        let task = shell_task("slow", if on_windows() { "ping -n 6 127.0.0.1 >nul" } else { "sleep 5" })
+        let first = jobs.start(book, task, ws, "", 1u64, 1u64, Limits.standard()).ok() ?? 0u64
+        let middle = jobs.start(book, task, ws, "", 1u64, 2u64, Limits { timeout_ns: 1u64 }).ok() ?? 0u64
+        let last = jobs.start(book, task, ws, "", 1u64, 3u64, Limits.standard()).ok() ?? 0u64
+        let updates = jobs.poll_at(std.perf.now_ns() + 1_000_000_000u64)
+        let starts: Vec<u64> = []
+        for update in updates {
+            if update is .Started { job, .. } { starts.push(job) }
+        }
+        let finished = jobs.record(middle)
+        let count = jobs.active_count()
+        jobs.close()
+        assert starts == [first, middle, last] && first != 0u64 && middle != 0u64 && last != 0u64
+        assert count == 2u64
+        assert finished is .Some(record) && record.state is .TimedOut
+    }
+}

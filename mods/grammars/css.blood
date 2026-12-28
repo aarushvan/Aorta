@@ -1,0 +1,633 @@
+/// CSS lexer: selectors, at-rules, declarations and values, with multi-line `/* ... */` comments,
+/// multi-line (backslash-continued) strings, and a per-brace-level context stack so declarations,
+/// nested rules and at-rule preludes are distinguished across lines.
+namespace aorta.grammars
+
+/// Per-brace-level mode is 2 bits: 0 = rule/selector list, 1 = declaration start, 2 = declaration
+/// value, 3 = after a property name waiting for `:` or a value. Level 0 (top level) is always 0.
+@derive(Copy, Eq)
+pub struct CssState {
+    /// Inside a `/* ... */` comment.
+    pub comment: bool = false
+    /// Quote byte of an open string continued across lines: 0, 34 or 39.
+    pub quote: u8 = 0u8
+    /// Brace depth, saturated at 15.
+    pub depth: u8 = 0u8
+    /// Two bits per level 1..=15 (level d lives in bits `2 * (d - 1)`).
+    pub levels: u32 = 0u32
+    /// Pending at-rule kind before its `{` or `;`: 0 none, 1 group rule (@media/@supports/...),
+    /// 2 declaration block at-rule (@font-face/@page/...).
+    pub at_group: u8 = 0u8
+}
+
+priv fn css_get_level(st: CssState, d: u64) -> u8 {
+    if d == 0u64 || d > 15u64 { return 0u8 }
+    let shift: u32 = (2u32 * (d - 1u64).to_u32())
+    ((st.levels >> shift) & 3u32).to_u8()
+}
+
+priv fn css_set_level(mut st: CssState, d: u64, v: u8) {
+    if d == 0u64 || d > 15u64 { return }
+    let shift: u32 = (2u32 * (d - 1u64).to_u32())
+    let mask: u32 = 3u32 << shift
+    st.levels = (st.levels & ~mask) | ((v.to_u32() & 3u32) << shift)
+}
+
+priv fn css_current_mode(st: CssState) -> u8 {
+    if st.depth == 0u8 { return 0u8 }
+    css_get_level(st, st.depth.to_u64())
+}
+
+priv fn css_push(mut st: CssState, v: u8) {
+    if st.depth < 15u8 {
+        st.depth += 1u8
+        css_set_level(mut st, st.depth.to_u64(), v)
+    } else {
+        // Saturated: overwrite the deepest slot (unbalanced `{` stays bounded).
+        css_set_level(mut st, 15u64, v)
+    }
+}
+
+priv fn css_pop(mut st: CssState) {
+    if st.depth > 0u8 {
+        css_set_level(mut st, st.depth.to_u64(), 0u8)
+        st.depth -= 1u8
+    }
+}
+
+priv fn css_is_group_at(name: str) -> bool {
+    eq_ci(name, "media") || eq_ci(name, "supports") || eq_ci(name, "layer")
+        || eq_ci(name, "container") || eq_ci(name, "scope") || eq_ci(name, "document")
+        || eq_ci(name, "keyframes") || eq_ci(name, "-webkit-keyframes")
+        || eq_ci(name, "-moz-keyframes") || eq_ci(name, "starting-style")
+        || eq_ci(name, "position-try") || eq_ci(name, "view-transition")
+}
+
+/// True when, from `i` in a declaration block, the next statement opens a nested rule (`{` before
+/// `;` or `}` at paren depth 0 on this line).
+/// Returns `(is_selector, stop_pos)` where `stop_pos` is the index of `{`, `;`, `}`, `@` or `n`
+/// so callers can cache the scan across tokens of a long nested selector line.
+priv fn css_selector_ahead_span(line: str, i: u64, n: u64) -> (bool, u64) {
+    let j: u64 = i
+    let mutdepth: u32 = 0u32
+    while j < n {
+        let b = line.byte(j)
+        if b == 34u8 || b == 39u8 {
+            let q = b
+            j += 1u64
+            while j < n && line.byte(j) != q {
+                if line.byte(j) == 92u8 && j + 1u64 < n { j += 2u64 } else { j += 1u64 }
+            }
+            if j < n { j += 1u64 }
+            continue
+        }
+        if b == 47u8 && j + 1u64 < n && line.byte(j + 1u64) == 42u8 {
+            j += 2u64
+            while j + 1u64 < n && !(line.byte(j) == 42u8 && line.byte(j + 1u64) == 47u8) { j += 1u64 }
+            if j + 1u64 < n { j += 2u64 } else { return (false, n) }
+            continue
+        }
+        if b == 40u8 { if mutdepth < 1_000_000u32 { mutdepth += 1u32 }; j += 1u64; continue }
+        if b == 41u8 { if mutdepth > 0u32 { mutdepth -= 1u32 }; j += 1u64; continue }
+        if mutdepth == 0u32 {
+            if b == 123u8 { return (true, j) }
+            if b == 59u8 || b == 125u8 || b == 64u8 { return (false, j) }
+        }
+        j += 1u64
+    }
+    (false, n)
+}
+
+priv fn css_ident_char(b: u8) -> bool {
+    is_alnum(b) || b == 45u8 || b == 95u8 || b >= 128u8
+}
+
+priv fn css_scan_ident(line: str, i: u64, n: u64) -> u64 {
+    let j: u64 = i
+    while j < n {
+        let b = line.byte(j)
+        if css_ident_char(b) { j += 1u64; continue }
+        if b == 92u8 && j + 1u64 < n { j += 2u64; continue }
+        break
+    }
+    j
+}
+
+/// Scan a CSS number starting at `i` (digit, or sign/dot followed by digit); units are included.
+priv fn css_number_end(line: str, i: u64, n: u64) -> u64 {
+    let mutj: u64 = i
+    if mutj < n && (line.byte(mutj) == 43u8 || line.byte(mutj) == 45u8) { mutj += 1u64 }
+    while mutj < n && is_digit(line.byte(mutj)) { mutj += 1u64 }
+    if mutj + 1u64 < n && line.byte(mutj) == 46u8 && is_digit(line.byte(mutj + 1u64)) {
+        mutj += 1u64
+        while mutj < n && is_digit(line.byte(mutj)) { mutj += 1u64 }
+    }
+    if mutj < n && (line.byte(mutj) == 101u8 || line.byte(mutj) == 69u8) {
+        let mutk: u64 = mutj + 1u64
+        if mutk < n && (line.byte(mutk) == 43u8 || line.byte(mutk) == 45u8) { mutk += 1u64 }
+        if mutk < n && is_digit(line.byte(mutk)) {
+            mutj = mutk
+            while mutj < n && is_digit(line.byte(mutj)) { mutj += 1u64 }
+        }
+    }
+    // Unit or `%`.
+    if mutj < n && line.byte(mutj) == 37u8 { return mutj + 1u64 }
+    while mutj < n && (is_alpha(line.byte(mutj)) || line.byte(mutj) == 45u8) { mutj += 1u64 }
+    mutj
+}
+
+/// Scan a CSS quoted string from its opening quote at `i` with backslash escapes.
+/// Returns `(end, closed)`; an unescaped newline (end of line) leaves it open only when the line
+/// ends on a backslash (CSS line continuation); otherwise it recovers at end of line.
+priv fn css_scan_string(line: str, i: u64, n: u64, q: u8) -> (u64, bool) {
+    let end_no_cr = if n > 0u64 && line.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+    let mutj: u64 = i + 1u64
+    let mutspliced: bool = false
+    while mutj < n {
+        let b = line.byte(mutj)
+        if b == 92u8 {
+            if mutj + 1u64 < end_no_cr { mutj += 2u64; continue }
+            mutspliced = true
+            mutj += 1u64
+            if mutj < n && line.byte(mutj) == 13u8 { mutj += 1u64 }
+            continue
+        }
+        if b == q { return (mutj + 1u64, true) }
+        mutj += 1u64
+    }
+    // Closed=true means "do not carry across the line": a string ending on a backslash is spliced
+    // and stays open; an ordinary unterminated string recovers at end of line.
+    (n, !mutspliced)
+}
+
+priv fn lex_css_only(mut lexer: Lexer, line: str, mut out: Vec<syntax.Span>) {
+    let st0 = match lexer.state {
+        .Css(c) => c,
+        _ => CssState {},
+    }
+    let st = st0
+    let n = line.len()
+    let muti: u64 = 0u64
+    if st.comment {
+        let mutclosed: bool = false
+        let mutend: u64 = n
+        let mutj: u64 = 0u64
+        while mutj + 1u64 < n {
+            if line.byte(mutj) == 42u8 && line.byte(mutj + 1u64) == 47u8 {
+                mutend = mutj + 2u64
+                mutclosed = true
+                break
+            }
+            mutj += 1u64
+        }
+        push(mut out, 0u64, mutend, .Comment)
+        if !mutclosed {
+            lexer.state = .Css(st)
+            return
+        }
+        st.comment = false
+        muti = mutend
+    } else if st.quote != 0u8 {
+        // Continuation of a string whose previous line ended on a backslash: byte 0 is content.
+        let end_no_cr = if n > 0u64 && line.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+        let q = st.quote
+        let mutj: u64 = 0u64
+        let mutspliced: bool = false
+        let mutfound: bool = false
+        while mutj < n {
+            let b = line.byte(mutj)
+            if b == 92u8 {
+                if mutj + 1u64 < end_no_cr { mutj += 2u64; continue }
+                mutspliced = true
+                mutj += 1u64
+                if mutj < n && line.byte(mutj) == 13u8 { mutj += 1u64 }
+                continue
+            }
+            if b == q {
+                mutj += 1u64
+                mutfound = true
+                break
+            }
+            mutj += 1u64
+        }
+        push(mut out, 0u64, mutj, .StringLit)
+        if mutfound {
+            st.quote = 0u8
+            muti = mutj
+        } else {
+            if !mutspliced { st.quote = 0u8 }
+            lexer.state = .Css(st)
+            return
+        }
+    }
+    let mutin_attr: bool = false
+    let sel_cache_end: u64 = 0u64
+    let sel_cache_val: bool = false
+    while muti < n {
+        let c = line.byte(muti)
+        if c == 32u8 || c == 9u8 || c == 13u8 { muti += 1u64; continue }
+        // Comments.
+        if c == 47u8 && muti + 1u64 < n && line.byte(muti + 1u64) == 42u8 {
+            let mutclosed: bool = false
+            let mutend: u64 = n
+            let mutj: u64 = muti + 2u64
+            while mutj + 1u64 < n {
+                if line.byte(mutj) == 42u8 && line.byte(mutj + 1u64) == 47u8 {
+                    mutend = mutj + 2u64
+                    mutclosed = true
+                    break
+                }
+                mutj += 1u64
+            }
+            push(mut out, muti, mutend, .Comment)
+            if !mutclosed {
+                st.comment = true
+                muti = n
+                break
+            }
+            muti = mutend
+            continue
+        }
+        // Strings.
+        if c == 34u8 || c == 39u8 {
+            let (mutend, mutclosed) = css_scan_string(line, muti, n, c)
+            push(mut out, muti, mutend, .StringLit)
+            if !mutclosed {
+                st.quote = c
+                muti = n
+                break
+            }
+            muti = mutend
+            continue
+        }
+        let mutmode = css_current_mode(st)
+        // Attribute selector internals.
+        if mutin_attr {
+            if c == 93u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                muti += 1u64
+                mutin_attr = false
+                continue
+            }
+            if c == 61u8 || c == 126u8 || c == 94u8 || c == 36u8 || c == 42u8 || c == 124u8 {
+                let mutj: u64 = muti + 1u64
+                if mutj < n && line.byte(mutj) == 61u8 { mutj += 1u64 }
+                push(mut out, muti, mutj, .Operator)
+                muti = mutj
+                continue
+            }
+            if is_alpha(c) || c == 95u8 || c == 45u8 || c == 58u8 || c == 46u8 || c == 124u8 {
+                let mutj: u64 = muti + 1u64
+                while mutj < n && (is_alnum(line.byte(mutj)) || line.byte(mutj) == 95u8 || line.byte(mutj) == 45u8 || line.byte(mutj) == 58u8 || line.byte(mutj) == 46u8 || line.byte(mutj) == 124u8) { mutj += 1u64 }
+                push(mut out, muti, mutj, .Function)
+                muti = mutj
+                continue
+            }
+            if c == 44u8 { push(mut out, muti, muti + 1u64, .Punctuation); muti += 1u64; continue }
+            muti += 1u64
+            continue
+        }
+        // At-rule keyword (any mode).
+        if c == 64u8 {
+            let mutj: u64 = muti + 1u64
+            while mutj < n && (is_alnum(line.byte(mutj)) || line.byte(mutj) == 45u8 || line.byte(mutj) == 95u8) { mutj += 1u64 }
+            let name = line[muti + 1u64..mutj]
+            push(mut out, muti, mutj, .Keyword)
+            st.at_group = if css_is_group_at(name) { 1u8 } else { 2u8 }
+            muti = mutj
+            continue
+        }
+        // Pending at-rule prelude: lex loosely until `{`, `;` or `}`.
+        if st.at_group != 0u8 && mutmode != 0u8 {
+            if c == 123u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                css_push(mut st, if st.at_group == 1u8 { 0u8 } else { 1u8 })
+                st.at_group = 0u8
+                muti += 1u64
+                continue
+            }
+            if c == 59u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                st.at_group = 0u8
+                muti += 1u64
+                continue
+            }
+            if c == 125u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                css_pop(mut st)
+                st.at_group = 0u8
+                muti += 1u64
+                continue
+            }
+            if c == 40u8 || c == 41u8 || c == 44u8 || c == 58u8 || c == 47u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                muti += 1u64
+                continue
+            }
+            if is_digit(c) || ((c == 45u8 || c == 46u8 || c == 43u8) && muti + 1u64 < n && is_digit(line.byte(muti + 1u64))) {
+                let mutj = css_number_end(line, muti, n)
+                push(mut out, muti, mutj, .Number)
+                muti = mutj
+                continue
+            }
+            if is_alpha(c) || c == 95u8 || c == 45u8 {
+                let mutj = css_scan_ident(line, muti, n)
+                push(mut out, muti, mutj, .Constant)
+                muti = mutj
+                continue
+            }
+            muti += 1u64
+            continue
+        }
+        // Rule / selector context.
+        if mutmode == 0u8 {
+            if c == 123u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                let mutv: u8 = 1u8
+                if st.at_group == 1u8 { mutv = 0u8 }
+                css_push(mut st, mutv)
+                st.at_group = 0u8
+                muti += 1u64
+                continue
+            }
+            if c == 125u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                css_pop(mut st)
+                muti += 1u64
+                continue
+            }
+            if c == 59u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                st.at_group = 0u8
+                muti += 1u64
+                continue
+            }
+            if c == 46u8 || c == 35u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                let mutj: u64 = muti + 1u64
+                while mutj < n && (is_alnum(line.byte(mutj)) || line.byte(mutj) == 45u8 || line.byte(mutj) == 95u8 || line.byte(mutj) >= 128u8) { mutj += 1u64 }
+                if mutj > muti + 1u64 { push(mut out, muti + 1u64, mutj, .Function) }
+                muti = mutj
+                continue
+            }
+            if c == 58u8 {
+                let mutj: u64 = muti + 1u64
+                if mutj < n && line.byte(mutj) == 58u8 { mutj += 1u64 }
+                push(mut out, muti, mutj, .Punctuation)
+                let mutk: u64 = mutj
+                while mutk < n && (is_alnum(line.byte(mutk)) || line.byte(mutk) == 45u8 || line.byte(mutk) == 95u8) { mutk += 1u64 }
+                if mutk > mutj { push(mut out, mutj, mutk, .Function) }
+                muti = mutk
+                continue
+            }
+            if c == 91u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                mutin_attr = true
+                muti += 1u64
+                continue
+            }
+            if c == 42u8 || c == 62u8 || c == 43u8 || c == 126u8 || c == 33u8 {
+                push(mut out, muti, muti + 1u64, .Operator)
+                muti += 1u64
+                continue
+            }
+            if c == 44u8 || c == 40u8 || c == 41u8 || c == 47u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                muti += 1u64
+                continue
+            }
+            if is_digit(c) || (c == 45u8 && muti + 1u64 < n && is_digit(line.byte(muti + 1u64))) {
+                let mutj = css_number_end(line, muti, n)
+                push(mut out, muti, mutj, .Number)
+                muti = mutj
+                continue
+            }
+            if is_alpha(c) || c == 95u8 || c == 45u8 || c >= 128u8 {
+                let mutj = css_scan_ident(line, muti, n)
+                push(mut out, muti, mutj, .Keyword)
+                muti = mutj
+                continue
+            }
+            muti += 1u64
+            continue
+        }
+        // Declaration block: declaration start (mode 1), value (mode 2), after-name (mode 3).
+        if mutmode == 1u8 {
+            if c == 125u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                css_pop(mut st)
+                muti += 1u64
+                continue
+            }
+            if c == 59u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                muti += 1u64
+                continue
+            }
+            if c == 123u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                css_push(mut st, 1u8)
+                muti += 1u64
+                continue
+            }
+            if muti >= sel_cache_end {
+                let (is_sel, stop) = css_selector_ahead_span(line, muti, n)
+                sel_cache_val = is_sel
+                sel_cache_end = stop
+            }
+            if sel_cache_val {
+                // Nested selector: lex it in selector style until `{`, keeping this level's state.
+                if c == 46u8 || c == 35u8 {
+                    push(mut out, muti, muti + 1u64, .Punctuation)
+                    let mutj: u64 = muti + 1u64
+                    while mutj < n && (is_alnum(line.byte(mutj)) || line.byte(mutj) == 45u8 || line.byte(mutj) == 95u8) { mutj += 1u64 }
+                    if mutj > muti + 1u64 { push(mut out, muti + 1u64, mutj, .Function) }
+                    muti = mutj
+                    continue
+                }
+                if c == 58u8 {
+                    let mutj: u64 = muti + 1u64
+                    if mutj < n && line.byte(mutj) == 58u8 { mutj += 1u64 }
+                    push(mut out, muti, mutj, .Punctuation)
+                    let mutk: u64 = mutj
+                    while mutk < n && (is_alnum(line.byte(mutk)) || line.byte(mutk) == 45u8 || line.byte(mutk) == 95u8) { mutk += 1u64 }
+                    if mutk > mutj { push(mut out, mutj, mutk, .Function) }
+                    muti = mutk
+                    continue
+                }
+                if c == 38u8 || c == 42u8 || c == 62u8 || c == 43u8 || c == 126u8 {
+                    push(mut out, muti, muti + 1u64, .Operator)
+                    muti += 1u64
+                    continue
+                }
+                if c == 91u8 {
+                    push(mut out, muti, muti + 1u64, .Punctuation)
+                    mutin_attr = true
+                    muti += 1u64
+                    continue
+                }
+                if c == 44u8 {
+                    push(mut out, muti, muti + 1u64, .Punctuation)
+                    muti += 1u64
+                    continue
+                }
+                if is_alpha(c) || c == 95u8 || c == 45u8 {
+                    let mutj = css_scan_ident(line, muti, n)
+                    push(mut out, muti, mutj, .Keyword)
+                    muti = mutj
+                    continue
+                }
+                muti += 1u64
+                continue
+            }
+            // Custom property `--x` or ordinary property name.
+            if is_alpha(c) || c == 45u8 || c == 95u8 || c == 42u8 {
+                let muts: u64 = muti
+                if c == 42u8 { muts += 1u64 }
+                let mutj = css_scan_ident(line, muts, n)
+                if mutj == muts { push(mut out, muti, muti + 1u64, .Punctuation); muti += 1u64; continue }
+                push(mut out, muti, mutj, .Property)
+                let mutk: u64 = mutj
+                while mutk < n && (line.byte(mutk) == 32u8 || line.byte(mutk) == 9u8) { mutk += 1u64 }
+                if mutk < n && line.byte(mutk) == 58u8 {
+                    push(mut out, mutk, mutk + 1u64, .Punctuation)
+                    css_set_level(mut st, st.depth.to_u64(), 2u8)
+                    muti = mutk + 1u64
+                } else if mutk < n && (line.byte(mutk) == 59u8 || line.byte(mutk) == 125u8) {
+                    muti = mutj
+                } else {
+                    // Probably a multi-line `prop\n: value` or malformed; wait for `:` next.
+                    css_set_level(mut st, st.depth.to_u64(), 3u8)
+                    muti = mutj
+                }
+                continue
+            }
+            muti += 1u64
+            continue
+        }
+        if mutmode == 3u8 {
+            if c == 58u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                css_set_level(mut st, st.depth.to_u64(), 2u8)
+                muti += 1u64
+                continue
+            }
+            if c == 59u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                css_set_level(mut st, st.depth.to_u64(), 1u8)
+                muti += 1u64
+                continue
+            }
+            if c == 125u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                css_pop(mut st)
+                muti += 1u64
+                continue
+            }
+            if c == 123u8 {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                css_push(mut st, 1u8)
+                muti += 1u64
+                continue
+            }
+            css_set_level(mut st, st.depth.to_u64(), 2u8)
+            continue
+        }
+        // mutmode == 2: declaration value.
+        if c == 59u8 {
+            push(mut out, muti, muti + 1u64, .Punctuation)
+            css_set_level(mut st, st.depth.to_u64(), 1u8)
+            muti += 1u64
+            continue
+        }
+        if c == 125u8 {
+            push(mut out, muti, muti + 1u64, .Punctuation)
+            css_pop(mut st)
+            muti += 1u64
+            continue
+        }
+        if c == 123u8 {
+            push(mut out, muti, muti + 1u64, .Punctuation)
+            css_push(mut st, 1u8)
+            muti += 1u64
+            continue
+        }
+        if c == 33u8 {
+            // !important (allow whitespace between `!` and the word).
+            let mutj: u64 = muti + 1u64
+            while mutj < n && (line.byte(mutj) == 32u8 || line.byte(mutj) == 9u8) { mutj += 1u64 }
+            let mutk: u64 = mutj
+            while mutk < n && is_alpha(line.byte(mutk)) { mutk += 1u64 }
+            if eq_ci(line[mutj..mutk], "important") {
+                push(mut out, muti, mutk, .Keyword)
+                muti = mutk
+            } else {
+                push(mut out, muti, muti + 1u64, .Operator)
+                muti += 1u64
+            }
+            continue
+        }
+        if c == 35u8 {
+            // Hex colour #rgb / #rgba / #rrggbb / #rrggbbaa.
+            let mutj: u64 = muti + 1u64
+            while mutj < n && is_hex_digit(line.byte(mutj)) { mutj += 1u64 }
+            let mutcount = mutj - (muti + 1u64)
+            if mutcount == 3u64 || mutcount == 4u64 || mutcount == 6u64 || mutcount == 8u64 {
+                push(mut out, muti, mutj, .Constant)
+                muti = mutj
+            } else {
+                push(mut out, muti, muti + 1u64, .Punctuation)
+                muti += 1u64
+            }
+            continue
+        }
+        if is_digit(c) || ((c == 45u8 || c == 43u8 || c == 46u8) && muti + 1u64 < n && is_digit(line.byte(muti + 1u64))) {
+            let mutj = css_number_end(line, muti, n)
+            push(mut out, muti, mutj, .Number)
+            muti = mutj
+            continue
+        }
+        if c == 34u8 || c == 39u8 {
+            // Handled globally above; unreachable.
+            muti += 1u64
+            continue
+        }
+        if is_alpha(c) || c == 95u8 || c == 45u8 {
+            let mutj = css_scan_ident(line, muti, n)
+            if mutj == muti { mutj = muti + 1u64 }
+            // `url(...)` with an unquoted argument.
+            if eq_ci(line[muti..mutj], "url") && mutj < n && line.byte(mutj) == 40u8 {
+                push(mut out, muti, mutj, .Function)
+                push(mut out, mutj, mutj + 1u64, .Punctuation)
+                let mutk: u64 = mutj + 1u64
+                while mutk < n && (line.byte(mutk) == 32u8 || line.byte(mutk) == 9u8) { mutk += 1u64 }
+                if mutk < n && line.byte(mutk) != 34u8 && line.byte(mutk) != 39u8 && line.byte(mutk) != 41u8 {
+                    let muts: u64 = mutk
+                    while mutk < n && line.byte(mutk) != 41u8 && line.byte(mutk) != 32u8 && line.byte(mutk) != 9u8 { mutk += 1u64 }
+                    push(mut out, muts, mutk, .StringLit)
+                }
+                muti = mutk
+                continue
+            }
+            if mutj < n && line.byte(mutj) == 40u8 {
+                push(mut out, muti, mutj, .Function)
+            } else {
+                push(mut out, muti, mutj, .Constant)
+            }
+            muti = mutj
+            continue
+        }
+        if c == 44u8 || c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 58u8 {
+            push(mut out, muti, muti + 1u64, .Punctuation)
+            muti += 1u64
+            continue
+        }
+        if c == 47u8 || c == 43u8 || c == 45u8 || c == 42u8 || c == 37u8 || c == 61u8 {
+            push(mut out, muti, muti + 1u64, .Operator)
+            muti += 1u64
+            continue
+        }
+        muti += 1u64
+    }
+    lexer.state = .Css(st)
+}

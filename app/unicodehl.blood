@@ -1,0 +1,679 @@
+/// VS Code Unicode highlighting in the editor.
+///
+/// All logic lives in `aorta.unicodehl`; this file wires it to the app: it resolves the
+/// `editor.unicodeHighlight.*` settings imported into `App.prefs`, keeps one cache keyed by the
+/// active buffer id and revision, prepares the visible rows' ranges in `settle` (so drawing is
+/// read-only and does no scanning), and paints the 1 px boxes for normal and soft-wrapped rows.
+///
+/// Buffer text and revision are read only through `Buffer` accessors (`rev`, `slice`, `full_text`,
+/// `row_span`, `rows`, `col_of`, `lexer_at`).
+namespace aorta.app
+
+/// Per-window Unicode highlight state. Plain owned data (`std.Storable`).
+pub struct UnicodeState {
+    cache: aorta.unicodehl.Cache = aorta.unicodehl.Cache.new()
+    /// Highlight ranges of the currently visible rows produced by `sync_unicode`.
+    pub ranges: Vec<aorta.unicodehl.Range> = []
+    probe: aorta.unicodehl.Probe = aorta.unicodehl.Probe.new()
+    /// True when the visible rows crossed the 1000-range cap; boxes are hidden then.
+    pub has_more: bool = false
+    pub visible: bool = false
+    /// Closed state for the current model (`_bannerClosed`): reset when the active model changes.
+    pub banner_closed: bool = false
+    /// Buffer id of the model the banner close state belongs to.
+    banner_model: u64 = 0
+    /// Quick-pick entries of the last `showExcludeOptions` request (headless command state).
+    pub exclude_options: Vec<aorta.unicodehl.ExcludeOption> = []
+    /// True once a Unicode command changed the live settings and they await a writer.
+    pub settings_dirty: bool = false
+    // Resolved options cached until the imported settings or trust state change.
+    raw: aorta.unicodehl.RawSettings = aorta.unicodehl.RawSettings.new()
+    trusted: bool = false
+    options: aorta.unicodehl.Options = aorta.unicodehl.Options {}
+    options_ready: bool = false
+}
+
+pub fn UnicodeState.new() -> UnicodeState {
+    UnicodeState {
+        cache: aorta.unicodehl.Cache.new()
+        ranges: []
+        probe: aorta.unicodehl.Probe.new()
+        has_more: false
+        visible: false
+        banner_closed: false
+        banner_model: 0
+        exclude_options: []
+        settings_dirty: false
+        raw: aorta.unicodehl.RawSettings.new()
+        trusted: false
+        options: aorta.unicodehl.Options {}
+        options_ready: false
+    }
+}
+
+/// Workspace trust hook for Restricted Mode: the real trust check for the open folder.
+/// `editor.unicodeHighlight.*` defaults marked `inUntrustedWorkspace` resolve to `!trusted`.
+pub fn App.unicode_trusted(s: App) -> bool {
+    s.workspace_trusted()
+}
+
+priv fn unicode_revision(b: Buffer) -> u64 { b.rev() }
+
+/// Resolved `editor.unicodeHighlight.*` options for the active workspace.
+pub fn App.unicode_options(s: App) -> aorta.unicodehl.Options {
+    aorta.unicodehl.resolve(s.unicode_trusted(), s.prefs.unicode)
+}
+
+/// Resolve the box colours from a full Theme's colour table: `editorUnicodeHighlight.border`
+/// overrides `editorWarning.foreground`, which overrides the registry default for the kind.
+/// Every Unicode box in the editor uses these same colours.
+pub fn theme_unicode_box(t: aorta.themes.Theme) -> aorta.unicodehl.BoxColors {
+    let kind: aorta.unicodehl.ThemeKind = match t.kind {
+        .Dark => .Dark,
+        .Light => .Light,
+        .HighContrastDark => .HcDark,
+        .HighContrastLight => .HcLight,
+    }
+    let bg = t.ui.editor.bg
+    let ub: Option<u32> = match t.rgba("editorUnicodeHighlight.border") { .Some(c) => if c.a > 0u8 { .Some(c.over(bg).to_u32()) } else { .None }, .None => .None }
+    let uback: Option<u32> = match t.rgba("editorUnicodeHighlight.background") { .Some(c) => if c.a > 0u8 { .Some(c.over(bg).to_u32()) } else { .None }, .None => .None }
+    let wf: Option<u32> = match t.rgba("editorWarning.foreground") { .Some(c) => .Some(c.over(bg).to_u32()), .None => .None }
+    let wb: Option<u32> = match t.rgba("editorWarning.background") { .Some(c) => if c.a > 0u8 { .Some(c.over(bg).to_u32()) } else { .None }, .None => .None }
+    aorta.unicodehl.box_colors_over(kind, ub, uback, wf, wb)
+}
+
+/// Box colours from the active theme (cached on theme activation).
+pub fn App.unicode_box_colors(s: App) -> aorta.unicodehl.BoxColors {
+    s.unicode_box
+}
+
+/// Keep the cached ranges for a line's tokens that are visible under includeComments/includeStrings
+/// (`hideInCommentTokens` / `hideInStringTokens`). Nothing is lexed when the line has no ranges or
+/// when both kinds are included (the Restricted Mode default).
+priv fn unicode_line_spans(b: Buffer, row0: u64, line: str) -> Vec<syntax.Span> {
+    let want = aorta.grammars.lang_from_name(b.lang)
+    let lexer = b.lexer_at(row0)
+    if lexer.language != want {
+        // The buffer's highlighter marks may still belong to its previous language (e.g. a
+        // language assigned after creation); replay from the start of the document instead.
+        lexer = aorta.grammars.start(b.lang)
+        let scratch: Vec<syntax.Span> = []
+        let r = 0u64
+        let rows = b.rows()
+        while r < row0 && r < rows {
+            let (lo, hi) = b.row_span(r)
+            scratch.clear()
+            aorta.grammars.lex_line(mut lexer, b.slice(lo, hi), mut scratch)
+            r += 1u64
+        }
+    }
+    let spans: Vec<syntax.Span> = []
+    aorta.grammars.lex_line(mut lexer, line, mut spans)
+    spans
+}
+
+priv fn unicode_filter_line(b: Buffer, row0: u64, line: str, options: aorta.unicodehl.Options, line_ranges: Vec<aorta.unicodehl.Range>, mut out: Vec<aorta.unicodehl.Range>) {
+    if line_ranges.is_empty() { return }
+    if options.include_comments && options.include_strings {
+        for r in line_ranges { out.push(r) }
+        return
+    }
+    let spans = unicode_line_spans(b, row0, line)
+    for r in line_ranges {
+        let at = aorta.unicodehl.utf16_column_to_byte(line, r.start_column)
+        let tone = syntax.Tone.Plain
+        let k: u64 = 0
+        while k < spans.len() {
+            if spans[k].start <= at && at < spans[k].end {
+                tone = spans[k].tone
+                break
+            }
+            k += 1
+        }
+        let in_comment = tone == syntax.Tone.Comment
+        let in_string = tone == syntax.Tone.StringLit
+        if aorta.unicodehl.Options.visible_in(options, in_comment, in_string) { out.push(r) }
+    }
+}
+
+/// True when `line` has only bytes that can never start a highlighted character (tab and
+/// printable ASCII), so the row needs no cache entry. Same fast-path test as `Highlighter.line`.
+priv fn unicode_text_plain(line: str) -> bool {
+    let i = 0
+    let n = line.len()
+    while i < n {
+        let c = line.byte(i)
+        if !(c == 9u8 || (c >= 32u8 && c <= 126u8)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Prepare the Unicode ranges for the rows that are visible now. Runs in `settle` after scroll,
+/// wrap layout and revision changes; the per-line cache means a redraw or a selection change at
+/// the same revision scans nothing, and an edit only rescans the visible rows.
+pub fn App.sync_unicode(mut s: App) {
+    let ranges = std.mem.replace(mut s.unicode.ranges, [])
+    ranges.clear()
+    // `onDidChangeModel`: a different active buffer resets the banner close state.
+    let active_model: u64 = if s.has_file() { s.bufs[s.active].id } else { 0u64 }
+    if active_model != s.unicode.banner_model {
+        s.unicode.banner_model = active_model
+        s.unicode.banner_closed = false
+        s.unicode.exclude_options.clear()
+    }
+    if !s.has_file() || s.is_welcome_active() || s.is_trust_active() {
+        s.unicode.visible = false
+        s.unicode.has_more = false
+        s.unicode.ranges = move ranges
+        return
+    }
+    if s.word_wrap { s.sync_wrap() }
+    let trusted = s.unicode_trusted()
+    if !s.unicode.options_ready || s.unicode.trusted != trusted || s.unicode.raw != s.prefs.unicode {
+        s.unicode.raw = s.prefs.unicode.clone()
+        s.unicode.trusted = trusted
+        s.unicode.options = aorta.unicodehl.resolve(trusted, s.unicode.raw)
+        s.unicode.options_ready = true
+    }
+    if !aorta.unicodehl.Options.enabled(s.unicode.options) {
+        s.unicode.visible = false
+        s.unicode.has_more = false
+        s.unicode.ranges = move ranges
+        return
+    }
+    let line_ranges: Vec<aorta.unicodehl.Range> = []
+    let b = s.bufs[s.active]
+    let rev = unicode_revision(b)
+    s.unicode.cache.begin_for(b.id, rev, s.unicode.options)
+    let row_h = s.row_h()
+    let height = s.code_h()
+    let rows = b.rows()
+    let fm = b.surf.fm
+    let first = if b.top > 0.0 { (b.top / row_h).to_u64() } else { 0 }
+    let stop0 = first + (height / row_h).to_u64() + 2
+    if s.word_wrap && !FoldingModel.has_hidden(fm) {
+        // Soft wrap without hidden lines: the cached full-document layout maps visual rows to
+        // logical lines (`vrow.line`), so scan each visible logical line once.
+        let fresh_layout = s.wrap_ready && s.wrap_buf == b.id && s.wrap_rev == rev
+        if fresh_layout && s.wrap_cache is .Some(layout) {
+            let vrows = aorta.wrap.Layout.len(layout)
+            let stop = if stop0 > vrows { vrows } else { stop0 }
+            let last: Option<u64> = .None
+            for r in first..stop {
+                if aorta.wrap.Layout.get(layout, r) is .Some(vrow) {
+                    let fresh = match last { .Some(x) => x != vrow.line, .None => true }
+                    if fresh && vrow.line < rows {
+                        let (la, lz) = b.row_span(vrow.line)
+                        let line_text = b.slice(la, lz)
+                        if !unicode_text_plain(line_text) {
+                            line_ranges.clear()
+                            s.unicode.cache.line(vrow.line + 1u64, line_text, mut line_ranges)
+                            unicode_filter_line(b, vrow.line, line_text, s.unicode.options, line_ranges, mut ranges)
+                        }
+                        last = .Some(vrow.line)
+                    }
+                }
+            }
+        }
+    } else {
+        // Plain rows, or soft wrap with folds: the visible slots of the folding model are
+        // `first..first+shown` (see surface_paint_plain / surface_paint_wrapped).
+        let vis = fold_view_line_count(fm, rows)
+        let stop = if stop0 > vis { vis } else { stop0 }
+        for slot in first..stop {
+            let row = fold_model_line(fm, slot)
+            if row < rows {
+                let (a, z) = b.row_span(row)
+                let line_text = b.slice(a, z)
+                if !unicode_text_plain(line_text) {
+                    line_ranges.clear()
+                    s.unicode.cache.line(row + 1u64, line_text, mut line_ranges)
+                    unicode_filter_line(b, row, line_text, s.unicode.options, line_ranges, mut ranges)
+                }
+            }
+        }
+    }
+    let res = s.unicode.cache.result()
+    s.unicode.has_more = res.has_more
+    s.unicode.visible = !res.has_more
+    if res.has_more { ranges.clear() }
+    s.unicode.ranges = move ranges
+}
+
+priv fn draw_unicode_box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, colors: aorta.unicodehl.BoxColors) {
+    if w <= 0.0 || h <= 0.0 { return }
+    if colors.background is .Some(rgb) { fill(mut v, x, y, w, h, ui.Color.from_rgb(rgb, 1.0)) }
+    let border = ui.Color.from_rgb(colors.border, 1.0)
+    let t = colors.border_width.to_f32()
+    fill(mut v, x, y, w, t, border)
+    fill(mut v, x, y + h - t, w, t, border)
+    fill(mut v, x, y, t, h, border)
+    fill(mut v, x + w - t, y, t, h, border)
+}
+
+/// Range of entries in the ascending visible-range list whose `line` equals `line`.
+priv fn unicode_line_ranges(ranges: Vec<aorta.unicodehl.Range>, line: u64) -> (u64, u64) {
+    let n = ranges.len()
+    let lo: u64 = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if ranges[mid].line < line { lo = mid + 1u64 } else { hi = mid }
+    }
+    let start = lo
+    lo = start
+    hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if ranges[mid].line <= line { lo = mid + 1u64 } else { hi = mid }
+    }
+    (start, lo)
+}
+
+/// Draw the boxes for one unwrapped row. `line` is `text[base..base+line.len()]`; `x0` is the
+/// left edge of column 0 (already includes horizontal scroll).
+pub fn App.draw_unicode_boxes(s: App, b: Buffer, row: u64, base: u64, line: str, x0: f32, y: f32, row_h: f32, cell: f32, mut v: ui.View<Msg>) {
+    if !s.unicode.visible || s.unicode.ranges.is_empty() { return }
+    let colors = s.unicode_box_colors()
+    let (start, end) = unicode_line_ranges(s.unicode.ranges, row + 1u64)
+    let k = start
+    while k < end {
+        let r = s.unicode.ranges[k]
+        let (bs, be) = r.byte_span(line)
+        if be > bs {
+            let c0 = b.col_of(base + bs)
+            let c1 = b.col_of(base + be)
+            let x = x0 + c0.to_f32() * cell
+            let w = (c1 - c0).to_f32() * cell
+            draw_unicode_box(mut v, x, y, w, row_h, colors)
+        }
+        k += 1u64
+    }
+}
+
+/// Draw the boxes for one soft-wrapped visual row (a range can span several visual rows; the
+/// visible overlap on this row is measured with the wrap layout's display columns and tabs).
+pub fn App.draw_unicode_boxes_wrapped(s: App, b: Buffer, layout: aorta.wrap.Layout, text: str, visual_row: u64, row: aorta.wrap.VisualRow, y: f32, row_h: f32, cell: f32, gut: f32, mut v: ui.View<Msg>) {
+    if !s.unicode.visible || s.unicode.ranges.is_empty() { return }
+    let colors = s.unicode_box_colors()
+    let ls = aorta.wrap.Layout.line_start(layout, row.line) ?? 0
+    let le = aorta.wrap.Layout.line_end(layout, row.line) ?? ls
+    let full_line = text[ls..le]
+    let (start, end) = unicode_line_ranges(s.unicode.ranges, row.line + 1u64)
+    let k = start
+    while k < end {
+        let r = s.unicode.ranges[k]
+        let (bs, be) = r.byte_span(full_line)
+        let gs = ls + bs
+        let ge = ls + be
+        if !(ge <= row.start || gs >= row.end) {
+            let a = if gs > row.start { gs } else { row.start }
+            let z = if ge < row.end { ge } else { row.end }
+            if z > a {
+                let p0 = aorta.wrap.Layout.visual_pos_on_row(layout, text, a, visual_row)
+                let p1 = aorta.wrap.Layout.visual_pos_on_row(layout, text, z, visual_row)
+                if p0 is .Some(c0) && p1 is .Some(c1) {
+                    let x = gut - b.left + c0.col.to_f32() * cell
+                    let w = (c1.col - c0.col).to_f32() * cell
+                    draw_unicode_box(mut v, x, y, w, row_h, colors)
+                }
+            }
+        }
+        k += 1u64
+    }
+}
+
+/// Draw the boxes for one visual row of the filtered layout the editor surface painter builds
+/// when folds are active (`surface_paint_wrapped`): `line` is the logical row's text `b.slice(a, z)`,
+/// placed at offset `frow0` of the filtered text `vtext` the layout was built from, and `row`'s
+/// `start`/`end` are offsets in `vtext`. `visual_row` is the visual row index inside the layout.
+pub fn App.draw_unicode_boxes_wrapped_filtered(s: App, b: Buffer, layout: aorta.wrap.Layout, vtext: str, logical_row: u64, frow0: u64, line: str, visual_row: u64, row: aorta.wrap.VisualRow, y: f32, row_h: f32, cell: f32, gut: f32, mut v: ui.View<Msg>) {
+    if !s.unicode.visible || s.unicode.ranges.is_empty() { return }
+    let colors = s.unicode_box_colors()
+    let (start, end) = unicode_line_ranges(s.unicode.ranges, logical_row + 1u64)
+    let k = start
+    while k < end {
+        let r = s.unicode.ranges[k]
+        let (bs, be) = r.byte_span(line)
+        let gs = frow0 + bs
+        let ge = frow0 + be
+        if !(ge <= row.start || gs >= row.end) {
+            let a = if gs > row.start { gs } else { row.start }
+            let z = if ge < row.end { ge } else { row.end }
+            if z > a {
+                let p0 = aorta.wrap.Layout.visual_pos_on_row(layout, vtext, a, visual_row)
+                let p1 = aorta.wrap.Layout.visual_pos_on_row(layout, vtext, z, visual_row)
+                if p0 is .Some(c0) && p1 is .Some(c1) {
+                    let x = gut - b.left + c0.col.to_f32() * cell
+                    let w = (c1.col - c0.col).to_f32() * cell
+                    draw_unicode_box(mut v, x, y, w, row_h, colors)
+                }
+            }
+        }
+        k += 1u64
+    }
+}
+
+// >>> unicodehl hover/banner helpers (hooks; call when the app has a hover/banner host)
+/// Hover text for the highlighted character at `at` (byte offset inside `line`).
+pub fn App.unicode_hover(s: App, line: str, at: u64, in_comment: bool, in_string: bool) -> Option<aorta.unicodehl.HoverText> {
+    if at >= line.len() { return .None }
+    let cp = std.text.decode_char(line, at).c
+    let options = s.unicode_options()
+    aorta.unicodehl.hover_text(cp, options, in_comment, in_string)
+}
+
+/// Which token kind sits at byte offset `at` of `line` (comment/string flags for hover).
+priv fn unicode_line_flags(b: Buffer, row0: u64, line: str, at: u64) -> (bool, bool) {
+    let spans = unicode_line_spans(b, row0, line)
+    let k: u64 = 0
+    while k < spans.len() {
+        if spans[k].start <= at && at < spans[k].end {
+            let tone = spans[k].tone
+            return (tone == syntax.Tone.Comment, tone == syntax.Tone.StringLit)
+        }
+        k += 1
+    }
+    (false, false)
+}
+
+/// Hover details for one highlighted range on `line` (1-based UTF-16 range columns).
+pub fn App.unicode_hover_range(s: App, line: str, r: aorta.unicodehl.Range, in_comment: bool, in_string: bool) -> Option<aorta.unicodehl.HoverDetail> {
+    aorta.unicodehl.hover_detail_for_range(line, r, s.unicode_options(), in_comment, in_string)
+}
+
+/// Upstream hover participant over a line's highlighted ranges: one detail per distinct reason
+/// sentence, each carrying its range, reason, comment/string flags and Adjust settings link.
+pub fn App.unicode_hover_details(s: App, line: str, ranges: Vec<aorta.unicodehl.Range>, in_comment: bool, in_string: bool) -> Vec<aorta.unicodehl.HoverDetail> {
+    aorta.unicodehl.hover_details(line, ranges, s.unicode_options(), in_comment, in_string)
+}
+
+/// Hover details for the highlighted ranges of logical row `row` (0-based): flags are computed per
+/// range with the buffer's grammar, then duplicate reason sentences are collapsed like upstream.
+pub fn App.unicode_hover_line(s: App, row: u64) -> Vec<aorta.unicodehl.HoverDetail> {
+    if !s.has_file() || s.is_welcome_active() || s.is_trust_active() || !s.unicode.visible { return [] }
+    let b = s.bufs[s.active]
+    if row >= b.rows() { return [] }
+    let (a, z) = b.row_span(row)
+    if z <= a { return [] }
+    let line = b.slice(a, z)
+    let ranges: Vec<aorta.unicodehl.Range> = []
+    let flags: Vec<(bool, bool)> = []
+    let (start, end) = unicode_line_ranges(s.unicode.ranges, row + 1u64)
+    let k = start
+    while k < end {
+        let r = s.unicode.ranges[k]
+        let at = aorta.unicodehl.utf16_column_to_byte(line, r.start_column)
+        flags.push(unicode_line_flags(b, row, line, at))
+        ranges.push(r)
+        k += 1u64
+    }
+    aorta.unicodehl.hover_details_with_flags(line, ranges, flags, s.unicode_options())
+}
+
+/// Hover details for the highlighted ranges at logical row `row` (0-based) — alias used by hover hosts.
+pub fn App.unicode_hover_for_row(s: App, row: u64) -> Vec<aorta.unicodehl.HoverDetail> {
+    s.unicode_hover_line(row)
+}
+
+/// Whole-document banner probe, cached per revision. Call after the 250 ms idle delay once a
+/// banner host exists; not called per frame or per key. Hidden after dismiss for the active model.
+pub fn App.unicode_banner(mut s: App) -> Option<aorta.unicodehl.Banner> {
+    if !s.has_file() || s.is_welcome_active() || s.is_trust_active() { return .None }
+    let options = s.unicode_options()
+    if !aorta.unicodehl.Options.enabled(options) { return .None }
+    let b = s.bufs[s.active]
+    let text = b.full_text()
+    let stats = s.unicode.probe.stats(unicode_revision(b), options, text)
+    aorta.unicodehl.banner_for_stats(stats, s.unicode.banner_closed)
+}
+
+/// Close button of the Unicode banner: hides it for this model (`_bannerClosed = true`).
+pub fn App.unicode_dismiss_banner(mut s: App) { s.unicode.banner_closed = true }
+pub fn App.unicode_banner_dismiss(mut s: App) { s.unicode.banner_closed = true }
+pub fn App.unicode_banner_close(mut s: App) { s.unicode.banner_closed = true }
+/// Re-show the banner for the active model (new model / explicit reset).
+pub fn App.unicode_banner_reset(mut s: App) { s.unicode.banner_closed = false }
+
+/// Run the banner's link command (its `command:` href target).
+pub fn App.unicode_banner_activate(mut s: App, banner: aorta.unicodehl.Banner) -> bool {
+    s.unicode_highlighter_command(banner.command.clone())
+}
+
+/// Invalidate resolved options/cache after a live setting change and refresh visible ranges.
+priv fn App.unicode_settings_changed(mut s: App) {
+    s.unicode.options_ready = false
+    s.unicode.settings_dirty = true
+    if s.has_file() && !s.is_welcome_active() && !s.is_trust_active() { s.settle(false) }
+}
+
+/// `editor.action.unicodeHighlight.*`: disable commands for non-basic ASCII, ambiguous characters,
+/// invisible characters, comments, strings, and the `showExcludeOptions` quick-pick command.
+/// Returns true when the id is one of the upstream Unicode highlighter commands.
+pub fn App.unicode_highlighter_command(mut s: App, id: str) -> bool {
+    match aorta.unicodehl.parse_command(id) {
+        .None => false
+        .Some(.ShowExcludeOptions) => {
+            // The quick pick stays open for `unicode_exclude_pick`; its entries are in
+            // `s.unicode.exclude_options`.
+            true
+        }
+        .Some(cmd) => {
+            let raw = s.prefs.unicode.clone()
+            let changed = aorta.unicodehl.apply_disable_command(mut raw, cmd)
+            s.prefs.unicode = move raw
+            if changed { s.unicode_settings_changed() }
+            true
+        }
+    }
+}
+
+/// Open the `ShowExcludeOptions` quick pick for one highlighted range: returns the entries in
+/// upstream order (allowed locales, exclude character, disable in comments/strings, disable kind).
+pub fn App.unicode_show_exclude_options(mut s: App, cp: u32, info: aorta.unicodehl.ReasonInfo, in_comment: bool, in_string: bool) -> Vec<aorta.unicodehl.ExcludeOption> {
+    let opts = aorta.unicodehl.show_exclude_options(cp, info, in_comment, in_string)
+    s.unicode.exclude_options = []
+    for o in opts { s.unicode.exclude_options.push(o.clone()) }
+    opts
+}
+
+/// Open the quick pick from a byte offset (`at`) in `line`.
+pub fn App.unicode_show_exclude_at(mut s: App, line: str, at: u64, in_comment: bool, in_string: bool) -> Vec<aorta.unicodehl.ExcludeOption> {
+    if at >= line.len() { return [] }
+    let cp = std.text.decode_char(line, at).c
+    let info = match aorta.unicodehl.compute_reason_info(cp, s.unicode_options()) { .Some(v) => v, .None => return [] }
+    s.unicode_show_exclude_options(cp, info, in_comment, in_string)
+}
+
+/// Open the quick pick for a highlighted range.
+pub fn App.unicode_show_exclude_range(mut s: App, line: str, r: aorta.unicodehl.Range, in_comment: bool, in_string: bool) -> Vec<aorta.unicodehl.ExcludeOption> {
+    let cp = match aorta.unicodehl.char_at_utf16(line, r.start_column) { .Some(c) => c, .None => return [] }
+    let info = match aorta.unicodehl.compute_reason_info(cp, s.unicode_options()) { .Some(v) => v, .None => return [] }
+    s.unicode_show_exclude_options(cp, info, in_comment, in_string)
+}
+
+/// Pick entry `index` of the open quick pick, apply its setting change and refresh the editor.
+pub fn App.unicode_exclude_pick(mut s: App, index: u64) -> bool {
+    if index >= s.unicode.exclude_options.len() { return false }
+    let opt = s.unicode.exclude_options[index].clone()
+    let changed = s.unicode_apply_exclude_option(opt)
+    s.unicode.exclude_options.clear()
+    changed
+}
+
+/// Apply one exclude option (`apply_exclude_option`) to the live settings.
+pub fn App.unicode_apply_exclude_option(mut s: App, opt: aorta.unicodehl.ExcludeOption) -> bool {
+    let raw = s.prefs.unicode.clone()
+    let changed = aorta.unicodehl.apply_exclude_option(mut raw, opt)
+    s.prefs.unicode = move raw
+    if changed { s.unicode_settings_changed() }
+    changed
+}
+
+/// `excludeCharFromBeingHighlighted`: allow `cp` in `editor.unicodeHighlight.allowedCharacters`.
+pub fn App.unicode_allow_character(mut s: App, cp: u32) -> bool {
+    let raw = s.prefs.unicode.clone()
+    let changed = aorta.unicodehl.allow_character(mut raw, cp)
+    s.prefs.unicode = move raw
+    if changed { s.unicode_settings_changed() }
+    changed
+}
+
+/// `excludeLocaleFromBeingHighlighted`: allow `locale` in `editor.unicodeHighlight.allowedLocales`.
+pub fn App.unicode_allow_locale(mut s: App, locale: str) -> bool {
+    let raw = s.prefs.unicode.clone()
+    let changed = aorta.unicodehl.allow_locale(mut raw, locale)
+    s.prefs.unicode = move raw
+    if changed { s.unicode_settings_changed() }
+    changed
+}
+
+priv fn unicode_parent_folder(path: str) -> str {
+    let cut: Option<u64> = .None
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { cut = .Some(i) }
+    }
+    match cut {
+        .Some(ix) => if ix == 2u64 && path.len() >= 3u64 && path.byte(1u64) == ':' { path[0..3u64].clone() } else { path[0..ix].clone() }
+        .None => "".clone()
+    }
+}
+
+/// Persist the live `editor.unicodeHighlight.*` settings to the User settings.json (patching only
+/// the seven keys; comments and unknown keys are kept). Wiring: call after
+/// `unicode_highlighter_command` / `unicode_exclude_pick` when the caller has `std.sys.Fs`.
+pub fn App.unicode_persist_settings(mut s: App) -> bool needs { std.sys.Fs } {
+    if !s.unicode.settings_dirty { return true }
+    let path = s.settings_user_path.clone()
+    if path.is_empty() { return false }
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    let existing = if exists {
+        std.sys.Fs.read_text(path.clone()) catch { _ => "".clone() }
+    } else {
+        "".clone()
+    }
+    let patched = aorta.unicodehl.patch_settings_jsonc(existing, s.prefs.unicode)
+    let dir = unicode_parent_folder(path.clone())
+    if !dir.is_empty() { let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false } }
+    let ok = try { std.sys.write_text(path.clone(), patched)?; true } catch { _ => false }
+    if ok { s.unicode.settings_dirty = false }
+    ok
+}
+// <<< unicodehl hover/banner helpers
+
+// ---- Tests ----
+
+test "unicodehl defaults to trusted workspace: no boxes on the reference hessian lines" {
+    let s = App {}
+    assert s.unicode_trusted()
+    let options = s.unicode_options()
+    assert !options.non_basic_ascii && !options.include_comments
+    let text = "// Copyright \u{00a9}2017 The Gonum Authors. All rights reserved.\n//  H_{i,j} = \u{2202}2 f(x)/\u{2202}x_i \u{2202}x_j"
+    let r = aorta.unicodehl.compute_text(text, options)
+    assert r.ranges.is_empty()
+}
+
+test "unicodehl Restricted Mode resolve boxes the hessian lines in comments and strings" {
+    let s = App {}
+    let restricted = aorta.unicodehl.resolve(false, s.prefs.unicode)
+    assert restricted.non_basic_ascii && restricted.include_comments && restricted.include_strings
+    let text = "// Copyright \u{00a9}2017 The Gonum Authors. All rights reserved.\n//  H_{i,j} = \u{2202}2 f(x)/\u{2202}x_i \u{2202}x_j"
+    let r = aorta.unicodehl.compute_text(text, restricted)
+    assert r.ranges.len() == 4
+    assert r.non_basic_ascii_character_count == 4
+}
+
+test "unicodehl imported settings control the app options" {
+    provide { std.sys.Host } {
+        let s = App {}
+        assert s.import_settings_jsonc("{\"editor.unicodeHighlight.nonBasicASCII\": true, \"editor.unicodeHighlight.allowedCharacters\": {\"\u{00a9}\": true}}")
+        assert !s.bad
+        let options = s.unicode_options()
+        assert options.non_basic_ascii
+        assert options.allowed_code_points == [0x00a9u32]
+        let r = aorta.unicodehl.compute_text("// Copyright \u{00a9}2017 \u{2202}", options)
+        assert r.ranges.len() == 1
+        assert r.ranges[0].start_column == 20u64
+    }
+}
+
+test "unicodehl boxes only visible rows, respect includeComments and the revision cache" {
+    provide { std.sys.Host } {
+        let s = App {}
+        s.w = 1400.0
+        s.h = 900.0
+        s.new_file()
+        s.bufs[0].lang = "go"
+        s.bufs[0].marks.clear()
+        let text = ""
+        for i in 0..400u64 {
+            if i == 0u64 { text.push("// Copyright \u{00a9}2017\n") }
+            else if i == 349u64 { text.push("//  H = \u{2202}f\n") }
+            else { text.push("let value_${i} = ${i} // plain\n") }
+        }
+        let _ = s.bufs[0].become_text(text, 0, 0)
+        s.bufs[0].top = 340.0 * s.row_h()
+        // Restricted Mode options explicitly, since the trust hook is trusted today.
+        s.prefs.unicode.non_basic_ascii = .On
+        s.prefs.unicode.include_comments = .On
+        s.settle(false)
+        assert s.unicode.visible && s.unicode.ranges.len() == 1
+        assert s.unicode.ranges[0].line == 350u64
+        // Same revision: redraw/selection settle scans no lines.
+        let before = s.unicode.cache.scanned()
+        s.settle(false)
+        assert s.unicode.cache.scanned() == before
+        // Scrolling to the top rescans only the newly visible rows (line 0 included).
+        s.bufs[0].top = 0.0
+        s.settle(false)
+        assert s.unicode.ranges.len() == 1
+        assert s.unicode.ranges[0].line == 1u64
+        // Trusted default (nonBasicASCII off, includeComments off) hides comment boxes.
+        s.prefs.unicode.non_basic_ascii = .InUntrustedWorkspace
+        s.prefs.unicode.include_comments = .InUntrustedWorkspace
+        s.settle(false)
+        assert s.unicode.ranges.is_empty()
+        // An explicit ambiguous character in a comment is hidden unless includeComments is true.
+        s.prefs.unicode.non_basic_ascii = .Off
+        s.prefs.unicode.ambiguous_characters = true
+        let _ = s.bufs[0].become_text("// \u{0430}\n", 0, 0)
+        s.settle(false)
+        assert s.unicode.ranges.is_empty()
+        s.prefs.unicode.include_comments = .On
+        s.settle(false)
+        assert s.unicode.ranges.len() == 1
+        assert s.unicode.ranges[0].line == 1u64 && s.unicode.ranges[0].start_column == 4u64
+    }
+}
+
+test "unicodehl soft wrap boxes map ranges to the right visual rows" {
+    provide { std.sys.Host } {
+        let s = App {}
+        s.w = 300.0
+        s.h = 500.0
+        s.side = false
+        s.new_file()
+        let long = "let longName = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{00a9}tail\";"
+        let text = "${long}\n// row two \u{2202}\n"
+        let _ = s.bufs[0].become_text(text, 0, 0)
+        s.word_wrap = true
+        s.prefs.unicode.non_basic_ascii = .On
+        s.prefs.unicode.include_strings = .On
+        s.prefs.unicode.include_comments = .On
+        s.settle(false)
+        assert s.wrap_ready
+        assert s.unicode.visible
+        // Both lines have a highlighted character and the wrapped first line is split across rows.
+        assert s.unicode.ranges.len() == 2
+        let layout = s.wrap_cache ?? aorta.wrap.Layout.new("", aorta.wrap.Config {})
+        let line0 = s.bufs[0].slice(0, long.len())
+        let doc_text = s.bufs[0].full_text()
+        let (bs, be) = s.unicode.ranges[0].byte_span(line0)
+        let p0 = aorta.wrap.Layout.visual_pos(layout, doc_text, bs)
+        let p1 = aorta.wrap.Layout.visual_pos(layout, doc_text, be)
+        assert p0.row == p1.row
+        assert p1.col == p0.col + 1u64
+    }
+}

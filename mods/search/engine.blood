@@ -1,0 +1,814 @@
+/// Background work: the Quick Open file index, text search and applying replacements.
+///
+/// The window thread only sends jobs and polls results. Each new job raises a generation number;
+/// workers stop when theirs is no longer current, and results of an older one are dropped.
+namespace aorta.search
+
+/// Most hits in one message.
+pub const BATCH: u64 = 128
+/// Most hits taken from the queue in one frame.
+priv const POLL_HITS: u64 = 1024
+priv const INDEX_BATCH: u64 = 512
+pub const INDEX_MAX: u64 = 200_000
+priv const FEED: u64 = 32
+priv const WORKERS: u64 = 8
+
+/// Text of an open file with unsaved edits. `path` is the full path.
+pub struct OpenText { pub path: str, pub text: str }
+
+/// Fingerprint of the exact text a preview was made from.
+@derive(Copy)
+pub struct Stamp { len: u64 = 0, digest: [u8; 32] = [0u8; 32] }
+
+pub fn Stamp.of(text: [u8]) -> Stamp { Stamp { len: text.len, digest: std.hash.blake3(text) } }
+pub fn Stamp.fits(s: Stamp, text: [u8]) -> bool {
+    if s.len != text.len { return false }
+    let d = std.hash.blake3(text)
+    for i in 0..32u64 { if d[i] != s.digest[i] { return false } }
+    true
+}
+
+/// Full path of a previewed file. Read accessor for the app.
+pub fn FileHits.full_path(f: FileHits) -> str { f.path.clone() }
+
+pub struct FileHits {
+    /// Path below the open folder, with `/` between names.
+    rel: str
+    path: str
+    hits: Vec<Hit>
+    /// Found in unsaved text, not in the file on disk.
+    unsaved: bool = false
+    /// Set only for a replacement preview.
+    stamp: Stamp = Stamp {}
+}
+
+@derive(Copy, Eq)
+pub struct Counts {
+    files: u64 = 0
+    hits: u64 = 0
+    binary: u64 = 0
+    large: u64 = 0
+    long_lines: u64 = 0
+    errors: u64 = 0
+    /// The hit limit was reached, so there may be more.
+    full: bool = false
+}
+
+priv enum Event {
+    Paths { gen: u64, paths: Vec<str> }
+    Indexed { gen: u64, errors: u64, full: bool }
+    Found { gen: u64, files: Vec<FileHits>, counts: Counts }
+    Done { gen: u64, counts: Counts, problem: Option<str> }
+    Applied { path: str, count: u64 }
+    Refused { rel: str, why: str }
+    ApplyDone
+}
+
+priv struct IndexJob { gen: u64, root: str }
+priv enum Job {
+    Search { gen: u64, root: str, q: Query, open: Vec<OpenText> }
+    Apply { files: Vec<FileHits> }
+}
+
+/// Shared queues and stop flags. Workers reach it through [[Engine.core]] and `.share()`.
+pub struct Core {
+    priv index_jobs: std.sync.Channel<IndexJob>
+    priv jobs: std.sync.Channel<Job>
+    priv out: std.sync.Channel<Event>
+    priv index_gen: std.sync.Atomic<u64>
+    priv gen: std.sync.Atomic<u64>
+    priv stopped: std.sync.Atomic<bool>
+    /// Workers inside a search right now, so callers can see that a cancel took effect.
+    priv active: std.sync.Atomic<u64>
+}
+
+/// Lives beside the window runner, outside its state: it is a linear reference-counted handle.
+pub linear struct Engine {
+    pub core: std.sync.Shared<Core>
+}
+
+pub fn Engine.new() -> Engine {
+    Engine {
+        core: std.sync.Shared.new<Core>(Core {
+            index_jobs: std.sync.Channel.new<IndexJob>(0)
+            jobs: std.sync.Channel.new<Job>(0)
+            out: std.sync.Channel.new<Event>(128)
+            index_gen: std.sync.Atomic.new(0u64)
+            gen: std.sync.Atomic.new(0u64)
+            stopped: std.sync.Atomic.new(false)
+            active: std.sync.Atomic.new(0u64)
+        })
+    }
+}
+
+/// Ask both lanes to finish. A replacement in progress completes the file it is writing.
+pub fn Engine.stop(e: Engine) {
+    std.sync.Shared.with(e.core, |c: Core| {
+        c.stopped.store(true, .Release)
+        std.sync.Channel.close(c.index_jobs)
+        std.sync.Channel.close(c.jobs)
+    })
+}
+
+/// Free the queues. Call after both lanes have returned.
+pub fn Engine.release(move e: Engine) {
+    let Engine { core } = move e
+    release_core(move core)
+}
+
+/// Stop both lanes and free the queues. Use as `defer e.close()` after the lanes are joined.
+pub fn Engine.close(move e: Engine) {
+    Engine.stop(e)
+    Engine.release(move e)
+}
+
+/// Drop one reference. The last one frees the queues.
+pub fn Engine.unshare(move shared: std.sync.Shared<Core>) { release_core(move shared) }
+
+priv fn release_core(move shared: std.sync.Shared<Core>) {
+    std.sync.Shared.release_with(move shared) { move c => {
+        let Core { index_jobs, jobs, out, index_gen: _, gen: _, stopped: _, active: _ } = move c
+        std.sync.Channel.release(move index_jobs)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move out)
+    } }
+}
+
+/// Whether search workers are still running.
+pub fn Engine.working(e: Engine) -> bool { std.sync.Shared.with(e.core, |c: Core| -> bool { c.active.load(.Acquire) > 0 }) }
+
+priv fn halted(c: Core, gen: u64) -> bool {
+    c.stopped.load(.Acquire) || c.gen.load(.Acquire) != gen
+}
+
+/// Queue `ev`, waiting while the window is behind. False when `gen` was cancelled.
+/// Generation zero stands for work that only [[Engine.stop]] may end.
+priv fn post(c: Core, gen: u64, current: std.sync.Atomic<u64>, move ev: Event) -> bool needs { std.sys.Clock } {
+    let item = move ev
+    loop {
+        if c.stopped.load(.Acquire) || (gen > 0 && current.load(.Acquire) != gen) { return false }
+        let sent = c.out.try_send(move item)
+        match move sent {
+            .Ok(_) => return true
+            .Err(.Full { item: back }) => { item = move back }
+            .Err(.Closed { .. }) => return false
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+// Quick Open index
+
+/// Paths for Quick Open. Plain data; keep it in the app's state.
+pub struct Files {
+    root: str = ""
+    /// Relative paths. Fills while the first index runs; a refresh swaps in whole.
+    paths: Vec<str> = []
+    ready: bool = false
+    loading: bool = false
+    full: bool = false
+    errors: u64 = 0
+    /// Rises whenever `paths` changes, so a pick can restart.
+    rev: u64 = 0
+    priv next: Vec<str> = []
+    priv gen: u64 = 0
+}
+
+/// An empty file list, ready to be filled by [[Engine.index]].
+pub fn Files.new() -> Files { Files {} }
+
+/// Index `root` in the background. The previous list of the same folder stays usable meanwhile.
+pub fn Engine.index(e: Engine, mut f: Files, root: str) {
+    std.sync.Shared.with(e.core, |c: Core| {
+        f.gen = c.index_gen.fetch_add(1, .AcqRel) + 1
+        f.next = []
+        f.loading = true
+        if f.root != root {
+            f.root = root.clone()
+            f.ready = false
+            f.rev += 1
+            f.paths = []
+        } else if !f.ready {
+            f.paths = []
+            f.rev += 1
+        }
+        let _ = c.index_jobs.send(IndexJob { gen: f.gen, root: root.clone() })
+    })
+}
+
+priv fn walker(root: str, exclude: str) -> walk.Walk {
+    let o = walk.Options.new([root.clone()])
+    o.gitignore = .Always
+    o.hidden = true
+    o.sorted = false
+    o.excludes = parse_globs(exclude)
+    walk.Walk.new(o)
+}
+
+/// Lane one: runs until [[Engine.stop]]. Start with `let h = e.core.share(); fork { serve_index(h.share()) }` and release `h` after joining.
+pub fn serve_index(move shared: std.sync.Shared<Core>) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with(shared, |c: Core| {
+        loop {
+            let .Ok(job) = try c.index_jobs.recv() else { return }
+            run_index(c, job)
+            if c.stopped.load(.Acquire) { return }
+        }
+    })
+    release_core(move shared)
+}
+
+priv fn run_index(c: Core, job: IndexJob) needs { std.sys.Fs, std.sys.Clock } {
+    let w = walker(job.root, "")
+    let batch: Vec<str> = []
+    let count: u64 = 0
+    while count < INDEX_MAX {
+        if c.stopped.load(.Acquire) || c.index_gen.load(.Acquire) != job.gen { return }
+        let .Some(entry) = w.next() else { break }
+        if !(entry.kind is .File) { continue }
+        let walk.Entry { rel, .. } = move entry
+        batch.push(move rel)
+        count += 1
+        if batch.len() == INDEX_BATCH {
+            if !post(c, job.gen, c.index_gen, .Paths { gen: job.gen, paths: std.mem.take(mut batch) }) { return }
+        }
+    }
+    if !post(c, job.gen, c.index_gen, .Paths { gen: job.gen, paths: move batch }) { return }
+    let _ = post(c, job.gen, c.index_gen, .Indexed { gen: job.gen, errors: w.all_errors().len, full: count == INDEX_MAX })
+}
+
+// Text search
+
+/// Start a search and drop the previous one. `open` holds every file with unsaved edits.
+pub fn Engine.search(e: Engine, mut p: Panel, root: str, move open: Vec<OpenText>) {
+    // Build and enqueue the job under one lock, moving the open buffers into the job once
+    // instead of copying them for the Option and again when sending it on the channel.
+    let pending = move open
+    let _ = std.sync.Shared.with(e.core, |c: Core| {
+        cancel_core(c, mut p)
+        p.reset()
+        if !p.q.term.is_empty() && !root.is_empty() {
+            p.gen = c.gen.load(.Acquire)
+            p.busy = true
+            p.previewed = p.q.replace is .Some(_)
+            let job = Job.Search { gen: p.gen, root: root.clone(), q: p.q.clone(), open: std.mem.take(mut pending) }
+            let _ = c.jobs.send(job)
+        }
+    })
+}
+
+priv fn cancel_core(c: Core, mut p: Panel) {
+    let _ = c.gen.fetch_add(1, .AcqRel)
+    if p.busy { p.stopped = true }
+    p.busy = false
+}
+
+/// Stop the running search and keep what it found.
+pub fn Engine.cancel(e: Engine, mut p: Panel) {
+    std.sync.Shared.with(e.core, |c: Core| { cancel_core(c, mut p) })
+}
+
+/// Write a confirmed preview. The next search waits until this finishes.
+pub fn Engine.apply(e: Engine, mut p: Panel, move files: Vec<FileHits>) {
+    p.applying = true
+    let pending = move files
+    let _ = std.sync.Shared.with(e.core, |c: Core| -> bool {
+        c.jobs.send(.Apply { files: std.mem.take(mut pending) }) is .Ok(_)
+    })
+}
+
+/// Lane two: runs until [[Engine.stop]]. Start with `let h = e.core.share(); fork { serve_search(h.share()) }` and release `h` after joining.
+pub fn serve_search(move shared: std.sync.Shared<Core>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    std.sync.Shared.with(shared, |c: Core| {
+        loop {
+            let .Ok(job) = try c.jobs.recv() else { return }
+            match move job {
+                .Search { gen, root, q, open } => {
+                    if !halted(c, gen) { run_search(c, gen, root, q, open) }
+                }
+                .Apply { files } => run_apply(c, files)
+            }
+            if c.stopped.load(.Acquire) { return }
+        }
+    })
+    release_core(move shared)
+}
+
+priv struct Tally {
+    files: std.sync.Atomic<u64>
+    hits: std.sync.Atomic<u64>
+    binary: std.sync.Atomic<u64>
+    large: std.sync.Atomic<u64>
+    long_lines: std.sync.Atomic<u64>
+    errors: std.sync.Atomic<u64>
+    full: std.sync.Atomic<bool>
+}
+
+priv fn Tally.new() -> Tally {
+    Tally {
+        files: std.sync.Atomic.new(0u64), hits: std.sync.Atomic.new(0u64), binary: std.sync.Atomic.new(0u64)
+        large: std.sync.Atomic.new(0u64), long_lines: std.sync.Atomic.new(0u64), errors: std.sync.Atomic.new(0u64)
+        full: std.sync.Atomic.new(false)
+    }
+}
+
+priv fn Tally.counts(t: Tally) -> Counts {
+    Counts {
+        files: t.files.load(.Acquire), hits: t.hits.load(.Acquire), binary: t.binary.load(.Acquire)
+        large: t.large.load(.Acquire), long_lines: t.long_lines.load(.Acquire), errors: t.errors.load(.Acquire)
+        full: t.full.load(.Acquire)
+    }
+}
+
+priv struct Target { rel: str, path: str }
+
+/// One spelling for a path, so a buffer matches the file the walk finds.
+pub fn path_key(path: str) -> str {
+    let win = std.path.host_flavor() is .Windows
+    // On POSIX a backslash is an ordinary filename byte. Only a path already spelled as an
+    // explicit Windows path (\server, \private\..., or C:) has separators folded; this keeps
+    // literal POSIX names like /root/a\\b distinct from /root/a/b.
+    let windows_spelling = win || path.starts_with("\\") || (path.len() >= 2u64 && path.byte(1u64) == 58u8)
+    if !windows_spelling {
+        if !path.contains("//") && !path.contains("/.") && !path.ends_with("/") {
+            return path.clone()
+        }
+        return std.path.normalize_in(.Posix, path)
+    }
+    let slash = if path.contains("\\") { path.replace("\\", "/") } else { path.clone() }
+    let norm = if win { std.path.normalize_in(.Windows, slash) } else { std.path.normalize_in(.Posix, slash) }
+    if win { std.text.lower(norm) } else { norm }
+}
+
+priv fn run_search(c: Core, gen: u64, root: str, q: Query, open: Vec<OpenText>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let made = try Finder.new(q)
+    if made is .Err(bad) {
+        let _ = post(c, gen, c.gen, .Done { gen, counts: Counts {}, problem: .Some(bad.why.clone()) })
+        return
+    }
+    let .Ok(finder) = move made else { return }
+    let slots: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..open.len() { slots.insert(path_key(open[i].path), i) }
+    let tally = Tally.new()
+    let feed = std.sync.Channel.new<Vec<Target>>(16)
+    let width = std.num.clamp(std.tasks.Tasks.width(), 2u64, WORKERS)
+    let _ = c.active.fetch_add(1, .AcqRel)
+    let _ = std.tasks.run_workers(width, |i: u64| -> bool {
+        if i == 0 { feed_files(c, gen, root, q, tally, feed) }
+        scan_files(c, gen, q, finder, slots, open, tally, feed)
+        true
+    })
+    let _ = c.active.fetch_sub(1, .AcqRel)
+    std.sync.Channel.release(move feed)
+    let _ = post(c, gen, c.gen, .Done { gen, counts: tally.counts(), problem: .None })
+}
+
+/// Files to search: `.gitignore`/`.ignore` via the walker, VS Code's default `search.exclude`
+/// patterns (`node_modules`, VCS folders, ...), the user's include globs (`filesToInclude`) and
+/// exclude globs (`filesToExclude`), with `!` exceptions from queryBuilder.ts.
+priv fn feed_files(c: Core, gen: u64, root: str, q: Query, tally: Tally, feed: std.sync.Channel<Vec<Target>>) needs { std.sys.Fs } {
+    defer std.sync.Channel.close(feed)
+    let inc = parse_include_globs(q.include, false)
+    let defaults = default_exclude_patterns()
+    let def_list = std.text.join(defaults, ", ")
+    let has_exception = q.exclude.contains("!")
+    // Prune defaults in the walker unless the user wrote a `!` exception that may re-include them.
+    let walk_exc = q.exclude.clone()
+    if !has_exception && !def_list.is_empty() {
+        if !walk_exc.trim().is_empty() { walk_exc.push(", ") }
+        walk_exc.push(def_list)
+    }
+    let exc = merge_exclude_globs(parse_exclude_globs(def_list, .Default, false), parse_exclude_globs(q.exclude, .UserPattern, false))
+    let w = walker(root, walk_exc)
+    let batch: Vec<Target> = []
+    while !halted(c, gen) && !tally.full.load(.Acquire) {
+        let .Some(entry) = w.next() else { break }
+        if !(entry.kind is .File) { continue }
+        let rel = entry.rel.clone()
+        if exclude_matches(exc, rel.clone(), .File) || !include_matches(inc, rel) { continue }
+        let walk.Entry { rel, path, .. } = move entry
+        batch.push(Target { rel: move rel, path: move path })
+        if batch.len() == FEED { let _ = feed.send(std.mem.take(mut batch)) }
+    }
+    let _ = tally.errors.fetch_add(w.all_errors().len, .AcqRel)
+    let _ = feed.send(move batch)
+}
+
+priv fn scan_files(c: Core, gen: u64, q: Query, f: Finder, slots: Map<str, u64>, open: Vec<OpenText>, tally: Tally, feed: std.sync.Channel<Vec<Target>>) needs { std.sys.Fs, std.sys.Clock } {
+    let found: Vec<FileHits> = []
+    loop {
+        // Keep receiving after a cancel: that is what unblocks the producer.
+        let .Ok(batch) = try feed.recv() else { return }
+        for t in batch {
+            if halted(c, gen) || tally.full.load(.Acquire) { break }
+            let _ = tally.files.fetch_add(1, .AcqRel)
+            let slot = if slots.len() > 0 { slots.lookup(path_key(t.path)) } else { Option<u64>.None }
+            if slot is .Some(i) {
+                scan_one(c, gen, q, f, t, open[i].text, true, tally, mut found)
+            } else if read_text(t.path, q.max_bytes, tally) is .Some(text) {
+                scan_one(c, gen, q, f, t, text, false, tally, mut found)
+            }
+        }
+        if found.len() > 0 {
+            let _ = post(c, gen, c.gen, .Found { gen, files: std.mem.take(mut found), counts: tally.counts() })
+        }
+    }
+}
+
+priv fn held(found: Vec<FileHits>) -> u64 {
+    let n: u64 = 0
+    for f in found { n += f.hits.len() }
+    n
+}
+
+priv fn scan_one(c: Core, gen: u64, q: Query, f: Finder, t: Target, text: str, unsaved: bool, tally: Tally, mut found: Vec<FileHits>) needs { std.sys.Clock } {
+    let s = Scan {}
+    let room = BATCH - held(found)
+    let hits: Vec<Hit> = []
+    let stamp = Stamp {}
+    let first = true
+    while !halted(c, gen) && !tally.full.load(.Acquire) {
+        match f.next(mut s, text) {
+            .Found(h) => {
+                if q.max_hits > 0 {
+                    if tally.hits.fetch_add(1, .AcqRel) >= q.max_hits {
+                        let _ = tally.hits.fetch_sub(1, .AcqRel)
+                        tally.full.store(true, .Release)
+                        break
+                    }
+                } else {
+                    let _ = tally.hits.fetch_add(1, .AcqRel)
+                }
+                if first && q.replace is .Some(_) { stamp = Stamp.of(text) }
+                first = false
+                hits.push(move h)
+                if hits.len() >= room {
+                    found.push(FileHits { rel: t.rel.clone(), path: t.path.clone(), hits: std.mem.take(mut hits), unsaved, stamp })
+                    if !post(c, gen, c.gen, .Found { gen, files: std.mem.take(mut found), counts: tally.counts() }) { return }
+                    room = BATCH
+                }
+            }
+            .More => ()
+            .End => break
+        }
+    }
+    let _ = tally.long_lines.fetch_add(s.long_lines, .AcqRel)
+    if hits.len() > 0 { found.push(FileHits { rel: t.rel.clone(), path: t.path.clone(), hits: move hits, unsaved, stamp }) }
+}
+
+/// The file as text, or `.None` after counting why it was skipped.
+priv fn read_text(path: str, limit: u64, tally: Tally) -> Option<str> needs { std.sys.Fs } {
+    let got = try std.sys.Fs.read_regular_bounded_nofollow(path, limit)
+    let .Ok(bytes) = move got else {
+        let st = try std.sys.Fs.lstat(path)
+        if st is .Ok(s) && s.len > limit { let _ = tally.large.fetch_add(1, .AcqRel) }
+        else { let _ = tally.errors.fetch_add(1, .AcqRel) }
+        return .None
+    }
+    let nul = std.bytes.find_byte(bytes, 0, bytes.len(), 0u8) < bytes.len()
+    if !nul {
+        let text = try std.bytes.Bytes.into_str(move bytes)
+        if move text is .Ok(s) {
+            // Search offsets match editor buffers, which strip a leading UTF-8 BOM.
+            if s.starts_with("\u{feff}") { return .Some(s[3..s.len()].clone()) }
+            return .Some(move s)
+        }
+    }
+    let _ = tally.binary.fetch_add(1, .AcqRel)
+    .None
+}
+
+// Replacing
+
+priv fn run_apply(c: Core, files: Vec<FileHits>) needs { std.sys.Fs, std.sys.Clock } {
+    for f in files {
+        if c.stopped.load(.Acquire) { return }
+        let ev: Event = match apply_file(f) {
+            .None => .Applied { path: f.path.clone(), count: f.hits.len() }
+            .Some(why) => .Refused { rel: f.rel.clone(), why: move why }
+        }
+        if !post(c, 0, c.gen, move ev) { return }
+    }
+    let _ = post(c, 0, c.gen, .ApplyDone)
+}
+
+/// Write one previewed file, or say why it was left alone.
+///
+/// The bytes on disk must still be the previewed ones. They are checked again by identity, size
+/// and times after the replacement is staged, right before the rename that publishes it.
+pub fn apply_file(f: FileHits) -> Option<str> needs { std.sys.Fs } {
+    if f.unsaved { return .Some("It has unsaved changes in the editor") }
+    let before = try std.sys.Fs.lstat(f.path)
+    let .Ok(st) = before else { return .Some("It can no longer be read") }
+    if !(st.kind is .File) { return .Some("It is no longer a regular file") }
+    if st.mode != 0 && (st.mode & 146u16) == 0 { return .Some("It is read-only") }
+    // A UTF-8 BOM is invisible to search offsets (stripped like the editor does) but kept on disk.
+    if st.len != f.stamp.len && st.len != f.stamp.len + 3u64 { return .Some("It changed after the preview") }
+    let got = try std.sys.Fs.read_regular_bounded_nofollow(f.path, st.len)
+    let .Ok(raw) = move got else { return .Some("It can no longer be read") }
+    let made = try std.bytes.Bytes.into_str(move raw)
+    let .Ok(full) = move made else { return .Some("It is not UTF-8 text") }
+    let has_bom = full.starts_with("\u{feff}")
+    let text = if has_bom { full[3..full.len()].clone() } else { move full }
+    if !f.stamp.fits(text) { return .Some("It changed after the preview") }
+    let .Some(next) = splice(text, f.hits) else { return .Some("The preview does not fit the file") }
+
+    let mode = if st.mode == 0 { 420u32 } else { (st.mode & 511u16).to_u32() }
+    let opened = try std.sys.AtomicFile.create(f.path, mode)
+    let staged = match move opened {
+        .Ok(a) => move a
+        .Err(why) => return .Some(why.kind.message())
+    }
+    let wrote = if has_bom {
+        let output: Vec<u8> = Vec.with_capacity(next.len() + 3u64)
+        output.push(0xEFu8)
+        output.push(0xBBu8)
+        output.push(0xBFu8)
+        output.push_str(next)
+        try staged.write_all(output)
+    } else {
+        try staged.write_all(next)
+    }
+    if wrote is .Err(why) {
+        std.sys.AtomicFile.abort(move staged)
+        return .Some(why.kind.message())
+    }
+    let after = try std.sys.Fs.lstat(f.path)
+    let same = after is .Ok(now) && now.file_id() == st.file_id() && now.len == st.len
+        && now.modified == st.modified && now.changed == st.changed
+    if !same {
+        std.sys.AtomicFile.abort(move staged)
+        return .Some("It changed while it was being replaced")
+    }
+    let done = try std.sys.AtomicFile.commit_durable_staged(move staged, .Ordered)
+    match move done {
+        .Ok(_) => .None
+        .Err(why) => if why.is_published() { .None } else { .Some(why.into_io_error().kind.message()) }
+    }
+}
+
+// Results
+
+/// Take finished work into the app's state. Call once each frame; true when something changed.
+pub fn Engine.poll(e: Engine, mut f: Files, mut p: Panel) -> bool {
+    std.sync.Shared.with(e.core, |c: Core| -> bool {
+        let changed = false
+        let budget: u64 = 0
+        while budget < POLL_HITS {
+            let got = c.out.try_recv()
+            let .Ok(ev) = move got else { break }
+            changed = true
+            budget += 16
+            match move ev {
+                .Paths { gen, paths } => {
+                    if gen != f.gen { continue }
+                    if f.ready { for x in move paths { f.next.push(move x) } }
+                    else { for x in move paths { f.paths.push(move x) } }
+                }
+                .Indexed { gen, errors, full } => {
+                    if gen != f.gen { continue }
+                    if f.ready { f.paths = std.mem.take(mut f.next); f.rev += 1 }
+                    f.ready = true
+                    f.loading = false
+                    f.errors = errors
+                    f.full = full
+                }
+                .Found { gen, files, counts } => {
+                    if gen != p.gen || !p.busy { continue }
+                    p.counts = counts
+                    if files.len() > 0 { p.had_results = true }
+                    for x in move files { budget += x.hits.len(); p.add(move x) }
+                }
+                .Done { gen, counts, problem } => {
+                    if gen != p.gen || !p.busy { continue }
+                    p.counts = counts
+                    p.problem = move problem
+                    p.busy = false
+                    p.done = p.problem is .None
+                    if p.visible().0 > 0 { p.had_results = true }
+                }
+                .Applied { path, count } => {
+                    p.applied_hits += count
+                    p.applied.push(move path)
+                }
+                .Refused { rel, why } => p.refused.push(Refusal { rel: move rel, why: move why })
+                .ApplyDone => {
+                    p.applying = false
+                    if p.pending_all {
+                        p.done_message = after_replace_all_message(p.pa_occ, p.pa_files, p.pa_value.clone())
+                        p.pending_all = false
+                    }
+                    if p.again {
+                        p.again = false
+                        p.refresh = true
+                    }
+                }
+            }
+        }
+        changed
+    })
+}
+
+// Quick Open picking
+
+@derive(Copy)
+priv struct Pick { index: u64, score: u64 }
+
+/// A ranking of `Files.paths` that runs a slice at a time.
+pub struct Picker {
+    query: str = ""
+    priv rev: u64 = 0
+    priv at: u64 = 0
+    priv kept: Vec<Pick> = []
+}
+
+/// Rank up to `slice` more paths. True once every path has been ranked for this query.
+pub fn Picker.step(mut k: Picker, f: Files, query: str, limit: u64, slice: u64) -> bool {
+    if k.query != query || k.rev != f.rev {
+        k.query = query.clone()
+        k.rev = f.rev
+        k.at = 0
+        k.kept.clear()
+    }
+    let end = if f.paths.len() - k.at > slice { k.at + slice } else { f.paths.len() }
+    while k.at < end {
+        let score = aorta.file_score(f.paths[k.at], query)
+        if score > 0 && limit > 0 {
+            k.kept.insert_top_k(Pick { index: k.at, score }, limit, |a: Pick, b: Pick| -> bool { a.score > b.score })
+        }
+        k.at += 1
+    }
+    k.at == f.paths.len()
+}
+
+/// Positions in `Files.paths`, best first.
+pub fn Picker.best(k: Picker) -> Vec<u64> { [p.index for p in k.kept] }
+
+// Tests
+
+priv fn settle(e: Engine, mut f: Files, mut p: Panel) needs { std.sys.Clock } {
+    loop {
+        let _ = e.poll(mut f, mut p)
+        if !needs_poll(f, p) { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn put(dir: std.r#test.TempDir, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = dir.join(rel)?
+    let par = std.path.parent_in(std.path.host_flavor(), path) ?? dir.path().clone()
+    std.sys.Fs.make_dir_all(par)?
+    std.sys.write_text(path, text)?
+}
+
+priv fn rels(p: Panel) -> str {
+    std.text.join([g.file.rel.clone() for g in p.sorted()], " ")
+}
+
+test "search honors ignore files, globs, unsaved text and skips binary and large files" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-search")?
+        defer dir.close_quiet()
+        put(dir, ".gitignore", "build/\n*.log\n")?
+        put(dir, "src/a.c", "int needle;\nint Needle;\n")?
+        put(dir, "src/deep/b.ts", "needle needle\n")?
+        put(dir, "docs/c.md", "nothing\n")?
+        put(dir, ".github/ci.yml", "needle\n")?
+        put(dir, "build/out.c", "needle\n")?
+        put(dir, "trace.log", "needle\n")?
+        put(dir, "blob.bin", "needle\0needle")?
+        std.sys.Fs.write(dir.join("latin.txt")?, [110u8, 233u8, 10u8])?
+        let big = "needle\n"
+        while big.len() < 3000 { big.push(big.clone()) }
+        put(dir, "big.txt", big)?
+        let root = dir.path().clone()
+        let e = Engine.new()
+        defer e.close()
+        let f = Files {}
+        let p = Panel {}
+        scope {
+            let ia = e.core.share()
+            defer Engine.unshare(move ia)
+            let ib = e.core.share()
+            defer Engine.unshare(move ib)
+            let idx_task = fork { serve_index(ia.share()) }
+            defer std.tasks.Task.join_ok(move idx_task)
+            let search_task = fork { serve_search(ib.share()) }
+            defer std.tasks.Task.join_ok(move search_task)
+            defer e.stop()
+            e.index(mut f, root)
+            settle(e, mut f, mut p)
+            assert f.ready && f.paths.len() == 8 && f.errors == 0
+            assert f.paths.contains("src/deep/b.ts") && !f.paths.contains("build/out.c")
+
+            p.q.term = "needle"
+            p.q.max_bytes = 3000
+            e.search(mut p, root, [])
+            settle(e, mut f, mut p)
+            assert p.done && rels(p) == ".github/ci.yml src/a.c src/deep/b.ts"
+            assert p.counts.hits == 5 && p.counts.binary == 2 && p.counts.large == 1 && p.counts.errors == 0
+
+            p.q.include = "src"
+            p.q.exclude = "*.ts"
+            e.search(mut p, root, [])
+            settle(e, mut f, mut p)
+            assert rels(p) == "src/a.c" && p.counts.files == 1
+
+            p.q.include = ""
+            p.q.exclude = ""
+            let edited = dir.join("docs/c.md")?.replace("/", "\\")
+            let emptied = dir.join("src/a.c")?
+            e.search(mut p, root, [OpenText { path: edited, text: "a needle" }, OpenText { path: emptied, text: "" }])
+            settle(e, mut f, mut p)
+            assert rels(p) == ".github/ci.yml docs/c.md src/deep/b.ts"
+
+            p.q.max_hits = 2
+            e.search(mut p, root, [])
+            settle(e, mut f, mut p)
+            assert p.counts.full && p.counts.hits == 2 && !p.can_apply()
+
+            p.q.term = "("
+            p.q.regex = true
+            e.search(mut p, root, [])
+            settle(e, mut f, mut p)
+            assert p.problem is .Some(_) && !p.done
+        }
+    }
+}
+
+test "replace writes only files that still match their preview" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-replace")?
+        defer dir.close_quiet()
+        for name in ["a", "b", "c", "d", "e", "f"] { put(dir, "$name.txt", "one cat\r\ntwo cats\r\n")? }
+        let root = dir.path().clone()
+        let e = Engine.new()
+        defer e.close()
+        let f = Files {}
+        let p = Panel {}
+        scope {
+            let ia = e.core.share()
+            defer Engine.unshare(move ia)
+            let ib = e.core.share()
+            defer Engine.unshare(move ib)
+            let idx_task = fork { serve_index(ia.share()) }
+            defer std.tasks.Task.join_ok(move idx_task)
+            let search_task = fork { serve_search(ib.share()) }
+            defer std.tasks.Task.join_ok(move search_task)
+            defer e.stop()
+            p.q.term = "cat"
+            p.replacement = "dog"
+            assert p.on(.Preview) is .Search
+            e.search(mut p, root, [OpenText { path: dir.join("d.txt")?, text: "cat unsaved" }])
+            settle(e, mut f, mut p)
+            assert p.can_apply() && p.groups.len() == 6 && p.counts.hits == 11
+            assert std.sys.Fs.read_text(dir.join("a.txt")?)? == "one cat\r\ntwo cats\r\n"
+
+            // Same length, so only the fingerprint can tell.
+            put(dir, "b.txt", "one cat\r\ntwo cots\r\n")?
+            for i in 0..p.groups.len() { if p.groups[i].file.rel == "f.txt" { let _ = p.on(.Keep(i)) } }
+            assert p.on(.Confirm) is .Apply
+            let (disk, open) = p.confirm([dir.join("e.txt")?])
+            assert disk.len() == 3 && open.len() == 1
+            assert (p.replace_open(open[0], "cat unsaved") ?? "") == "dog unsaved"
+            assert p.replace_open(open[0], "cat unsaved!") is .None
+            e.apply(mut p, move disk)
+            settle(e, mut f, mut p)
+        }
+        assert std.sys.Fs.read_text(dir.join("a.txt")?)? == "one dog\r\ntwo dogs\r\n"
+        assert std.sys.Fs.read_text(dir.join("b.txt")?)? == "one cat\r\ntwo cots\r\n"
+        assert std.sys.Fs.read_text(dir.join("c.txt")?)? == "one dog\r\ntwo dogs\r\n"
+        for name in ["d", "e", "f"] { assert std.sys.Fs.read_text(dir.join("$name.txt")?)? == "one cat\r\ntwo cats\r\n" }
+        assert p.applied.len() == 3 && p.applied_hits == 5
+        let left: Vec<str> = [r.rel.clone() for r in p.refused]
+        assert left.len() == 3 && left.contains("b.txt") && left.contains("d.txt") && left.contains("e.txt")
+        assert std.sys.Fs.list(root)?.len() == 6
+    }
+}
+
+test "a read-only or missing file is refused and left alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta-refuse")?
+        defer dir.close_quiet()
+        put(dir, "a.txt", "cat")?
+        let path = dir.join("a.txt")?
+        let f = FileHits {
+            rel: "a.txt", path: path.clone(), stamp: Stamp.of("cat")
+            hits: [Hit { lo: 0, hi: 3, line: 1, excerpt: "cat", at: 0, len: 3, with: "dog" }]
+        }
+        let fd = std.sys.Fs.open(path, .Read)?
+        let set = try std.sys.set_file_mode(fd, 292)
+        std.sys.Fs.close(move fd)?
+        set?
+        assert (apply_file(f) ?? "") == "It is read-only"
+        assert std.sys.Fs.read_text(path)? == "cat"
+        let again = std.sys.Fs.open(path, .Read)?
+        let set = try std.sys.set_file_mode(again, 420)
+        std.sys.Fs.close(move again)?
+        set?
+        assert apply_file(f) is .None
+        assert std.sys.Fs.read_text(path)? == "dog"
+        std.sys.Fs.remove(path)?
+        assert apply_file(f) is .Some(_)
+        assert std.sys.Fs.list(dir.path())?.len() == 0
+    }
+}

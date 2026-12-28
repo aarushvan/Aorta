@@ -1,0 +1,621 @@
+/// Regression tests for Code OSS file safety parity in Aorta: sync conflicts and overwrite
+/// protection in `aorta.sync`.
+namespace aorta.sync
+
+const fs_sync_conflicts_MAX_NAME_BYTES: u64 = 48
+const fs_sync_conflicts_MAX_PROFILE_BYTES: u64 = 65_536
+
+test "fs_sync_conflicts_save_profile_overwrite_protection_preserves_existing_bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "profiles")
+        let original = Profile { name: "Work", theme: "original", font_size: 14.0 }
+        let first = save_profile(dir, original.clone(), false)?
+        assert !first.replaced
+        assert first.path == profile_path(dir, "Work")?
+        let good_bytes: Vec<u8> = std.sys.Fs.read(first.path)?
+        assert good_bytes == std.bytes.of_str(to_json(original.clone())?)
+        let entries = std.sys.Fs.list(dir)?
+        assert entries.len() == 1 && entries[0].name == "profile-576f726b.json"
+        assert entries[0].kind is .File
+
+        // Same name without overwrite is a conflict and leaves every byte in place.
+        let changed = Profile { name: "Work", theme: "changed", font_size: 20.0 }
+        let refused: Result<SaveResult, Problem> = try { .Ok(save_profile(dir, changed.clone(), false)?) } catch { e => .Err(e) }
+        assert refused is .Err(_)
+        let .Err(conflict) = refused else { return }
+        assert conflict.kind is .Conflict
+        assert conflict.field == "name" && conflict.message.contains("confirmation")
+        assert std.sys.Fs.read(first.path)? == good_bytes
+        let still = std.sys.Fs.list(dir)?
+        assert still.len() == 1 && still[0].name == "profile-576f726b.json"
+
+        // Overwrite confirmed replaces the profile, with no temporary files left behind.
+        let replaced = save_profile(dir, changed.clone(), true)?
+        assert replaced.replaced && replaced.path == first.path
+        assert std.sys.Fs.read(first.path)? == std.bytes.of_str(to_json(changed.clone())?)
+        let after = std.sys.Fs.list(dir)?
+        assert after.len() == 1 && after[0].name == "profile-576f726b.json"
+        assert must_find(dir, "Work")? == changed
+
+        // An invalid profile is refused even with overwrite confirmed, and the file stays as it was.
+        let invalid_refused: Result<SaveResult, Problem> = try {
+            .Ok(save_profile(dir, Profile { name: "Work", tab_size: 99 }, true)?)
+        } catch { e => .Err(e) }
+        assert invalid_refused is .Err(_)
+        let .Err(inv) = invalid_refused else { return }
+        assert inv.kind is .Invalid && inv.field == "tab_size"
+        assert std.sys.Fs.read(first.path)? == std.bytes.of_str(to_json(changed.clone())?)
+    }
+}
+
+test "fs_sync_conflicts_export_to_file_protects_existing_and_refuses_missing_parent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let target = std.path.join(temp.path(), "shared.profile.json")
+        let p = Profile { name: "Travel", font_size: 16.0, autosave: .AfterDelay }
+        let made = export_to_file(target.clone(), p.clone(), false)?
+        assert !made.replaced && made.path == target
+        let p_bytes: Vec<u8> = std.sys.Fs.read(target)?
+        assert p_bytes == std.bytes.of_str(to_json(p.clone())?)
+
+        let other = Profile { name: "Other", theme: "light" }
+        let refused: Result<Exported, Problem> = try { .Ok(export_to_file(target.clone(), other.clone(), false)?) } catch { e => .Err(e) }
+        assert refused is .Err(_)
+        let .Err(conflict) = refused else { return }
+        assert conflict.kind is .Conflict && conflict.field == ""
+        assert conflict.message.contains("needs confirmation")
+        assert std.sys.Fs.read(target)? == p_bytes
+
+        // Only an explicit overwrite replaces the existing target.
+        let again = export_to_file(target.clone(), other.clone(), true)?
+        assert again.replaced && again.path == target
+        assert std.sys.Fs.read(target)? == std.bytes.of_str(to_json(other.clone())?)
+
+        // A missing parent folder is an Io failure and is never created, with or without overwrite.
+        let missing_parent = std.path.join(temp.path(), "no-such-dir")
+        let nested = std.path.join(missing_parent, "x.json")
+        let failed: Result<Exported, Problem> = try { .Ok(export_to_file(nested.clone(), p.clone(), false)?) } catch { e => .Err(e) }
+        assert failed is .Err(_)
+        let .Err(io_e) = failed else { return }
+        assert io_e.kind is .Io
+        assert !std.sys.Fs.exists(missing_parent)? && !std.sys.Fs.exists(nested)?
+        let failed_over: Result<Exported, Problem> = try { .Ok(export_to_file(nested.clone(), p.clone(), true)?) } catch { e => .Err(e) }
+        assert failed_over is .Err(_)
+        let .Err(io_e2) = failed_over else { return }
+        assert io_e2.kind is .Io
+        assert !std.sys.Fs.exists(missing_parent)? && !std.sys.Fs.exists(nested)?
+        assert std.sys.Fs.read(target)? == std.bytes.of_str(to_json(other.clone())?)
+
+        // The export folder gained no temporary files or folders.
+        let entries = std.sys.Fs.list(temp.path())?
+        assert entries.len() == 1 && entries[0].name == "shared.profile.json" && entries[0].kind is .File
+    }
+}
+
+test "fs_sync_conflicts_prepare_import_detects_conflicts_and_skips_taken_names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "profiles")
+        let original = Profile { name: "Work", theme: "original" }
+        let incoming = Profile { name: "Work", theme: "incoming" }
+
+        // Pure prepare_import: taken (2), (3) and (4) slots are skipped to suggest (5).
+        let packed: Vec<Profile> = [
+            original.clone(), Profile { name: "Work (2)" }, Profile { name: "Work (3)" }, Profile { name: "Work (4)" }
+        ]
+        let pending = prepare_import(incoming.clone(), packed.view_of())?
+        assert pending.conflict
+        assert pending.existing is .Some(_)
+        let stored = pending.existing ?? Profile { name: "", theme: "" }
+        assert stored == original && stored.theme == "original"
+        assert pending.suggested == "Work (5)"
+        assert pending.incoming == incoming
+
+        // A gap in the numbering is reused.
+        let gap: Vec<Profile> = [original.clone(), Profile { name: "Work (3)" }, Profile { name: "Work (4)" }]
+        let pending_gap = prepare_import(incoming.clone(), gap.view_of())?
+        assert pending_gap.conflict && pending_gap.suggested == "Work (2)"
+        let taken_run: Vec<Profile> = [original.clone(), Profile { name: "Work (2)" }, Profile { name: "Work (3)" }]
+        assert prepare_import(incoming.clone(), taken_run.view_of())?.suggested == "Work (4)"
+
+        // A free name is not a conflict and keeps its own name.
+        let fresh = Profile { name: "Fresh", theme: "new" }
+        let ready = prepare_import(fresh.clone(), packed.view_of())?
+        assert !ready.conflict && ready.existing is .None && ready.suggested == "Fresh"
+        assert ready.incoming == fresh
+        let empty: Vec<Profile> = []
+        let ready_empty = prepare_import(fresh.clone(), empty.view_of())?
+        assert !ready_empty.conflict && ready_empty.existing is .None && ready_empty.suggested == "Fresh"
+
+        // Invalid incoming profiles are refused before any existing profile is inspected.
+        let bad: Result<Pending, Problem> = try { .Ok(prepare_import(Profile { name: "Work", font_size: 1.0 }, packed.view_of())?) } catch { e => .Err(e) }
+        assert bad is .Err(_)
+        let .Err(bad_e) = bad else { return }
+        assert bad_e.kind is .Invalid && bad_e.field == "font_size"
+
+        // Against the real folder the same detection and numbering happens.
+        let _ = save_profile(dir, original.clone(), false)?
+        let _ = save_profile(dir, Profile { name: "Work (2)" }, false)?
+        let _ = save_profile(dir, Profile { name: "Work (3)" }, false)?
+        let _ = save_profile(dir, Profile { name: "Work (4)" }, false)?
+        let in_dir = prepare_import_in(dir, incoming.clone())?
+        assert in_dir.conflict && in_dir.suggested == "Work (5)"
+        assert in_dir.existing is .Some(_)
+        let got = in_dir.existing ?? Profile { name: "", theme: "" }
+        assert got == original
+        let fresh_in_dir = prepare_import_in(dir, fresh.clone())?
+        assert !fresh_in_dir.conflict && fresh_in_dir.existing is .None && fresh_in_dir.suggested == "Fresh"
+        // Preparation alone writes nothing.
+        assert list_profiles(dir)?.profiles.len() == 4
+    }
+}
+
+test "fs_sync_conflicts_rename_truncates_long_multibyte_names_on_char_boundary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "profiles")
+
+        // 16 three-byte scalars fill the 48-byte name limit exactly.
+        let long = std.text.repeat("界", 16)
+        assert long.len() == 48
+        assert validate(Profile { name: long.clone() }) is .None
+        let _ = save_profile(dir, Profile { name: long.clone(), theme: "first" }, false)?
+        let incoming = Profile { name: long.clone(), theme: "second" }
+        let pending = prepare_import_in(dir, incoming.clone())?
+        assert pending.conflict
+        let suggested = pending.suggested.clone()
+        assert suggested.len() <= fs_sync_conflicts_MAX_NAME_BYTES
+        assert suggested.ends_with(" (2)")
+        assert suggested == "${std.text.repeat("界", 14)} (2)"
+        assert std.text.is_char_boundary(suggested, 42)
+        // The suggested name is valid UTF-8 that round-trips without replacement characters.
+        let roundtrip: str = try { std.text.from_utf8_slice(std.bytes.of_str(suggested.clone()))? } catch { _ => "" }
+        assert roundtrip == suggested
+        assert std.text.char_count(suggested.clone()) == 18
+        assert validate(Profile { name: suggested.clone() }) is .None
+
+        // Rename keeps the original and stores the imported profile under the shortened name.
+        let saved = import_profile(dir, incoming.clone(), .Rename, false)?
+        assert saved.saved && !saved.replaced && saved.name == suggested
+        assert must_find(dir, long.clone())?.theme == "first"
+        let renamed = must_find(dir, suggested.clone())?
+        assert renamed.name == suggested && renamed.theme == "second"
+        assert validate(renamed) is .None
+
+        // Once (2) exists the next rename skips to (3), still inside the byte budget and valid.
+        let next = prepare_import_in(dir, incoming.clone())?
+        assert next.conflict && next.suggested == "${std.text.repeat("界", 14)} (3)"
+        assert next.suggested.len() <= fs_sync_conflicts_MAX_NAME_BYTES
+        assert validate(Profile { name: next.suggested.clone() }) is .None
+        let saved3 = import_profile(dir, incoming.clone(), .Rename, false)?
+        assert saved3.saved && !saved3.replaced && saved3.name == next.suggested
+        assert must_find(dir, long.clone())?.theme == "first"
+        assert must_find(dir, next.suggested)?.theme == "second"
+
+        // Mixed 2- and 3-byte scalars: 9*2 + 9*3 + 3 = 48 bytes; the 44-byte budget lands in the
+        // middle of the 9th three-byte scalar and must back up to byte 42.
+        let mixed = "${std.text.repeat("é", 9)}${std.text.repeat("界", 9)}abc"
+        assert mixed.len() == 48
+        assert validate(Profile { name: mixed.clone() }) is .None
+        let _ = save_profile(dir, Profile { name: mixed.clone(), theme: "m1" }, false)?
+        let mixed_pending = prepare_import_in(dir, Profile { name: mixed.clone(), theme: "m2" })?
+        assert mixed_pending.conflict
+        let ms = mixed_pending.suggested.clone()
+        assert ms == "${std.text.repeat("é", 9)}${std.text.repeat("界", 8)} (2)"
+        assert ms.len() == 46 && ms.len() <= fs_sync_conflicts_MAX_NAME_BYTES
+        let ms_round: str = try { std.text.from_utf8_slice(std.bytes.of_str(ms.clone()))? } catch { _ => "" }
+        assert ms_round == ms
+        assert validate(Profile { name: ms.clone() }) is .None
+        let msaved = import_profile(dir, Profile { name: mixed.clone(), theme: "m2" }, .Rename, false)?
+        assert msaved.saved && !msaved.replaced && msaved.name == ms
+        assert must_find(dir, mixed.clone())?.theme == "m1"
+        let mstored = must_find(dir, ms.clone())?
+        assert mstored.theme == "m2" && validate(mstored) is .None
+    }
+}
+
+test "fs_sync_conflicts_import_profile_keep_replace_and_rename" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "profiles")
+        let original = Profile { name: "Work", theme: "original", tab_size: 2 }
+        let saved = save_profile(dir, original.clone(), false)?
+        let original_bytes: Vec<u8> = std.sys.Fs.read(saved.path)?
+        let incoming = Profile { name: "Work", theme: "incoming", tab_size: 8 }
+
+        // KeepExisting leaves the stored file byte-for-byte, even if confirm_overwrite is true.
+        let kept = import_profile(dir, incoming.clone(), .KeepExisting, true)?
+        assert !kept.saved && !kept.replaced && kept.name == "Work" && kept.message.contains("Kept")
+        assert std.sys.Fs.read(saved.path)? == original_bytes
+        assert list_profiles(dir)?.profiles.len() == 1
+
+        // Replace without confirmation does not replace and leaves the stored file untouched.
+        let unconfirmed = import_profile(dir, incoming.clone(), .Replace, false)?
+        assert !unconfirmed.saved && !unconfirmed.replaced && unconfirmed.name == "Work"
+        assert unconfirmed.message.contains("needs confirmation")
+        assert std.sys.Fs.read(saved.path)? == original_bytes
+        assert list_profiles(dir)?.profiles.len() == 1
+
+        // Rename preserves the original and saves the incoming profile under the suggested name.
+        let renamed = import_profile(dir, incoming.clone(), .Rename, false)?
+        assert renamed.saved && !renamed.replaced && renamed.name == "Work (2)"
+        assert renamed.message.contains("Work (2)") && renamed.message.contains("Work")
+        assert std.sys.Fs.read(saved.path)? == original_bytes
+        assert must_find(dir, "Work")? == original
+        let stored2 = must_find(dir, "Work (2)")?
+        assert stored2 == Profile { name: "Work (2)", theme: "incoming", tab_size: 8 }
+        assert list_profiles(dir)?.profiles.len() == 2
+
+        // Replace with confirmation replaces only the target; the renamed copy is untouched.
+        let bytes2: Vec<u8> = std.sys.Fs.read(profile_path(dir, "Work (2)")?)?
+        let replaced = import_profile(dir, incoming.clone(), .Replace, true)?
+        assert replaced.saved && replaced.replaced && replaced.name == "Work"
+        assert replaced.message.contains("Replaced")
+        assert must_find(dir, "Work")? == incoming
+        assert std.sys.Fs.read(profile_path(dir, "Work")?)? == std.bytes.of_str(to_json(incoming.clone())?)
+        assert std.sys.Fs.read(profile_path(dir, "Work (2)")?)? == bytes2
+        assert list_profiles(dir)?.profiles.len() == 2
+        let entries = std.sys.Fs.list(dir)?
+        assert entries.len() == 2
+
+        // A free name is saved directly whatever the resolution and confirmation flag.
+        let fresh_keep = import_profile(dir, Profile { name: "Fresh", theme: "new" }, .KeepExisting, false)?
+        assert fresh_keep.saved && !fresh_keep.replaced && fresh_keep.name == "Fresh"
+        let fresh_replace = import_profile(dir, Profile { name: "Brand New" }, .Replace, false)?
+        assert fresh_replace.saved && !fresh_replace.replaced && fresh_replace.name == "Brand New"
+        let fresh_rename = import_profile(dir, Profile { name: "Third" }, .Rename, false)?
+        assert fresh_rename.saved && !fresh_rename.replaced && fresh_rename.name == "Third"
+        assert list_profiles(dir)?.profiles.len() == 5
+        assert std.sys.Fs.list(dir)?.len() == 5
+    }
+}
+
+test "fs_sync_conflicts_state_resolve_pending_policy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "profiles")
+        let original = Profile { name: "Work", theme: "original" }
+        let _ = save_profile(dir, original.clone(), false)?
+        let work_path = profile_path(dir, "Work")?
+        let original_bytes: Vec<u8> = std.sys.Fs.read(work_path)?
+        let s = State.open(dir)
+        assert s.ok && s.problem is .None && s.profiles.len() == 1 && s.pending is .None
+
+        let changed = Profile { name: "Work", theme: "changed", autosave: .AfterDelay }
+        assert s.begin_text(to_json(changed.clone())?)
+        assert s.ok && s.problem is .None && s.pending is .Some(_)
+        let .Some(pending) = s.pending else { return }
+        assert pending.conflict && pending.suggested == "Work (2)"
+        assert s.message.contains("already in your profiles")
+
+        // Unconfirmed Replace keeps pending, reports Conflict and leaves the stored file alone.
+        let no = s.resolve(.Replace, false)
+        assert !no.saved && !no.replaced && no.name == "Work"
+        assert no.message.contains("needs confirmation")
+        assert s.pending is .Some(_) && !s.ok && s.problem == .Some(.Conflict)
+        assert s.message.contains("needs confirmation")
+        assert std.sys.Fs.read(work_path)? == original_bytes
+        assert s.profiles.len() == 1 && s.profiles[0] == original
+        let no_again = s.resolve(.Replace, false)
+        assert !no_again.saved && s.pending is .Some(_) && s.problem == .Some(.Conflict)
+        assert std.sys.Fs.read(work_path)? == original_bytes
+
+        // KeepExisting clears pending and keeps the stored profile.
+        let kept = s.resolve(.KeepExisting, false)
+        assert !kept.saved && kept.name == "Work" && kept.message.contains("Kept")
+        assert s.pending is .None && s.ok && s.problem is .None
+        assert std.sys.Fs.read(work_path)? == original_bytes
+        assert s.profiles.len() == 1 && s.profiles[0] == original
+
+        // Confirmed Replace clears pending, replaces the file and refreshes the list.
+        assert s.begin_text(to_json(changed.clone())?)
+        assert s.pending is .Some(_)
+        let yes = s.resolve(.Replace, true)
+        assert yes.saved && yes.replaced && yes.name == "Work"
+        assert s.pending is .None && s.ok && s.problem is .None
+        assert s.profiles.len() == 1 && s.profiles[0] == changed
+        assert must_find(dir, "Work")? == changed
+        let changed_bytes: Vec<u8> = std.sys.Fs.read(work_path)?
+        assert changed_bytes == std.bytes.of_str(to_json(changed.clone())?)
+
+        // Rename clears pending and saves alongside the stored profile.
+        assert s.begin_text(to_json(original.clone())?)
+        assert s.pending is .Some(_)
+        let renamed = s.resolve(.Rename, false)
+        assert renamed.saved && !renamed.replaced && renamed.name == "Work (2)"
+        assert s.pending is .None && s.ok && s.problem is .None
+        assert s.profiles.len() == 2 && must_find(dir, "Work")? == changed
+        assert must_find(dir, "Work (2)")? == Profile { name: "Work (2)", theme: "original" }
+        assert std.sys.Fs.read(work_path)? == changed_bytes
+
+        // A free name resolved through State is saved and clears pending too.
+        assert s.begin_text(to_json(Profile { name: "Fresh" })?)
+        assert s.pending is .Some(_) && s.message.contains("Ready to import")
+        let fresh = s.resolve(.KeepExisting, false)
+        assert fresh.saved && !fresh.replaced && fresh.name == "Fresh"
+        assert s.pending is .None && s.ok && s.profiles.len() == 3
+        assert must_find(dir, "Fresh")? == Profile { name: "Fresh" }
+
+        // A pending import held by an unconfirmed Replace can still be renamed; that clears it.
+        assert s.begin_text(to_json(changed.clone())?)
+        let hold = s.resolve(.Replace, false)
+        assert !hold.saved && s.pending is .Some(_) && s.problem == .Some(.Conflict)
+        let renamed_changed = s.resolve(.Rename, false)
+        assert renamed_changed.saved && renamed_changed.name == "Work (3)"
+        assert s.pending is .None && s.ok && s.problem is .None
+        assert s.profiles.len() == 4
+        assert must_find(dir, "Work (3)")?.theme == "changed"
+    }
+}
+
+test "fs_sync_conflicts_state_begin_invalid_input_clears_stale_pending" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "profiles")
+        let stored = Profile { name: "Work", theme: "stored" }
+        let _ = save_profile(dir, stored.clone(), false)?
+        let work_path = profile_path(dir, "Work")?
+        let stored_bytes: Vec<u8> = std.sys.Fs.read(work_path)?
+        let s = State.open(dir)
+        let valid = to_json(Profile { name: "Work", theme: "incoming" })?
+
+        // A stale pending conflict exists before each invalid input below.
+        assert s.begin_text(valid.clone())
+        assert s.pending is .Some(_) && s.ok
+        assert !s.begin_text("not a profile")
+        assert s.pending is .None && !s.ok && s.problem == .Some(.Invalid)
+        assert !s.message.is_empty()
+
+        assert s.begin_text(valid.clone()) && s.pending is .Some(_)
+        let bad_field = "{\"kind\":\"aorta.profile\",\"version\":1,\"name\":\"Bad\",\"font_size\":99}"
+        assert !s.begin_text(bad_field.clone())
+        assert s.pending is .None && !s.ok && s.problem == .Some(.Invalid)
+        assert s.message.contains("font_size")
+
+        assert s.begin_text(valid.clone()) && s.pending is .Some(_)
+        let with_shell = "{\"kind\":\"aorta.profile\",\"version\":1,\"name\":\"Work\",\"shell\":\"/bin/sh\"}"
+        assert !s.begin_text(with_shell.clone())
+        assert s.pending is .None && !s.ok && s.problem == .Some(.Invalid)
+        assert s.message.contains("shell")
+
+        // begin_file failures also clear pending, with the problem kind of the underlying input.
+        assert s.begin_text(valid.clone()) && s.pending is .Some(_)
+        let missing = std.path.join(temp.path(), "missing.json")
+        assert !s.begin_file(missing.clone())
+        assert s.pending is .None && !s.ok && s.problem == .Some(.Io)
+        assert !s.message.is_empty()
+
+        assert s.begin_text(valid.clone()) && s.pending is .Some(_)
+        let broken = std.path.join(temp.path(), "broken.json")
+        std.sys.write_text(broken.clone(), "{ broken")?
+        assert !s.begin_file(broken.clone())
+        assert s.pending is .None && !s.ok && s.problem == .Some(.Invalid)
+        assert !s.message.is_empty()
+
+        assert s.begin_text(valid.clone()) && s.pending is .Some(_)
+        let huge = std.path.join(temp.path(), "huge.json")
+        std.sys.write_text(huge.clone(), std.text.repeat(" ", fs_sync_conflicts_MAX_PROFILE_BYTES + 1))?
+        assert !s.begin_file(huge.clone())
+        assert s.pending is .None && !s.ok && s.problem is .Some(_)
+        assert !s.message.is_empty()
+
+        assert s.begin_text(valid.clone()) && s.pending is .Some(_)
+        let bad_file = std.path.join(temp.path(), "bad.json")
+        std.sys.write_text(bad_file.clone(), bad_field.clone())?
+        assert !s.begin_file(bad_file.clone())
+        assert s.pending is .None && !s.ok && s.problem == .Some(.Invalid)
+
+        // A valid file after failures replaces stale pending with the new import.
+        let good_file = std.path.join(temp.path(), "good.json")
+        let fresh_incoming = Profile { name: "Fresh", theme: "from-file" }
+        std.sys.write_text(good_file.clone(), to_json(fresh_incoming.clone())?)?
+        assert s.begin_text(valid.clone()) && s.pending is .Some(_)
+        assert s.begin_file(good_file.clone())
+        assert s.ok && s.problem is .None && s.pending is .Some(_)
+        let .Some(pending) = s.pending else { return }
+        assert !pending.conflict && pending.suggested == "Fresh" && pending.incoming == fresh_incoming
+        assert s.message == "Ready to import \"Fresh\"."
+
+        // None of the begin calls changed or added any stored profile.
+        assert std.sys.Fs.read(work_path)? == stored_bytes
+        assert must_find(dir, "Work")? == stored
+        assert list_profiles(dir)?.profiles.len() == 1
+    }
+}
+
+test "fs_sync_conflicts_path_traversal_names_stay_hex_encoded_inside_folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "profiles")
+        let evil = "../../evil"
+        let expected = "profile-2e2e2f2e2e2f6576696c.json"
+        let encoded = file_name(evil.clone())?
+        assert encoded == expected
+        assert encoded.starts_with("profile-") && encoded.ends_with(".json")
+        assert !encoded.contains("/") && !encoded.contains("\\") && !encoded.contains("..")
+        let path = profile_path(dir, evil.clone())?
+        assert path == std.path.join(dir, expected)
+        assert path.starts_with(dir)
+        let p = Profile { name: evil.clone(), theme: "safe" }
+        assert validate(p.clone()) is .None
+        let saved = save_profile(dir, p.clone(), false)?
+        assert saved.path == path && !saved.replaced
+        assert std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text(path)? == to_json(p.clone())?
+
+        // A backslash traversal and an absolute-looking name are also single hex file names.
+        let win_evil = "..\\..\\evil"
+        let win_expected = "profile-2e2e5c2e2e5c6576696c.json"
+        let win_encoded = file_name(win_evil.clone())?
+        assert win_encoded == win_expected
+        assert !win_encoded.contains("/") && !win_encoded.contains("\\") && !win_encoded.contains("..")
+        let win_path = profile_path(dir, win_evil.clone())?
+        assert win_path == std.path.join(dir, win_expected) && win_path.starts_with(dir)
+        let win_profile = Profile { name: win_evil.clone(), theme: "safe2" }
+        let win_saved = save_profile(dir, win_profile.clone(), false)?
+        assert win_saved.path == win_path && !win_saved.replaced
+        assert std.sys.Fs.read_text(win_path)? == to_json(win_profile.clone())?
+
+        let abs_name = "C:\\Windows\\evil"
+        let abs_encoded = file_name(abs_name.clone())?
+        assert abs_encoded.starts_with("profile-") && abs_encoded.ends_with(".json")
+        assert !abs_encoded.contains("/") && !abs_encoded.contains("\\") && !abs_encoded.contains("..")
+        let abs_saved = save_profile(dir, Profile { name: abs_name.clone(), theme: "safe3" }, false)?
+        assert abs_saved.path == std.path.join(dir, abs_encoded)
+        assert abs_saved.path.starts_with(dir) && !abs_saved.replaced
+
+        // Nothing escaped: the temp root only holds the profiles folder, and it only holds files.
+        let root_entries = std.sys.Fs.list(temp.path())?
+        assert root_entries.len() == 1 && root_entries[0].name == "profiles" && root_entries[0].kind is .Dir
+        assert !std.sys.Fs.exists(std.path.join(temp.path(), "evil"))?
+        let dir_entries = std.sys.Fs.list(dir)?
+        assert dir_entries.len() == 3
+        for entry in dir_entries {
+            assert entry.kind is .File
+            assert entry.name == expected || entry.name == win_expected || entry.name == abs_encoded
+        }
+        let cat = list_profiles(dir)?
+        assert cat.skipped.is_empty() && cat.profiles.len() == 3
+        assert must_find(dir, evil.clone())? == p
+        assert find_profile(dir, win_evil.clone())? == .Some(win_profile)
+        assert find_profile(dir, abs_name.clone())?.is_some()
+    }
+}
+
+test "fs_sync_conflicts_unknown_machine_local_keys_are_rejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "profiles")
+        let clean = to_json(Profile { name: "Safe", theme: "bark" })?
+        assert !clean.contains("shell") && !clean.contains("compiler_path")
+
+        let shell_only = "{\"kind\":\"aorta.profile\",\"version\":1,\"name\":\"Safe\",\"shell\":\"/bin/sh\"}"
+        let compiler_only = "{\"kind\":\"aorta.profile\",\"version\":1,\"name\":\"Safe\",\"compiler_path\":\"C:/tools/cl.exe\"}"
+        let both = "{\"kind\":\"aorta.profile\",\"version\":1,\"name\":\"Safe\",\"shell\":\"pwsh\",\"compiler_path\":\"cl.exe\"}"
+        let cases: Vec<(str, str)> = [
+            (shell_only.clone(), "shell"), (compiler_only.clone(), "compiler_path"), (both.clone(), "shell")
+        ]
+        for c in cases {
+            let r: Result<Profile, Problem> = try { .Ok(parse_profile(c.0.clone())?) } catch { e => .Err(e) }
+            assert r is .Err(_)
+            let .Err(e) = r else { return }
+            assert e.kind is .Invalid && e.field == c.1
+            assert e.format().starts_with("${c.1}: ")
+            assert e.message.contains("not a valid profile")
+        }
+        // A complete settings.json carrying a machine-local shell key is refused the same way.
+        let full = "{\"kind\":\"aorta.profile\",\"version\":1,\"name\":\"Safe\",\"font_size\":14.0,\"tab_size\":4,\"insert_spaces\":true,\"trim_trailing_whitespace\":false,\"autosave\":\"off\",\"theme\":\"bark\",\"shell\":\"cmd.exe\"}"
+        let refused: Result<Profile, Problem> = try { .Ok(parse_profile(full.clone())?) } catch { e => .Err(e) }
+        assert refused is .Err(_)
+        let .Err(full_e) = refused else { return }
+        assert full_e.kind is .Invalid && full_e.field == "shell"
+
+        // State.begin_text refuses the same files and clears any pending import.
+        let s = State.open(dir)
+        let good = to_json(Profile { name: "Work" })?
+        assert s.begin_text(good.clone()) && s.pending is .Some(_)
+        assert !s.begin_text(shell_only.clone())
+        assert s.pending is .None && !s.ok && s.problem == .Some(.Invalid)
+        assert s.message.contains("shell")
+        assert s.begin_text(good.clone()) && s.pending is .Some(_)
+        assert !s.begin_text(compiler_only.clone())
+        assert s.pending is .None && !s.ok && s.problem == .Some(.Invalid)
+        assert s.message.contains("compiler_path")
+        assert s.begin_text(good.clone()) && s.pending is .Some(_)
+        assert !s.begin_text(both.clone())
+        assert s.pending is .None && !s.ok && s.problem == .Some(.Invalid)
+        assert s.profiles.is_empty()
+        assert !std.sys.Fs.exists(dir)?
+    }
+}
+
+test "fs_sync_conflicts_listing_reports_bad_files_without_modifying_them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("aorta-sync")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "profiles")
+        let _ = save_profile(dir, Profile { name: "Good", theme: "bark" }, false)?
+        let _ = save_profile(dir, Profile { name: "Also Good", tab_size: 7 }, false)?
+        // Unrelated files are ignored by the catalog.
+        std.sys.write_text(std.path.join(dir, "notes.txt"), "mine")?
+        std.sys.write_text(std.path.join(dir, "profile-notjson.txt"), "mine")?
+
+        // A broken profile, a wrong-version profile, a misplaced profile and an oversized one
+        // are reported in skipped and left exactly as they are.
+        let broken_path = std.path.join(dir, "profile-7a.json")
+        std.sys.write_text(broken_path.clone(), "{ broken")?
+        let future_path = std.path.join(dir, "profile-7b.json")
+        std.sys.write_text(future_path.clone(), "{\"kind\":\"aorta.profile\",\"version\":9}")?
+        let misplaced_path = std.path.join(dir, "profile-7c.json")
+        std.sys.write_text(misplaced_path.clone(), to_json(Profile { name: "Hidden", theme: "x" })?)?
+        let huge_path = std.path.join(dir, "profile-7d.json")
+        let huge_text = std.text.repeat(" ", fs_sync_conflicts_MAX_PROFILE_BYTES + 10)
+        std.sys.write_text(huge_path.clone(), huge_text.clone())?
+
+        let broken_before: Vec<u8> = std.sys.Fs.read(broken_path)?
+        let future_before: Vec<u8> = std.sys.Fs.read(future_path)?
+        let misplaced_before: Vec<u8> = std.sys.Fs.read(misplaced_path)?
+        let huge_before: Vec<u8> = std.sys.Fs.read(huge_path)?
+        let entries_before: Vec<str> = []
+        for e in std.sys.Fs.list(dir)? { entries_before.push(e.name.clone()) }
+        entries_before.sort()
+
+        let cat = list_profiles(dir)?
+        assert cat.profiles.len() == 2
+        assert cat.skipped.len() == 4
+        for p in cat.profiles {
+            assert p.name == "Good" || p.name == "Also Good"
+        }
+        let saw_broken = false
+        let saw_future = false
+        let saw_misplaced = false
+        let saw_huge = false
+        for problem in cat.skipped {
+            assert !problem.message.is_empty()
+            if problem.kind is .Invalid && problem.message.contains("not a valid profile") { saw_broken = true }
+            if problem.kind is .Invalid && problem.message.contains("different version") { saw_future = true }
+            if problem.kind is .Invalid && problem.message.contains("Hidden") { saw_misplaced = true }
+            if problem.message.contains("profile-7d.json") && (problem.kind is .Io || problem.message.contains("larger")) { saw_huge = true }
+        }
+        assert saw_broken && saw_future && saw_misplaced && saw_huge
+
+        // Nothing was modified, deleted or left behind.
+        assert std.sys.Fs.read(broken_path)? == broken_before
+        assert std.sys.Fs.read(future_path)? == future_before
+        assert std.sys.Fs.read(misplaced_path)? == misplaced_before
+        assert std.sys.Fs.read(huge_path)? == huge_before
+        assert std.sys.Fs.read_text(misplaced_path)?.contains("Hidden")
+        let entries_after: Vec<str> = []
+        for e in std.sys.Fs.list(dir)? { entries_after.push(e.name.clone()) }
+        entries_after.sort()
+        assert entries_after == entries_before
+        assert entries_after.len() == 8
+        assert !std.sys.Fs.exists(std.path.join(dir, "profile-7a.json.tmp"))?
+        assert !std.sys.Fs.exists(std.path.join(dir, "profile-7c.json.tmp"))?
+        assert must_find(dir, "Good")? == Profile { name: "Good", theme: "bark" }
+        assert must_find(dir, "Also Good")? == Profile { name: "Also Good", tab_size: 7 }
+
+        // State.open reports the same skipped files and still leaves them untouched.
+        let s = State.open(dir)
+        assert s.ok && s.problem is .None && s.pending is .None
+        assert s.profiles.len() == 2 && s.skipped.len() == 4
+        assert std.sys.Fs.read(broken_path)? == broken_before
+        assert std.sys.Fs.read(future_path)? == future_before
+        assert std.sys.Fs.read(misplaced_path)? == misplaced_before
+        assert std.sys.Fs.read(huge_path)? == huge_before
+        let entries_after_open: Vec<str> = []
+        for e in std.sys.Fs.list(dir)? { entries_after_open.push(e.name.clone()) }
+        entries_after_open.sort()
+        assert entries_after_open == entries_before
+    }
+}

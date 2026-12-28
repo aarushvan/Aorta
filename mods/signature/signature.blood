@@ -1,0 +1,1754 @@
+/// Signature help for Blood source: a declaration parser, call/argument detection around the
+/// caret, overload matching and cycling, and the popup state the app keeps in its `S` type.
+/// Everything here is plain owned data (`std.Storable`); nothing is linear and nothing touches
+/// the filesystem, processes or a UI toolkit. All offsets are UTF-8 byte offsets.
+namespace aorta.signature
+
+/// Byte range in some text (for a signature, a range inside `Signature.label`).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+/// Whether a declaration is a free function or a dotted (receiver) method.
+@derive(Copy, Eq, Show)
+pub enum SigKind {
+    Function
+    Method
+}
+
+/// One parameter of a [[Signature]].
+///
+/// `name`, `ty`, `default` and `qualifier` (`"mut"`, `"move"`, or both) are parsed pieces.
+/// `text` is the parameter as shown inside the signature label. `start..end` span that text
+/// inside `Signature.label`, so a view can highlight the active parameter. `variadic` is true
+/// for a `...name: T` parameter. A `self` receiver has `name == "self"`.
+@derive(Eq)
+pub struct Param {
+    pub name: str
+    pub ty: str = ""
+    pub default: str = ""
+    pub qualifier: str = ""
+    pub text: str = ""
+    pub variadic: bool = false
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+/// One parsed Blood function declaration.
+///
+/// `name` is the complete declared name (`open`, `Editor.open`, `std.text.join`). `label` is the
+/// compact one-line display form, `fn name<generics>(params) -> ret`; `params[i].start..end`
+/// index `label`. `line` is the zero-based line of the `fn` keyword. `min_args` counts required
+/// parameters (no default, not variadic). A variadic signature accepts any count at or above
+/// `min_args`; otherwise the accepted range is `min_args..=params.len()`.
+@derive(Eq)
+pub struct Signature {
+    pub name: str
+    pub label: str = ""
+    pub params: Vec<Param> = []
+    pub ret: str = ""
+    pub kind: SigKind = .Function
+    pub is_public: bool = false
+    pub line: u64 = 0
+    pub min_args: u64 = 0
+    pub variadic: bool = false
+}
+
+/// The call surrounding a caret. `callee` is the full written callee (`a.b.open`), `name` its
+/// last segment (`open`). `name_start..name_end` spans the callee in the source (without a
+/// generic argument list). `open` is the byte offset of the call's `(`. `arg` is the zero-based
+/// active argument (top-level commas before the caret inside the innermost enclosing call);
+/// `arg_start..arg_end` spans the current argument text before the caret (`arg_end` is the
+/// clamped caret).
+@derive(Eq)
+pub struct Call {
+    pub callee: str
+    pub name: str
+    pub name_start: u64 = 0
+    pub name_end: u64 = 0
+    pub open: u64 = 0
+    pub arg: u64 = 0
+    pub arg_start: u64 = 0
+    pub arg_end: u64 = 0
+}
+
+/// Messages the popup view emits (and the app may send from its own key map).
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Next
+    Prev
+    Pick { index: u64 }
+    Close
+}
+
+/// Signature-help state. Plain owned data: keep one in the app's `S` type (`std.Storable`).
+///
+/// `overloads` are the matching signatures in display order, `active` indexes them,
+/// `active_param` is the zero-based argument at the caret and `arg_count` is the number of
+/// argument slots started before the caret (0 for an empty first argument). `callee` and
+/// `call_open` identify the call the state belongs to. `manual` means the user cycled or picked
+/// an overload; it is then kept while the same call stays under the caret. `dismissed` hides the
+/// popup for this call only (Escape); [[Help.trigger]] or moving to another call reopens it.
+@derive(Eq)
+pub struct Help {
+    pub open: bool = false
+    pub overloads: Vec<Signature> = []
+    pub active: u64 = 0
+    pub active_param: u64 = 0
+    pub arg_count: u64 = 0
+    pub callee: str = ""
+    pub call_open: u64 = 0
+    pub name_start: u64 = 0
+    pub name_end: u64 = 0
+    pub manual: bool = false
+    pub dismissed: bool = false
+}
+
+// ---- Bytes, trivia and literals ----
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+priv fn skip_ident(text: str, start: u64) -> u64 {
+    let n = text.len()
+    let i = start
+    while i < n && is_ident_continue(text.byte(i)) { i += 1u64 }
+    i
+}
+
+priv fn skip_line_comment(text: str, mut i: u64) -> u64 {
+    let n = text.len()
+    i += 2u64
+    while i < n && text.byte(i) != 10u8 { i += 1u64 }
+    i
+}
+
+/// Advance past a nested `/* ... */` comment; `i` must point at its slash.
+priv fn skip_block_comment(text: str, mut i: u64) -> u64 {
+    let n = text.len()
+    let depth = 1u64
+    i += 2u64
+    while i < n && depth > 0u64 {
+        if i + 1u64 < n && text.byte(i) == 47u8 && text.byte(i + 1u64) == 42u8 {
+            depth += 1u64
+            i += 2u64
+        } else if i + 1u64 < n && text.byte(i) == 42u8 && text.byte(i + 1u64) == 47u8 {
+            depth -= 1u64
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    i
+}
+
+/// Advance past a single- or double-quoted literal, honoring backslash escapes.
+priv fn skip_quoted(text: str, mut i: u64) -> u64 {
+    let n = text.len()
+    let quote = text.byte(i)
+    i += 1u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 92u8 {
+            i += 2u64
+        } else if b == quote {
+            return i + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    if i > n { n } else { i }
+}
+
+/// Skip whitespace and comments forwards, stopping at the next significant byte.
+priv fn skip_trivia(text: str, mut i: u64) -> u64 {
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if is_space(b) {
+            i += 1u64
+        } else if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            i = skip_line_comment(text, mut i)
+        } else if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 42u8 {
+            i = skip_block_comment(text, mut i)
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Skip whitespace and comments backwards from `end` (block comments are closed by `/*`).
+priv fn skip_back_trivia(text: str, mut end: u64) -> u64 {
+    loop {
+        while end > 0u64 && is_space(text.byte(end - 1u64)) { end -= 1u64 }
+        if end >= 2u64 && text.byte(end - 1u64) == 47u8 && text.byte(end - 2u64) == 42u8 {
+            let k = end - 2u64
+            let found = false
+            while k >= 2u64 {
+                if text.byte(k - 2u64) == 47u8 && text.byte(k - 1u64) == 42u8 {
+                    end = k - 2u64
+                    found = true
+                    break
+                }
+                k -= 1u64
+            }
+            if found { continue }
+            return 0u64
+        }
+        return end
+    }
+    end
+}
+
+priv fn count_newlines(text: str, a: u64, b: u64) -> u64 {
+    let n = text.len()
+    let lim = if b < n { b } else { n }
+    let i = a
+    let count = 0u64
+    while i < lim {
+        if text.byte(i) == 10u8 { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+/// Trim and collapse runs of whitespace/comments in `text[a..b]` to one space, keeping quoted
+/// text and punctuation as written.
+priv fn compact_range(text: str, a: u64, b: u64) -> str {
+    let n = text.len()
+    let lim = if b < n { b } else { n }
+    let out = ""
+    let i = a
+    while i < lim {
+        let c = text.byte(i)
+        if is_space(c) {
+            i += 1u64
+            continue
+        }
+        if c == 47u8 && i + 1u64 < lim && text.byte(i + 1u64) == 47u8 {
+            i = skip_line_comment(text, mut i)
+            continue
+        }
+        if c == 47u8 && i + 1u64 < lim && text.byte(i + 1u64) == 42u8 {
+            i = skip_block_comment(text, mut i)
+            continue
+        }
+        let start = i
+        if c == 34u8 || c == 39u8 {
+            let e = skip_quoted(text, mut i)
+            i = if e > lim { lim } else { e }
+        } else {
+            while i < lim {
+                let d = text.byte(i)
+                if is_space(d) || d == 34u8 || d == 39u8 { break }
+                i += 1u64
+            }
+        }
+        if i > start {
+            if out.is_empty() {
+                out = text[start..i].clone()
+            } else {
+                out = "${out} ${text[start..i]}"
+            }
+        }
+    }
+    out
+}
+
+/// One top-level parameter segment split out of a parameter list.
+priv struct Piece {
+    param: Param
+    variadic: bool = false
+    present: bool = false
+}
+
+// ---- Declaration parser ----
+
+priv fn is_item_word(w: str) -> bool {
+    w == "fn" || w == "pub" || w == "priv" || w == "trait" || w == "impl" ||
+        w == "struct" || w == "enum" || w == "const" || w == "test" || w == "namespace" ||
+        w == "extern" || w == "type" || w == "use"
+}
+
+priv fn is_clause_word(w: str) -> bool {
+    w == "needs" || w == "fails" || w == "from" || w == "ensures" || w == "requires" ||
+        w == "where"
+}
+
+/// Advance past a balanced `< ... >` generic list starting at `<`; returns the index after `>`.
+/// Arrow `->` tokens inside bounds do not close the list. Truncated input ends at `text.len()`.
+priv fn skip_angles(text: str, start: u64) -> u64 {
+    let n = text.len()
+    let i = start + 1u64
+    let depth = 1u64
+    while i < n && depth > 0u64 {
+        let b = text.byte(i)
+        if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            i = skip_line_comment(text, mut i)
+        } else if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 42u8 {
+            i = skip_block_comment(text, mut i)
+        } else if b == 34u8 || b == 39u8 {
+            i = skip_quoted(text, mut i)
+        } else if b == 60u8 {
+            depth += 1u64
+            i += 1u64
+        } else if b == 62u8 {
+            if i > start && text.byte(i - 1u64) == 45u8 {
+                i += 1u64
+            } else {
+                depth -= 1u64
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    i
+}
+
+/// Compact a generic parameter list `text[open..after]` (which starts with `<` and normally ends
+/// with `>`) to `<A, B: Bound>`: each top-level comma-separated item is compacted and joined by
+/// `", "`, trailing commas are dropped, and nested generics/bounds stay intact.
+priv fn compact_generics(text: str, open: u64, after: u64) -> str {
+    let n = text.len()
+    let end = after
+    if end > open && end <= n && text.byte(end - 1u64) == 62u8 { end -= 1u64 }
+    let lim = if end < n { end } else { n }
+    let out = "<"
+    let count = 0u64
+    let par = 0u64
+    let brk = 0u64
+    let ang = 0u64
+    let seg = open + 1u64
+    let i = open + 1u64
+    while i < lim {
+        let b = text.byte(i)
+        if b == 47u8 && i + 1u64 < lim && text.byte(i + 1u64) == 47u8 {
+            let e = skip_line_comment(text, mut i)
+            i = if e > lim { lim } else { e }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < lim && text.byte(i + 1u64) == 42u8 {
+            let e = skip_block_comment(text, mut i)
+            i = if e > lim { lim } else { e }
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            let e = skip_quoted(text, mut i)
+            i = if e > lim { lim } else { e }
+            continue
+        }
+        if b == 40u8 {
+            par += 1u64
+        } else if b == 41u8 {
+            if par > 0u64 { par -= 1u64 }
+        } else if b == 91u8 {
+            brk += 1u64
+        } else if b == 93u8 {
+            if brk > 0u64 { brk -= 1u64 }
+        } else if par == 0u64 && brk == 0u64 && ang == 0u64 && b == 44u8 {
+            let piece = compact_range(text, seg, i)
+            if !piece.is_empty() {
+                if count > 0u64 { out = "${out}, " }
+                out = "${out}${piece}"
+                count += 1u64
+            }
+            seg = i + 1u64
+            i += 1u64
+            continue
+        }
+        if par == 0u64 && brk == 0u64 {
+            if b == 60u8 && i > open && is_ident_continue(text.byte(i - 1u64)) {
+                ang += 1u64
+            } else if b == 62u8 && ang > 0u64 {
+                if !(i > 0u64 && text.byte(i - 1u64) == 45u8) { ang -= 1u64 }
+            }
+        }
+        i += 1u64
+    }
+    let last = compact_range(text, seg, lim)
+    if !last.is_empty() {
+        if count > 0u64 { out = "${out}, " }
+        out = "${out}${last}"
+    }
+    out = "${out}>"
+    out
+}
+
+/// Index just after the `)` matching the `(` at `open`, or `text.len()` when unterminated.
+priv fn paren_after(text: str, open: u64) -> u64 {
+    let n = text.len()
+    let i = open + 1u64
+    let depth = 1u64
+    while i < n && depth > 0u64 {
+        let b = text.byte(i)
+        if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            i = skip_line_comment(text, mut i)
+        } else if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 42u8 {
+            i = skip_block_comment(text, mut i)
+        } else if b == 34u8 || b == 39u8 {
+            i = skip_quoted(text, mut i)
+        } else if b == 40u8 {
+            depth += 1u64
+            i += 1u64
+        } else if b == 41u8 {
+            depth -= 1u64
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    if i > n { n } else { i }
+}
+
+/// Parse one parameter segment. Returns the parameter (if any) and whether it is variadic.
+priv fn parse_piece(text: str, a: u64, b: u64) -> Piece {
+    let raw = compact_range(text, a, b)
+    if raw.is_empty() { return Piece { param: Param { name: "" } } }
+    if raw == ".." || raw == "..." {
+        return Piece { param: Param { name: "" }, variadic: true }
+    }
+    // The parameter's separating `=`: the first single `=` that is not part of `==`, `=>`,
+    // `<=`, `>=` or `!=`.
+    let rn = raw.len()
+    let eq_at = rn
+    let k = 0u64
+    while k < rn && eq_at == rn {
+        if raw.byte(k) == 61u8 {
+            let prev = if k > 0u64 { raw.byte(k - 1u64) } else { 0u8 }
+            let next = if k + 1u64 < rn { raw.byte(k + 1u64) } else { 0u8 }
+            if prev != 61u8 && prev != 33u8 && prev != 60u8 && prev != 62u8 &&
+                next != 61u8 && next != 62u8 {
+                eq_at = k
+            }
+        }
+        k += 1u64
+    }
+    let left = compact_range(raw, 0, eq_at)
+    let default = if eq_at < rn { compact_range(raw, eq_at + 1u64, rn) } else { "".clone() }
+    let is_var = false
+    let body = left
+    if body.starts_with("...") {
+        is_var = true
+        body = body[3..].clone()
+    } else if body == ".." {
+        return Piece { param: Param { name: "" }, variadic: true }
+    }
+    if body.is_empty() {
+        return Piece { param: Param { name: "" }, variadic: is_var }
+    }
+    let bn = body.len()
+    let colon = bn
+    let c = 0u64
+    while c < bn && colon == bn {
+        if body.byte(c) == 58u8 { colon = c }
+        c += 1u64
+    }
+    let before = compact_range(body, 0, colon)
+    let ty = if colon < bn { compact_range(body, colon + 1u64, bn) } else { "".clone() }
+    let pn = before.len()
+    let name_start = pn
+    while name_start > 0u64 && !is_space(before.byte(name_start - 1u64)) { name_start -= 1u64 }
+    let name = before[name_start..pn].clone()
+    let qualifier = if name_start > 0u64 { compact_range(before, 0, name_start) } else { "".clone() }
+    Piece {
+        param: Param {
+            name: name
+            ty: ty
+            default: default
+            qualifier: qualifier
+            text: raw
+            variadic: is_var
+            start: 0u64
+            end: 0u64
+        }
+        variadic: is_var
+        present: true
+    }
+}
+
+/// Split the parameter list `text[open+1..close]` on top-level commas and parse each piece.
+/// Commas inside nested (), [], {}, `<>` and default values do not split; comments and literals
+/// are skipped. Returns the parameters and whether any parameter is variadic.
+priv fn parse_params(text: str, open: u64, close: u64) -> (Vec<Param>, bool) {
+    let params: Vec<Param> = []
+    let variadic = false
+    let par = 0u64
+    let brk = 0u64
+    let brc = 0u64
+    let ang = 0u64
+    let in_default = false
+    let seg = open + 1u64
+    let i = open + 1u64
+    while i < close {
+        let b = text.byte(i)
+        if b == 47u8 && i + 1u64 < close && text.byte(i + 1u64) == 47u8 {
+            let e = skip_line_comment(text, mut i)
+            i = if e > close { close } else { e }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < close && text.byte(i + 1u64) == 42u8 {
+            let e = skip_block_comment(text, mut i)
+            i = if e > close { close } else { e }
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            let e = skip_quoted(text, mut i)
+            i = if e > close { close } else { e }
+            continue
+        }
+        if b == 40u8 {
+            par += 1u64
+        } else if b == 41u8 {
+            if par > 0u64 { par -= 1u64 }
+        } else if b == 91u8 {
+            brk += 1u64
+        } else if b == 93u8 {
+            if brk > 0u64 { brk -= 1u64 }
+        } else if b == 123u8 {
+            if in_default || brc > 0u64 { brc += 1u64 }
+        } else if b == 125u8 {
+            if brc > 0u64 { brc -= 1u64 }
+        } else if par == 0u64 && brk == 0u64 && brc == 0u64 && ang == 0u64 && b == 44u8 {
+            let p = parse_piece(text, seg, i)
+            if p.present { params.push(p.param) }
+            if p.variadic { variadic = true }
+            seg = i + 1u64
+            in_default = false
+            i += 1u64
+            continue
+        } else if par == 0u64 && brk == 0u64 && brc == 0u64 {
+            // Generic argument lists in types nest, so track `<`/`>` even while `ang > 0`. A
+            // lone `=` at the top level starts a default value; generic tracking stops there.
+            if b == 61u8 && ang == 0u64 {
+                let prev = if i > 0u64 { text.byte(i - 1u64) } else { 0u8 }
+                let next = if i + 1u64 < close { text.byte(i + 1u64) } else { 0u8 }
+                if prev != 61u8 && prev != 33u8 && prev != 60u8 && prev != 62u8 &&
+                    next != 61u8 && next != 62u8 {
+                    in_default = true
+                }
+            } else if !in_default && b == 60u8 {
+                let prev_ok = i > open && (is_ident_continue(text.byte(i - 1u64)) ||
+                    text.byte(i - 1u64) == 62u8)
+                let next_ok = i + 1u64 < close && (is_ident_start(text.byte(i + 1u64)) ||
+                    text.byte(i + 1u64) == 91u8 || text.byte(i + 1u64) == 40u8)
+                if prev_ok && next_ok { ang += 1u64 }
+            } else if b == 62u8 && ang > 0u64 {
+                if !(i > 0u64 && text.byte(i - 1u64) == 45u8) { ang -= 1u64 }
+            }
+        }
+        i += 1u64
+    }
+    let last = parse_piece(text, seg, close)
+    if last.present { params.push(last.param) }
+    if last.variadic { variadic = true }
+    (params, variadic)
+}
+
+/// Parse the return type after `text[after_paren..]` when it begins with `->`. Stops before a
+/// body `{`, `= @intrinsic`, `;`, a top-level comma, a clause keyword (`needs`, `fails`,
+/// `requires`, `ensures`, `from`, `where`) or the next item on a later line. `fn(...)` types
+/// are kept whole.
+priv fn parse_return(text: str, after_paren: u64) -> str {
+    let n = text.len()
+    let ap = after_paren
+    let start0 = skip_trivia(text, mut ap)
+    if !(start0 + 1u64 < n && text.byte(start0) == 45u8 && text.byte(start0 + 1u64) == 62u8) {
+        return "".clone()
+    }
+    let rs = start0 + 2u64
+    let rstart = skip_trivia(text, mut rs)
+    let i = rstart
+    let par = 0u64
+    let brk = 0u64
+    let ang = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            i = skip_line_comment(text, mut i)
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 42u8 {
+            i = skip_block_comment(text, mut i)
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            i = skip_quoted(text, mut i)
+            continue
+        }
+        if b == 10u8 || b == 13u8 {
+            if par == 0u64 && brk == 0u64 && ang == 0u64 {
+                let next = skip_trivia(text, mut i)
+                if next >= n {
+                    i = next
+                    break
+                }
+                let nb = text.byte(next)
+                if nb == 123u8 || nb == 125u8 || nb == 64u8 { break }
+                if is_ident_start(nb) {
+                    let e = skip_ident(text, next + 1u64)
+                    let w = text[next..e]
+                    if is_item_word(w) || is_clause_word(w) { break }
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if b == 40u8 {
+            par += 1u64
+            i += 1u64
+            continue
+        }
+        if b == 41u8 {
+            if par > 0u64 { par -= 1u64 }
+            i += 1u64
+            continue
+        }
+        if b == 91u8 {
+            brk += 1u64
+            i += 1u64
+            continue
+        }
+        if b == 93u8 {
+            if brk > 0u64 { brk -= 1u64 }
+            i += 1u64
+            continue
+        }
+        if b == 60u8 {
+            if i > rstart && (is_ident_continue(text.byte(i - 1u64)) || text.byte(i - 1u64) == 62u8) &&
+                i + 1u64 < n &&
+                (is_ident_start(text.byte(i + 1u64)) || text.byte(i + 1u64) == 91u8 ||
+                    text.byte(i + 1u64) == 40u8) {
+                ang += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        if b == 62u8 {
+            if i > 0u64 && text.byte(i - 1u64) == 45u8 {
+                i += 1u64
+                continue
+            }
+            if ang > 0u64 { ang -= 1u64 }
+            i += 1u64
+            continue
+        }
+        if par == 0u64 && brk == 0u64 && ang == 0u64 {
+            if b == 123u8 || b == 59u8 || b == 61u8 || b == 44u8 { break }
+            if is_ident_start(b) {
+                let e = skip_ident(text, i + 1u64)
+                let w = text[i..e]
+                if w == "fn" {
+                    // `fn(...)` is a function type, not the next declaration.
+                    let after = skip_trivia(text, mut e)
+                    if after < n && text.byte(after) == 40u8 {
+                        i = e
+                        continue
+                    }
+                    break
+                }
+                if is_item_word(w) || is_clause_word(w) { break }
+                i = e
+                continue
+            }
+        }
+        i += 1u64
+    }
+    compact_range(text, rstart, i)
+}
+
+/// Advance from an identifier byte, past `name` or `Receiver.name` chains.
+priv fn skip_dotted_name(text: str, mut i: u64) -> u64 {
+    let n = text.len()
+    i = skip_ident(text, i + 1u64)
+    while i + 1u64 < n && text.byte(i) == 46u8 && is_ident_start(text.byte(i + 1u64)) {
+        i = skip_ident(text, i + 2u64)
+    }
+    i
+}
+
+/// Parse every `fn` declaration in Blood source, in source order. Comments, strings and
+/// character literals are skipped, so lookalikes inside them are ignored. Declarations inside
+/// bodies are included as well. Labels are compact one-line signatures and parameter spans
+/// index those labels.
+pub fn parse(text: str) -> Vec<Signature> {
+    let n = text.len()
+    let out: Vec<Signature> = []
+    let i = 0u64
+    let prev_kind = 0u64
+    let line = 0u64
+    let line_pos = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if is_space(b) {
+            i += 1u64
+        } else if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            i = skip_line_comment(text, mut i)
+        } else if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 42u8 {
+            i = skip_block_comment(text, mut i)
+        } else if b == 34u8 || b == 39u8 {
+            i = skip_quoted(text, mut i)
+            prev_kind = 2u64
+        } else if is_ident_start(b) {
+            let word_end = skip_ident(text, i + 1u64)
+            let word = text[i..word_end]
+            if word == "pub" {
+                prev_kind = 1u64
+                i = word_end
+            } else if word == "fn" {
+                let after_fn = word_end
+                let name_start = skip_trivia(text, mut after_fn)
+                if name_start < n && is_ident_start(text.byte(name_start)) {
+                    let cursor = name_start
+                    let name_end = skip_dotted_name(text, mut cursor)
+                    let name = text[name_start..name_end].clone()
+                    let an = name_end
+                    let after_name = skip_trivia(text, mut an)
+                    let gen_start = after_name
+                    let param_open = after_name
+                    if after_name < n && text.byte(after_name) == 60u8 {
+                        let ge = skip_angles(text, after_name)
+                        gen_start = after_name
+                        let gp = ge
+                        param_open = skip_trivia(text, mut gp)
+                        if param_open >= n || text.byte(param_open) != 40u8 {
+                            param_open = n
+                        }
+                    }
+                    if param_open < n && text.byte(param_open) == 40u8 {
+                        let after = paren_after(text, param_open)
+                        let close = if after > param_open && after <= n &&
+                            text.byte(after - 1u64) == 41u8 { after - 1u64 } else { after }
+                        let gen = if gen_start < param_open && text.byte(gen_start) == 60u8 {
+                            compact_generics(text, gen_start, skip_angles(text, gen_start))
+                        } else {
+                            "".clone()
+                        }
+                        let (raw_params, variadic) = parse_params(text, param_open, close)
+                        let ret = parse_return(text, after)
+                        line += count_newlines(text, line_pos, i)
+                        line_pos = i
+                        let is_public = prev_kind == 1u64
+                        let label = "fn ${name}${gen}("
+                        let params: Vec<Param> = []
+                        let min_args = 0u64
+                        let pi = 0u64
+                        while pi < raw_params.len() {
+                            let p = raw_params[pi].clone()
+                            if pi > 0u64 { label = "${label}, " }
+                            p.start = label.len()
+                            label = "${label}${p.text}"
+                            p.end = label.len()
+                            if p.default.is_empty() && !p.variadic { min_args += 1u64 }
+                            params.push(p)
+                            pi += 1u64
+                        }
+                        label = "${label})"
+                        if !ret.is_empty() { label = "${label} -> ${ret}" }
+                        let kind = if name_has_dot(name) { SigKind.Method } else { SigKind.Function }
+                        out.push(Signature {
+                            name: name
+                            label: label
+                            params: params
+                            ret: ret
+                            kind: kind
+                            is_public: is_public
+                            line: line
+                            min_args: min_args
+                            variadic: variadic
+                        })
+                        i = if after > word_end { after } else { word_end }
+                        prev_kind = 2u64
+                    } else {
+                        prev_kind = 2u64
+                        i = word_end
+                    }
+                } else {
+                    prev_kind = 2u64
+                    i = word_end
+                }
+            } else {
+                prev_kind = 2u64
+                i = word_end
+            }
+        } else {
+            prev_kind = 2u64
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn name_has_dot(name: str) -> bool {
+    let n = name.len()
+    let i = 0u64
+    while i < n {
+        if name.byte(i) == 46u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+// ---- Signature queries ----
+
+/// Whether `s` accepts `argc` arguments: at least `min_args`, and at most `params.len()` unless
+/// the signature is variadic.
+pub fn Signature.accepts(s: Signature, argc: u64) -> bool {
+    if argc < s.min_args { return false }
+    if s.variadic { return true }
+    argc <= s.params.len()
+}
+
+/// Parameter index highlighted for `active`: the active index when it names a parameter, the
+/// last parameter for extra arguments to a variadic signature, otherwise `.None`.
+pub fn Signature.param_index(s: Signature, active: u64) -> Option<u64> {
+    if s.params.is_empty() { return .None }
+    if active < s.params.len() { return .Some(active) }
+    if s.variadic { return .Some(s.params.len() - 1u64) }
+    .None
+}
+
+/// Byte range of the highlighted parameter inside `s.label`, if any.
+pub fn Signature.active_range(s: Signature, active: u64) -> Option<Span> {
+    if s.param_index(active) is .Some(idx) {
+        let p = s.params[idx]
+        return .Some(Span { start: p.start, end: p.end })
+    }
+    .None
+}
+
+// ---- Call and active argument detection ----
+
+/// One open bracket during the scan.
+priv struct Frame {
+    open: u64 = 0
+    ch: u8 = 0
+    commas: u64 = 0
+    arg_start: u64 = 0
+    is_call: bool = false
+    callee: str = ""
+    name: str = ""
+    name_start: u64 = 0
+    name_end: u64 = 0
+}
+
+/// The callee written immediately before a `(`.
+priv struct Callee {
+    callee: str
+    name: str
+    name_start: u64
+    name_end: u64
+}
+
+priv fn is_non_call_word(w: str) -> bool {
+    w == "if" || w == "while" || w == "for" || w == "match" || w == "return" || w == "fn" ||
+        w == "let" || w == "in" || w == "is" || w == "else" || w == "where" ||
+        w == "requires" || w == "ensures" || w == "needs" || w == "fails" || w == "from" ||
+        w == "type" || w == "struct" || w == "enum" || w == "trait" || w == "impl" ||
+        w == "test" || w == "namespace" || w == "extern" || w == "pub" || w == "priv" ||
+        w == "const" || w == "use" || w == "mut" || w == "move" || w == "loop" ||
+        w == "break" || w == "continue" || w == "catch" || w == "provide" || w == "defer"
+}
+
+/// Last dotted segment of a callee/name.
+pub fn simple_name(name: str) -> str {
+    let n = name.len()
+    let i = n
+    while i > 0u64 {
+        if name.byte(i - 1u64) == 46u8 { return name[i..n].clone() }
+        i -= 1u64
+    }
+    name.clone()
+}
+
+/// Identify the callee before the `(` at `open`, or `.None` when the `(` is a grouping,
+/// control-flow, declaration, attribute or other non-call parenthesis. Handles dotted receivers
+/// (`a.b.open`), raw identifiers (`r#test`) and one explicit generic list (`foo<T, U>`).
+priv fn callee_before(text: str, open: u64) -> Option<Callee> {
+    let n = text.len()
+    let op = open
+    let tail = skip_back_trivia(text, mut op)
+    if tail == 0u64 { return .None }
+    let name_end = tail
+    if text.byte(tail - 1u64) == 62u8 {
+        // Explicit generic arguments before the call: match the `<` backwards.
+        let k = tail - 1u64
+        let depth = 1u64
+        let found = false
+        let lt = 0u64
+        while k > 0u64 {
+            k -= 1u64
+            let b = text.byte(k)
+            if b == 62u8 {
+                if k > 0u64 && text.byte(k - 1u64) == 45u8 { continue }
+                depth += 1u64
+            } else if b == 60u8 {
+                depth -= 1u64
+                if depth == 0u64 {
+                    lt = k
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found { return .None }
+        if lt == 0u64 || !is_ident_continue(text.byte(lt - 1u64)) { return .None }
+        name_end = lt
+    }
+    if name_end == 0u64 || !is_ident_continue(text.byte(name_end - 1u64)) { return .None }
+    let s = name_end
+    while s > 0u64 && is_ident_continue(text.byte(s - 1u64)) { s -= 1u64 }
+    if s == name_end { return .None }
+    let start = s
+    if start >= 2u64 && text.byte(start - 2u64) == 114u8 && text.byte(start - 1u64) == 35u8 {
+        start -= 2u64
+    }
+    loop {
+        if start >= 2u64 && text.byte(start - 1u64) == 46u8 &&
+            is_ident_continue(text.byte(start - 2u64)) {
+            let p = start - 1u64
+            while p > 0u64 && is_ident_continue(text.byte(p - 1u64)) { p -= 1u64 }
+            if p >= 2u64 && text.byte(p - 2u64) == 114u8 && text.byte(p - 1u64) == 35u8 {
+                p -= 2u64
+            }
+            start = p
+        } else {
+            break
+        }
+    }
+    let callee = text[start..name_end].clone()
+    let ns = start
+    let simple = simple_name(callee)
+    if is_non_call_word(simple) { return .None }
+    let prev_end = skip_back_trivia(text, mut start)
+    if prev_end > 0u64 {
+        let pb = text.byte(prev_end - 1u64)
+        if pb == 64u8 || pb == 35u8 { return .None }
+        if is_ident_continue(pb) {
+            let ps = prev_end
+            while ps > 0u64 && is_ident_continue(text.byte(ps - 1u64)) { ps -= 1u64 }
+            if text[ps..prev_end] == "fn" { return .None }
+        }
+    }
+    .Some(Callee { callee: callee, name: simple, name_start: ns, name_end: name_end })
+}
+
+priv fn trimmed_empty(text: str, a: u64, b: u64) -> bool {
+    let n = text.len()
+    let lim = if b < n { b } else { n }
+    let i = a
+    while i < lim {
+        if !is_space(text.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Find the call surrounding `caret` in `text`, or `.None`.
+///
+/// The scan runs from the start of the text to the caret, skipping comments and string/char
+/// literals, and keeps a stack of every open `(`, `[` and `{`. The active call is the innermost
+/// enclosing `(` that starts a call; commas inside nested calls, grouping parentheses, arrays,
+/// struct literals, closure bodies, strings and comments do not advance its argument. So inside
+/// `foo(bar(1, 2|` the call is `bar` with argument 1, inside `foo((a, b|` it is `foo` with
+/// argument 0, and at `foo(bar(1, 2), |` it is `foo` with argument 1. The caret is clamped to
+/// `text.len()`. A caret after the closing `)` is outside the call.
+pub fn call_at(text: str, caret: u64) -> Option<Call> {
+    let n = text.len()
+    let c = text.floor_char_boundary(caret)
+    let stack: Vec<Frame> = []
+    let i = 0u64
+    while i < c {
+        let b = text.byte(i)
+        if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+            i = skip_line_comment(text, mut i)
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 42u8 {
+            i = skip_block_comment(text, mut i)
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            i = skip_quoted(text, mut i)
+            continue
+        }
+        if b == 40u8 {
+            if callee_before(text, i) is .Some(cal) {
+                stack.push(Frame {
+                    open: i
+                    ch: 40u8
+                    commas: 0u64
+                    arg_start: i + 1u64
+                    is_call: true
+                    callee: cal.callee
+                    name: cal.name
+                    name_start: cal.name_start
+                    name_end: cal.name_end
+                })
+            } else {
+                stack.push(Frame {
+                    open: i
+                    ch: 40u8
+                    commas: 0u64
+                    arg_start: i + 1u64
+                    is_call: false
+                    callee: "".clone()
+                    name: "".clone()
+                    name_start: 0u64
+                    name_end: 0u64
+                })
+            }
+            i += 1u64
+            continue
+        }
+        if b == 91u8 || b == 123u8 {
+            stack.push(Frame {
+                open: i
+                ch: b
+                commas: 0u64
+                arg_start: i + 1u64
+                is_call: false
+                callee: "".clone()
+                name: "".clone()
+                name_start: 0u64
+                name_end: 0u64
+            })
+            i += 1u64
+            continue
+        }
+        if b == 41u8 || b == 93u8 || b == 125u8 {
+            let want = if b == 41u8 { 40u8 } else if b == 93u8 { 91u8 } else { 123u8 }
+            let found = false
+            let k = stack.len()
+            while k > 0u64 {
+                k -= 1u64
+                if stack[k].ch == want {
+                    found = true
+                    break
+                }
+            }
+            if found {
+                loop {
+                    let f = stack.pop() ?? Frame {}
+                    if f.ch == want { break }
+                    if stack.is_empty() { break }
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if b == 44u8 && !stack.is_empty() {
+            let top = stack.len() - 1u64
+            stack[top].commas += 1u64
+            if stack[top].is_call { stack[top].arg_start = i + 1u64 }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    let k = stack.len()
+    while k > 0u64 {
+        k -= 1u64
+        if stack[k].is_call {
+            let f = stack[k].clone()
+            return .Some(Call {
+                callee: f.callee
+                name: f.name
+                name_start: f.name_start
+                name_end: f.name_end
+                open: f.open
+                arg: f.commas
+                arg_start: f.arg_start
+                arg_end: c
+            })
+        }
+    }
+    .None
+}
+
+// ---- Overload matching and selection ----
+
+priv fn ends_with_dot_name(sig_name: str, simple: str) -> bool {
+    let sn = sig_name.len()
+    let pn = simple.len()
+    if sn <= pn { return false }
+    if sig_name[sn - pn..sn] != simple { return false }
+    sig_name.byte(sn - pn - 1u64) == 46u8
+}
+
+/// Match quality of a declared name for a written callee: 0 exact, 1 receiver suffix for a
+/// dotted call, 2 any receiver suffix for a bare call, 3 bare name called dotted, 255 no match.
+priv fn match_rank(sig_name: str, callee: str) -> u64 {
+    if sig_name == callee { return 0u64 }
+    let simple = simple_name(callee)
+    let dotted = simple.len() < callee.len()
+    if sig_name == simple {
+        if dotted { return 3u64 }
+        return 0u64
+    }
+    if ends_with_dot_name(sig_name, simple) {
+        if dotted { return 1u64 }
+        return 2u64
+    }
+    255u64
+}
+
+priv struct Ranked {
+    rank: u64 = 0
+    sig: Signature
+}
+
+priv fn ranked_before(a: Ranked, b: Ranked) -> bool {
+    if a.rank != b.rank { return a.rank < b.rank }
+    a.sig.line < b.sig.line
+}
+
+/// Signatures that could answer a call written `callee`, best match first: an exact declared
+/// name, then receiver methods ending in `.name` (for a dotted call), then methods ending in
+/// `.name` (for a bare call), then a bare function for a dotted call. Ties keep source order
+/// (increasing `line`). Returns an empty vector when nothing matches.
+pub fn overloads(sigs: Vec<Signature>, callee: str) -> Vec<Signature> {
+    let ranked: Vec<Ranked> = []
+    for s in sigs {
+        let r = match_rank(s.name, callee)
+        if r == 255u64 { continue }
+        ranked.push(Ranked { rank: r, sig: s.clone() })
+    }
+    // Stable selection sort on (rank, line).
+    let i = 0u64
+    while i < ranked.len() {
+        let best = i
+        let j = i + 1u64
+        while j < ranked.len() {
+            if ranked_before(ranked[j], ranked[best]) { best = j }
+            j += 1u64
+        }
+        if best != i {
+            let tmp = ranked[i].clone()
+            ranked[i] = ranked[best].clone()
+            ranked[best] = tmp
+        }
+        i += 1u64
+    }
+    let out: Vec<Signature> = []
+    for r in move ranked { out.push(r.sig) }
+    out
+}
+
+/// Class of a signature for `argc`: 0 accepts it, 1 has too few required parameters so far,
+/// 2 already has more parameters than it can take.
+priv fn overload_class(s: Signature, argc: u64) -> u64 {
+    if s.accepts(argc) { return 0u64 }
+    if argc < s.min_args { return 1u64 }
+    2u64
+}
+
+/// Default active overload for `argc` argument slots: the first signature that accepts the
+/// count, preferring fewer parameters among those; otherwise the closest one that still needs
+/// more arguments (fewest parameters), otherwise the one with the most capacity (for too many
+/// arguments). Ties keep the earlier overload. Returns 0 when `sigs` is empty.
+pub fn best_index(sigs: Vec<Signature>, argc: u64) -> u64 {
+    if sigs.is_empty() { return 0u64 }
+    let best = 0u64
+    let bc = overload_class(sigs[0], argc)
+    let bn = sigs[0].params.len()
+    let i = 1u64
+    while i < sigs.len() {
+        let c = overload_class(sigs[i], argc)
+        let n = sigs[i].params.len()
+        let take = false
+        if c < bc {
+            take = true
+        } else if c == bc {
+            if c == 2u64 {
+                if n > bn { take = true }
+            } else if n < bn {
+                take = true
+            } else if n == bn && !sigs[i].variadic && sigs[best].variadic {
+                // Same parameter count: a fixed signature is a closer match than a variadic one.
+                take = true
+            }
+        }
+        if take {
+            best = i
+            bc = c
+            bn = n
+        }
+        i += 1u64
+    }
+    best
+}
+
+// ---- Help state ----
+
+pub fn Help.new() -> Help {
+    Help {}
+}
+
+priv fn Help.forget(mut h: Help) {
+    h.open = false
+    h.overloads.clear()
+    h.active = 0u64
+    h.active_param = 0u64
+    h.arg_count = 0u64
+    h.callee = "".clone()
+    h.call_open = 0u64
+    h.name_start = 0u64
+    h.name_end = 0u64
+    h.manual = false
+    h.dismissed = false
+}
+
+/// Recompute signature help for `text` and `caret` using `sigs` (normally [[parse]] of the
+/// whole buffer). Call on every edit or caret move while typing.
+///
+/// With a call under the caret and at least one matching signature, the state opens and returns
+/// `true`. A new call resets the overload to [[best_index]]; while the same call stays under
+/// the caret and the user has not cycled, the best overload follows the argument count. After
+/// [[Help.cycle_next]], [[Help.cycle_prev]] or [[Help.select]] the chosen overload is kept for
+/// the same call. A dismissed popup stays closed for that call. Returns `false` and clears the
+/// state when the caret leaves the call or nothing matches (a dismissed call keeps its data).
+pub fn Help.update(mut h: Help, text: str, caret: u64, sigs: Vec<Signature>) -> bool {
+    h.update_in(text, 0, caret, sigs)
+}
+
+/// [[Help.update]] given only the text around the caret: `text` starts `base` bytes into the
+/// document and `caret` is counted from the start of `text`.
+pub fn Help.update_in(mut h: Help, text: str, base: u64, caret: u64, sigs: Vec<Signature>) -> bool {
+    let n = text.len()
+    let c = if caret > n { n } else { caret }
+    let found = call_at(text, c)
+    if found is .None {
+        h.forget()
+        return false
+    }
+    let call = match found {
+        .Some(v) => v
+        .None => { h.forget(); return false }
+    }
+    let cands = overloads(sigs, call.callee)
+    if cands.is_empty() {
+        h.forget()
+        return false
+    }
+    let argc = if call.arg == 0u64 && trimmed_empty(text, call.arg_start, c) {
+        0u64
+    } else {
+        call.arg + 1u64
+    }
+    let same = h.call_open == base + call.open && h.callee == call.callee
+    if same && h.dismissed {
+        h.overloads = cands
+        h.active_param = call.arg
+        h.arg_count = argc
+        h.name_start = base + call.name_start
+        h.name_end = base + call.name_end
+        h.open = false
+        return false
+    }
+    let picked = if !same {
+        h.call_open = base + call.open
+        h.callee = call.callee.clone()
+        h.manual = false
+        h.dismissed = false
+        best_index(cands, argc)
+    } else if !h.manual || h.active >= cands.len() {
+        if h.manual { h.manual = false }
+        best_index(cands, argc)
+    } else {
+        h.active
+    }
+    h.active = if picked < cands.len() { picked } else { 0u64 }
+    h.overloads = cands
+    h.active_param = call.arg
+    h.arg_count = argc
+    h.name_start = base + call.name_start
+    h.name_end = base + call.name_end
+    h.open = true
+    true
+}
+
+/// Reopen and recompute help even when the current call was dismissed (Ctrl+Shift+Space).
+pub fn Help.trigger(mut h: Help, text: str, caret: u64, sigs: Vec<Signature>) -> bool {
+    h.dismissed = false
+    h.update(text, caret, sigs)
+}
+
+/// Hide the popup until the caret moves to another call, or until [[Help.trigger]]. The call
+/// data is kept so later updates in the same call do not reopen it.
+pub fn Help.dismiss(mut h: Help) {
+    h.open = false
+    h.dismissed = true
+}
+
+/// Clear all state; the next [[Help.update]] inside a call opens again.
+pub fn Help.close(mut h: Help) {
+    h.forget()
+}
+
+pub fn Help.is_open(h: Help) -> bool {
+    h.open
+}
+
+pub fn Help.len(h: Help) -> u64 {
+    h.overloads.len()
+}
+
+/// The active signature, or `.None` while closed or without overloads.
+pub fn Help.current(h: Help) -> Option<Signature> {
+    if h.open && h.active < h.overloads.len() {
+        return .Some(h.overloads[h.active].clone())
+    }
+    .None
+}
+
+/// Cycle to the next overload, wrapping around. Does nothing and returns `false` when closed or
+/// when there is only one overload. Marks the choice manual.
+pub fn Help.cycle_next(mut h: Help) -> bool {
+    let count = h.overloads.len()
+    if !h.open || count <= 1u64 { return false }
+    h.active = (h.active + 1u64) % count
+    h.manual = true
+    true
+}
+
+/// Cycle to the previous overload, wrapping around. Same rules as [[Help.cycle_next]].
+pub fn Help.cycle_prev(mut h: Help) -> bool {
+    let count = h.overloads.len()
+    if !h.open || count <= 1u64 { return false }
+    if h.active == 0u64 { h.active = count - 1u64 } else { h.active -= 1u64 }
+    h.manual = true
+    true
+}
+
+/// Pick overload `index`; marks the choice manual. Returns `false` (and changes nothing) when
+/// closed or `index` is out of range.
+pub fn Help.select(mut h: Help, index: u64) -> bool {
+    if !h.open || index >= h.overloads.len() { return false }
+    h.active = index
+    h.manual = true
+    true
+}
+
+/// Apply one popup message. Returns whether the popup is open afterwards.
+pub fn Help.apply(mut h: Help, move m: Msg) -> bool {
+    match move m {
+        .Next => { let _ = h.cycle_next() }
+        .Prev => { let _ = h.cycle_prev() }
+        .Pick { index } => { let _ = h.select(index) }
+        .Close => {
+            h.dismiss()
+            return false
+        }
+    }
+    h.open
+}
+
+// ---- Tests ----
+
+priv fn needs_storable<T: std.Storable>() {}
+
+test "parse: plain, exported, dotted, generic and multiline declarations" {
+    let src = "namespace demo\n\nfn plain() {}\npub fn fancy(x: u64) -> u64 { x }\npriv fn Editor.open(move path: str,\n    mut flags: u64 = 0u64,\n) -> Option<str>\nneeds { std.Fs }\nfails { Io }\n{\n    let s = \"fn fake() {}\"\n    path\n}\n@tag\npub fn map<\n    A,\n    B: A -> B,\n>(\n    xs: Vec<A>,\n) -> Vec<B> { xs }\n"
+    let xs = parse(src)
+    assert xs.len() == 4u64
+    assert xs[0].name == "plain" && xs[0].kind == .Function && !xs[0].is_public
+    assert xs[0].label == "fn plain()" && xs[0].params.len() == 0u64 && xs[0].ret == ""
+    assert xs[0].line == 2u64 && xs[0].min_args == 0u64 && !xs[0].variadic
+    assert xs[1].name == "fancy" && xs[1].kind == .Function && xs[1].is_public
+    assert xs[1].label == "fn fancy(x: u64) -> u64" && xs[1].ret == "u64"
+    assert xs[1].params.len() == 1u64 && xs[1].params[0].name == "x" && xs[1].params[0].ty == "u64"
+    assert xs[1].min_args == 1u64 && xs[1].line == 3u64
+    assert xs[2].name == "Editor.open" && xs[2].kind == .Method && !xs[2].is_public
+    assert xs[2].label == "fn Editor.open(move path: str, mut flags: u64 = 0u64) -> Option<str>"
+    assert xs[2].ret == "Option<str>" && xs[2].line == 4u64 && xs[2].min_args == 1u64
+    assert xs[2].params.len() == 2u64
+    assert xs[2].params[0].name == "path" && xs[2].params[0].ty == "str" && xs[2].params[0].qualifier == "move" && xs[2].params[0].variadic == false
+    assert xs[2].params[1].name == "flags" && xs[2].params[1].ty == "u64" && xs[2].params[1].default == "0u64" && xs[2].params[1].qualifier == "mut"
+    assert xs[3].name == "map" && xs[3].kind == .Function && xs[3].is_public
+    assert xs[3].label == "fn map<A, B: A -> B>(xs: Vec<A>) -> Vec<B>"
+    assert xs[3].ret == "Vec<B>" && xs[3].line == 14u64
+    // Parameter spans index the label exactly.
+    let m = xs[3]
+    assert m.label[m.params[0].start..m.params[0].end] == "xs: Vec<A>"
+    let o = xs[2]
+    assert o.label[o.params[0].start..o.params[0].end] == "move path: str"
+    assert o.label[o.params[1].start..o.params[1].end] == "mut flags: u64 = 0u64"
+}
+
+test "parse: ignores comments, strings, chars, attributes and function types" {
+    let src = "// fn line() {}\n/// pub fn doc() {}\n/* fn block() {} /* fn nested() {} */ fn still() {} */\nlet a = \"fn in_string() {}\"\nlet b = 'f'\nlet c = '\\''\nlet fnord = 1\n@derive(Copy, Eq)\nstruct S { f: fn(u64, u64) -> u64 }\nfn real(cb: fn(u64) -> u64) -> fn(u64) -> u64 { cb }\nfn later() {}\n"
+    let xs = parse(src)
+    assert xs.len() == 2u64
+    assert xs[0].name == "real" && xs[0].params.len() == 1u64
+    assert xs[0].params[0].name == "cb" && xs[0].params[0].ty == "fn(u64) -> u64"
+    assert xs[0].ret == "fn(u64) -> u64"
+    assert xs[0].label == "fn real(cb: fn(u64) -> u64) -> fn(u64) -> u64"
+    assert xs[1].name == "later" && xs[1].line == 10u64
+    assert parse("").len() == 0u64
+    assert parse("// only comment\n\"fn no() {}\"").len() == 0u64
+    assert parse("fn truncated(").len() == 1u64
+    assert parse("fn truncated(")[0].params.len() == 0u64
+    // Nested functions in a body and non-ASCII names are indexed before the outer body ends.
+    let nested = parse("fn outer() {\n    fn inner(caf\u{e9}: u64) -> u64 { caf\u{e9} }\n    inner(1)\n}\n")
+    assert nested.len() == 2u64
+    assert nested[0].name == "outer" && nested[1].name == "inner" && nested[1].line == 1u64
+    assert nested[1].params[0].name == "caf\u{e9}" && nested[1].params[0].ty == "u64"
+    let call_text = "let x = caf\u{e9}(1, "
+    let .Some(uc) = call_at(call_text, call_text.len()) else { assert false; return }
+    assert uc.callee == "caf\u{e9}" && uc.arg == 1u64
+    assert call_text[uc.name_start..uc.name_end] == "caf\u{e9}"
+}
+
+test "parse: nested types, defaults, variadic and bodyless trait methods" {
+    let src = "trait T {\n    fn a(x: (u64, str), m: Map<str, Vec<u64>>, arr: [u8; 4]) -> u64\n    fn b()\n    pub fn c(t: fn(u64, u64) -> u64) -> str\n}\nfn defaults(a: u64, b: str = \"a, b = c\", f: fn(u64, u64) -> u64 = add, g: bool = 1u64 < 2u64) -> bool { true }\nfn printf(fmt: str, ...args: u64) -> i32\nfn sized(xs: [u64])\nfn empty()\nextern fn ext(x: u64);\nfn after() {}\n"
+    let xs = parse(src)
+    assert xs.len() == 9u64
+    assert xs[0].name == "a" && xs[0].params.len() == 3u64
+    assert xs[0].params[0].ty == "(u64, str)"
+    assert xs[0].params[1].ty == "Map<str, Vec<u64>>"
+    assert xs[0].params[2].ty == "[u8; 4]"
+    assert xs[0].line == 1u64 && xs[0].ret == "u64"
+    assert xs[1].name == "b" && xs[1].label == "fn b()" && xs[1].ret == ""
+    assert xs[2].name == "c" && xs[2].is_public && xs[2].ret == "str" && xs[2].params[0].ty == "fn(u64, u64) -> u64"
+    assert xs[3].name == "defaults" && xs[3].params.len() == 4u64 && xs[3].min_args == 1u64
+    assert xs[3].params[0].default == "" && xs[3].params[1].default == "\"a, b = c\""
+    assert xs[3].params[2].default == "add" && xs[3].params[3].default == "1u64 < 2u64"
+    assert xs[3].ret == "bool"
+    assert xs[4].name == "printf" && xs[4].variadic && xs[4].params.len() == 2u64
+    assert xs[4].min_args == 1u64 && xs[4].params[1].name == "args" && xs[4].params[1].variadic && xs[4].params[1].ty == "u64"
+    assert xs[5].name == "sized" && xs[5].params[0].ty == "[u64]" && !xs[5].variadic
+    assert xs[6].name == "empty" && xs[7].name == "ext" && xs[8].name == "after"
+    assert xs[7].ret == "" && xs[8].line == 10u64
+    // Variadic acceptance and parameter mapping.
+    let p = xs[4]
+    assert p.accepts(1u64) && p.accepts(9u64) && !p.accepts(0u64)
+    assert p.param_index(0u64) is .Some(0u64)
+    assert p.param_index(1u64) is .Some(1u64) && p.param_index(7u64) is .Some(1u64)
+    let d = xs[3]
+    assert d.accepts(1u64) && d.accepts(4u64) && !d.accepts(0u64) && !d.accepts(5u64)
+    assert d.param_index(4u64) is .None
+    let r = d.active_range(2u64)
+    assert r is .Some(sp) && d.label[sp.start..sp.end] == "f: fn(u64, u64) -> u64 = add"
+}
+
+test "call_at: simple calls, caret positions and empty arguments" {
+    let t = "let x = foo(1, bar, baz)"
+    let .Some(c0) = call_at(t, 12u64) else { assert false; return }
+    assert c0.name == "foo" && c0.callee == "foo" && c0.arg == 0u64
+    assert t[c0.name_start..c0.name_end] == "foo" && c0.open == 11u64 && c0.arg_start == 12u64 && c0.arg_end == 12u64
+    let c1 = call_at(t, 14u64)
+    assert c1 is .Some(c) && c.arg == 1u64 && c.arg_start == 14u64
+    let c2 = call_at(t, 19u64)
+    assert c2 is .Some(c) && c.arg == 2u64 && c.arg_start == 19u64
+    assert call_at(t, 13u64) is .Some(c) && c.arg == 0u64
+    // Right after the closing paren the call has ended.
+    assert call_at(t, 24u64) is .None
+    assert call_at(t, 23u64) is .Some(c) && c.name == "foo" && c.arg == 2u64
+    // Space before the call paren still counts.
+    let s = "foo (a, |"
+    let cs = call_at(s, s.len())
+    assert cs is .Some(c) && c.name == "foo" && c.open == 4u64
+}
+
+test "call_at: nested calls, groups, arrays, struct literals and closures" {
+    // Innermost call wins; a nested comma belongs to the nested call.
+    let a = "foo(bar(1, 2), 3)"
+    let c = call_at(a, 12u64)
+    assert c is .Some(cal) && cal.name == "bar" && cal.arg == 1u64 && cal.arg_start == 10u64
+    let outer = call_at(a, 14u64)
+    assert outer is .Some(cal) && cal.name == "foo" && cal.arg == 1u64 && cal.arg_start == 14u64
+    // Inside a nested call with no comma yet, the nested call is active.
+    let inside0 = call_at(a, 8u64)
+    assert inside0 is .Some(cal) && cal.name == "bar" && cal.arg == 0u64
+    // After the nested call closes, the outer call is active again.
+    let after_bar = call_at(a, 13u64)
+    assert after_bar is .Some(cal) && cal.name == "foo" && cal.arg == 0u64
+    // Grouping parentheses: commas inside them do not advance the outer argument, and the
+    // outer call is still the answer while the caret is inside the group.
+    let g = "foo((a, b), c)"
+    let in_group = call_at(g, 9u64)
+    assert in_group is .Some(cal) && cal.name == "foo" && cal.arg == 0u64
+    let after_group = call_at(g, 11u64)
+    assert after_group is .Some(cal) && cal.name == "foo" && cal.arg == 1u64 && cal.arg_start == 11u64
+    // Arrays: comma inside does not advance; outer call remains visible inside.
+    let arr = "foo([1, 2], 3)"
+    let in_arr = call_at(arr, 8u64)
+    assert in_arr is .Some(cal) && cal.name == "foo" && cal.arg == 0u64
+    let after_arr = call_at(arr, 11u64)
+    assert after_arr is .Some(cal) && cal.name == "foo" && cal.arg == 1u64
+    // Struct literal braces inside an argument.
+    let st = "foo(Bar { a: 1, b: 2 }, baz)"
+    let in_st = call_at(st, 15u64)
+    assert in_st is .Some(cal) && cal.name == "foo" && cal.arg == 0u64
+    let after_st = call_at(st, 23u64)
+    assert after_st is .Some(cal) && cal.name == "foo" && cal.arg == 1u64
+    // Closure body with a nested call: the nested call wins inside; the closure's comma does not
+    // split the outer argument.
+    let cl = "foo({ x => bar(x, 1) }, y)"
+    let in_closure_call = call_at(cl, 19u64)
+    assert in_closure_call is .Some(cal) && cal.name == "bar" && cal.arg == 1u64
+    let after_closure = call_at(cl, 22u64)
+    assert after_closure is .Some(cal) && cal.name == "foo" && cal.arg == 0u64
+    let last = call_at(cl, 25u64)
+    assert last is .Some(cal) && cal.name == "foo" && cal.arg == 1u64
+    // Three levels deep.
+    let deep = "a(b(c(d, e), f), g)"
+    let d = call_at(deep, 8u64)
+    assert d is .Some(cal) && cal.name == "c" && cal.arg == 1u64
+    let b = call_at(deep, 14u64)
+    assert b is .Some(cal) && cal.name == "b" && cal.arg == 1u64
+    let a2 = call_at(deep, 18u64)
+    assert a2 is .Some(cal) && cal.name == "a" && cal.arg == 1u64
+}
+
+test "call_at: commas in strings, chars, line and nested block comments are ignored" {
+    let s1 = "foo(\"a, b\", 'c', \"d\\\" , e\", f)"
+    let a = call_at(s1, 6u64)
+    assert a is .Some(c) && c.arg == 0u64
+    assert call_at(s1, 10u64) is .Some(c) && c.arg == 0u64
+    let b = call_at(s1, 11u64)
+    assert b is .Some(c) && c.arg == 1u64
+    let c1 = call_at(s1, 16u64)
+    assert c1 is .Some(c) && c.arg == 2u64
+    let c2 = call_at(s1, 21u64)
+    assert c2 is .Some(c) && c.arg == 2u64
+    let d = call_at(s1, 27u64)
+    assert d is .Some(c) && c.arg == 3u64
+    let line = "foo(a // , not an arg\n, b)"
+    let l1 = call_at(line, 8u64)
+    assert l1 is .Some(c) && c.arg == 0u64
+    let l2 = call_at(line, 24u64)
+    assert l2 is .Some(c) && c.arg == 1u64
+    let block = "foo(a /* , , /* , */ , */, b)"
+    let k1 = call_at(block, 10u64)
+    assert k1 is .Some(c) && c.arg == 0u64
+    let k2 = call_at(block, 28u64)
+    assert k2 is .Some(c) && c.arg == 1u64
+    // Unterminated literals/comments never trap; the call frame remains.
+    let open_str = "foo(\"a, b"
+    let u = call_at(open_str, open_str.len())
+    assert u is .Some(c) && c.name == "foo" && c.arg == 0u64
+    let open_comment = "foo(/* , ,"
+    let v = call_at(open_comment, open_comment.len())
+    assert v is .Some(c) && c.name == "foo" && c.arg == 0u64
+    // A caret before a comma counts only text before it.
+    let t = "foo(a, b)"
+    assert call_at(t, 5u64) is .Some(c) && c.arg == 0u64
+    assert call_at(t, 6u64) is .Some(c) && c.arg == 1u64
+}
+
+test "call_at: non-call parentheses, dotted callees, generics and clamping" {
+    assert call_at("if (a, b", 8u64) is .None
+    assert call_at("while (a, b", 11u64) is .None
+    assert call_at("for (a, b", 9u64) is .None
+    assert call_at("match (a, b", 11u64) is .None
+    assert call_at("return (a, b", 12u64) is .None
+    assert call_at("let x = (a, b", 13u64) is .None
+    assert call_at("fn foo(a: u64, b: u64", 21u64) is .None
+    assert call_at("pub fn Editor.open(a: u64", 25u64) is .None
+    assert call_at("@derive(Copy, Debug", 20u64) is .None
+    assert call_at("foo", 3u64) is .None
+    assert call_at("foo(a) + bar", 13u64) is .None
+    assert call_at("let x = foo(1) + (2, 3", 23u64) is .None
+    // A call inside a control-flow condition or return is still a call.
+    let r = call_at("return foo(a, ", 14u64)
+    assert r is .Some(c) && c.name == "foo" && c.arg == 1u64
+    let cond = call_at("if check(a, b) {", 13u64)
+    assert cond is .Some(c) && c.name == "check" && c.arg == 1u64
+    // Dotted and raw callees.
+    let msrc = "let r = obj.method(a, "
+    let .Some(m) = call_at(msrc, 21u64) else { assert false; return }
+    assert m.callee == "obj.method" && m.name == "method" && m.arg == 1u64
+    assert msrc[m.name_start..m.name_end] == "obj.method"
+    let chain = call_at("a.b.c(x, ", 9u64)
+    assert chain is .Some(c) && c.callee == "a.b.c" && c.name == "c" && c.arg == 1u64
+    let raw = call_at("r#test(1, ", 10u64)
+    assert raw is .Some(c) && c.name == "r#test" && c.arg == 1u64
+    // Explicit generic arguments before the call paren are not part of the callee span.
+    let gsrc = "let x = rank<u64, str>(a, "
+    let .Some(gen) = call_at(gsrc, 25u64) else { assert false; return }
+    assert gen.callee == "rank" && gen.name == "rank" && gen.arg == 1u64
+    assert gsrc[gen.name_start..gen.name_end] == "rank"
+    let nested_gen = call_at("obj.pick<Vec<u64>>(a, ", 23u64)
+    assert nested_gen is .Some(c) && c.callee == "obj.pick" && c.name == "pick" && c.arg == 1u64
+    // UTF-8 before the call leaves byte offsets correct; an over-long caret is clamped.
+    let uni = "let café = foo(1, "
+    let .Some(ub) = call_at(uni, 100u64) else { assert false; return }
+    assert ub.name == "foo" && ub.arg == 1u64 && ub.arg_end == uni.len()
+    assert uni[ub.name_start..ub.name_end] == "foo"
+}
+
+test "overloads: exact, receiver suffix and bare names order deterministically" {
+    let src = "fn open() {}\nfn Editor.open(path: str) {}\nfn Pane.open(pane: Pane, path: str, mode: u64) {}\nfn editor_open() {}\nfn Editor.close() {}\n"
+    let sigs = parse(src)
+    // Bare call: exact name first, then receiver methods in source order.
+    let bare = overloads(sigs, "open")
+    assert bare.len() == 3u64
+    assert bare[0].name == "open" && bare[1].name == "Editor.open" && bare[2].name == "Pane.open"
+    // Dotted call: exact written name first if present, then matching receivers; bare last.
+    let dot = overloads(sigs, "ed.open")
+    assert dot.len() == 3u64
+    assert dot[0].name == "Editor.open" && dot[1].name == "Pane.open" && dot[2].name == "open"
+    let exact = overloads(sigs, "Editor.open")
+    assert exact[0].name == "Editor.open" && exact.len() == 3u64
+    let pane = overloads(sigs, "p.open")
+    assert pane.len() == 3u64 && pane[0].name == "Editor.open" && pane[1].name == "Pane.open"
+    // No match is empty; a longer name does not match a prefix.
+    assert overloads(sigs, "pen").len() == 0u64
+    assert overloads(sigs, "editor_open").len() == 1u64
+    assert overloads(sigs, "Editor.close").len() == 1u64
+    // Namespace qualified declarations match the full written path exactly.
+    let q = parse("fn std.text.join(xs: Vec<str>) {}\nfn join() {}\n")
+    let got = overloads(q, "std.text.join")
+    assert got.len() == 2u64 && got[0].name == "std.text.join" && got[1].name == "join"
+    let simple = overloads(q, "join")
+    assert simple.len() == 2u64 && simple[0].name == "join" && simple[1].name == "std.text.join"
+}
+
+test "overloads: arity picks the default and manual cycling is kept for the same call" {
+    let src = "fn draw() {}\nfn draw(x: u64) {}\nfn draw(x: u64, y: u64) {}\nfn write(x: u64, y: u64 = 0u64) {}\nfn log(fmt: str, ...args: u64) {}\nfn drag() {}\nfn drag(x: u64) {}\nfn other() {}\n"
+    let sigs = parse(src)
+    assert overloads(sigs, "draw").len() == 3u64
+    let h = Help.new()
+    // Empty first argument selects the zero-argument overload.
+    assert h.update("draw(|)", 5u64, sigs)
+    assert h.active == 0u64 && h.overloads.len() == 3u64 && h.active_param == 0u64 && h.arg_count == 0u64
+    assert h.current() is .Some(s) && s.label == "fn draw()"
+    // One argument selects draw(x: u64).
+    assert h.update("draw(1|)", 7u64, sigs)
+    assert h.active == 1u64 && h.arg_count == 1u64 && h.current() is .Some(s) && s.label == "fn draw(x: u64)"
+    // A trailing comma starts the second argument slot, selecting draw(x, y).
+    assert h.update("draw(1, |)", 8u64, sigs)
+    assert h.active == 2u64 && h.active_param == 1u64 && h.arg_count == 2u64
+    assert h.current() is .Some(s) && s.label == "fn draw(x: u64, y: u64)"
+    // The default follows the argument count while the user has not cycled.
+    assert h.update("draw(1, 2, 3, |)", 14u64, sigs)
+    assert h.active == 2u64 && h.active_param == 3u64 && h.arg_count == 4u64
+    // Cycle forward wraps, keeps the parameter and is sticky while typing in this call.
+    assert h.cycle_next()
+    assert h.active == 0u64 && h.manual && h.active_param == 3u64 && h.current() is .Some(s) && s.label == "fn draw()"
+    assert h.update("draw(1, 2, 3, 4, |)", 18u64, sigs)
+    assert h.active == 0u64 && h.manual && h.arg_count == 5u64
+    assert h.cycle_prev() && h.active == 2u64
+    assert h.cycle_next() && h.active == 0u64
+    assert h.cycle_next() && h.active == 1u64
+    // Picking out of range does nothing; picking in range is manual.
+    assert !h.select(9u64) && h.active == 1u64
+    assert h.select(2u64) && h.active == 2u64
+    // A different callee at the same open offset is a new call: manual resets to the best.
+    assert h.update("drag(1, |)", 8u64, sigs)
+    assert h.callee == "drag" && !h.manual && h.active == 1u64 && h.overloads.len() == 2u64
+    // A new call nested inside the old one resets too.
+    assert h.cycle_next() && h.active == 0u64 && h.manual
+    assert h.update("draw(1, other(|))", 15u64, sigs)
+    assert h.callee == "other" && h.active == 0u64 && !h.manual && h.overloads.len() == 1u64
+    assert !h.cycle_next() && h.active == 0u64
+    // Optional default and variadic overloads.
+    let w = Help.new()
+    assert w.update("write(1, |", 9u64, sigs)
+    assert w.overloads.len() == 1u64 && w.overloads[0].accepts(1u64) && w.overloads[0].accepts(2u64) && !w.overloads[0].accepts(3u64)
+    let l = Help.new()
+    assert l.update("log(\"x\", 1, 2, |", 15u64, sigs)
+    let .Some(ls) = l.current() else { assert false; return }
+    assert ls.variadic && l.active_param == 3u64 && ls.param_index(3u64) is .Some(1u64)
+    let lr = ls.active_range(3u64)
+    assert lr is .Some(sp) && ls.label[sp.start..sp.end] == "...args: u64"
+}
+
+test "best_index: accepts, too few and too many fallbacks" {
+    let src = "fn f(a: u64, b: u64) {}\nfn f(a: u64) {}\nfn f(a: u64, b: u64, c: u64) {}\nfn g(...xs: u64) {}\nfn g(a: u64) {}\n"
+    let sigs = parse(src)
+    let fs = overloads(sigs, "f")
+    assert fs.len() == 3u64
+    // Source order is (a,b) 2, (a) 1, (a,b,c) 3.
+    assert fs[0].params.len() == 2u64 && fs[1].params.len() == 1u64 && fs[2].params.len() == 3u64
+    assert best_index(fs, 0u64) == 1u64
+    assert best_index(fs, 1u64) == 1u64
+    assert best_index(fs, 2u64) == 0u64
+    assert best_index(fs, 3u64) == 2u64
+    // Too many for all: the largest capacity wins.
+    assert best_index(fs, 9u64) == 2u64
+    let gs = overloads(sigs, "g")
+    assert gs.len() == 2u64
+    // Variadic accepts everything; fixed arity accepts exactly one and is preferred there.
+    assert best_index(gs, 1u64) == 1u64
+    assert best_index(gs, 0u64) == 0u64
+    assert best_index(gs, 4u64) == 0u64
+    let empty: Vec<Signature> = []
+    assert best_index(empty, 0u64) == 0u64
+}
+
+test "Help: dismiss, trigger, close, leaving the call and apply messages" {
+    let sigs = parse("fn a(x: u64) {}\nfn a(x: u64, y: u64) {}\nfn b() {}\n")
+    let h = Help.new()
+    let src = "a(1, |"
+    assert h.update(src, src.len(), sigs)
+    assert h.is_open() && h.len() == 2u64 && h.active == 1u64 && h.callee == "a"
+    // Escape / Close hides the popup for this call only.
+    assert !h.apply(.Close)
+    assert !h.is_open() && h.dismissed && h.len() == 2u64
+    assert !h.update(src, src.len(), sigs) && !h.is_open() && h.dismissed
+    // trigger reopens even a dismissed call.
+    assert h.trigger(src, src.len(), sigs) && h.is_open() && !h.dismissed && h.active == 1u64
+    // Dismiss again, then move out and into a new call: it opens automatically.
+    h.dismiss()
+    assert !h.is_open()
+    let outside = "let x = a(1, 2)"
+    assert !h.update(outside, outside.len(), sigs)
+    assert !h.dismissed && h.overloads.len() == 0u64 && h.callee == ""
+    let other = "b(|"
+    assert h.update(other, other.len(), sigs)
+    assert h.is_open() && h.callee == "b" && h.active == 0u64 && h.len() == 1u64
+    // close clears state so the next update in the same call opens again.
+    h.close()
+    assert !h.is_open() && h.len() == 0u64
+    assert h.update(other, other.len(), sigs) && h.is_open()
+    // A call with no matching signature clears and reports closed.
+    let unknown = "zzz(|"
+    assert !h.update(unknown, unknown.len(), sigs) && !h.is_open() && h.len() == 0u64
+    // No call clears too.
+    assert !h.update("let x = 1", 9u64, sigs) && !h.is_open()
+    // Messages Next/Prev/Pick on an open multi-overload call.
+    let src2 = "a(1, |"
+    assert h.update(src2, src2.len(), sigs)
+    assert h.apply(.Next) && h.active == 0u64 && h.manual
+    assert h.apply(.Next) && h.active == 1u64
+    assert h.apply(.Prev) && h.active == 0u64
+    assert h.apply(.Prev) && h.active == 1u64
+    assert h.apply(.Pick { index: 0u64 }) && h.active == 0u64
+    assert h.apply(.Pick { index: 5u64 }) && h.active == 0u64
+    assert h.current() is .Some(s) && s.name == "a" && s.params.len() == 1u64
+}
+
+test "state is plain owned data and satisfies std.Storable" {
+    needs_storable<Signature>()
+    needs_storable<Param>()
+    needs_storable<Call>()
+    needs_storable<Help>()
+    needs_storable<Msg>()
+    needs_storable<Span>()
+    needs_storable<SigKind>()
+    let h = Help.new()
+    let copy = h.clone()
+    assert !copy.open && copy.len() == 0u64 && copy.current() is .None
+}
+
+test "an interior UTF-8 caret returns a sliceable argument range" {
+    let text = "foo(a🦀)"
+    let .Some(call) = call_at(text, 7) else { assert false; return }
+    assert call.arg_end == 5
+    assert text[call.arg_start..call.arg_end] == "a"
+}

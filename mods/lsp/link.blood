@@ -1,0 +1,292 @@
+/// The task that owns the server process, and the queues between it and the UI thread.
+///
+/// Every blocking call (spawn, pipe reads and writes, exit) happens in [[serve]]. The UI side only
+/// uses `try_send` and `try_recv`. At most one server process exists per [[Link]].
+namespace aorta.lsp
+
+/// The program to run for one project. `program` is an absolute path or a name found on PATH; the
+/// project folder itself is never searched.
+pub struct Server {
+    program: str
+    args: Vec<str> = []
+    /// Absolute project folder. The server runs there.
+    root: str
+    /// Language id sent with every document, such as `blood`.
+    language: str
+}
+
+/// What the client asks of the task. `gen` names one server process, so nothing meant for a dead
+/// one reaches its replacement.
+pub enum Cmd {
+    Start { gen: u64, server: Server }
+    Send { gen: u64, body: str }
+    Stop
+}
+
+pub enum Note {
+    Message { gen: u64, body: std.json.Value }
+    /// A well framed message that was not a JSON object.
+    Garbled { gen: u64 }
+    /// The process is gone and has been reaped.
+    Down { gen: u64, why: str, missing: bool }
+}
+
+/// Queues and stop flags for one [[serve]] task. Linear, so it lives beside the app state, not in it.
+pub struct Link {
+    priv cmds: std.sync.Channel<Cmd>
+    priv notes: std.sync.Channel<Note>
+    /// A server asked for while another was still running.
+    priv after: std.sync.Channel<Cmd>
+    /// Clock time the current pipe write began, or 0.
+    priv writing: std.sync.Atomic<u64>
+    priv quit: std.sync.Atomic<bool>
+    priv done: std.sync.WaitFlag
+}
+
+pub fn Link.new() -> Link {
+    Link {
+        cmds: std.sync.Channel.new<Cmd>(64)
+        notes: std.sync.Channel.new<Note>(256)
+        after: std.sync.Channel.new<Cmd>(1)
+        writing: std.sync.Atomic.new(0u64)
+        quit: std.sync.Atomic.new(false)
+        done: std.sync.WaitFlag.new()
+    }
+}
+
+/// Ask the task to shut the server down and return. Never blocks.
+pub fn Link.stop(l: Link) {
+    l.quit.store(true, .Release)
+    std.sync.Channel.close(l.notes)
+    std.sync.Channel.close(l.cmds)
+}
+
+/// Whether the task has ended and its server is gone.
+pub fn Link.ended(l: Link) -> bool { l.done.is_set() }
+
+/// Wait for the task to end. For exit only, after the window has closed.
+pub fn Link.wait(l: Link, timeout_ns: u64) -> bool { l.done.wait_timeout(timeout_ns) }
+
+/// Free the queues once the scope that ran [[serve]] has ended.
+pub fn Link.release(move l: Link) {
+    let Link { cmds, notes, after, writing: _, quit: _, done } = move l
+    std.sync.Channel.release(move cmds)
+    std.sync.Channel.release(move notes)
+    std.sync.Channel.release(move after)
+    std.sync.WaitFlag.close(move done)
+}
+
+/// Longest a server may leave one write unread, and longest a goodbye may take at exit.
+priv const WRITE_LIMIT: u64 = 20_000_000_000
+priv const LEAVE_LIMIT: u64 = 2_500_000_000
+
+/// Run servers until [[Link.stop]], then end within about three seconds. Fork this once, next to
+/// the UI loop.
+pub fn serve(l: Link) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    while !l.quit.load(.Acquire) {
+        let cmd: Option<Cmd> = .None
+        match l.after.try_recv() {
+            .Ok(x) => cmd = .Some(x.clone())
+            .Err(_) => {
+                match l.cmds.recv_timeout(250_000_000) {
+                    .Ok(x) => cmd = .Some(x.clone())
+                    .Err(.Timeout) => ()
+                    .Err(.Closed) => break
+                }
+            }
+        }
+        // Anything but a start was meant for a process that has already gone.
+        if move cmd is .Some(.Start { gen, server }) { watch(l, gen, server) }
+    }
+    l.done.notify_all()
+}
+
+/// Run one server on its own task and cut it off if it stops reading or will not leave.
+priv fn watch(l: Link, gen: u64, server: Server) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let over = std.sync.WaitFlag.new()
+    scope {
+        let t = fork { run(l, gen, server, over) }
+        let leaving: u64 = 0
+        let stuck = false
+        while !stuck && !over.wait_timeout(100_000_000) {
+            let now = std.sys.Clock.now()
+            if leaving == 0 && l.quit.load(.Acquire) { leaving = now }
+            let since = l.writing.load(.Acquire)
+            stuck = (since != 0 && now > since + WRITE_LIMIT) || (leaving != 0 && now > leaving + LEAVE_LIMIT)
+        }
+        // Cancelling wakes a blocked pipe call; the task then kills the process and reaps it.
+        if stuck { std.tasks.Task.cancel(move t) } else { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.WaitFlag.close(move over)
+}
+/// Why the conversation with a live process ended.
+priv enum End {
+    /// Told to stop.
+    Asked
+    /// The process closed its output or could not be talked to.
+    Lost { why: str }
+}
+
+priv fn tell(l: Link, move n: Note) { let _ = l.notes.send(move n) }
+
+priv fn run(l: Link, gen: u64, server: Server, over: std.sync.WaitFlag) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let cmd = std.sys.command(server.program)
+    for a in server.args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, server.root)
+    defer over.notify_all()
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    match move started {
+        .Err(e) => {
+            let missing = e.kind is .NotFound | .Denied | .Invalid | .NotDir
+            tell(l, .Down { gen, why: "Could not start ${server.program}: ${e.kind.message()}", missing })
+        }
+        .Ok(child) => {
+            let c = move child
+            let err = std.bytes.Bytes.new()
+            let end = talk(l, gen, mut c, mut err)
+            match move end {
+                .Asked => {
+                    polite(l, mut c)
+                    c.abort()
+                    tell(l, .Down { gen, why: "", missing: false })
+                }
+                .Lost { why } => {
+                    let text = why.clone()
+                    let exit = c.wait_within(300_000_000) ?? .None
+                    let _ = c.read_stderr_within(mut err, 0) ?? 0
+                    if exit is .Some(x) { text = "$text ($x)" }
+                    let tail = last_line(err)
+                    if tail.len() > 0 { text = "$text: $tail" }
+                    c.abort()
+                    tell(l, .Down { gen, why: text, missing: false })
+                }
+            }
+        }
+    }
+}
+
+/// Last non-empty line a server wrote to stderr, at most 300 bytes of it.
+priv fn last_line(err: std.bytes.Bytes) -> str {
+    let all = std.sys.decode_utf8_lossy(err.view_of().to_vec())
+    let out = ""
+    for line in all.lines() {
+        let t = line.trim()
+        if t.len() > 0 { out = t.clone() }
+    }
+    out[0..out.floor_char_boundary(if out.len() > 300 { 300 } else { out.len() })].clone()
+}
+
+/// Send one message. [[watch]] ends a write the server never reads.
+priv fn write(l: Link, mut c: std.sys.IoChild, body: str) -> bool needs { std.sys.Clock } {
+    let bytes = std.bytes.of_str(aorta.lsp_encode(body))
+    l.writing.store(std.sys.Clock.now(), .Release)
+    let ok = try {
+        c.write_all(bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    l.writing.store(0, .Release)
+    ok
+}
+priv fn talk(l: Link, gen: u64, mut c: std.sys.IoChild, mut err: std.bytes.Bytes) -> End needs { std.sys.Clock } {
+    let frames = aorta.Framer.new()
+    let chunk = std.bytes.Bytes.new()
+    let quiet: u64 = 0
+    loop {
+        if l.quit.load(.Acquire) { return .Asked }
+        for _ in 0..32 {
+            match l.cmds.try_recv() {
+                .Ok(.Send { gen: g, body }) => {
+                    if g == gen {
+                        quiet = 0
+                        if !write(l, mut c, body) { return .Lost { why: "The language server stopped reading" } }
+                    }
+                }
+                .Ok(.Stop) => return .Asked
+                .Ok(.Start { gen: g, server }) => {
+                    let _ = l.after.try_send(.Start { gen: g, server })
+                    return .Asked
+                }
+                .Err(_) => break
+            }
+        }
+        chunk.clear()
+        // Answers come back within a few milliseconds while there is traffic; an idle server costs
+        // about fifty wakeups a second.
+        let wait: u64 = if quiet < 100 { 2_000_000 } else { 20_000_000 }
+        let got: Option<u64> = try { .Some(c.read_stdout_within(mut chunk, wait)?) } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None
+            std.sys.IoError { .. } => return .Lost { why: "The language server stopped" }
+        }
+        let .Some(n) = got else {
+            quiet += 1
+            if quiet % 16 == 0 { drain_err(mut c, mut err) }
+            continue
+        }
+        if n == 0 { return .Lost { why: "The language server stopped" } }
+        quiet = 0
+        // Keep stderr drained even while stdout is busy, so a chatty server cannot block on a full stderr pipe.
+        drain_err(mut c, mut err)
+        let bodies: Vec<str> = try { frames.push(chunk.view_of())? } catch {
+            _ => return .Lost { why: "The language server sent a message with a broken header" }
+        }
+        for b in bodies {
+            let v: std.json.Value = std.json.Value.parse(b) ?? .Null
+            if v.is_object() { tell(l, .Message { gen, body: move v }) } else { tell(l, .Garbled { gen }) }
+        }
+    }
+}
+
+/// Keep the end of stderr for the crash report, and keep the pipe from filling.
+priv fn drain_err(mut c: std.sys.IoChild, mut err: std.bytes.Bytes) {
+    let _ = c.read_stderr_within(mut err, 0) ?? 0
+    if err.len() > 8192 {
+        let tail = err.view_of()[err.len() - 2048..err.len()].to_vec()
+        err.clear()
+        err.push_bytes(tail)
+    }
+}
+
+/// The protocol's own goodbye, bounded: `shutdown`, its answer, `exit`, end of input. Whatever is
+/// still running afterwards is killed by the caller, with any processes it started.
+priv fn polite(l: Link, mut c: std.sys.IoChild) needs { std.sys.Clock, std.sys.Process } {
+    let end = std.sys.Clock.now() + 1_000_000_000
+    if write(l, mut c, "{\"jsonrpc\":\"2.0\",\"id\":\"bye\",\"method\":\"shutdown\"}") {
+        let seen = std.bytes.Bytes.new()
+        while std.sys.Clock.now() < end {
+            let n: Option<u64> = try { .Some(c.read_stdout_within(mut seen, 50_000_000)?) } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => .None
+                std.sys.IoError { .. } => break
+            }
+            if n is .Some(0) { break }
+            if n is .Some(_) && std.sys.decode_utf8_lossy(seen.view_of().to_vec()).contains("\"bye\"") {
+                let _ = write(l, mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+                break
+            }
+        }
+    }
+    c.close_stdin()
+    let _ = c.wait_within(500_000_000) ?? .None
+}
+
+test "link task reports a missing program and ends on stop" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = Link.new()
+        defer Link.release(move l)
+        scope {
+            let task = fork { serve(l) }
+            defer std.tasks.Task.join_ok(move task)
+            let s = Server { program: "aorta-no-such-lsp-program-7f3a", root: ".", language: "blood" }
+            let _ = l.cmds.send(.Start { gen: 5, server: s })
+            let got = l.notes.recv_timeout(10_000_000_000)
+            match move got {
+                .Ok(.Down { gen, why, missing }) => {
+                    assert gen == 5 && missing && why.contains("aorta-no-such-lsp-program-7f3a")
+                }
+                _ => assert false
+            }
+            Link.stop(l)
+        }
+        assert Link.ended(l)
+        assert Link.wait(l, 1_000_000_000)
+    }
+}

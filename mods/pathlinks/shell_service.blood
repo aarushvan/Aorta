@@ -1,0 +1,514 @@
+/// Pure, headless model of VS Code's platform shell service
+/// (`IShellService` / `NativeShellService` semantics: `showItemInFolder`, `openExternal`,
+/// `trashItem`/`moveItemToTrash`, `beep`, `getShellEnv`).
+///
+/// No process is spawned, no GUI/Explorer/browser is opened and no real file or directory is
+/// removed. Every OS operation is a `ShellDispatch` request recorded by a configurable
+/// `ShellOsAdapter`; tests and callers inspect the recorded requests and inject outcomes.
+namespace aorta.pathlinks
+
+/// Operating-system family used for path validation and shell dispatch requests.
+@derive(Eq, Copy)
+pub struct ShellPlatform {
+    pub windows: bool = true
+    pub macos: bool = false
+    pub linux: bool = false
+}
+
+pub fn SHELL_PLATFORM_WINDOWS() -> ShellPlatform {
+    ShellPlatform { windows: true, macos: false, linux: false }
+}
+
+pub fn SHELL_PLATFORM_MACOS() -> ShellPlatform {
+    ShellPlatform { windows: false, macos: true, linux: false }
+}
+
+pub fn SHELL_PLATFORM_LINUX() -> ShellPlatform {
+    ShellPlatform { windows: false, macos: false, linux: true }
+}
+
+/// Operations the shell service can dispatch to the OS adapter.
+@derive(Eq, Copy)
+pub enum ShellOperation {
+    ShowItemInFolder,
+    OpenExternal,
+    OpenExternalInBrowser,
+    TrashItem,
+    DeleteItem,
+    Beep,
+    GetShellEnv,
+}
+
+/// Errors produced by validation or by the OS adapter.
+@derive(Eq)
+pub enum ShellError {
+    EmptyPath,
+    EmptyUri,
+    NotAbsolutePath { path: str },
+    InvalidPath { path: str },
+    InvalidUri { url: str },
+    UnsupportedScheme { scheme: str },
+    AdapterFailed { operation: ShellOperation, message: str },
+}
+
+/// Options for `trash_item`, mirroring VS Code's delete/trash behavior.
+///
+/// * `use_trash`: try the OS trash first (default `true`). When `false`, delete permanently.
+/// * `fallback_to_delete`: if trashing fails, fall back to a permanent delete (default `true`).
+/// * `recursive`: passed through to the permanent-delete dispatch.
+@derive(Eq, Copy)
+pub struct TrashOptions {
+    pub use_trash: bool = true
+    pub fallback_to_delete: bool = true
+    pub recursive: bool = false
+}
+
+pub fn DEFAULT_TRASH_OPTIONS() -> TrashOptions { TrashOptions {} }
+
+/// Options for `open_external`.
+@derive(Eq)
+pub struct ShellOpenExternalOptions {
+    pub default_application: Option<str> = .None
+}
+
+pub fn DEFAULT_OPEN_EXTERNAL_OPTIONS() -> ShellOpenExternalOptions { ShellOpenExternalOptions {} }
+
+/// One environment entry returned by `getShellEnv`.
+@derive(Eq)
+pub struct ShellEnvEntry {
+    pub name: str
+    pub value: str
+}
+
+/// A modeled OS request. The adapter records these instead of touching the host.
+@derive(Eq)
+pub enum ShellDispatch {
+    ShowItemInFolder { path: str, command: Vec<str> },
+    OpenExternal { url: str, scheme: str, default_application: Option<str> },
+    OpenExternalInBrowser { url: str, browser: str },
+    TrashItem { path: str, recursive: bool },
+    DeleteItem { path: str, recursive: bool },
+    Beep,
+    GetShellEnv,
+}
+
+/// Mockable OS adapter. Requested operations are appended to `calls`; configured outcome
+/// fields let tests simulate OS failures without performing any real side effect.
+@derive(Eq)
+pub struct ShellOsAdapter {
+    pub calls: Vec<ShellDispatch> = []
+    pub platform: ShellPlatform = ShellPlatform {}
+    pub show_item_error: Option<str> = .None
+    pub open_external_error: Option<str> = .None
+    pub beep_error: Option<str> = .None
+    pub trash_error: Option<str> = .None
+    pub delete_error: Option<str> = .None
+    pub shell_env: Vec<ShellEnvEntry> = []
+    pub shell_env_error: Option<str> = .None
+}
+
+/// The shell service. Owns a mockable adapter and an optional scheme allow-list.
+/// An empty `allowed_schemes` means the built-in allow-list is used.
+@derive(Eq)
+pub struct ShellService {
+    pub adapter: ShellOsAdapter
+    pub allowed_schemes: Vec<str> = []
+}
+
+// ---------------------------------------------------------------------------------------------
+// Constants and validation helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Default schemes accepted by `open_external`.
+pub fn default_allowed_schemes() -> Vec<str> {
+    let out: Vec<str> = [
+        "http", "https", "mailto", "file", "vscode", "vscode-insiders", "vscode-remote",
+    ]
+    out
+}
+
+priv fn sh_is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn sh_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn sh_is_scheme_char(b: u8) -> bool {
+    sh_is_alpha(b) || sh_is_digit(b) || b == 43u8 || b == 45u8 || b == 46u8
+}
+
+priv fn sh_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn sh_has_control_or_space(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn sh_contains_byte(s: str, want: u8) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == want { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn sh_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+/// True when `path` is absolute for `platform`: a drive-qualified path or UNC path on Windows,
+/// or a leading `/` otherwise. Does not touch the filesystem.
+pub fn is_absolute_path(path: str, platform: ShellPlatform) -> bool {
+    let n = path.len()
+    if n == 0 { return false }
+    if platform.windows {
+        if n >= 3 && sh_is_alpha(path.byte(0)) && path.byte(1) == 58u8
+            && (path.byte(2) == 92u8 || path.byte(2) == 47u8) {
+            return true
+        }
+        if n > 2 && (path.byte(0) == 92u8 || path.byte(0) == 47u8)
+            && (path.byte(1) == 92u8 || path.byte(1) == 47u8) {
+            return true
+        }
+        false
+    } else {
+        path.byte(0) == 47u8
+    }
+}
+
+/// Validates a filesystem path for `show_item_in_folder` / `trash_item`.
+pub fn validate_shell_path(path: str, platform: ShellPlatform) -> Result<str, ShellError> {
+    if path.len() == 0 {
+        return .Err(.EmptyPath)
+    }
+    if sh_contains_byte(path, 0u8) {
+        return .Err(.InvalidPath { path: path.clone() })
+    }
+    if !is_absolute_path(path, platform) {
+        return .Err(.NotAbsolutePath { path: path.clone() })
+    }
+    .Ok(path.clone())
+}
+
+/// Extracts and lowercases the URI scheme. Returns `.None` when there is no valid scheme
+/// prefix (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`).
+pub fn parse_uri_scheme(url: str) -> Option<str> {
+    let n = url.len()
+    if n == 0 || !sh_is_alpha(url.byte(0)) { return .None }
+    let k: u64 = 1
+    while k < n {
+        let b = url.byte(k)
+        if b == 58u8 {
+            return .Some(sh_lower(url[0..k].clone()))
+        }
+        if !sh_is_scheme_char(b) { return .None }
+        k += 1
+    }
+    .None
+}
+
+priv fn sh_allowed_scheme(scheme: str, allowed: Vec<str>) -> bool {
+    let use_default = allowed.len() == 0
+    if use_default {
+        let defaults = default_allowed_schemes()
+        let i: u64 = 0
+        while i < defaults.len() {
+            if defaults[i] == scheme { return true }
+            i += 1
+        }
+        false
+    } else {
+        let i: u64 = 0
+        while i < allowed.len() {
+            if sh_lower(allowed[i].clone()) == scheme { return true }
+            i += 1
+        }
+        false
+    }
+}
+
+/// Validates an external URI: syntax, no control/space byte, non-empty payload, and an
+/// allowed scheme. Returns the lowercased scheme on success.
+pub fn validate_external_uri(url: str, allowed_schemes: Vec<str>) -> Result<str, ShellError> {
+    if url.len() == 0 {
+        return .Err(.EmptyUri)
+    }
+    if sh_has_control_or_space(url) {
+        return .Err(.InvalidUri { url: url.clone() })
+    }
+    let scheme = match parse_uri_scheme(url) {
+        .Some(s) => s,
+        .None => return .Err(.InvalidUri { url: url.clone() }),
+    }
+    // Require a non-empty payload after "scheme:".
+    let colon: u64 = scheme.len() + 1
+    if colon >= url.len() {
+        return .Err(.InvalidUri { url: url.clone() })
+    }
+    if !sh_allowed_scheme(scheme.clone(), allowed_schemes) {
+        return .Err(.UnsupportedScheme { scheme })
+    }
+    .Ok(scheme)
+}
+
+/// True for links that VS Code treats as browser links (`http` / `https`).
+pub fn is_browser_scheme(scheme: str) -> bool {
+    scheme == "http" || scheme == "https"
+}
+
+/// Builds the OS request argv for revealing `path` without spawning anything.
+/// Windows uses `explorer.exe /select,<path>`, macOS uses `open -R <path>`, Linux opens the
+/// containing directory with `xdg-open`.
+pub fn show_item_in_folder_command(platform: ShellPlatform, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if platform.windows {
+        out.push("explorer.exe".clone())
+        let arg = "/select,"
+        arg.push(path.clone())
+        out.push(arg)
+    } else if platform.macos {
+        out.push("open".clone())
+        out.push("-R".clone())
+        out.push(path.clone())
+    } else {
+        out.push("xdg-open".clone())
+        out.push(sh_parent_dir(path.clone()))
+    }
+    out
+}
+
+priv fn sh_is_sep(b: u8) -> bool { b == 47u8 || b == 92u8 }
+
+priv fn sh_parent_dir(path: str) -> str {
+    let n = path.len()
+    if n == 0 { return "" }
+    let end = n
+    while end > 1 && sh_is_sep(path.byte(end - 1)) { end -= 1 }
+    if end == 1 && sh_is_sep(path.byte(0)) { return path[0..1].clone() }
+    let i = end
+    while i > 0 && !sh_is_sep(path.byte(i - 1)) { i -= 1 }
+    if i == 0 { return "".clone() }
+    if i == 1 && sh_is_sep(path.byte(0)) { return path[0..1].clone() }
+    let p = i - 1
+    while p > 1 && sh_is_sep(path.byte(p - 1)) { p -= 1 }
+    if p == 1 && sh_is_sep(path.byte(0)) { return path[0..1].clone() }
+    path[0..p].clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Human-readable error text
+// ---------------------------------------------------------------------------------------------
+
+pub fn shell_error_message(err: ShellError) -> str {
+    match err {
+        .EmptyPath => "Path is empty".clone(),
+        .EmptyUri => "URL is empty".clone(),
+        .NotAbsolutePath { path } => {
+            let m = "Path is not absolute: "
+            m.push(path)
+            m
+        },
+        .InvalidPath { path } => {
+            let m = "Path is invalid: "
+            m.push(path)
+            m
+        },
+        .InvalidUri { url } => {
+            let m = "URL is invalid: "
+            m.push(url)
+            m
+        },
+        .UnsupportedScheme { scheme } => {
+            let m = "Unsupported URI scheme: "
+            m.push(scheme)
+            m
+        },
+        .AdapterFailed { message, .. } => message.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ShellService
+// ---------------------------------------------------------------------------------------------
+
+pub fn ShellService.new(adapter: ShellOsAdapter) -> ShellService {
+    ShellService { adapter: adapter.clone(), allowed_schemes: [] }
+}
+
+pub fn ShellService.calls(s: ShellService) -> Vec<ShellDispatch> {
+    let out: Vec<ShellDispatch> = []
+    let i: u64 = 0
+    while i < s.adapter.calls.len() {
+        out.push(s.adapter.calls[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn ShellService.call_count(s: ShellService) -> u64 { s.adapter.calls.len() }
+
+pub fn ShellService.clear_calls(mut s: ShellService) {
+    s.adapter.calls = []
+}
+
+pub fn ShellService.platform(s: ShellService) -> ShellPlatform { s.adapter.platform }
+
+/// `IShellService.showItemInFolder`: validates that `path` is absolute, records the OS
+/// dispatch request, and propagates an adapter failure.
+pub fn ShellService.show_item_in_folder(
+    mut s: ShellService,
+    path: str
+) -> Result<(), ShellError> {
+    let valid = match validate_shell_path(path.clone(), s.adapter.platform) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let cmd = show_item_in_folder_command(s.adapter.platform, valid.clone())
+    s.adapter.calls.push(.ShowItemInFolder { path: valid, command: cmd })
+    match s.adapter.show_item_error.clone() {
+        .Some(message) => .Err(.AdapterFailed { operation: .ShowItemInFolder, message }),
+        .None => .Ok(()),
+    }
+}
+
+/// `IShellService.openExternal`: validates URI syntax and scheme, then routes browser links
+/// with a configured default application to `OpenExternalInBrowser`; everything else is a
+/// normal `OpenExternal` dispatch. Returns `Ok(true)` on adapter success and propagates adapter
+/// failures.
+pub fn ShellService.open_external(
+    mut s: ShellService,
+    url: str
+    options: ShellOpenExternalOptions
+) -> Result<bool, ShellError> {
+    let scheme = match validate_external_uri(url.clone(), s.allowed_schemes.clone()) {
+        .Ok(scheme) => scheme,
+        .Err(e) => return .Err(e),
+    }
+    let default_app = options.default_application.clone()
+    let browser_app: Option<str> = match default_app.clone() {
+        .Some(app) => {
+            if app.len() > 0 && is_browser_scheme(scheme.clone()) {
+                .Some(app)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    if browser_app is .Some(browser) {
+        s.adapter.calls.push(.OpenExternalInBrowser { url: url.clone(), browser })
+    } else {
+        s.adapter.calls.push(.OpenExternal {
+            url: url.clone()
+            scheme,
+            default_application: default_app
+        })
+    }
+    match s.adapter.open_external_error.clone() {
+        .Some(message) => .Err(.AdapterFailed { operation: .OpenExternal, message }),
+        .None => .Ok(true),
+    }
+}
+
+pub fn ShellService.open_external_default(
+    mut s: ShellService,
+    url: str
+) -> Result<bool, ShellError> {
+    s.open_external(url, DEFAULT_OPEN_EXTERNAL_OPTIONS())
+}
+
+/// `IShellService.trashItem` / `moveItemToTrash`: validates the path, tries trash first when
+/// requested, and falls back to permanent delete according to `options`. Both the attempted
+/// trash request and the fallback delete request are recorded.
+///
+/// * trash succeeds -> `.Ok(())`, one `TrashItem` call.
+/// * trash fails and fallback is enabled -> permanent delete; succeeds if delete succeeds, else
+///   `.Err(AdapterFailed { operation: .DeleteItem, .. })`.
+/// * trash fails and fallback is disabled -> `.Err(AdapterFailed { operation: .TrashItem, .. })`.
+/// * `use_trash == false` -> permanent delete only; its failure propagates.
+pub fn ShellService.trash_item(
+    mut s: ShellService,
+    path: str
+    options: TrashOptions
+) -> Result<(), ShellError> {
+    let valid = match validate_shell_path(path.clone(), s.adapter.platform) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if options.use_trash {
+        s.adapter.calls.push(.TrashItem { path: valid.clone(), recursive: options.recursive })
+        match s.adapter.trash_error.clone() {
+            .None => return .Ok(()),
+            .Some(trash_message) => {
+                if !options.fallback_to_delete {
+                    return .Err(.AdapterFailed {
+                        operation: .TrashItem
+                        message: trash_message
+                    })
+                }
+                // Fall through to permanent delete.
+                let _ = trash_message
+            },
+        }
+    }
+    s.adapter.calls.push(.DeleteItem { path: valid, recursive: options.recursive })
+    match s.adapter.delete_error.clone() {
+        .Some(message) => .Err(.AdapterFailed { operation: .DeleteItem, message }),
+        .None => .Ok(()),
+    }
+}
+
+/// Compatibility alias matching VS Code's `moveItemToTrash` native host method.
+pub fn ShellService.move_item_to_trash(
+    mut s: ShellService,
+    path: str
+) -> Result<(), ShellError> {
+    s.trash_item(path, DEFAULT_TRASH_OPTIONS())
+}
+
+/// `IShellService.beep`: records a beep request; a beep failure is propagated.
+pub fn ShellService.beep(mut s: ShellService) -> Result<(), ShellError> {
+    s.adapter.calls.push(.Beep)
+    match s.adapter.beep_error.clone() {
+        .Some(message) => .Err(.AdapterFailed { operation: .Beep, message }),
+        .None => .Ok(()),
+    }
+}
+
+/// `IShellService.getShellEnv`: records the environment request and returns the adapter's
+/// modeled environment entries (or propagates its failure).
+pub fn ShellService.get_shell_env(
+    mut s: ShellService,
+) -> Result<Vec<ShellEnvEntry>, ShellError> {
+    s.adapter.calls.push(.GetShellEnv)
+    match s.adapter.shell_env_error.clone() {
+        .Some(message) => .Err(.AdapterFailed { operation: .GetShellEnv, message }),
+        .None => {
+            let out: Vec<ShellEnvEntry> = []
+            let i: u64 = 0
+            while i < s.adapter.shell_env.len() {
+                out.push(s.adapter.shell_env[i].clone())
+                i += 1
+            }
+            .Ok(out)
+        },
+    }
+}
+
+/// Looks up one environment variable in a `getShellEnv` result.
+pub fn shell_env_get(env: Vec<ShellEnvEntry>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < env.len() {
+        if env[i].name == name { return .Some(env[i].value.clone()) }
+        i += 1
+    }
+    .None
+}

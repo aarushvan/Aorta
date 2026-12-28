@@ -1,0 +1,308 @@
+/// Replace Preview: Code OSS v1.100.0 find/replace preview parity.
+///
+/// `match.blood` finds hits and computes each hit's replacement text in `Hit.with`; this module
+/// turns the hits of one file into a reviewable preview: one [[PreviewItem]] per hit with the
+/// exact matched text (`before`), the replacement (`after`) and a bounded UTF-8-safe same-line
+/// excerpt around it. Each item has its own `keep` toggle, so single replacements can be skipped
+/// while the rest of the file is still replaced. [[preview_apply_selected]] re-checks the
+/// preview's [[Stamp]] against the current text and splices only the kept items, left to right,
+/// so a stale buffer, an overlapping edit or a span that cuts a scalar is refused instead of
+/// guessed. [[preview_summary]] adds up files, hits and the net byte delta of what will apply.
+///
+/// Template unescaping follows Code OSS `ReplacePattern.parseReplaceString` (single pass):
+/// `\n` -> LF, `\r` -> CR, `\t` -> TAB and `\\` -> `\`. Any other `\x` stays literal, and a lone
+/// trailing backslash is kept. Because the pass is single, `\\n` is a literal backslash followed
+/// by `n`, not a newline. `$1` / `$name` / `$$` expansion stays in `regex.find` /
+/// `match.blood`; [[unescape_replace_template]] only decodes the escape sequences of the
+/// replacement template.
+namespace aorta.search
+
+/// Most bytes of same-line context kept before a hit in a [[PreviewItem]].
+priv const RP_LEAD: u64 = 24
+/// Most bytes of same-line context kept after a hit in a [[PreviewItem]].
+priv const RP_TAIL: u64 = 24
+
+/// One hit as it appears in a replace preview.
+pub struct PreviewItem {
+    /// Position of the hit in the file's `hits`, starting at 0. Pass this to
+    /// [[preview_toggle_hit]].
+    hit_index: u64
+    /// One-based line of the hit, as reported by the search.
+    line: u64
+    /// Start of the matched bytes in the previewed text.
+    lo: u64
+    /// End of the matched bytes in the previewed text.
+    hi: u64
+    /// Exact text that will be replaced: `text[lo..hi]`.
+    before: str
+    /// Replacement text (`Hit.with`).
+    after: str
+    /// At most 24 bytes of the same line directly before `lo`, starting on a UTF-8 scalar
+    /// boundary. Never contains the line break before the line.
+    prefix: str
+    /// At most 24 bytes of the same line directly after `hi`, ending on a UTF-8 scalar
+    /// boundary. Never contains the line ending after the line.
+    suffix: str
+    /// Whether this hit is part of the replacement. Toggled per hit.
+    keep: bool = true
+}
+
+/// All hits of one file, ready to review and apply.
+pub struct PreviewFile {
+    rel: str
+    path: str
+    /// Fingerprint of the exact text this preview was built from.
+    stamp: Stamp
+    /// One item per hit, in the order of `FileHits.hits`.
+    items: Vec<PreviewItem>
+    unsaved: bool = false
+}
+
+/// Totals for a set of previews. `net_bytes` counts kept hits only.
+@derive(Copy, Eq)
+pub struct PreviewSummary {
+    /// Previewed files, including files whose hits are all skipped.
+    files: u64
+    /// Files with at least one kept hit.
+    kept_files: u64
+    /// Hits across all files.
+    hits: u64
+    kept_hits: u64
+    skipped_hits: u64
+    /// Byte delta of the kept hits: sum of `after.len - before.len`.
+    net_bytes: i64
+}
+
+/// Decode `\n`, `\r`, `\t` and `\\` in a replacement template, like Code OSS
+/// `ReplacePattern.parseReplaceString`.
+///
+/// The scan is a single left-to-right pass over bytes. `\n` becomes LF, `\r` becomes CR, `\t`
+/// becomes TAB and `\\` becomes one backslash. Unknown escapes (`\x`, `\d`, `\$`, ...) are kept
+/// exactly as written, a trailing lone `\` is kept, and `\\n` becomes a literal backslash
+/// followed by `n` (not a newline). Non-ASCII bytes are copied untouched.
+pub fn unescape_replace_template(template: str) -> str {
+    let n = template.len()
+    if n == 0 { return "" }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if template.byte(i) == 92u8 && i + 1 < n {
+            let d = template.byte(i + 1)
+            if d == 92u8 || d == 110u8 || d == 114u8 || d == 116u8 {
+                let rep = if d == 92u8 { "\\" }
+                    else if d == 110u8 { "\n" }
+                    else if d == 114u8 { "\r" }
+                    else { "\t" }
+                out.push(template[from..i])
+                out.push(rep)
+                from = i + 2
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    out.push(template[from..n])
+    out
+}
+
+/// Start of the bounded same-line prefix before `lo`: at most `lead` bytes back, moved forward
+/// to a UTF-8 scalar boundary, and never before the last `\n` inside that window. `lo` must be
+/// a scalar boundary no greater than `text.len()`.
+priv fn rp_prefix_start(text: str, lo: u64, lead: u64) -> u64 {
+    let low = if lo > lead { lo - lead } else { 0u64 }
+    while low < lo && !text.is_char_boundary(low) { low += 1 }
+    let start = low
+    let i = low
+    while i < lo {
+        if text.byte(i) == 10u8 { start = i + 1 }
+        i += 1
+    }
+    start
+}
+
+/// End of the bounded same-line suffix after `hi`: at most `tail` bytes forward, never past the
+/// next line break, with the `\r` of a CRLF ending left out. `hi` must be a scalar boundary no
+/// greater than `text.len()`.
+priv fn rp_suffix_stop(text: str, hi: u64, tail: u64) -> u64 {
+    let nl = std.bytes.find_byte(text, hi, text.len(), 10u8)
+    let line_stop = if nl > hi && text.byte(nl - 1) == 13u8 { nl - 1 } else { nl }
+    if line_stop - hi <= tail { return line_stop }
+    text.floor_char_boundary(hi + tail)
+}
+
+/// Build a replace preview for `file` from `text` directly.
+///
+/// Each item gets `before = text[hit.lo..hit.hi]`, `after = hit.with`, and bounded same-line
+/// `prefix` / `suffix` excerpts (at most 24 bytes each, clamped on UTF-8 scalar boundaries and
+/// never crossing a line break). The preview is stamped with `Stamp.of(text)`, so a `FileHits`
+/// that carries a default (empty) or older stamp still previews what is in `text`; use
+/// [[build_replace_preview_checked]] when the hit offsets must be proven to belong to `text`.
+///
+/// Returns `.None` when a hit's span is reversed, past the end of `text`, or cuts through a
+/// UTF-8 scalar. Hits keep their order. Overlapping hits are kept visible here and refused by
+/// [[preview_apply_selected]] if they are both still kept.
+pub fn build_replace_preview(file: FileHits, text: str) -> Option<PreviewFile> {
+    let items: Vec<PreviewItem> = []
+    let n = text.len()
+    for i in 0..file.hits.len() {
+        let h = file.hits[i]
+        if h.lo > h.hi || h.hi > n { return .None }
+        if !text.is_char_boundary(h.lo) || !text.is_char_boundary(h.hi) { return .None }
+        let p = rp_prefix_start(text, h.lo, RP_LEAD)
+        let s = rp_suffix_stop(text, h.hi, RP_TAIL)
+        items.push(PreviewItem {
+            hit_index: i
+            line: h.line
+            lo: h.lo
+            hi: h.hi
+            before: text[h.lo..h.hi].clone()
+            after: h.with.clone()
+            prefix: text[p..h.lo].clone()
+            suffix: text[h.hi..s].clone()
+            keep: true
+        })
+    }
+    return .Some(PreviewFile {
+        rel: file.rel.clone()
+        path: file.path.clone()
+        stamp: Stamp.of(text)
+        items: move items
+        unsaved: file.unsaved
+    })
+}
+
+/// Strict [[build_replace_preview]]: `file.stamp` must fit `text` first.
+///
+/// A default empty stamp (`Stamp {}`, length 0 with an all-zero digest) never fits any text,
+/// not even empty text, so a `FileHits` that was not stamped for a replacement preview is
+/// refused here. A stamp of another text of the same length is refused too, because the digest
+/// is checked. On success the preview keeps `file.stamp` and is identical to the unchecked one.
+pub fn build_replace_preview_checked(file: FileHits, text: str) -> Option<PreviewFile> {
+    if !file.stamp.fits(text) { return .None }
+    build_replace_preview(file, text)
+}
+
+/// Flip `keep` on the item with the given `hit_index`.
+///
+/// Returns true when an item with that index exists and was toggled; an unknown index leaves
+/// the preview unchanged and returns false.
+pub fn preview_toggle_hit(mut pf: PreviewFile, hit_index: u64) -> bool {
+    for x in mut pf.items {
+        if x.hit_index == hit_index {
+            x.keep = !x.keep
+            return true
+        }
+    }
+    false
+}
+
+/// Set `keep` on every item of the preview, keeping all hits or skipping all of them.
+pub fn preview_set_all(mut pf: PreviewFile, keep: bool) {
+    for x in mut pf.items { x.keep = keep }
+}
+
+/// Apply only the kept items of `pf` to `text`.
+///
+/// Returns `.None` when `pf.stamp` does not fit `text` (the text changed since the preview, even
+/// in a length-preserving way), when a kept span is reversed, out of bounds or not on a UTF-8
+/// scalar boundary, or when two kept spans overlap (including a zero-length insertion inside a
+/// replaced span). Kept items are applied left to right regardless of their order in `pf.items`;
+/// insertions at the same offset keep their item order. Skipped hits leave `text` byte-identical.
+pub fn preview_apply_selected(pf: PreviewFile, text: str) -> Option<str> {
+    if !pf.stamp.fits(text) { return .None }
+    let chosen: Vec<Hit> = []
+    for it in pf.items {
+        if !it.keep { continue }
+        chosen.push(Hit {
+            lo: it.lo
+            hi: it.hi
+            line: it.line
+            excerpt: ""
+            at: 0
+            len: 0
+            with: it.after.clone()
+        })
+    }
+    chosen.sort_by { (a: Hit, b: Hit) -> Ordering => a.lo.cmp(b.lo) }
+    splice(text, chosen)
+}
+
+/// True when `pf` was not built from `current_text` (different length or different digest).
+pub fn preview_is_stale(pf: PreviewFile, current_text: str) -> bool {
+    !pf.stamp.fits(current_text)
+}
+
+/// Totals across `files`.
+///
+/// A file counts toward `kept_files` when at least one of its hits is kept; `hits` is the number
+/// of items over all files, `kept_hits` those with `keep == true`, and
+/// `skipped_hits = hits - kept_hits`. `net_bytes` is the byte change the kept hits will make:
+/// the sum of `after.len - before.len` as `i64` (grow is positive, shrink or deletion is
+/// negative). Skipped hits never contribute to `net_bytes`.
+pub fn preview_summary(files: [PreviewFile]) -> PreviewSummary {
+    let kept_files: u64 = 0
+    let hits: u64 = 0
+    let kept_hits: u64 = 0
+    let net: i64 = 0
+    for f in files {
+        let any_kept = false
+        for it in f.items {
+            hits += 1
+            if it.keep {
+                any_kept = true
+                kept_hits += 1
+                net += it.after.len().to_i64() - it.before.len().to_i64()
+            }
+        }
+        if any_kept { kept_files += 1 }
+    }
+    PreviewSummary {
+        files: files.len()
+        kept_files
+        hits
+        kept_hits
+        skipped_hits: hits - kept_hits
+        net_bytes: net
+    }
+}
+
+/// Copy `s` with the control characters that would break a row (`\n`, `\r`, `\t`) shown as
+/// two-character escapes. All other bytes, including a literal backslash, are copied as they are.
+priv fn rp_visible(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 || b == 9u8 {
+            out.push(s[from..i])
+            if b == 10u8 { out.push("\\n") }
+            else if b == 13u8 { out.push("\\r") }
+            else { out.push("\\t") }
+            from = i + 1
+        }
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// One-line rendering `line: prefix[-before-][+after+]suffix`, for example
+/// `3: one [-cat-][+dog+] sits`.
+///
+/// The removed text sits in `[-...-]` and the inserted text in `[+...+]`; a deletion renders
+/// as `[++]` and a zero-length insertion as `[--]`. `\n`, `\r` and `\t` inside any field are
+/// shown as `\n`, `\r`, `\t`, so the result is always a single line with no line break in it.
+pub fn format_preview_item(item: PreviewItem) -> str {
+    let out = ""
+    std.text.push_u64(mut out, item.line)
+    out.push(": ")
+    out.push(rp_visible(item.prefix))
+    out.push("[-")
+    out.push(rp_visible(item.before))
+    out.push("-][+")
+    out.push(rp_visible(item.after))
+    out.push("+]")
+    out.push(rp_visible(item.suffix))
+    out
+}

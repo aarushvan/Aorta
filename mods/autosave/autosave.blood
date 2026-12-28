@@ -1,0 +1,1105 @@
+/// Autosave scheduling for Aorta buffers.
+///
+/// The scheduler is pure state: the app reports edits, focus and window changes with its own
+/// monotonic time, calls `ready` once a frame, performs each returned write, and reports
+/// `complete`, `fail` or `mark_saved`. It never holds a file handle, timer, task or closure.
+/// Untitled and read-only buffers are never scheduled; revision numbers keep stale writes and
+/// stale completions from advancing newer state; failures retry with exponential backoff and a
+/// `.ReadOnly` failure stops retrying until the buffer is made writable again.
+namespace aorta.autosave
+
+pub const DEFAULT_DELAY_MS: u64 = 1_000
+pub const RETRY_BASE_MS: u64 = 1_000
+pub const RETRY_MAX_MS: u64 = 30_000
+const TIME_MAX: u64 = 18446744073709551615u64
+
+/// The words match `settings.json`'s `"autosave"`: `"off"`, `"delay"` and `"focus"`.
+@derive(Copy, Eq)
+pub enum Mode { Off, AfterDelay, OnFocusLoss }
+
+/// Why a write was requested.
+@derive(Copy, Eq)
+pub enum Trigger { Delay, FocusLost, WindowChanged, Retry }
+
+/// A save failure reported by the app. `.ReadOnly` stops retrying for that buffer.
+@derive(Copy, Eq)
+pub enum Failure { Io, Permission, ReadOnly, Conflict, Other }
+
+/// A write the app should perform now. `revision` is the exact snapshot requested; check
+/// `still_current` before writing if an edit may have happened since `ready`.
+@derive(Eq)
+pub struct Write {
+    pub buffer: u64
+    pub path: str
+    pub revision: u64
+    pub trigger: Trigger
+}
+
+@derive(Copy, Eq)
+pub struct Stats {
+    pub issued: u64
+    pub completed: u64
+    pub failed: u64
+    pub stale: u64
+}
+
+@derive(Copy, Eq)
+priv struct InFlight {
+    revision: u64
+    trigger: Trigger
+    target_changed: bool = false
+}
+
+priv struct Entry {
+    id: u64
+    path: Option<str>
+    read_only: bool
+    current: u64
+    saved: u64
+    last_edit_ms: u64
+    due_ms: Option<u64>
+    pending_trigger: Option<Trigger>
+    in_flight: Option<InFlight>
+    retry_at: Option<u64>
+    failures: u64
+    failure: Option<Failure>
+}
+
+/// Autosave state for every open buffer. Plain owned data; fits `std.Storable`.
+pub struct Autosave {
+    mode: Mode = .Off
+    delay_ms: u64 = DEFAULT_DELAY_MS
+    focused: bool = true
+    window: u64 = 0
+    entries: Vec<Entry> = []
+    issued: u64 = 0
+    completed: u64 = 0
+    failed: u64 = 0
+    stale: u64 = 0
+}
+
+pub fn Autosave.new() -> Autosave {
+    Autosave {}
+}
+
+pub fn Autosave.mode(s: Autosave) -> Mode { s.mode }
+pub fn Autosave.delay_ms(s: Autosave) -> u64 { s.delay_ms }
+pub fn Autosave.focused(s: Autosave) -> bool { s.focused }
+pub fn Autosave.window(s: Autosave) -> u64 { s.window }
+pub fn Autosave.len(s: Autosave) -> u64 { s.entries.len() }
+pub fn Autosave.stats(s: Autosave) -> Stats {
+    Stats { issued: s.issued, completed: s.completed, failed: s.failed, stale: s.stale }
+}
+
+/// Retry wait after `failures` consecutive failures: 1 s, 2 s, 4 s, 8 s, 16 s, then 30 s.
+pub fn retry_delay(failures: u64) -> u64 {
+    if failures == 0 { return 0 }
+    let d: u64 = RETRY_BASE_MS
+    let n: u64 = 1
+    while n < failures {
+        if d >= RETRY_MAX_MS { return RETRY_MAX_MS }
+        d = d * 2
+        n += 1
+    }
+    if d > RETRY_MAX_MS { RETRY_MAX_MS } else { d }
+}
+
+priv fn after(now_ms: u64, delta_ms: u64) -> u64 {
+    if now_ms > TIME_MAX - delta_ms { TIME_MAX } else { now_ms + delta_ms }
+}
+
+priv fn min_time(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn clean_path(path: Option<str>) -> Option<str> {
+    match path {
+        .Some(p) => if p.trim().is_empty() { .None } else { .Some(p.clone()) }
+        .None => .None
+    }
+}
+
+priv fn has_path(e: Entry) -> bool {
+    e.path.is_some()
+}
+
+priv fn index_of(s: Autosave, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if s.entries[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Register a buffer as clean at `revision`. `path: .None` (or blank) is untitled and is never
+/// autosaved. A read-only buffer is tracked but never scheduled.
+pub fn open(mut s: Autosave, id: u64, path: Option<str>, revision: u64, read_only: bool, now_ms: u64) -> bool {
+    let e = Entry {
+        id: id, path: clean_path(path), read_only: read_only
+        current: revision, saved: revision, last_edit_ms: now_ms
+        due_ms: .None, pending_trigger: .None, in_flight: .None
+        retry_at: .None, failures: 0, failure: .None
+    }
+    match index_of(s, id) {
+        .Some(i) => { s.entries[i] = e }
+        .None => { s.entries.push(e) }
+    }
+    true
+}
+
+/// Report an edit at `revision`. Revisions at or below the last seen one are ignored as stale.
+/// In `.AfterDelay` mode this schedules a write for `now_ms + delay_ms`; in the other modes the
+/// edit waits for focus loss or a window change.
+pub fn edit(mut s: Autosave, id: u64, revision: u64, now_ms: u64) -> bool {
+    let i = match index_of(s, id) { .Some(i) => i, .None => return false }
+    if revision <= s.entries[i].current { return false }
+    s.entries[i].current = revision
+    s.entries[i].last_edit_ms = now_ms
+    if s.mode == .AfterDelay {
+        s.entries[i].due_ms = .Some(after(now_ms, s.delay_ms))
+        s.entries[i].pending_trigger = .Some(.Delay)
+    } else {
+        s.entries[i].due_ms = .None
+        s.entries[i].pending_trigger = .None
+    }
+    true
+}
+
+/// Change the mode or delay. Calling it with the current values does nothing. Dirty buffers are
+/// rescheduled for the new mode; `.Off` clears pending schedules so nothing is written.
+pub fn configure(mut s: Autosave, mode: Mode, delay_ms: u64, now_ms: u64) {
+    if s.mode == mode && s.delay_ms == delay_ms { return }
+    let prev_mode = s.mode
+    s.mode = mode
+    s.delay_ms = delay_ms
+    let i: u64 = 0
+    while i < s.entries.len() {
+        let dirty = s.entries[i].current > s.entries[i].saved
+        let flying = s.entries[i].in_flight.is_some()
+        if !dirty {
+            s.entries[i].due_ms = .None
+            s.entries[i].pending_trigger = .None
+        } else if mode == .Off {
+            s.entries[i].due_ms = .None
+            s.entries[i].pending_trigger = .None
+        } else if mode == .AfterDelay {
+            if !flying {
+                let want = after(s.entries[i].last_edit_ms, delay_ms)
+                match s.entries[i].due_ms {
+                    .Some(old) if old <= want => {}
+                    _ => {
+                        s.entries[i].due_ms = .Some(want)
+                        s.entries[i].pending_trigger = .Some(.Delay)
+                    }
+                }
+            }
+        } else {
+            // OnFocusLoss: switching into this mode from another one clears delay-style
+            // schedules and waits for a real blur transition. A delay-only change while already
+            // in OnFocusLoss must keep a pending focus-loss save due now.
+            if prev_mode != .OnFocusLoss {
+                s.entries[i].due_ms = .None
+                s.entries[i].pending_trigger = .None
+            }
+        }
+        i += 1
+    }
+}
+
+/// Give a dirty eligible buffer a fresh due time for the current mode after it becomes saveable
+/// (path set, read-only cleared, manual save left newer edits).
+priv fn wake(mut s: Autosave, i: u64, now_ms: u64) {
+    let dirty = s.entries[i].current > s.entries[i].saved
+    if !dirty || s.mode == .Off {
+        s.entries[i].due_ms = .None
+        s.entries[i].pending_trigger = .None
+        return
+    }
+    match s.mode {
+        .AfterDelay => {
+            s.entries[i].due_ms = .Some(after(now_ms, s.delay_ms))
+            s.entries[i].pending_trigger = .Some(.Delay)
+        }
+        .OnFocusLoss => {
+            if !s.focused {
+                s.entries[i].due_ms = .Some(now_ms)
+                s.entries[i].pending_trigger = .Some(.FocusLost)
+            } else {
+                s.entries[i].due_ms = .None
+                s.entries[i].pending_trigger = .None
+            }
+        }
+        .Off => {
+            s.entries[i].due_ms = .None
+            s.entries[i].pending_trigger = .None
+        }
+    }
+}
+
+/// The app lost focus. In `.OnFocusLoss` and `.AfterDelay` modes every dirty eligible buffer
+/// becomes due now; `.Off` ignores it. Only the focused-to-blurred transition triggers.
+pub fn focus_lost(mut s: Autosave, now_ms: u64) {
+    if !s.focused { return }
+    s.focused = false
+    if s.mode == .Off { return }
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if s.entries[i].current > s.entries[i].saved && !s.entries[i].read_only && has_path(s.entries[i]) {
+            s.entries[i].due_ms = .Some(now_ms)
+            s.entries[i].pending_trigger = .Some(.FocusLost)
+        }
+        i += 1
+    }
+}
+
+/// The app regained focus. Pending due times are kept, so a save already requested by focus loss
+/// still happens on the next frame.
+pub fn focus_gained(mut s: Autosave, now_ms: u64) {
+    s.focused = true
+}
+
+/// The active window changed to `window`. The first change from the initial window 0 also counts.
+/// In `.OnFocusLoss` and `.AfterDelay` modes every dirty eligible buffer becomes due now.
+/// Returns whether the window actually changed.
+pub fn window_changed(mut s: Autosave, window: u64, now_ms: u64) -> bool {
+    if s.window == window { return false }
+    s.window = window
+    if s.mode == .Off { return true }
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if s.entries[i].current > s.entries[i].saved && !s.entries[i].read_only && has_path(s.entries[i]) {
+            match s.entries[i].due_ms {
+                .Some(old) => {
+                    s.entries[i].due_ms = .Some(min_time(old, now_ms))
+                    s.entries[i].pending_trigger = .Some(.WindowChanged)
+                }
+                .None => {
+                    s.entries[i].due_ms = .Some(now_ms)
+                    s.entries[i].pending_trigger = .Some(.WindowChanged)
+                }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Mark a buffer read-only or writable again. Making it read-only cancels its pending schedule.
+/// Making it writable clears failure/backoff state and schedules it again if still dirty.
+pub fn set_read_only(mut s: Autosave, id: u64, read_only: bool, now_ms: u64) -> bool {
+    let i = match index_of(s, id) { .Some(i) => i, .None => return false }
+    let was = s.entries[i].read_only
+    s.entries[i].read_only = read_only
+    if read_only {
+        s.entries[i].due_ms = .None
+        s.entries[i].pending_trigger = .None
+    } else if was {
+        s.entries[i].failure = .None
+        s.entries[i].failures = 0
+        s.entries[i].retry_at = .None
+        wake(mut s, i, now_ms)
+    }
+    true
+}
+
+/// Give an untitled buffer a path (Save As) or make it untitled again with `.None`. A newly
+/// titled dirty buffer is scheduled for the current mode.
+pub fn set_path(mut s: Autosave, id: u64, path: Option<str>, now_ms: u64) -> bool {
+    let i = match index_of(s, id) { .Some(i) => i, .None => return false }
+    let clean = clean_path(path)
+    let was_titled = has_path(s.entries[i])
+    let now_titled = clean.is_some()
+    if clean != s.entries[i].path {
+        if s.entries[i].in_flight is .Some(flight) {
+            // Retain the in-flight slot until the old write replies. A write for the new
+            // path may have the same revision, so the two must never be outstanding together.
+            s.entries[i].in_flight = .Some(InFlight { target_changed: true, ..flight })
+        }
+        s.entries[i].failure = .None
+        s.entries[i].failures = 0
+        s.entries[i].retry_at = .None
+    }
+    s.entries[i].path = clean
+    if !now_titled {
+        s.entries[i].due_ms = .None
+        s.entries[i].pending_trigger = .None
+    } else if !was_titled {
+        s.entries[i].due_ms = .None
+        s.entries[i].pending_trigger = .None
+        wake(mut s, i, now_ms)
+    } else if s.entries[i].due_ms.is_none() {
+        wake(mut s, i, now_ms)
+    }
+    true
+}
+
+/// Remove a closed buffer from scheduling. A completion reported later for it is stale.
+pub fn close(mut s: Autosave, id: u64) -> bool {
+    match index_of(s, id) {
+        .Some(i) => {
+            let j = i
+            while j + 1 < s.entries.len() {
+                s.entries[j] = s.entries[j + 1].clone()
+                j += 1
+            }
+            s.entries.truncate(s.entries.len() - 1)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Whether `revision` is still the latest revision and any in-flight write still targets the
+/// current path. Check immediately before performing a queued write.
+pub fn still_current(s: Autosave, id: u64, revision: u64) -> bool {
+    match index_of(s, id) {
+        .Some(i) => {
+            if s.entries[i].current != revision { return false }
+            match s.entries[i].in_flight {
+                .Some(flight) => !flight.target_changed
+                .None => true
+            }
+        }
+        .None => false
+    }
+}
+
+/// Collect the writes due at `now_ms`, in buffer registration order. Issuing a write marks that
+/// buffer in flight; further frames return nothing for it until `complete` or `fail`.
+pub fn ready(mut s: Autosave, now_ms: u64) -> Vec<Write> {
+    let none: Vec<u64> = []
+    ready_excluding(mut s, now_ms, none)
+}
+
+/// Like `ready`, but skips `excluded` buffer ids before issuing anything. Excluded buffers keep
+/// their due time, retry state, and failures untouched and are never marked in flight.
+pub fn ready_excluding(mut s: Autosave, now_ms: u64, excluded: Vec<u64>) -> Vec<Write> {
+    let out: Vec<Write> = []
+    if s.mode == .Off { return out }
+    let i: u64 = 0
+    while i < s.entries.len() {
+        let e = s.entries[i]
+        let can = e.current > e.saved && !e.read_only && e.in_flight.is_none()
+            && has_path(e) && !excluded_contains(excluded, e.id)
+        if can {
+            match e.due_ms {
+                .Some(due) => if due > now_ms { can = false }
+                .None => { can = false }
+            }
+        }
+        if can {
+            match e.retry_at {
+                .Some(rt) => if rt > now_ms { can = false }
+                .None => {}
+            }
+        }
+        if can {
+            let rev = e.current
+            let trigger = if e.retry_at.is_some() && e.failures > 0 { Trigger.Retry } else { e.pending_trigger.unwrap_or(.Delay) }
+            let path = match e.path {
+                .Some(p) => p.clone()
+                .None => ""
+            }
+            let id = e.id
+            s.entries[i].in_flight = .Some(InFlight { revision: rev, trigger: trigger })
+            s.entries[i].due_ms = .None
+            s.entries[i].pending_trigger = .None
+            s.issued += 1
+            out.push(Write { buffer: id, path: path, revision: rev, trigger: trigger })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn excluded_contains(ids: Vec<u64>, id: u64) -> bool {
+    for k in 0..ids.len() {
+        if ids[k] == id { return true }
+    }
+    false
+}
+
+/// Report that the autosave write of `revision` reached its file. Only the in-flight revision is
+/// accepted; anything else is stale and changes nothing. Edits newer than `revision` stay dirty
+/// and are scheduled as a follow-up.
+pub fn complete(mut s: Autosave, id: u64, revision: u64, now_ms: u64) -> bool {
+    let i = match index_of(s, id) { .Some(i) => i, .None => { s.stale += 1; return false } }
+    let flight = match s.entries[i].in_flight {
+        .Some(f) => f
+        .None => { s.stale += 1; return false }
+    }
+    if flight.revision != revision {
+        s.stale += 1
+        return false
+    }
+    s.entries[i].in_flight = .None
+    if flight.target_changed { s.stale += 1; return false }
+    if revision > s.entries[i].saved && revision <= s.entries[i].current {
+        s.entries[i].saved = revision
+    }
+    s.entries[i].failure = .None
+    s.entries[i].failures = 0
+    s.entries[i].retry_at = .None
+    s.completed += 1
+    if s.entries[i].current > s.entries[i].saved {
+        if s.mode == .AfterDelay {
+            if s.entries[i].due_ms.is_none() {
+                s.entries[i].due_ms = .Some(after(now_ms, s.delay_ms))
+            }
+            if s.entries[i].pending_trigger.is_none() {
+                s.entries[i].pending_trigger = .Some(.Delay)
+            }
+        } else if s.mode == .OnFocusLoss {
+            if s.entries[i].due_ms.is_none() && !s.focused {
+                s.entries[i].due_ms = .Some(now_ms)
+                s.entries[i].pending_trigger = .Some(.FocusLost)
+            }
+        } else {
+            s.entries[i].due_ms = .None
+            s.entries[i].pending_trigger = .None
+        }
+    } else {
+        s.entries[i].due_ms = .None
+        s.entries[i].pending_trigger = .None
+    }
+    true
+}
+
+/// Report that the autosave write of `revision` failed. Only the in-flight revision is accepted.
+/// The buffer stays dirty. `.ReadOnly` marks it read-only and stops retries; every other kind
+/// retries no earlier than the exponential backoff from `now_ms`.
+pub fn write_failed(mut s: Autosave, id: u64, revision: u64, kind: Failure, now_ms: u64) -> bool {
+    let i = match index_of(s, id) { .Some(i) => i, .None => { s.stale += 1; return false } }
+    let flight = match s.entries[i].in_flight {
+        .Some(f) => f
+        .None => { s.stale += 1; return false }
+    }
+    if flight.revision != revision {
+        s.stale += 1
+        return false
+    }
+    s.entries[i].in_flight = .None
+    if flight.target_changed { s.stale += 1; return false }
+    s.entries[i].failure = .Some(kind)
+    s.entries[i].failures += 1
+    s.failed += 1
+    if s.entries[i].current <= s.entries[i].saved {
+        s.entries[i].failure = .None
+        s.entries[i].failures = 0
+        s.entries[i].retry_at = .None
+        s.entries[i].due_ms = .None
+        s.entries[i].pending_trigger = .None
+        return true
+    }
+    if kind == .ReadOnly {
+        s.entries[i].read_only = true
+        s.entries[i].retry_at = .None
+        s.entries[i].due_ms = .None
+        s.entries[i].pending_trigger = .None
+        return true
+    }
+    s.entries[i].retry_at = .Some(after(now_ms, retry_delay(s.entries[i].failures)))
+    s.entries[i].pending_trigger = .Some(.Retry)
+    if s.entries[i].due_ms.is_none() {
+        s.entries[i].due_ms = .Some(now_ms)
+    }
+    true
+}
+
+/// Tell the scheduler a manual save (Ctrl+S) wrote `revision`. Advances the saved revision,
+/// clears failure state and cancels a pending or in-flight autosave that is no longer newer.
+/// Edits newer than `revision` stay dirty and are scheduled again.
+pub fn mark_saved(mut s: Autosave, id: u64, revision: u64, now_ms: u64) -> bool {
+    let i = match index_of(s, id) { .Some(i) => i, .None => return false }
+    let cur = s.entries[i].current
+    let saw = if revision >= cur { cur } else { revision }
+    // A report at or below the already-saved revision cannot describe newer edits; leaving
+    // failure and retry backoff untouched keeps a stale manual save from bypassing it.
+    if saw <= s.entries[i].saved { return true }
+    if saw > s.entries[i].saved { s.entries[i].saved = saw }
+    s.entries[i].failure = .None
+    s.entries[i].failures = 0
+    s.entries[i].retry_at = .None
+    match s.entries[i].in_flight {
+        .Some(f) => if f.revision <= s.entries[i].saved { s.entries[i].in_flight = .None }
+        .None => {}
+    }
+    let in_flight_covers_current = match s.entries[i].in_flight {
+        .Some(f) => f.revision >= s.entries[i].current
+        .None => false
+    }
+    if s.entries[i].current <= s.entries[i].saved {
+        s.entries[i].due_ms = .None
+        s.entries[i].pending_trigger = .None
+        s.entries[i].in_flight = .None
+    } else if s.entries[i].due_ms.is_none() && !in_flight_covers_current {
+        wake(mut s, i, now_ms)
+    }
+    true
+}
+
+// ---- accessors ----
+
+pub fn Autosave.is_read_only(s: Autosave, id: u64) -> bool {
+    match index_of(s, id) {
+        .Some(i) => s.entries[i].read_only
+        .None => false
+    }
+}
+
+pub fn Autosave.revision(s: Autosave, id: u64) -> Option<u64> {
+    match index_of(s, id) {
+        .Some(i) => .Some(s.entries[i].current)
+        .None => .None
+    }
+}
+
+pub fn Autosave.saved_revision(s: Autosave, id: u64) -> Option<u64> {
+    match index_of(s, id) {
+        .Some(i) => .Some(s.entries[i].saved)
+        .None => .None
+    }
+}
+
+pub fn Autosave.is_dirty(s: Autosave, id: u64) -> bool {
+    match index_of(s, id) {
+        .Some(i) => s.entries[i].current > s.entries[i].saved
+        .None => false
+    }
+}
+
+pub fn Autosave.is_in_flight(s: Autosave, id: u64) -> bool {
+    match index_of(s, id) {
+        .Some(i) => s.entries[i].in_flight.is_some()
+        .None => false
+    }
+}
+
+pub fn Autosave.due_at(s: Autosave, id: u64) -> Option<u64> {
+    match index_of(s, id) {
+        .Some(i) => s.entries[i].due_ms
+        .None => .None
+    }
+}
+
+pub fn Autosave.retry_at(s: Autosave, id: u64) -> Option<u64> {
+    match index_of(s, id) {
+        .Some(i) => s.entries[i].retry_at
+        .None => .None
+    }
+}
+
+pub fn Autosave.failures(s: Autosave, id: u64) -> u64 {
+    match index_of(s, id) {
+        .Some(i) => s.entries[i].failures
+        .None => 0
+    }
+}
+
+pub fn Autosave.last_failure(s: Autosave, id: u64) -> Option<Failure> {
+    match index_of(s, id) {
+        .Some(i) => s.entries[i].failure
+        .None => .None
+    }
+}
+
+// ---- tests ----
+
+priv fn needs_storable<T: std.Storable>() {}
+
+test "new state is off, empty and satisfies std.Storable" {
+    needs_storable<Autosave>()
+    needs_storable<Write>()
+    needs_storable<Stats>()
+    let s = Autosave.new()
+    assert s.mode() == .Off
+    assert s.delay_ms() == DEFAULT_DELAY_MS
+    assert s.focused()
+    assert s.window() == 0
+    assert s.len() == 0
+    let copy = s.clone()
+    assert copy.len() == 0
+    let st = s.stats()
+    assert st == Stats { issued: 0, completed: 0, failed: 0, stale: 0 }
+}
+
+test "off mode never writes on delay, focus loss or window change" {
+    let s = Autosave.new()
+    assert open(mut s, 1, .Some("a.blood"), 0, false, 0)
+    assert edit(mut s, 1, 1, 10)
+    assert ready(mut s, 100_000).len() == 0
+    focus_lost(mut s, 100_000)
+    assert ready(mut s, 100_000).len() == 0
+    assert window_changed(mut s, 1, 100_000)
+    assert ready(mut s, 100_001).len() == 0
+    assert s.is_dirty(1)
+    assert s.stats().issued == 0
+}
+
+test "after-delay waits for the delay and each edit restarts it" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 500, 0)
+    assert open(mut s, 1, .Some("a.blood"), 0, false, 0)
+    assert edit(mut s, 1, 1, 100)
+    assert ready(mut s, 599).len() == 0
+    assert edit(mut s, 1, 2, 400)
+    assert ready(mut s, 899).len() == 0
+    let w = ready(mut s, 900)
+    assert w.len() == 1
+    assert w[0].buffer == 1 && w[0].path == "a.blood" && w[0].revision == 2 && w[0].trigger == .Delay
+    assert s.is_in_flight(1)
+    assert ready(mut s, 901).len() == 0
+}
+
+test "zero delay writes on the next frame but never within the same ready call twice" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 0, 0)
+    assert open(mut s, 3, .Some("z.txt"), 10, false, 0)
+    assert edit(mut s, 3, 11, 50)
+    let w = ready(mut s, 50)
+    assert w.len() == 1 && w[0].revision == 11
+    assert ready(mut s, 50).len() == 0
+}
+
+test "focus loss triggers only focus-loss and delay modes, once per transition" {
+    let s = Autosave.new()
+    configure(mut s, .OnFocusLoss, 1000, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 1, 10)
+    assert ready(mut s, 5000).len() == 0
+    focus_lost(mut s, 5000)
+    let w = ready(mut s, 5000)
+    assert w.len() == 1 && w[0].trigger == .FocusLost && w[0].revision == 1
+    assert complete(mut s, 1, 1, 5000)
+    assert edit(mut s, 1, 2, 5100)
+    focus_gained(mut s, 5200)
+    assert ready(mut s, 9000).len() == 0
+    focus_lost(mut s, 9000)
+    assert ready(mut s, 9000)[0].trigger == .FocusLost
+
+    let d = Autosave.new()
+    configure(mut d, .AfterDelay, 1000, 0)
+    assert open(mut d, 1, .Some("a"), 0, false, 0)
+    assert edit(mut d, 1, 1, 10)
+    focus_lost(mut d, 100)
+    let dw = ready(mut d, 100)
+    assert dw.len() == 1 && dw[0].trigger == .FocusLost
+}
+
+test "repeated focus-lost calls while already blurred do not re-trigger pending edits" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 1000, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    focus_lost(mut s, 100)
+    assert edit(mut s, 1, 1, 200)
+    focus_lost(mut s, 250)
+    assert s.due_at(1) == .Some(1200)
+    assert ready(mut s, 250).len() == 0
+}
+
+test "window change triggers a save in focus and delay modes and ignores the same window" {
+    let s = Autosave.new()
+    configure(mut s, .OnFocusLoss, 1000, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 1, 0)
+    assert !window_changed(mut s, 0, 50)
+    assert ready(mut s, 50).len() == 0
+    assert window_changed(mut s, 7, 60)
+    assert window_changed(mut s, 7, 70) == false
+    let w = ready(mut s, 70)
+    assert w.len() == 1 && w[0].trigger == .WindowChanged
+    assert complete(mut s, 1, 1, 70)
+    assert edit(mut s, 1, 2, 80)
+    assert window_changed(mut s, 8, 90)
+    assert ready(mut s, 90)[0].trigger == .WindowChanged
+
+    let d = Autosave.new()
+    configure(mut d, .AfterDelay, 60_000, 0)
+    assert open(mut d, 1, .Some("a"), 0, false, 0)
+    assert edit(mut d, 1, 1, 0)
+    assert window_changed(mut d, 1, 10)
+    assert ready(mut d, 10).len() == 1
+}
+
+test "untitled and blank-path buffers never write until they get a path" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 100, 0)
+    assert open(mut s, 1, .None, 0, false, 0)
+    assert open(mut s, 2, .Some("   "), 0, false, 0)
+    assert edit(mut s, 1, 1, 0)
+    assert edit(mut s, 2, 5, 0)
+    focus_lost(mut s, 500)
+    assert ready(mut s, 500).len() == 0
+    assert s.is_dirty(1) && !s.is_in_flight(1)
+    focus_gained(mut s, 600)
+    assert set_path(mut s, 1, .Some("named.blood"), 600)
+    assert ready(mut s, 699).len() == 0
+    let w = ready(mut s, 700)
+    assert w.len() == 1 && w[0].buffer == 1 && w[0].path == "named.blood"
+    assert set_path(mut s, 2, .None, 700)
+    assert s.due_at(2) is .None
+}
+
+test "read-only buffers are skipped and a ReadOnly failure stops retries" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 100, 0)
+    assert open(mut s, 1, .Some("ro.txt"), 0, true, 0)
+    assert edit(mut s, 1, 1, 0)
+    focus_lost(mut s, 1000)
+    assert ready(mut s, 1000).len() == 0
+    assert set_read_only(mut s, 1, false, 1000)
+    assert ready(mut s, 1099).len() == 0
+    let w = ready(mut s, 1100)
+    assert w.len() == 1
+    assert write_failed(mut s, 1, 1, .ReadOnly, 1100)
+    assert s.is_read_only(1)
+    assert s.failures(1) == 1 && s.retry_at(1) is .None
+    assert ready(mut s, 10_000_000).len() == 0
+    focus_lost(mut s, 10_000_000)
+    assert ready(mut s, 10_000_000).len() == 0
+    assert window_changed(mut s, 2, 10_000_000)
+    assert ready(mut s, 10_000_000).len() == 0
+    focus_gained(mut s, 10_000_001)
+    assert set_read_only(mut s, 1, false, 10_000_001)
+    assert s.failures(1) == 0 && s.last_failure(1) is .None
+    assert ready(mut s, 10_000_100).len() == 0
+    assert ready(mut s, 10_000_101).len() == 1
+}
+
+test "completion accepts only the matching in-flight revision and ignores stale reports" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 100, 0)
+    assert open(mut s, 1, .Some("a"), 5, false, 0)
+    assert edit(mut s, 1, 6, 0)
+    assert ready(mut s, 100)[0].revision == 6
+    assert !complete(mut s, 1, 5, 100)
+    assert s.is_in_flight(1) && s.is_dirty(1)
+    assert s.stats().stale == 1
+    assert complete(mut s, 1, 6, 100)
+    assert !s.is_dirty(1) && !s.is_in_flight(1)
+    assert s.saved_revision(1) == .Some(6)
+    assert !complete(mut s, 1, 6, 101)
+    assert s.stats().stale == 2 && s.stats().completed == 1
+}
+
+test "an edit during an in-flight write keeps the newer revision dirty for a follow-up" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 100, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 10, 0)
+    assert ready(mut s, 100)[0].revision == 10
+    assert edit(mut s, 1, 11, 150)
+    assert ready(mut s, 160).len() == 0
+    assert complete(mut s, 1, 10, 160)
+    assert s.saved_revision(1) == .Some(10) && s.revision(1) == .Some(11)
+    assert s.is_dirty(1)
+    assert ready(mut s, 249).len() == 0
+    let w = ready(mut s, 250)
+    assert w.len() == 1 && w[0].revision == 11 && w[0].trigger == .Delay
+    assert complete(mut s, 1, 11, 250)
+    assert !s.is_dirty(1)
+}
+
+test "a stale completion for an old revision cannot clear a newer in-flight save" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 0, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 1, 0)
+    assert ready(mut s, 0)[0].revision == 1
+    assert edit(mut s, 1, 2, 0)
+    assert complete(mut s, 1, 1, 0)
+    assert ready(mut s, 0)[0].revision == 2
+    assert !complete(mut s, 1, 1, 0)
+    assert s.is_in_flight(1) && s.saved_revision(1) == .Some(1)
+    assert complete(mut s, 1, 2, 0)
+    assert !s.is_dirty(1)
+}
+
+test "failure backs off exponentially and success resets the failure count" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 0, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 1, 0)
+    assert ready(mut s, 0)[0].revision == 1
+    assert write_failed(mut s, 1, 1, .Io, 1000)
+    assert s.last_failure(1) == .Some(.Io)
+    assert s.failures(1) == 1 && s.retry_at(1) == .Some(2000)
+    assert ready(mut s, 1999).len() == 0
+    assert ready(mut s, 2000)[0].trigger == .Retry
+    assert write_failed(mut s, 1, 1, .Permission, 2000)
+    assert s.failures(1) == 2 && s.retry_at(1) == .Some(4000)
+    assert ready(mut s, 3999).len() == 0
+    assert ready(mut s, 4000).len() == 1
+    assert complete(mut s, 1, 1, 4000)
+    assert s.failures(1) == 0 && s.retry_at(1) is .None
+    assert s.last_failure(1) is .None
+    assert !s.is_dirty(1)
+}
+
+test "retry delay is capped and handles overflow" {
+    assert retry_delay(0) == 0
+    assert retry_delay(1) == 1000
+    assert retry_delay(2) == 2000
+    assert retry_delay(3) == 4000
+    assert retry_delay(4) == 8000
+    assert retry_delay(5) == 16_000
+    assert retry_delay(6) == 30_000
+    assert retry_delay(100) == 30_000
+    assert retry_delay(1_000_000) == 30_000
+}
+
+test "new edits, focus loss and window changes cannot bypass a retry backoff" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 0, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 1, 0)
+    assert ready(mut s, 0).len() == 1
+    assert write_failed(mut s, 1, 1, .Io, 0)
+    assert s.retry_at(1) == .Some(1000)
+    assert edit(mut s, 1, 2, 10)
+    assert ready(mut s, 10).len() == 0
+    focus_lost(mut s, 20)
+    assert ready(mut s, 20).len() == 0
+    focus_gained(mut s, 30)
+    assert window_changed(mut s, 5, 40)
+    assert ready(mut s, 999).len() == 0
+    let w = ready(mut s, 1000)
+    assert w.len() == 1 && w[0].revision == 2 && w[0].trigger == .Retry
+    assert write_failed(mut s, 1, 2, .Io, 1000)
+    assert s.retry_at(1) == .Some(3000)
+    assert ready(mut s, 2000).len() == 0
+    assert ready(mut s, 3000).len() == 1
+}
+
+test "a read-only flag set while in flight suppresses the retry after a failure" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 0, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 1, 0)
+    assert ready(mut s, 0).len() == 1
+    assert set_read_only(mut s, 1, true, 1)
+    assert write_failed(mut s, 1, 1, .Io, 1)
+    assert ready(mut s, 100_000).len() == 0
+}
+
+test "configure reschedules for the new mode and is a no-op for equal values" {
+    let s = Autosave.new()
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert open(mut s, 2, .Some("b"), 0, false, 0)
+    assert edit(mut s, 1, 1, 100)
+    assert edit(mut s, 2, 1, 200)
+    configure(mut s, .AfterDelay, 500, 0)
+    assert s.due_at(1) == .Some(600) && s.due_at(2) == .Some(700)
+    assert edit(mut s, 1, 2, 300)
+    assert s.due_at(1) == .Some(800)
+    configure(mut s, .AfterDelay, 500, 400)
+    assert s.due_at(1) == .Some(800)
+    configure(mut s, .OnFocusLoss, 500, 400)
+    assert s.due_at(1) is .None && s.due_at(2) is .None
+    assert ready(mut s, 10_000).len() == 0
+    configure(mut s, .AfterDelay, 500, 400)
+    assert s.due_at(1) == .Some(800) && s.due_at(2) == .Some(700)
+    configure(mut s, .Off, 500, 400)
+    assert s.due_at(1) is .None
+    assert ready(mut s, 10_000).len() == 0
+    configure(mut s, .AfterDelay, 500, 400)
+    let w = ready(mut s, 1000)
+    assert w.len() == 2 && w[0].buffer == 1 && w[1].buffer == 2
+}
+
+test "configure while in flight lets the write finish and follows the new mode" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 0, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 1, 0)
+    assert ready(mut s, 0).len() == 1
+    assert edit(mut s, 1, 2, 0)
+    configure(mut s, .Off, 0, 0)
+    assert complete(mut s, 1, 1, 0)
+    assert s.is_dirty(1) && s.due_at(1) is .None
+    assert ready(mut s, 100).len() == 0
+    configure(mut s, .OnFocusLoss, 0, 100)
+    assert ready(mut s, 100).len() == 0
+    focus_lost(mut s, 200)
+    let w = ready(mut s, 200)
+    assert w.len() == 1 && w[0].revision == 2 && w[0].trigger == .FocusLost
+}
+
+test "manual save clears pending and in-flight autosave and keeps newer edits dirty" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 100, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 1, 0)
+    assert mark_saved(mut s, 1, 1, 5)
+    assert !s.is_dirty(1) && s.due_at(1) is .None
+    assert ready(mut s, 100).len() == 0
+
+    assert edit(mut s, 1, 2, 200)
+    assert ready(mut s, 300)[0].revision == 2
+    assert mark_saved(mut s, 1, 2, 310)
+    assert !s.is_in_flight(1) && !s.is_dirty(1)
+    assert !complete(mut s, 1, 2, 320)
+    assert s.stats().stale == 1
+
+    assert edit(mut s, 1, 3, 400)
+    assert ready(mut s, 500)[0].revision == 3
+    assert edit(mut s, 1, 4, 510)
+    assert mark_saved(mut s, 1, 3, 520)
+    assert !s.is_in_flight(1) && s.is_dirty(1)
+    assert s.saved_revision(1) == .Some(3)
+    assert s.due_at(1) == .Some(610)
+    let w = ready(mut s, 610)
+    assert w.len() == 1 && w[0].revision == 4
+}
+
+test "stale edit events are ignored" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 100, 0)
+    assert open(mut s, 1, .Some("a"), 5, false, 0)
+    assert !edit(mut s, 1, 5, 0)
+    assert !edit(mut s, 1, 4, 0)
+    assert s.due_at(1) is .None
+    assert edit(mut s, 1, 6, 10)
+    assert s.due_at(1) == .Some(110)
+    assert !edit(mut s, 1, 3, 20)
+    assert s.due_at(1) == .Some(110)
+    assert !edit(mut s, 99, 1, 20)
+    assert s.revision(1) == .Some(6)
+}
+
+test "stale failures are ignored and do not disturb the active save" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 0, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 1, 0)
+    assert ready(mut s, 0)[0].revision == 1
+    assert !write_failed(mut s, 1, 2, .Io, 10)
+    assert s.is_in_flight(1) && s.failures(1) == 0
+    assert !write_failed(mut s, 9, 1, .Io, 10)
+    assert write_failed(mut s, 1, 1, .Io, 10)
+    assert !s.is_in_flight(1) && s.failures(1) == 1
+    assert s.stats().stale == 2 && s.stats().failed == 1
+}
+
+test "configure in OnFocusLoss mode with only a delay change keeps pending focus-loss saves due" {
+    let s = Autosave.new()
+    configure(mut s, .OnFocusLoss, 1000, 0)
+    assert open(mut s, 1, .Some("a.blood"), 0, false, 0)
+    assert edit(mut s, 1, 1, 10)
+    focus_lost(mut s, 20)
+    assert s.due_at(1) == .Some(20)
+    configure(mut s, .OnFocusLoss, 250, 30)
+    assert s.delay_ms() == 250
+    assert s.due_at(1) == .Some(20)
+    let w = ready(mut s, 30)
+    assert w.len() == 1 && w[0].revision == 1 && w[0].trigger == .FocusLost
+
+    // Switching into OnFocusLoss from AfterDelay still clears delay schedules instead of
+    // synthesizing a focus-loss save.
+    let t = Autosave.new()
+    configure(mut t, .AfterDelay, 100, 0)
+    assert open(mut t, 1, .Some("b.blood"), 0, false, 0)
+    assert edit(mut t, 1, 1, 0)
+    assert t.due_at(1) == .Some(100)
+    configure(mut t, .OnFocusLoss, 100, 50)
+    assert t.due_at(1) is .None
+    assert ready(mut t, 100_000).len() == 0
+}
+
+test "mark_saved at the already-saved revision keeps failure backoff for newer edits" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 100, 0)
+    assert open(mut s, 1, .Some("a.blood"), 5, false, 0)
+    assert edit(mut s, 1, 6, 0)
+    assert ready(mut s, 100)[0].revision == 6
+    assert write_failed(mut s, 1, 6, .Io, 100)
+    assert s.last_failure(1) == .Some(.Io)
+    assert s.failures(1) == 1 && s.retry_at(1) == .Some(1100)
+    assert mark_saved(mut s, 1, 5, 200)
+    assert s.saved_revision(1) == .Some(5)
+    assert s.last_failure(1) == .Some(.Io)
+    assert s.failures(1) == 1 && s.retry_at(1) == .Some(1100)
+    assert s.due_at(1) == .Some(100)
+    assert ready(mut s, 1099).len() == 0
+    let w = ready(mut s, 1100)
+    assert w.len() == 1 && w[0].revision == 6 && w[0].trigger == .Retry
+    assert complete(mut s, 1, 6, 1100)
+    assert s.failures(1) == 0 && s.retry_at(1) is .None && !s.is_dirty(1)
+}
+
+test "close removes a buffer and a later completion or edit is rejected" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 0, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 1, 0)
+    assert ready(mut s, 0).len() == 1
+    assert close(mut s, 1)
+    assert !close(mut s, 1)
+    assert s.len() == 0
+    assert !complete(mut s, 1, 1, 0)
+    assert !edit(mut s, 1, 2, 0)
+    assert !still_current(s, 1, 1)
+}
+
+test "due and retry times saturate instead of wrapping" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 500, 0)
+    let late = TIME_MAX - 100
+    assert open(mut s, 1, .Some("a"), 0, false, late)
+    assert edit(mut s, 1, 1, late)
+    assert s.due_at(1) == .Some(TIME_MAX)
+    assert ready(mut s, late).len() == 0
+    assert ready(mut s, TIME_MAX)[0].revision == 1
+    assert write_failed(mut s, 1, 1, .Io, TIME_MAX)
+    assert s.retry_at(1) == .Some(TIME_MAX)
+    assert ready(mut s, TIME_MAX).len() == 1
+}
+
+test "still_current distinguishes the requested snapshot from a newer revision" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 0, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 7, 0)
+    let w = ready(mut s, 0)
+    assert still_current(s, 1, w[0].revision)
+    assert edit(mut s, 1, 8, 0)
+    assert !still_current(s, w[0].buffer, w[0].revision)
+}
+
+test "focus loss while a write is in flight still saves the newer edit promptly" {
+    let s = Autosave.new()
+    configure(mut s, .OnFocusLoss, 1000, 0)
+    assert open(mut s, 1, .Some("a"), 0, false, 0)
+    assert edit(mut s, 1, 1, 0)
+    focus_lost(mut s, 10)
+    assert ready(mut s, 10)[0].revision == 1
+    assert edit(mut s, 1, 2, 20)
+    focus_lost(mut s, 30)
+    assert complete(mut s, 1, 1, 30)
+    assert s.is_dirty(1)
+    let w = ready(mut s, 30)
+    assert w.len() == 1 && w[0].revision == 2 && w[0].trigger == .FocusLost
+    assert complete(mut s, 1, 2, 30)
+    assert !s.is_dirty(1)
+}
+
+test "multiple buffers are independent and issued in registration order" {
+    let s = Autosave.new()
+    configure(mut s, .AfterDelay, 100, 0)
+    assert open(mut s, 5, .Some("five"), 0, false, 0)
+    assert open(mut s, 2, .Some("two"), 0, false, 0)
+    assert open(mut s, 9, .None, 0, false, 0)
+    assert edit(mut s, 5, 1, 0)
+    assert edit(mut s, 2, 1, 50)
+    assert edit(mut s, 9, 1, 0)
+    let w = ready(mut s, 100)
+    assert w.len() == 1 && w[0].buffer == 5
+    assert write_failed(mut s, 5, 1, .Io, 100)
+    let w2 = ready(mut s, 150)
+    assert w2.len() == 1 && w2[0].buffer == 2
+    assert ready(mut s, 1099).len() == 0
+    let w3 = ready(mut s, 1100)
+    assert w3.len() == 1 && w3[0].buffer == 5 && w3[0].trigger == .Retry
+    assert complete(mut s, 2, 1, 1100)
+    assert complete(mut s, 5, 1, 1100)
+    assert s.is_dirty(5) == false && !s.is_dirty(2) && s.is_dirty(9)
+}

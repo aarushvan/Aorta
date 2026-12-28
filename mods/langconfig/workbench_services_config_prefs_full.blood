@@ -1,0 +1,3498 @@
+/// Headless, pure port of VS Code 1.151.0 workbench configuration and preferences services.
+///
+/// Covered upstream files:
+///   - `workbench/services/configuration/common/configurationModels.ts`
+///   - `workbench/services/configuration/common/configurationEditing.ts`
+///   - `workbench/services/configuration/common/experimentalSettings.ts`
+///   - `workbench/services/configuration/common/managedSettingsPresentation.ts`
+///   - `workbench/services/configuration/browser/configuration.ts` (DefaultConfiguration cache)
+///   - `workbench/services/preferences/common/preferencesValidation.ts`
+///   - `workbench/services/preferences/common/preferencesModels.ts` (DefaultSettings grouping)
+///   - `workbench/services/preferences/common/preferencesEditorInput.ts` (SplitSettingsEditorInput)
+///   - `workbench/services/preferences/common/preferences.ts` (options/target resources)
+///   - `workbench/services/preferences/browser/preferencesService.ts` (headless routing)
+///   - `workbench/services/preferences/browser/keybindingsEditorModel.ts`
+///
+/// All state is owned `std.Storable` data. No filesystem, DOM, clipboard, globals, network,
+/// clocks or callbacks are used: observable effects are returned or recorded in value fields.
+/// Copyright (c) Microsoft Corporation. MIT License.
+namespace aorta.langconfig
+
+// ===========================================================================
+// JSON value model (shared by configuration and preferences validation)
+// ===========================================================================
+
+@derive(Eq, Show)
+pub enum WscpJson {
+    Null
+    Undef
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Arr(Vec<WscpJson>)
+    Obj(Vec<WscpKV>)
+}
+
+@derive(Eq, Show)
+pub struct WscpKV {
+    pub key: str
+    pub val: WscpJson
+}
+
+priv fn wscp_hex4(s: str, at: u64) -> Option<u32> {
+    if at + 4 > s.len() { return .None }
+    let v: u32 = 0
+    let k: u64 = 0
+    while k < 4 {
+        let c = s.byte(at + k)
+        let d: u32 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u32() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u32() }
+            else { return .None }
+        v = v * 16u32 + d
+        k += 1
+    }
+    .Some(v)
+}
+
+priv fn wscp_skip_ws(s: str, i: u64) -> u64 {
+    let at = i
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { at += 1 } else { break }
+    }
+    at
+}
+
+priv fn wscp_parse_string(s: str, open: u64) -> Option<(str, u64)> {
+    let out = std.text.Builder.new()
+    let i = open + 1
+    let run = i
+    let at = i
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == 34u8 {
+            if at > run { out.push_str(s[run..at]) }
+            return .Some((out.finish(), at + 1))
+        }
+        if c == 92u8 {
+            if at > run { out.push_str(s[run..at]) }
+            at += 1
+            if at >= s.len() { return .None }
+            let e = s.byte(at)
+            at += 1
+            if e == 34u8 { out.push_str("\"") }
+            else if e == 92u8 { out.push_str("\\") }
+            else if e == 47u8 { out.push_str("/") }
+            else if e == 98u8 { out.push_scalar(8u32) }
+            else if e == 102u8 { out.push_scalar(12u32) }
+            else if e == 110u8 { out.push_scalar(10u32) }
+            else if e == 114u8 { out.push_scalar(13u32) }
+            else if e == 116u8 { out.push_scalar(9u32) }
+            else if e == 117u8 {
+                let cp = wscp_hex4(s, at)?
+                at += 4
+                if cp >= 0xD800u32 && cp < 0xDC00u32 {
+                    if at + 1 < s.len() && s.byte(at) == 92u8 && s.byte(at + 1) == 117u8 {
+                        let lo = wscp_hex4(s, at + 2)?
+                        if lo >= 0xDC00u32 && lo < 0xE000u32 {
+                            at += 6
+                            out.push_scalar(0x10000u32 + ((cp - 0xD800u32) << 10u32) + (lo - 0xDC00u32))
+                        } else { out.push_scalar(0xFFFDu32) }
+                    } else { out.push_scalar(0xFFFDu32) }
+                } else if cp >= 0xDC00u32 && cp < 0xE000u32 {
+                    out.push_scalar(0xFFFDu32)
+                } else {
+                    out.push_scalar(cp)
+                }
+            } else { return .None }
+            run = at
+            continue
+        }
+        if c < 32u8 { return .None }
+        at += 1
+    }
+    .None
+}
+
+priv fn wscp_parse_number(s: str, start: u64) -> Option<(f64, u64)> {
+    let at = start
+    if at < s.len() && s.byte(at) == 45u8 { at += 1 }
+    let digits = at
+    while at < s.len() && s.byte(at) >= 48u8 && s.byte(at) <= 57u8 { at += 1 }
+    if at == digits { return .None }
+    if at < s.len() && s.byte(at) == 46u8 {
+        at += 1
+        let frac = at
+        while at < s.len() && s.byte(at) >= 48u8 && s.byte(at) <= 57u8 { at += 1 }
+        if at == frac { return .None }
+    }
+    if at < s.len() && (s.byte(at) == 101u8 || s.byte(at) == 69u8) {
+        at += 1
+        if at < s.len() && (s.byte(at) == 43u8 || s.byte(at) == 45u8) { at += 1 }
+        let exp = at
+        while at < s.len() && s.byte(at) >= 48u8 && s.byte(at) <= 57u8 { at += 1 }
+        if at == exp { return .None }
+    }
+    let text = s[start..at].clone()
+    let n = try { std.num.parse_f64(text)? } catch { _ => return .None }
+    .Some((n, at))
+}
+
+priv fn wscp_parse_value(s: str, start: u64) -> Option<(WscpJson, u64)> {
+    let at = wscp_skip_ws(s, start)
+    if at >= s.len() { return .None }
+    let c = s.byte(at)
+    if c == 34u8 {
+        let (text, next) = wscp_parse_string(s, at)?
+        return .Some((.Str(text), next))
+    }
+    if c == 123u8 {
+        let entries: Vec<WscpKV> = []
+        let i = wscp_skip_ws(s, at + 1)
+        if i < s.len() && s.byte(i) == 125u8 { return .Some((.Obj(entries), i + 1)) }
+        let pos = i
+        loop {
+            let p = wscp_skip_ws(s, pos)
+            if p >= s.len() || s.byte(p) != 34u8 { return .None }
+            let (key, after_key) = wscp_parse_string(s, p)?
+            let colon = wscp_skip_ws(s, after_key)
+            if colon >= s.len() || s.byte(colon) != 58u8 { return .None }
+            let (val, after_val) = wscp_parse_value(s, colon + 1)?
+            entries.push(WscpKV { key, val })
+            let n = wscp_skip_ws(s, after_val)
+            if n >= s.len() { return .None }
+            if s.byte(n) == 125u8 { return .Some((.Obj(entries), n + 1)) }
+            if s.byte(n) != 44u8 { return .None }
+            pos = n + 1
+        }
+    }
+    if c == 91u8 {
+        let items: Vec<WscpJson> = []
+        let i = wscp_skip_ws(s, at + 1)
+        if i < s.len() && s.byte(i) == 93u8 { return .Some((.Arr(items), i + 1)) }
+        let pos = i
+        loop {
+            let (val, after_val) = wscp_parse_value(s, pos)?
+            items.push(val.clone())
+            let n = wscp_skip_ws(s, after_val)
+            if n >= s.len() { return .None }
+            if s.byte(n) == 93u8 { return .Some((.Arr(items), n + 1)) }
+            if s.byte(n) != 44u8 { return .None }
+            pos = n + 1
+        }
+    }
+    if c == 116u8 && at + 4 <= s.len() && s[at..at + 4] == "true" { return .Some((.Bool(true), at + 4)) }
+    if c == 102u8 && at + 5 <= s.len() && s[at..at + 5] == "false" { return .Some((.Bool(false), at + 5)) }
+    if c == 110u8 && at + 4 <= s.len() && s[at..at + 4] == "null" { return .Some((.Null, at + 4)) }
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        let (n, next) = wscp_parse_number(s, at)?
+        return .Some((.Num(n), next))
+    }
+    .None
+}
+
+/// Parses one JSON value; invalid input becomes `.Null`.
+pub fn wscp_parse_json(text: str) -> WscpJson {
+    match wscp_parse_value(text, 0) {
+        .Some((v, end)) => if wscp_skip_ws(text, end) == text.len() { v } else { .Null }
+        .None => .Null
+    }
+}
+
+pub fn wscp_is_valid_json(text: str) -> bool {
+    match wscp_parse_value(text, 0) {
+        .Some((_, end)) => wscp_skip_ws(text, end) == text.len()
+        .None => false
+    }
+}
+
+priv fn wscp_write_json_string(mut b: std.text.Builder, s: str) {
+    b.push_str("\"")
+    let i: u64 = 0
+    let run: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34u8 || c == 92u8 || c < 32u8 {
+            if i > run { b.push_str(s[run..i]) }
+            if c == 34u8 { b.push_str("\\\"") }
+            else if c == 92u8 { b.push_str("\\\\") }
+            else if c == 10u8 { b.push_str("\\n") }
+            else if c == 13u8 { b.push_str("\\r") }
+            else if c == 9u8 { b.push_str("\\t") }
+            else if c == 8u8 { b.push_str("\\b") }
+            else if c == 12u8 { b.push_str("\\f") }
+            else {
+                b.push_str("\\u00")
+                let hi = (c >> 4u8) & 15u8
+                let lo = c & 15u8
+                b.push_scalar(if hi < 10u8 { (48u8 + hi).to_u32() } else { (87u8 + hi).to_u32() })
+                b.push_scalar(if lo < 10u8 { (48u8 + lo).to_u32() } else { (87u8 + lo).to_u32() })
+            }
+            run = i + 1
+        }
+        i += 1
+    }
+    if run < s.len() { b.push_str(s[run..s.len()]) }
+    b.push_str("\"")
+}
+
+priv fn wscp_num_text(n: f64) -> str {
+    if n == 0.0 { return "0" }
+    if n >= -9007199254740992.0 && n <= 9007199254740992.0 {
+        let i = n.to_i64()
+        if i.to_f64() == n { return "${i}" }
+    }
+    std.text.show(n)
+}
+
+priv fn wscp_write_json(mut b: std.text.Builder, v: WscpJson) {
+    match v {
+        .Null => b.push_str("null")
+        .Undef => b.push_str("undefined")
+        .Bool(x) => b.push_str(if x { "true" } else { "false" })
+        .Num(n) => b.push_str(wscp_num_text(n))
+        .Str(s) => wscp_write_json_string(mut b, s)
+        .Arr(items) => {
+            b.push_str("[")
+            for i in 0..items.len() {
+                if i > 0u64 { b.push_str(",") }
+                wscp_write_json(mut b, items[i].clone())
+            }
+            b.push_str("]")
+        }
+        .Obj(entries) => {
+            b.push_str("{")
+            let first = true
+            for e in entries {
+                if e.val is .Undef { continue }
+                if !first { b.push_str(",") }
+                first = false
+                wscp_write_json_string(mut b, e.key)
+                b.push_str(":")
+                wscp_write_json(mut b, e.val.clone())
+            }
+            b.push_str("}")
+        }
+    }
+}
+
+pub fn wscp_json_to_text(v: WscpJson) -> str {
+    let b = std.text.Builder.new()
+    wscp_write_json(mut b, v)
+    b.finish()
+}
+
+pub fn WscpJson.field(v: WscpJson, key: str) -> Option<WscpJson> {
+    match v {
+        .Obj(entries) => {
+            let i = entries.len()
+            while i > 0u64 {
+                i -= 1
+                if entries[i].key == key { return .Some(entries[i].val.clone()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn wscp_json_set(v: WscpJson, key: str, val: WscpJson) -> WscpJson {
+    let out: Vec<WscpKV> = []
+    let done = false
+    match v {
+        .Obj(entries) => {
+            for e in entries {
+                if e.key == key {
+                    out.push(WscpKV { key: key.clone(), val: val.clone() })
+                    done = true
+                } else {
+                    out.push(WscpKV { key: e.key.clone(), val: e.val.clone() })
+                }
+            }
+        }
+        _ => {}
+    }
+    if !done { out.push(WscpKV { key: key.clone(), val: val.clone() }) }
+    .Obj(out)
+}
+
+pub fn wscp_json_remove(v: WscpJson, key: str) -> WscpJson {
+    let out: Vec<WscpKV> = []
+    match v {
+        .Obj(entries) => {
+            for e in entries {
+                if e.key != key { out.push(WscpKV { key: e.key.clone(), val: e.val.clone() }) }
+            }
+        }
+        _ => {}
+    }
+    .Obj(out)
+}
+
+pub fn wscp_json_is_object(v: WscpJson) -> bool {
+    v is .Obj(_)
+}
+
+/// Deep merge where object values merge recursively and arrays/scalars replace.
+pub fn wscp_json_merge(base: WscpJson, over: WscpJson) -> WscpJson {
+    match base {
+        .Obj(base_entries) => match over {
+            .Obj(over_entries) => {
+                let result: Vec<WscpKV> = []
+                for e in base_entries {
+                    result.push(WscpKV { key: e.key.clone(), val: e.val.clone() })
+                }
+                for oe in over_entries {
+                    let found = false
+                    for i in 0..result.len() {
+                        if result[i].key == oe.key {
+                            let merged = wscp_json_merge(result[i].val.clone(), oe.val.clone())
+                            result[i] = WscpKV { key: result[i].key.clone(), val: merged }
+                            found = true
+                            break
+                        }
+                    }
+                    if !found { result.push(WscpKV { key: oe.key.clone(), val: oe.val.clone() }) }
+                }
+                .Obj(result)
+            }
+            _ => over
+        }
+        _ => over
+    }
+}
+
+/// Splits a dotted configuration key into path segments. Language override bracket keys are
+/// returned as a single segment by callers that need that behavior.
+pub fn wscp_split_dotted(key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in key.split(".") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+pub fn wscp_get_path(v: WscpJson, key: str) -> Option<WscpJson> {
+    if key.is_empty() { return .Some(v.clone()) }
+    let parts = wscp_split_dotted(key)
+    let cur = v.clone()
+    let i: u64 = 0
+    while i < parts.len() {
+        match WscpJson.field(cur.clone(), parts[i].clone()) {
+            .Some(next) => { cur = next }
+            .None => return .None
+        }
+        i += 1
+    }
+    .Some(cur.clone())
+}
+
+pub fn wscp_set_path(v: WscpJson, key: str, val: WscpJson) -> WscpJson {
+    let parts = wscp_split_dotted(key)
+    if parts.len() == 0u64 { return val.clone() }
+    wscp_set_path_parts(v, parts, 0u64, val)
+}
+
+priv fn wscp_set_path_parts(v: WscpJson, parts: Vec<str>, index: u64, val: WscpJson) -> WscpJson {
+    if index >= parts.len() { return val.clone() }
+    let key = parts[index].clone()
+    let child = if index + 1u64 == parts.len() {
+        val
+    } else {
+        let existing = match WscpJson.field(v.clone(), key.clone()) {
+            .Some(x) => x
+            .None => WscpJson.Obj([])
+        }
+        wscp_set_path_parts(existing, parts.clone(), index + 1u64, val)
+    }
+    wscp_json_set(v, key, child)
+}
+
+pub fn wscp_remove_path(v: WscpJson, key: str) -> WscpJson {
+    let parts = wscp_split_dotted(key)
+    wscp_remove_path_parts(v, parts, 0u64)
+}
+
+priv fn wscp_remove_path_parts(v: WscpJson, parts: Vec<str>, index: u64) -> WscpJson {
+    if index >= parts.len() { return v.clone() }
+    let key = parts[index].clone()
+    if index + 1u64 == parts.len() { return wscp_json_remove(v, key) }
+    let child = match WscpJson.field(v.clone(), key.clone()) {
+        .Some(x) => x
+        .None => return v.clone()
+    }
+    let updated = wscp_remove_path_parts(child, parts.clone(), index + 1u64)
+    wscp_json_set(v, key, updated)
+}
+
+pub fn wscp_json_eq(a: WscpJson, b: WscpJson) -> bool {
+    a == b
+}
+
+// ===========================================================================
+// Configuration scopes and registered property schemas
+// ===========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WscpScope {
+    Default
+    Application
+    Machine
+    MachineOverridable
+    Window
+    Resource
+    LanguageOverridable
+}
+
+pub fn wscp_scope_from_name(name: str) -> WscpScope {
+    if name == "application" { .Application }
+    else if name == "machine" { .Machine }
+    else if name == "machine-overridable" { .MachineOverridable }
+    else if name == "window" { .Window }
+    else if name == "resource" { .Resource }
+    else if name == "language-overridable" { .LanguageOverridable }
+    else { .Window }
+}
+
+@derive(Eq, Show)
+pub struct WscpPropertySchema {
+    pub key: str
+    pub kind: str = "string"
+    pub default_value: WscpJson = .Undef
+    pub scope: WscpScope = .Window
+    pub restricted: bool = false
+    pub enum_values: Vec<str> = []
+    pub schema_json: str = "{}"
+    pub deprecation_message: str = ""
+    pub deprecation_severity: str = ""
+    pub deprecation_show_in_settings: bool = false
+    pub description: str = ""
+    pub order: Option<i64> = .None
+}
+
+pub fn WscpPropertySchema.new(key: str, kind: str, default_value: WscpJson) -> WscpPropertySchema {
+    WscpPropertySchema { key: key.clone(), kind: kind.clone(), default_value: default_value.clone() }
+}
+
+@derive(Eq, Show)
+pub struct WscpConfigNode {
+    pub id: str
+    pub title: str = ""
+    pub order: Option<i64> = .None
+    pub extension_id: Option<str> = .None
+    pub extension_display_name: Option<str> = .None
+    pub properties: Vec<WscpPropertySchema> = []
+}
+
+@derive(Eq, Show)
+pub struct WscpDefaultOverride {
+    pub key: str
+    pub value: WscpJson
+    pub donot_cache: bool = false
+}
+
+@derive(Eq, Show)
+pub struct WscpConfigRegistry {
+    pub nodes: Vec<WscpConfigNode>
+    pub default_configurations: Vec<WscpDefaultOverride>
+    pub version: u64 = 0u64
+}
+
+pub fn WscpConfigRegistry.new() -> WscpConfigRegistry {
+    WscpConfigRegistry { nodes: [], default_configurations: [], version: 0u64 }
+}
+
+pub fn WscpConfigRegistry.register_configuration(mut r: WscpConfigRegistry, node: WscpConfigNode) -> WscpConfigRegistry {
+    r.nodes.push(node.clone())
+    r.version += 1u64
+    r.clone()
+}
+
+pub fn WscpConfigRegistry.deregister_configuration_id(mut r: WscpConfigRegistry, id: str) -> WscpConfigRegistry {
+    let out: Vec<WscpConfigNode> = []
+    for n in r.nodes {
+        if n.id != id { out.push(n.clone()) }
+    }
+    r.nodes = out
+    r.version += 1u64
+    r.clone()
+}
+
+pub fn WscpConfigRegistry.register_default_configuration(mut r: WscpConfigRegistry, o: WscpDefaultOverride) -> WscpConfigRegistry {
+    r.default_configurations.push(o.clone())
+    r.version += 1u64
+    r.clone()
+}
+
+pub fn WscpConfigRegistry.properties(r: WscpConfigRegistry) -> Vec<WscpPropertySchema> {
+    let out: Vec<WscpPropertySchema> = []
+    for n in r.nodes {
+        for p in n.properties {
+            let replaced = false
+            for i in 0..out.len() {
+                if out[i].key == p.key {
+                    out[i] = p.clone()
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+pub fn WscpConfigRegistry.property(r: WscpConfigRegistry, key: str) -> Option<WscpPropertySchema> {
+    let all = r.properties()
+    for p in all {
+        if p.key == key { return .Some(p.clone()) }
+    }
+    .None
+}
+
+// ===========================================================================
+// Configuration model and parser
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct WscpParseOptions {
+    pub scopes: Vec<WscpScope> = []
+    pub skip_unregistered: bool = false
+    pub skip_restricted: bool = false
+    pub exclude: Vec<str> = []
+}
+
+pub fn WscpParseOptions.new() -> WscpParseOptions {
+    WscpParseOptions { scopes: [], skip_unregistered: false, skip_restricted: false, exclude: [] }
+}
+
+@derive(Eq, Show)
+pub struct WscpOverride {
+    pub identifiers: Vec<str>
+    pub keys: Vec<str>
+    pub contents: WscpJson
+}
+
+@derive(Eq, Show)
+pub struct WscpConfigurationModel {
+    pub contents: WscpJson = .Obj([])
+    pub keys: Vec<str> = []
+    pub overrides: Vec<WscpOverride> = []
+}
+
+pub fn WscpConfigurationModel.empty() -> WscpConfigurationModel {
+    WscpConfigurationModel { contents: .Obj([]), keys: [], overrides: [] }
+}
+
+pub fn WscpConfigurationModel.from_raw(raw: WscpJson) -> WscpConfigurationModel {
+    let m = WscpConfigurationModel.empty()
+    m.contents = raw.clone()
+    m
+}
+
+pub fn WscpConfigurationModel.get_value(m: WscpConfigurationModel, key: str) -> Option<WscpJson> {
+    wscp_get_path(m.contents.clone(), key)
+}
+
+pub fn WscpConfigurationModel.set_value(mut m: WscpConfigurationModel, key: str, val: WscpJson) -> WscpConfigurationModel {
+    m.contents = wscp_set_path(m.contents.clone(), key.clone(), val.clone())
+    let found = false
+    for k in m.keys {
+        if k == key { found = true }
+    }
+    if !found && !key.is_empty() { m.keys.push(key.clone()) }
+    m.clone()
+}
+
+pub fn WscpConfigurationModel.remove_value(mut m: WscpConfigurationModel, key: str) -> WscpConfigurationModel {
+    m.contents = wscp_remove_path(m.contents.clone(), key.clone())
+    let out: Vec<str> = []
+    for k in m.keys {
+        if k != key { out.push(k.clone()) }
+    }
+    m.keys = out
+    m.clone()
+}
+
+pub fn WscpConfigurationModel.merge(a: WscpConfigurationModel, b: WscpConfigurationModel) -> WscpConfigurationModel {
+    let out = WscpConfigurationModel.empty()
+    out.contents = wscp_json_merge(a.contents, b.contents)
+    for k in a.keys { out.keys.push(k.clone()) }
+    for k in b.keys {
+        let found = false
+        for i in 0..out.keys.len() {
+            if out.keys[i] == k { found = true }
+        }
+        if !found { out.keys.push(k.clone()) }
+    }
+    for o in a.overrides { out.overrides.push(o.clone()) }
+    for o in b.overrides {
+        let merged = false
+        for i in 0..out.overrides.len() {
+            if out.overrides[i].identifiers == o.identifiers {
+                out.overrides[i].contents = wscp_json_merge(out.overrides[i].contents.clone(), o.contents.clone())
+                for k in o.keys.clone() {
+                    let exists = false
+                    for ek in out.overrides[i].keys.clone() { if ek == k { exists = true } }
+                    if !exists { out.overrides[i].keys.push(k.clone()) }
+                }
+                merged = true
+                break
+            }
+        }
+        if !merged { out.overrides.push(o.clone()) }
+    }
+    out
+}
+
+fn no_such_placeholder() {}
+
+pub fn wscp_override_identifiers(key: str) -> Option<Vec<str>> {
+    if key.len() < 2u64 || key.byte(0u64) != 91u8 || key.byte(key.len() - 1u64) != 93u8 { return .None }
+    let inner = key[1u64..key.len() - 1u64].clone()
+    let ids: Vec<str> = []
+    for part in inner.split(",") {
+        let t = part.trim()
+        if !t.is_empty() { ids.push(t.clone()) }
+    }
+    if ids.len() == 0u64 { .None } else { .Some(ids) }
+}
+
+priv fn wscp_allowed_scope(prop: WscpPropertySchema, scopes: Vec<WscpScope>) -> bool {
+    if scopes.len() == 0u64 { return true }
+    let s = prop.scope
+    for allowed in scopes {
+        if s == allowed { return true }
+    }
+    // Language-overridable settings are part of resource/window scopes when configured broadly.
+    if s == .LanguageOverridable {
+        for allowed in scopes {
+            if allowed == .Resource || allowed == .Window || allowed == .LanguageOverridable { return true }
+        }
+    }
+    if s == .Resource {
+        for allowed in scopes {
+            if allowed == .Resource || allowed == .Window || allowed == .LanguageOverridable { return true }
+        }
+    }
+    if s == .MachineOverridable {
+        for allowed in scopes {
+            if allowed == .Machine || allowed == .MachineOverridable { return true }
+        }
+    }
+    false
+}
+
+priv fn wscp_filter_value(raw: WscpJson, registry: WscpConfigRegistry, opts: WscpParseOptionsUtf8) -> WscpJson {
+    match raw {
+        .Obj(entries) => {
+            let out: Vec<WscpKV> = []
+            for e in entries {
+                if wscp_override_identifiers(e.key.clone()) is .Some(_) { continue }
+                if opts.exclude.contains(e.key.clone()) { continue }
+                match registry.property(e.key.clone()) {
+                    .Some(prop) => {
+                        if opts.skip_restricted && prop.restricted { continue }
+                        if !wscp_allowed_scope(prop, opts.scopes.clone()) { continue }
+                        out.push(WscpKV { key: e.key.clone(), val: e.val.clone() })
+                    }
+                    .None => {
+                        if opts.skip_unregistered { continue }
+                        out.push(WscpKV { key: e.key.clone(), val: e.val.clone() })
+                    }
+                }
+            }
+            .Obj(out)
+        }
+        _ => raw
+    }
+}
+
+// alias used only internally to keep function signature readable
+struct WscpParseOptionsUtf8 {
+    pub scopes: Vec<WscpScope>
+    pub skip_unregistered: bool
+    pub skip_restricted: bool
+    pub exclude: Vec<str>
+}
+
+priv fn wscp_opts_utf8(o: WscpParseOptions) -> WscpParseOptionsUtf8 {
+    WscpParseOptionsUtf8 {
+        scopes: o.scopes.clone(),
+        skip_unregistered: o.skip_unregistered,
+        skip_restricted: o.skip_restricted,
+        exclude: o.exclude.clone(),
+    }
+}
+
+pub struct WscpConfigurationModelParser {
+    pub name: str
+    pub raw: WscpJson = .Obj([])
+    pub model: WscpConfigurationModel = WscpConfigurationModel { contents: .Obj([]), keys: [], overrides: [] }
+    pub parse_options: WscpParseOptions = WscpParseOptions { scopes: [], skip_unregistered: false, skip_restricted: false, exclude: [] }
+    pub restricted_configurations: Vec<str> = []
+    pub registry: WscpConfigRegistry = WscpConfigRegistry { nodes: [], default_configurations: [], version: 0u64 }
+}
+
+pub fn WscpConfigurationModelParser.new(name: str, registry: WscpConfigRegistry) -> WscpConfigurationModelParser {
+    WscpConfigurationModelParser {
+        name: name.clone()
+        raw: .Obj([])
+        model: WscpConfigurationModel.empty()
+        parse_options: WscpParseOptions.new()
+        restricted_configurations: []
+        registry: registry.clone()
+    }
+}
+
+pub fn WscpConfigurationModelParser.parse(mut p: WscpConfigurationModelParser, content: str, opts: WscpParseOptions) -> WscpConfigurationModelParser {
+    p.raw = wscp_parse_json(content)
+    p.parse_options = opts.clone()
+    p.reparse()
+    p.clone()
+}
+
+pub fn WscpConfigurationModelParser.parse_raw(mut p: WscpConfigurationModelParser, raw: WscpJson, opts: WscpParseOptions) -> WscpConfigurationModelParser {
+    p.raw = raw.clone()
+    p.parse_options = opts.clone()
+    p.reparse()
+    p.clone()
+}
+
+pub fn WscpConfigurationModelParser.reparse(mut p: WscpConfigurationModelParser) -> WscpConfigurationModelParser {
+    let model = WscpConfigurationModel.empty()
+    let restricted: Vec<str> = []
+    let opts = wscp_opts_utf8(p.parse_options.clone())
+    match p.raw.clone() {
+        .Obj(entries) => {
+            let base_entries: Vec<WscpKV> = []
+            for e in entries {
+                match wscp_override_identifiers(e.key.clone()) {
+                    .Some(ids) => {
+                        let filtered = wscp_filter_value(e.val.clone(), p.registry.clone(), opts)
+                        let override_keys: Vec<str> = []
+                        let mut_tree: WscpJson = .Obj([])
+                        match filtered.clone() {
+                            .Obj(sub) => {
+                                for se in sub {
+                                    override_keys.push(se.key.clone())
+                                    mut_tree = wscp_set_path(mut_tree, se.key.clone(), se.val.clone())
+                                }
+                            }
+                            _ => {}
+                        }
+                        if override_keys.len() > 0u64 {
+                            model.overrides.push(WscpOverride { identifiers: ids, keys: override_keys, contents: mut_tree.clone() })
+                        }
+                    }
+                    .None => {
+                        if opts.exclude.contains(e.key.clone()) { continue }
+                        match p.registry.property(e.key.clone()) {
+                            .Some(prop) => {
+                                if prop.restricted {
+                                    restricted.push(e.key.clone())
+                                }
+                                if opts.skip_restricted && prop.restricted { continue }
+                                if !wscp_allowed_scope(prop, opts.scopes.clone()) { continue }
+                                base_entries.push(e.clone())
+                            }
+                            .None => {
+                                if opts.skip_unregistered { continue }
+                                base_entries.push(e.clone())
+                            }
+                        }
+                    }
+                }
+            }
+            let contents: WscpJson = .Obj([])
+            for e in base_entries {
+                contents = wscp_set_path(contents, e.key.clone(), e.val.clone())
+                model.keys.push(e.key.clone())
+            }
+            model.contents = contents
+        }
+        _ => {}
+    }
+    p.model = model
+    p.restricted_configurations = restricted
+    p.clone()
+}
+
+pub fn WscpConfigurationModelParser.configuration_model(p: WscpConfigurationModelParser) -> WscpConfigurationModel {
+    p.model.clone()
+}
+
+// Standalone parser (tasks / launch / mcp)
+pub struct WscpStandaloneConfigurationModelParser {
+    pub name: str
+    pub scope: str
+    pub raw: WscpJson = .Obj([])
+    pub model: WscpConfigurationModel = WscpConfigurationModel { contents: .Obj([]), keys: [], overrides: [] }
+}
+
+pub fn WscpStandaloneConfigurationModelParser.new(name: str, scope: str) -> WscpStandaloneConfigurationModelParser {
+    WscpStandaloneConfigurationModelParser { name: name.clone(), scope: scope.clone(), raw: .Obj([]), model: WscpConfigurationModel.empty() }
+}
+
+pub fn WscpStandaloneConfigurationModelParser.parse(mut p: WscpStandaloneConfigurationModelParser, content: str) -> WscpStandaloneConfigurationModelParser {
+    p.raw = wscp_parse_json(content)
+    let model = WscpConfigurationModel.empty()
+    let scoped: Vec<WscpKV> = []
+    let keys: Vec<str> = []
+    match p.raw.clone() {
+        .Obj(entries) => {
+            for e in entries {
+                if e.key.contains("__proto__") { continue }
+                scoped.push(e.clone())
+                keys.push("${p.scope}.${e.key}")
+            }
+        }
+        _ => {}
+    }
+    let contents: WscpJson = .Obj([])
+    let scoped_obj: WscpJson = .Obj(scoped)
+    contents = wscp_json_set(contents, p.scope.clone(), scoped_obj)
+    model.contents = contents
+    model.keys = keys
+    p.model = model
+    p.clone()
+}
+
+pub fn wscp_regex_is_override(key: str) -> bool {
+    wscp_override_identifiers(key) is .Some(_)
+}
+
+/// `isLayoutOverridableSetting`: layout settings exclude language overrides and application/machine
+/// storage-like keys.
+pub fn wscp_is_layout_overridable_setting(key: str) -> bool {
+    if wscp_override_identifiers(key) is .Some(_) { return false }
+    if key.starts_with("workbench.") || key.starts_with("window.") || key.starts_with("editor.") ||
+       key.starts_with("files.") || key.starts_with("terminal.") || key.starts_with("security.") { return true }
+    false
+}
+
+pub fn wscp_create_layout_configuration_model(settings: WscpJson, registry: WscpConfigRegistry) -> WscpConfigurationModel {
+    let model = WscpConfigurationModel.empty()
+    match settings {
+        .Obj(entries) => {
+            for e in entries {
+                if wscp_is_layout_overridable_setting(e.key.clone()) {
+                    let _ = registry
+                    model.contents = wscp_set_path(model.contents.clone(), e.key.clone(), e.val.clone())
+                    model.keys.push(e.key.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    model
+}
+
+pub fn wscp_to_layout_settings(model: WscpConfigurationModel) -> WscpJson {
+    let out: Vec<WscpKV> = []
+    for k in model.keys {
+        match model.get_value(k.clone()) {
+            .Some(v) => out.push(WscpKV { key: k.clone(), val: v.clone() })
+            .None => {}
+        }
+    }
+    .Obj(out)
+}
+
+// ===========================================================================
+// Layered Configuration
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct WscpFolderModel {
+    pub uri: str
+    pub model: WscpConfigurationModel
+}
+
+@derive(Eq, Show)
+pub struct WscpInspectValue {
+    pub default_value: Option<WscpJson> = .None
+    pub policy_value: Option<WscpJson> = .None
+    pub application_value: Option<WscpJson> = .None
+    pub user_value: Option<WscpJson> = .None
+    pub user_local_value: Option<WscpJson> = .None
+    pub user_remote_value: Option<WscpJson> = .None
+    pub workspace_value: Option<WscpJson> = .None
+    pub workspace_folder_value: Option<WscpJson> = .None
+    pub memory_value: Option<WscpJson> = .None
+    pub effective_value: Option<WscpJson> = .None
+}
+
+@derive(Eq, Show)
+pub struct WscpConfigurationChange {
+    pub keys: Vec<str> = []
+    pub overrides: Vec<(str, Vec<str>)> = []
+}
+
+@derive(Eq, Show)
+pub struct WscpConfiguration {
+    pub defaults: WscpConfigurationModel = WscpConfigurationModel { contents: .Obj([]), keys: [], overrides: [] }
+    pub policy: WscpConfigurationModel = WscpConfigurationModel { contents: .Obj([]), keys: [], overrides: [] }
+    pub application: WscpConfigurationModel = WscpConfigurationModel { contents: .Obj([]), keys: [], overrides: [] }
+    pub local_user: WscpConfigurationModel = WscpConfigurationModel { contents: .Obj([]), keys: [], overrides: [] }
+    pub remote_user: WscpConfigurationModel = WscpConfigurationModel { contents: .Obj([]), keys: [], overrides: [] }
+    pub workspace_configuration: WscpConfigurationModel = WscpConfigurationModel { contents: .Obj([]), keys: [], overrides: [] }
+    pub folders: Vec<WscpFolderModel> = []
+    pub memory: WscpConfigurationModel = WscpConfigurationModel { contents: .Obj([]), keys: [], overrides: [] }
+    pub memory_by_resource: Vec<WscpFolderModel> = []
+    pub workspace_folders: Vec<str> = []
+}
+
+pub fn WscpConfiguration.empty() -> WscpConfiguration {
+    WscpConfiguration {
+        defaults: WscpConfigurationModel.empty()
+        policy: WscpConfigurationModel.empty()
+        application: WscpConfigurationModel.empty()
+        local_user: WscpConfigurationModel.empty()
+        remote_user: WscpConfigurationModel.empty()
+        workspace_configuration: WscpConfigurationModel.empty()
+        folders: []
+        memory: WscpConfigurationModel.empty()
+        memory_by_resource: []
+        workspace_folders: []
+    }
+}
+
+pub fn WscpConfiguration.update_default_configuration(mut c: WscpConfiguration, m: WscpConfigurationModel) -> WscpConfiguration {
+    c.defaults = m.clone()
+    c.clone()
+}
+
+pub fn WscpConfiguration.update_policy_configuration(mut c: WscpConfiguration, m: WscpConfigurationModel) -> WscpConfiguration {
+    c.policy = m.clone()
+    c.clone()
+}
+
+pub fn WscpConfiguration.update_application_configuration(mut c: WscpConfiguration, m: WscpConfigurationModel) -> WscpConfiguration {
+    c.application = m.clone()
+    c.clone()
+}
+
+pub fn WscpConfiguration.update_local_user_configuration(mut c: WscpConfiguration, m: WscpConfigurationModel) -> WscpConfiguration {
+    c.local_user = m.clone()
+    c.clone()
+}
+
+pub fn WscpConfiguration.update_remote_user_configuration(mut c: WscpConfiguration, m: WscpConfigurationModel) -> WscpConfiguration {
+    c.remote_user = m.clone()
+    c.clone()
+}
+
+pub fn WscpConfiguration.update_workspace_configuration(mut c: WscpConfiguration, m: WscpConfigurationModel) -> WscpConfiguration {
+    c.workspace_configuration = m.clone()
+    c.clone()
+}
+
+pub fn WscpConfiguration.update_memory_configuration(mut c: WscpConfiguration, m: WscpConfigurationModel) -> WscpConfiguration {
+    c.memory = m.clone()
+    c.clone()
+}
+
+pub fn WscpConfiguration.update_folder_configuration(mut c: WscpConfiguration, uri: str, m: WscpConfigurationModel) -> WscpConfiguration {
+    for i in 0..c.folders.len() {
+        if c.folders[i].uri == uri {
+            c.folders[i] = WscpFolderModel { uri: uri.clone(), model: m.clone() }
+            return c.clone()
+        }
+    }
+    c.folders.push(WscpFolderModel { uri: uri.clone(), model: m.clone() })
+    c.clone()
+}
+
+pub fn WscpConfiguration.update_memory_configuration_by_resource(mut c: WscpConfiguration, uri: str, m: WscpConfigurationModel) -> WscpConfiguration {
+    for i in 0..c.memory_by_resource.len() {
+        if c.memory_by_resource[i].uri == uri {
+            c.memory_by_resource[i] = WscpFolderModel { uri: uri.clone(), model: m.clone() }
+            return c.clone()
+        }
+    }
+    c.memory_by_resource.push(WscpFolderModel { uri: uri.clone(), model: m.clone() })
+    c.clone()
+}
+
+priv fn wscp_model_value(m: WscpConfigurationModel, key: str, override_id: Option<str>) -> Option<WscpJson> {
+    match override_id {
+        .Some(id) => {
+            for o in m.overrides.clone() {
+                let has = false
+                for oid in o.identifiers.clone() { if oid == id { has = true } }
+                if has {
+                    match wscp_get_path(o.contents.clone(), key.clone()) {
+                        .Some(v) => return .Some(v)
+                        .None => {}
+                    }
+                }
+            }
+            m.get_value(key)
+        }
+        .None => m.get_value(key)
+    }
+}
+
+pub fn WscpConfiguration.get_value(c: WscpConfiguration, key: str, resource: Option<str>, override_id: Option<str>) -> Option<WscpJson> {
+    let layers: Vec<WscpConfigurationModel> = [
+        c.defaults.clone(),
+        c.local_user.clone(),
+        c.remote_user.clone(),
+        c.application.clone(),
+        c.workspace_configuration.clone(),
+    ]
+    let value: Option<WscpJson> = .None
+    for m in layers {
+        match wscp_model_value(m, key.clone(), override_id) {
+            .Some(v) => value = .Some(v)
+            .None => {}
+        }
+    }
+    match resource.clone() {
+        .Some(uri) => {
+            for f in c.folders.clone() {
+                if f.uri == uri {
+                    match wscp_model_value(f.model, key.clone(), override_id) {
+                        .Some(v) => value = .Some(v)
+                        .None => {}
+                    }
+                }
+            }
+            for f in c.memory_by_resource.clone() {
+                if f.uri == uri {
+                    match wscp_model_value(f.model, key.clone(), override_id) {
+                        .Some(v) => value = .Some(v)
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    match wscp_model_value(c.memory.clone(), key.clone(), override_id) {
+        .Some(v) => value = .Some(v)
+        .None => {}
+    }
+    match wscp_model_value(c.policy.clone(), key.clone(), override_id) {
+        .Some(v) => value = .Some(v)
+        .None => {}
+    }
+    value
+}
+
+pub fn WscpConfiguration.inspect(c: WscpConfiguration, key: str, resource: Option<str>, override_id: Option<str>) -> WscpInspectValue {
+    let i = WscpInspectValue {}
+    i.default_value = wscp_model_value(c.defaults.clone(), key.clone(), override_id)
+    i.policy_value = wscp_model_value(c.policy.clone(), key.clone(), override_id)
+    i.application_value = wscp_model_value(c.application.clone(), key.clone(), override_id)
+    i.user_local_value = wscp_model_value(c.local_user.clone(), key.clone(), override_id)
+    i.user_remote_value = wscp_model_value(c.remote_user.clone(), key.clone(), override_id)
+    match i.user_local_value.clone() {
+        .Some(v) => i.user_value = .Some(v)
+        .None => i.user_value = i.user_remote_value.clone()
+    }
+    match i.user_remote_value.clone() {
+        .Some(v) => i.user_value = .Some(v)
+        .None => {}
+    }
+    i.workspace_value = wscp_model_value(c.workspace_configuration.clone(), key.clone(), override_id)
+    match resource.clone() {
+        .Some(uri) => {
+            for f in c.folders.clone() {
+                if f.uri == uri {
+                    match wscp_model_value(f.model, key.clone(), override_id) {
+                        .Some(v) => i.workspace_folder_value = .Some(v)
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    i.memory_value = wscp_model_value(c.memory.clone(), key.clone(), override_id)
+    i.effective_value = c.get_value(key, resource, override_id)
+    i
+}
+
+pub fn WscpConfiguration.all_keys(c: WscpConfiguration) -> Vec<str> {
+    let out: Vec<str> = []
+    let models: Vec<WscpConfigurationModel> = [
+        c.defaults.clone(), c.application.clone(), c.local_user.clone(), c.remote_user.clone(),
+        c.workspace_configuration.clone(), c.memory.clone(), c.policy.clone(),
+    ]
+    for m in models {
+        for k in m.keys {
+            let found = false
+            for e in out.clone() { if e == k { found = true } }
+            if !found && wscp_override_identifiers(k.clone()) is .None { out.push(k.clone()) }
+        }
+    }
+    for f in c.folders.clone() {
+        for k in f.model.keys {
+            let found = false
+            for e in out.clone() { if e == k { found = true } }
+            if !found && wscp_override_identifiers(k.clone()) is .None { out.push(k.clone()) }
+        }
+    }
+    out
+}
+
+pub fn WscpConfiguration.all_override_identifiers(c: WscpConfiguration) -> Vec<str> {
+    let out: Vec<str> = []
+    let models: Vec<WscpConfigurationModel> = [
+        c.defaults.clone(), c.application.clone(), c.local_user.clone(), c.remote_user.clone(),
+        c.workspace_configuration.clone(), c.memory.clone(), c.policy.clone(),
+    ]
+    for m in models {
+        for o in m.overrides {
+            for id in o.identifiers {
+                let found = false
+                for e in out.clone() { if e == id { found = true } }
+                if !found { out.push(id.clone()) }
+            }
+        }
+    }
+    for f in c.folders.clone() {
+        for o in f.model.overrides {
+            for id in o.identifiers {
+                let found = false
+                for e in out.clone() { if e == id { found = true } }
+                if !found { out.push(id.clone()) }
+            }
+        }
+    }
+    out
+}
+
+pub fn WscpConfiguration.keys_for_override(c: WscpConfiguration, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let models: Vec<WscpConfigurationModel> = [
+        c.defaults.clone(), c.application.clone(), c.local_user.clone(), c.remote_user.clone(),
+        c.workspace_configuration.clone(), c.memory.clone(), c.policy.clone(),
+    ]
+    for m in models {
+        for o in m.overrides {
+            let has = false
+            for oid in o.identifiers.clone() { if oid == id { has = true } }
+            if has {
+                for k in o.keys {
+                    let found = false
+                    for e in out.clone() { if e == k { found = true } }
+                    if !found { out.push(k.clone()) }
+                }
+            }
+        }
+    }
+    for f in c.folders.clone() {
+        for o in f.model.overrides {
+            let has = false
+            for oid in o.identifiers.clone() { if oid == id { has = true } }
+            if has {
+                for k in o.keys {
+                    let found = false
+                    for e in out.clone() { if e == k { found = true } }
+                    if !found { out.push(k.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn wscp_distinct_push(out: Vec<str>, k: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for e in out.clone() { result.push(e.clone()) }
+    for e in result.clone() { if e == k { return result } }
+    result.push(k.clone())
+    result
+}
+
+priv fn wscp_compare_key_lists(from_keys: Vec<str>, to_keys: Vec<str>, c: WscpConfiguration, other: WscpConfiguration, override_id: Option<str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    // keys only in `to`
+    for k in to_keys.clone() {
+        let in_from = false
+        for f in from_keys.clone() { if f == k { in_from = true } }
+        if !in_from { keys = wscp_distinct_push(keys, k) }
+    }
+    // keys only in `from`
+    for k in from_keys.clone() {
+        let in_to = false
+        for t in to_keys.clone() { if t == k { in_to = true } }
+        if !in_to { keys = wscp_distinct_push(keys, k) }
+    }
+    // changed keys present in both
+    for k in from_keys.clone() {
+        let in_to = false
+        for t in to_keys.clone() { if t == k { in_to = true } }
+        if !in_to { continue }
+        let a = c.get_value(k.clone(), .None, override_id.clone())
+        let b = other.get_value(k.clone(), .None, override_id.clone())
+        let differs = a != b
+        if !differs {
+            let folders: Vec<str> = c.workspace_folders.clone()
+            let other_folders: Vec<str> = other.workspace_folders.clone()
+            for f in folders {
+                let in_other = false
+                for of in other_folders.clone() { if of == f { in_other = true } }
+                if !in_other { continue }
+                let fa = c.get_value(k.clone(), .Some(f.clone()), override_id.clone())
+                let fb = other.get_value(k.clone(), .Some(f.clone()), override_id.clone())
+                if fa != fb { differs = true }
+            }
+        }
+        if differs { keys = wscp_distinct_push(keys, k) }
+    }
+    keys
+}
+
+pub fn WscpConfiguration.compare(c: WscpConfiguration, other: WscpConfiguration) -> WscpConfigurationChange {
+    let change = WscpConfigurationChange { keys: [], overrides: [] }
+    let from_keys = c.all_keys()
+    let to_keys = other.all_keys()
+    // include override keys as top-level keys for comparison parity with upstream `allKeys`.
+    let from_ids = c.all_override_identifiers()
+    let to_ids = other.all_override_identifiers()
+    for id in to_ids.clone() {
+        let key = "[${id}]"
+        to_keys = wscp_distinct_push(to_keys, key)
+    }
+    let from_all = from_keys.clone()
+    for id in from_ids.clone() {
+        let key = "[${id}]"
+        from_all = wscp_distinct_push(from_all, key)
+    }
+    change.keys = wscp_compare_key_lists(from_all, to_keys, c, other, .None)
+    let ids: Vec<str> = []
+    for id in from_ids { ids = wscp_distinct_push(ids, id) }
+    for id in to_ids { ids = wscp_distinct_push(ids, id) }
+    for id in ids {
+        let fk = c.keys_for_override(id.clone())
+        let tk = other.keys_for_override(id.clone())
+        let keys = wscp_compare_key_lists(fk, tk, c, other, .Some(id.clone()))
+        if keys.len() > 0u64 { change.overrides.push((id.clone(), keys)) }
+    }
+    change
+}
+
+pub fn WscpConfiguration.compare_and_delete_folder_configuration(mut c: WscpConfiguration, folder: str) -> WscpConfigurationChange {
+    if c.workspace_folders.len() > 0u64 && c.workspace_folders[0u64] == folder {
+        return WscpConfigurationChange { keys: [], overrides: [] }
+    }
+    let before = c.clone()
+    let out: Vec<WscpFolderModel> = []
+    for f in c.folders.clone() {
+        if f.uri != folder { out.push(f.clone()) }
+    }
+    c.folders = out
+    let change = before.compare(c)
+    change
+}
+
+// ===========================================================================
+// DefaultConfiguration cache (browser/configuration.ts)
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct WscpCacheKey {
+    pub kind: str
+    pub key: str
+}
+
+@derive(Eq, Show)
+pub struct WscpConfigCache {
+    pub entries: Vec<(str, str)> = []
+}
+
+pub fn WscpConfigCache.new() -> WscpConfigCache {
+    WscpConfigCache { entries: [] }
+}
+
+pub fn WscpConfigCache.read(c: WscpConfigCache, key: WscpCacheKey) -> str {
+    let id = "${key.kind}:${key.key}"
+    for e in c.entries.clone() {
+        if e.0 == id { return e.1.clone() }
+    }
+    ""
+}
+
+pub fn WscpConfigCache.write(mut c: WscpConfigCache, key: WscpCacheKey, content: str) -> WscpConfigCache {
+    let id = "${key.kind}:${key.key}"
+    let out: Vec<(str, str)> = []
+    let done = false
+    for e in c.entries.clone() {
+        if e.0 == id {
+            out.push((id.clone(), content.clone()))
+            done = true
+        } else { out.push(e.clone()) }
+    }
+    if !done { out.push((id.clone(), content.clone())) }
+    c.entries = out
+    c.clone()
+}
+
+pub fn WscpConfigCache.remove(mut c: WscpConfigCache, key: WscpCacheKey) -> WscpConfigCache {
+    let id = "${key.kind}:${key.key}"
+    let out: Vec<(str, str)> = []
+    for e in c.entries.clone() {
+        if e.0 != id { out.push(e.clone()) }
+    }
+    c.entries = out
+    c.clone()
+}
+
+pub const WSCP_DEFAULT_OVERRIDES_CACHE_EXISTS_KEY: str = "DefaultOverridesCacheExists"
+
+pub struct WscpDefaultConfiguration {
+    pub cache_key: WscpCacheKey
+    pub cache: WscpConfigCache
+    pub cache_exists_flag: bool
+    pub environment_overrides: Vec<WscpKV>
+    pub cached_configuration_defaults_overrides: Vec<WscpKV>
+    pub registry: WscpConfigRegistry
+    pub configuration_model: WscpConfigurationModel
+    pub initialized: bool = false
+    pub change_events: Vec<WscpConfigurationModel> = []
+}
+
+pub fn WscpDefaultConfiguration.new(cache_scope: str, cache: WscpConfigCache, cache_exists: bool, environment: Vec<WscpKV>, registry: WscpConfigRegistry) -> WscpDefaultConfiguration {
+    WscpDefaultConfiguration {
+        cache_key: WscpCacheKey { kind: "defaults", key: "${cache_scope}-configurationDefaultsOverrides" }
+        cache: cache.clone()
+        cache_exists_flag: cache_exists
+        environment_overrides: environment.clone()
+        cached_configuration_defaults_overrides: []
+        registry: registry.clone()
+        configuration_model: WscpConfigurationModel.empty()
+        initialized: false
+        change_events: []
+    }
+}
+
+priv fn wscp_default_model_from(r: WscpConfigRegistry, overrides: Vec<WscpKV>, env: Vec<WscpKV>) -> WscpConfigurationModel {
+    let model = WscpConfigurationModel.empty()
+    let props = r.properties()
+    // defaults
+    for p in props.clone() {
+        if p.default_value is .Undef { continue }
+        model.contents = wscp_set_path(model.contents.clone(), p.key.clone(), p.default_value.clone())
+        model.keys.push(p.key.clone())
+    }
+    // registered default configurations (donotCache respected only for cache, still applied)
+    for o in r.default_configurations.clone() {
+        model.contents = wscp_set_path(model.contents.clone(), o.key.clone(), o.value.clone())
+        let found = false
+        for k in model.keys.clone() { if k == o.key { found = true } }
+        if !found { model.keys.push(o.key.clone()) }
+    }
+    // environment overrides
+    for e in env {
+        model.contents = wscp_set_path(model.contents.clone(), e.key.clone(), e.val.clone())
+        let found = false
+        for k in model.keys.clone() { if k == e.key { found = true } }
+        if !found { model.keys.push(e.key.clone()) }
+    }
+    // cached overrides highest among default overrides
+    for e in overrides {
+        model.contents = wscp_set_path(model.contents.clone(), e.key.clone(), e.val.clone())
+        let found = false
+        for k in model.keys.clone() { if k == e.key { found = true } }
+        if !found { model.keys.push(e.key.clone()) }
+    }
+    model
+}
+
+pub fn WscpDefaultConfiguration.initialize(mut d: WscpDefaultConfiguration) -> WscpConfigurationModel {
+    // Read cache only when the localStorage flag exists.
+    if d.cache_exists_flag {
+        let content = d.cache.read(d.cache_key.clone())
+        if !content.is_empty() {
+            match wscp_parse_json(content) {
+                .Obj(entries) => d.cached_configuration_defaults_overrides = entries
+                _ => d.cached_configuration_defaults_overrides = []
+            }
+        }
+    }
+    d.initialized = true
+    d.configuration_model = wscp_default_model_from(d.registry.clone(), d.cached_configuration_defaults_overrides.clone(), d.environment_overrides.clone())
+    d.configuration_model.clone()
+}
+
+pub fn WscpDefaultConfiguration.configuration_model(d: WscpDefaultConfiguration) -> WscpConfigurationModel {
+    d.configuration_model.clone()
+}
+
+priv fn wscp_cache_updates(r: WscpConfigRegistry) -> Vec<WscpKV> {
+    let out: Vec<WscpKV> = []
+    for o in r.default_configurations {
+        if o.donot_cache { continue }
+        if wscp_override_identifiers(o.key.clone()) is .Some(_) { continue }
+        if o.value is .Undef { continue }
+        let replaced = false
+        for i in 0..out.len() {
+            if out[i].key == o.key {
+                let existing = out[i].val.clone()
+                if existing is .Obj(_) && o.value is .Obj(_) {
+                    out[i] = WscpKV { key: o.key.clone(), val: wscp_json_merge(existing, o.value.clone()) }
+                } else {
+                    out[i] = WscpKV { key: o.key.clone(), val: o.value.clone() }
+                }
+                replaced = true
+            }
+        }
+        if !replaced { out.push(WscpKV { key: o.key.clone(), val: o.value.clone() }) }
+    }
+    out
+}
+
+pub fn WscpDefaultConfiguration.reload(mut d: WscpDefaultConfiguration) -> WscpConfigurationModel {
+    d.cached_configuration_defaults_overrides = []
+    let updates = wscp_cache_updates(d.registry.clone())
+    if updates.len() > 0u64 {
+        d.cache_exists_flag = true
+        d.cache = d.cache.write(d.cache_key.clone(), wscp_json_to_text(.Obj(updates.clone())))
+    } else {
+        d.cache_exists_flag = false
+        d.cache = d.cache.remove(d.cache_key.clone())
+    }
+    d.configuration_model = wscp_default_model_from(d.registry.clone(), [], d.environment_overrides.clone())
+    d.configuration_model.clone()
+}
+
+/// Registry default configuration changed while running: records a change event and refreshes
+/// cached default overrides.
+pub fn WscpDefaultConfiguration.on_registry_defaults_changed(mut d: WscpDefaultConfiguration) -> WscpConfigurationModel {
+    let updates = wscp_cache_updates(d.registry.clone())
+    if updates.len() > 0u64 {
+        d.cache_exists_flag = true
+        d.cache = d.cache.write(d.cache_key.clone(), wscp_json_to_text(.Obj(updates.clone())))
+    } else {
+        d.cache_exists_flag = false
+        d.cache = d.cache.remove(d.cache_key.clone())
+    }
+    if d.initialized {
+        d.configuration_model = wscp_default_model_from(d.registry.clone(), d.cached_configuration_defaults_overrides.clone(), d.environment_overrides.clone())
+    }
+    d.change_events.push(d.configuration_model.clone())
+    d.configuration_model.clone()
+}
+
+pub fn WscpDefaultConfiguration.has_cached_configuration_defaults_overrides(d: WscpDefaultConfiguration) -> bool {
+    d.cached_configuration_defaults_overrides.len() > 0u64
+}
+
+// ===========================================================================
+// Configuration editing
+// ===========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WscpEditTarget {
+    UserLocal
+    UserRemote
+    Workspace
+    WorkspaceFolder
+    Layout
+}
+
+@derive(Eq, Show)
+pub struct WscpEditingError {
+    pub code: u64
+    pub message: str
+}
+
+pub const WSCP_ERR_UNKNOWN_KEY: u64 = 0u64
+pub const WSCP_ERR_INVALID_WORKSPACE_APPLICATION: u64 = 1u64
+pub const WSCP_ERR_INVALID_WORKSPACE_MACHINE: u64 = 2u64
+pub const WSCP_ERR_INVALID_FOLDER: u64 = 3u64
+pub const WSCP_ERR_INVALID_USER_TARGET: u64 = 4u64
+pub const WSCP_ERR_INVALID_WORKSPACE_TARGET: u64 = 5u64
+pub const WSCP_ERR_INVALID_FOLDER_TARGET: u64 = 6u64
+pub const WSCP_ERR_NO_WORKSPACE: u64 = 8u64
+pub const WSCP_ERR_DIRTY: u64 = 9u64
+pub const WSCP_ERR_INVALID_CONFIGURATION: u64 = 11u64
+pub const WSCP_ERR_POLICY: u64 = 12u64
+pub const WSCP_ERR_NO_LAYOUT_ACTIVE: u64 = 13u64
+pub const WSCP_ERR_LAYOUT_NOT_ACTIVE: u64 = 14u64
+pub const WSCP_ERR_INVALID_LAYOUT_CONFIGURATION: u64 = 15u64
+pub const WSCP_ERR_INVALID_LAYOUT_LANGUAGE: u64 = 16u64
+
+@derive(Eq, Show)
+pub struct WscpConfigFile {
+    pub resource: str
+    pub content: str
+    pub dirty: bool = false
+    pub encoding: str = "utf8"
+}
+
+pub struct WscpConfigurationEditing {
+    pub registry: WscpConfigRegistry
+    pub files: Vec<WscpConfigFile>
+    pub has_workspace: bool = false
+    pub policy_keys: Vec<str> = []
+    pub active_layout_resource: Option<str> = .None
+    pub notifications: Vec<(u64, str)> = []
+    pub opened_settings: Vec<(str, Option<str>)> = []
+    pub error_policy: bool = false
+}
+
+pub fn WscpConfigurationEditing.new(registry: WscpConfigRegistry) -> WscpConfigurationEditing {
+    WscpConfigurationEditing { registry: registry.clone(), files: [], has_workspace: false, policy_keys: [], active_layout_resource: .None, notifications: [], opened_settings: [], error_policy: false }
+}
+
+pub fn WscpConfigurationEditing.file(c: WscpConfigurationEditing, resource: str) -> Option<WscpConfigFile> {
+    for f in c.files.clone() {
+        if f.resource == resource { return .Some(f.clone()) }
+    }
+    .None
+}
+
+pub fn WscpConfigurationEditing.put_file(mut c: WscpConfigurationEditing, file: WscpConfigFile) -> WscpConfigurationEditing {
+    for i in 0..c.files.len() {
+        if c.files[i].resource == file.resource {
+            c.files[i] = file.clone()
+            return c.clone()
+        }
+    }
+    c.files.push(file.clone())
+    c.clone()
+}
+
+pub fn wscp_target_resource(target: WscpEditTarget, user_resource: str, remote_resource: Option<str>, workspace_resource: Option<str>, folder_resource: Option<str>, layout_resource: Option<str>) -> Option<str> {
+    match target {
+        .UserLocal => .Some(user_resource.clone())
+        .UserRemote => remote_resource.clone()
+        .Workspace => workspace_resource.clone()
+        .WorkspaceFolder => folder_resource.clone()
+        .Layout => layout_resource.clone()
+    }
+}
+
+/// Validates an edit request the way `ConfigurationEditing.validate` does headlessly.
+pub fn wscp_validate_edit(c: WscpConfigurationEditing, target: WscpEditTarget, key: str, value: Option<WscpJson>, has_workspace: bool, layout_active: bool, layout_resource_matches: bool) -> Option<WscpEditingError> {
+    let effective_key = if wscp_override_identifiers(key.clone()) is .Some(_) { key.clone() } else { key.clone() };
+    if wscp_override_identifiers(effective_key.clone()) is .None {
+        match c.registry.property(effective_key.clone()) {
+            .None => return .Some(WscpEditingError { code: WSCP_ERR_UNKNOWN_KEY, message: "Unknown configuration setting" })
+            .Some(prop) => {
+                if c.policy_keys.contains(effective_key.clone()) {
+                    return .Some(WscpEditingError { code: WSCP_ERR_POLICY, message: "Cannot write to policy configuration" })
+                }
+                if target == .Workspace || target == .WorkspaceFolder {
+                    if prop.scope == .Application || prop.scope == .Machine {
+                        let code = if prop.scope == .Application { WSCP_ERR_INVALID_WORKSPACE_APPLICATION } else { WSCP_ERR_INVALID_WORKSPACE_MACHINE }
+                        return .Some(WscpEditingError { code: code, message: "Can not write to workspace configuration" })
+                    }
+                }
+                if target == .WorkspaceFolder && prop.scope == .Application {
+                    return .Some(WscpEditingError { code: WSCP_ERR_INVALID_FOLDER, message: "Can not write to folder configuration" })
+                }
+            }
+        }
+    }
+    if (target == .Workspace || target == .WorkspaceFolder) && !has_workspace {
+        return .Some(WscpEditingError { code: WSCP_ERR_NO_WORKSPACE, message: "No workspace opened" })
+    }
+    if target == .Layout {
+        if !layout_active { return .Some(WscpEditingError { code: WSCP_ERR_NO_LAYOUT_ACTIVE, message: "No active layout" }) }
+        if !layout_resource_matches { return .Some(WscpEditingError { code: WSCP_ERR_LAYOUT_NOT_ACTIVE, message: "Layout is no longer active" }) }
+        if wscp_override_identifiers(key.clone()) is .Some(_) {
+            return .Some(WscpEditingError { code: WSCP_ERR_INVALID_LAYOUT_LANGUAGE, message: "Language override not allowed in layout" })
+        }
+        if !wscp_is_layout_overridable_setting(key.clone()) {
+            return .Some(WscpEditingError { code: WSCP_ERR_INVALID_LAYOUT_CONFIGURATION, message: "Setting not allowed in layout" })
+        }
+    }
+    let _ = value
+    .None
+}
+
+/// Applies a write/remove to JSON settings content. JSON parse errors return ERROR_INVALID_CONFIGURATION.
+pub fn wscp_apply_edit_to_content(content: str, key: str, value: Option<WscpJson>) -> Result<str, WscpEditingError> {
+    if key.is_empty() {
+        match value {
+            .Some(v) => return .Ok(wscp_json_to_text(v.clone()))
+            .None => return .Ok("{}".clone())
+        }
+    }
+    if content.trim().is_empty() {
+        if value.clone() is .Some(v) {
+            let root: WscpJson = .Obj([])
+            root = wscp_json_set(root, key.clone(), v)
+            return .Ok(wscp_json_to_text(root))
+        }
+        return .Ok("{}".clone())
+    }
+    if !wscp_is_valid_json(content.clone()) {
+        return .Err(WscpEditingError { code: WSCP_ERR_INVALID_CONFIGURATION, message: "Invalid configuration file" })
+    }
+    let parsed = wscp_parse_json(content)
+    match parsed {
+        .Obj(_) => {}
+        _ => return .Err(WscpEditingError { code: WSCP_ERR_INVALID_CONFIGURATION, message: "Invalid configuration file" })
+    }
+    let updated = match value {
+        .Some(v) => {
+            wscp_json_set(parsed, key.clone(), v)
+        }
+        .None => {
+            wscp_json_remove(parsed, key.clone())
+        }
+    }
+    .Ok(wscp_json_to_text(updated))
+}
+
+/// Full edit: validates, checks dirty state, edits the file, and returns the updated file or error.
+pub fn WscpConfigurationEditing.write_configuration(mut c: WscpConfigurationEditing, target: WscpEditTarget, key: str, value: Option<WscpJson>, resource: str, has_workspace: bool, layout_active: bool, layout_resource_matches: bool, handle_dirty: bool) -> Result<WscpConfigFile, WscpEditingError> {
+    if wscp_validate_edit(c.clone(), target, key.clone(), value.clone(), has_workspace, layout_active, layout_resource_matches) is .Some(err) {
+        return .Err(err)
+    }
+    let existing = match c.file(resource.clone()) {
+        .Some(f) => f
+        .None => WscpConfigFile { resource: resource.clone(), content: "", dirty: false, encoding: "utf8" }
+    };
+    if existing.dirty && !handle_dirty {
+        let err = WscpEditingError { code: WSCP_ERR_DIRTY, message: "Configuration file is dirty" }
+        if c.error_policy {
+            c.notifications.push((1u64, err.message.clone()))
+        }
+        return .Err(err)
+    }
+    match wscp_apply_edit_to_content(existing.content.clone(), key, value) {
+        .Ok(text) => {
+            let updated = WscpConfigFile { resource: resource.clone(), content: text, dirty: false, encoding: existing.encoding.clone() }
+            c = c.put_file(updated.clone())
+            .Ok(updated)
+        }
+        .Err(err) => .Err(err)
+    }
+}
+
+// ===========================================================================
+// ExperimentalSettingsService
+// ===========================================================================
+
+pub struct WscpExperimentalSettingsService {
+    pub assignments: Vec<str> = []
+    pub requested_keys: Vec<(str, Vec<str>)> = []
+    pub pending_changes: Vec<str> = []
+    pub change_events: Vec<Vec<str>> = []
+    pub request_events: Vec<str> = []
+    pub disposed: bool = false
+}
+
+pub fn WscpExperimentalSettingsService.new() -> WscpExperimentalSettingsService {
+    WscpExperimentalSettingsService { assignments: [], requested_keys: [], pending_changes: [], change_events: [], request_events: [], disposed: false }
+}
+
+pub fn WscpExperimentalSettingsService.has_assignment(s: WscpExperimentalSettingsService, setting: str) -> bool {
+    s.assignments.contains(setting.clone())
+}
+
+pub fn WscpExperimentalSettingsService.set_assignment(mut s: WscpExperimentalSettingsService, setting: str, assigned: bool) -> WscpExperimentalSettingsService {
+    let has = s.assignments.contains(setting.clone())
+    if has == assigned { return s.clone() }
+    if assigned {
+        s.assignments.push(setting.clone())
+    } else {
+        let out: Vec<str> = []
+        for a in s.assignments.clone() {
+            if a != setting { out.push(a.clone()) }
+        }
+        s.assignments = out
+    }
+    if !s.pending_changes.contains(setting.clone()) {
+        s.pending_changes.push(setting.clone())
+    }
+    s.clone()
+}
+
+/// Microtask/timer coalescing flush: emits pending changed keys in insertion order.
+pub fn WscpExperimentalSettingsService.flush(mut s: WscpExperimentalSettingsService) -> WscpExperimentalSettingsService {
+    if s.disposed {
+        s.pending_changes = []
+        return s.clone()
+    }
+    if s.pending_changes.len() > 0u64 {
+        let changes = s.pending_changes.clone()
+        s.pending_changes = []
+        s.change_events.push(changes.clone())
+    }
+    s.clone()
+}
+
+pub fn WscpExperimentalSettingsService.request_keys(mut s: WscpExperimentalSettingsService, setting: str, keys: Vec<str>) -> WscpExperimentalSettingsService {
+    let existing: Vec<str> = []
+    let found = false
+    for entry in s.requested_keys.clone() {
+        if entry.0 == setting {
+            found = true
+            for k in entry.1 { existing.push(k.clone()) }
+        }
+    }
+    let before = existing.len()
+    for k in keys.clone() {
+        if !existing.contains(k.clone()) { existing.push(k.clone()) }
+    }
+    if !found {
+        s.requested_keys.push((setting.clone(), existing.clone()))
+    } else {
+        for i in 0..s.requested_keys.len() {
+            if s.requested_keys[i].0 == setting {
+                s.requested_keys[i] = (setting.clone(), existing.clone())
+            }
+        }
+    }
+    if existing.len() != before {
+        s.request_events.push(setting.clone())
+    }
+    s.clone()
+}
+
+pub fn WscpExperimentalSettingsService.get_requested_keys(s: WscpExperimentalSettingsService, setting: str) -> Vec<str> {
+    for entry in s.requested_keys {
+        if entry.0 == setting { return entry.1.clone() }
+    }
+    []
+}
+
+pub fn WscpExperimentalSettingsService.dispose(mut s: WscpExperimentalSettingsService) -> WscpExperimentalSettingsService {
+    s.disposed = true
+    s.pending_changes = []
+    s.clone()
+}
+
+// ===========================================================================
+// ManagedSettingsPresentationService
+// ===========================================================================
+
+@derive(Eq, Show)
+pub enum WscpManagedRule {
+    Direct // read(key) -> value
+    DirectKey(str)
+    DenyOnly // deny true -> false, otherwise absent
+    DenyException // deny -> false unless exception true
+    HostsCsv // hosts csv -> array of hosts
+    LocalRestricted // restrict true -> local value
+}
+
+@derive(Eq, Show)
+pub struct WscpManagedProperty {
+    pub key: str
+    pub kind: str = "boolean"
+    pub default_value: WscpJson = .Undef
+    pub rule: Option<WscpManagedRule> = .None
+    pub rule_key: str = ""
+}
+
+@derive(Eq, Show)
+pub struct WscpManagedPresentation {
+    pub value: Option<WscpJson> = .None
+}
+
+@derive(Eq, Show)
+pub struct WscpManagedSettingsPresentationService {
+    pub properties: Vec<WscpManagedProperty> = []
+    pub values: Vec<WscpKV> = []
+    pub presentations: Vec<(str, WscpManagedPresentation)> = []
+    pub change_events: Vec<Vec<str>> = []
+    pub disposed: bool = false
+}
+
+pub fn WscpManagedSettingsPresentationService.new() -> WscpManagedSettingsPresentationService {
+    WscpManagedSettingsPresentationService { properties: [], values: [], presentations: [], change_events: [], disposed: false }
+}
+
+fn wscp_managed_lookup(values: Vec<WscpKV>, key: str) -> Option<WscpJson> {
+    for e in values.clone() {
+        if e.key == key { return .Some(e.val.clone()) }
+    }
+    .None
+}
+
+pub fn WscpManagedSettingsPresentationService.get_value(s: WscpManagedSettingsPresentationService, key: str, local_value: Option<WscpJson>) -> Option<WscpJson> {
+    let prop: Option<WscpManagedProperty> = .None
+    for p in s.properties.clone() {
+        if p.key == key { prop = .Some(p.clone()) }
+    }
+    match prop {
+        .None => .None
+        .Some(p) => match p.rule {
+            .None => .None
+            .Some(rule) => match rule {
+                .Direct => wscp_managed_lookup(s.values.clone(), p.rule_key.clone()),
+                .DirectKey(k) => wscp_managed_lookup(s.values.clone(), k),
+                .DenyOnly => {
+                    let deny = wscp_managed_lookup(s.values.clone(), p.rule_key.clone());
+                    if deny == .Some(.Bool(true)) { .Some(.Bool(false)) } else { .None }
+                }
+                .DenyException => {
+                    let deny = wscp_managed_lookup(s.values.clone(), p.rule_key.clone());
+                    let exception = wscp_managed_lookup(s.values.clone(), "exception".clone());
+                    if deny == .Some(.Bool(true)) && exception != .Some(.Bool(true)) { .Some(.Bool(false)) } else { .None }
+                }
+                .HostsCsv => {
+                    let hosts = wscp_managed_lookup(s.values.clone(), p.rule_key.clone());
+                    match hosts {
+                        .Some(.Str(text)) => {
+                            if text.is_empty() { .Some(.Arr([])) }
+                            else {
+                                let items: Vec<WscpJson> = []
+                                for part in text.split(",") { items.push(.Str(part.trim().clone())) }
+                                .Some(.Arr(items))
+                            }
+                        }
+                        _ => .None
+                    }
+                }
+                .LocalRestricted => {
+                    let restrict = wscp_managed_lookup(s.values.clone(), p.rule_key.clone());
+                    if restrict == .Some(.Bool(true)) {
+                        match local_value {
+                            Some(v) => .Some(v.clone())
+                            .None => .None
+                        }
+                    } else { .None }
+                }
+            }
+        }
+    }
+}
+
+pub fn WscpManagedSettingsPresentationService.set_value(mut s: WscpManagedSettingsPresentationService, key: str, val: Option<WscpJson>) -> WscpManagedSettingsPresentationService {
+    let out: Vec<WscpKV> = []
+    let removed = false
+    for e in s.values.clone() {
+        if e.key == key {
+            match val.clone() {
+                .Some(v) => out.push(WscpKV { key: key.clone(), val: v.clone() })
+                .None => { removed = true }
+            }
+        } else { out.push(e.clone()) }
+    }
+    if val is .Some(v) {
+        if !s.values.contains(WscpKV { key: key.clone(), val: v.clone() }) {
+            let present = false
+            for e in s.values.clone() { if e.key == key { present = true } }
+            if !present { out.push(WscpKV { key: key.clone(), val: v.clone() }) }
+        }
+    }
+    s.values = out
+    let _ = removed
+    s.clone()
+}
+
+pub fn WscpManagedSettingsPresentationService.register_property(mut s: WscpManagedSettingsPresentationService, p: WscpManagedProperty) -> WscpManagedSettingsPresentationService {
+    let out: Vec<WscpManagedProperty> = []
+    let done = false
+    for existing in s.properties.clone() {
+        if existing.key == p.key {
+            out.push(p.clone())
+            done = true
+        } else { out.push(existing.clone()) }
+    }
+    if !done { out.push(p.clone()) }
+    s.properties = out
+    s.clone()
+}
+
+pub fn WscpManagedSettingsPresentationService.deregister_property(mut s: WscpManagedSettingsPresentationService, key: str) -> WscpManagedSettingsPresentationService {
+    let out: Vec<WscpManagedProperty> = []
+    for p in s.properties.clone() {
+        if p.key != key { out.push(p.clone()) }
+    }
+    s.properties = out
+    s.clone()
+}
+
+pub fn WscpManagedSettingsPresentationService.fire_change(mut s: WscpManagedSettingsPresentationService) -> WscpManagedSettingsPresentationService {
+    if s.disposed { return s.clone() }
+    let next: Vec<(str, WscpManagedPresentation)> = []
+    let changed: Vec<str> = []
+    for p in s.properties.clone() {
+        if p.rule is .None { continue }
+        let value = s.get_value(p.key.clone(), .None)
+        let presentation = WscpManagedPresentation { value: value.clone() }
+        match value {
+            .Some(_) => next.push((p.key.clone(), presentation.clone())),
+            .None => {}
+        }
+        let old: Option<WscpManagedPresentation> = .None
+        for entry in s.presentations.clone() {
+            if entry.0 == p.key { old = .Some(entry.1.clone()) }
+        }
+        let same = match old.clone() {
+            .Some(o) => o.value == presentation.value
+            .None => presentation.value is .None
+        }
+        if !same {
+            if !changed.contains(p.key.clone()) { changed.push(p.key.clone()) }
+        }
+    }
+    // removed properties that previously had a presentation
+    for old in s.presentations.clone() {
+        let still = false
+        for np in next.clone() { if np.0 == old.0 { still = true } }
+        if !still {
+            if !changed.contains(old.0.clone()) { changed.push(old.0.clone()) }
+        }
+    }
+    s.presentations = next
+    if changed.len() > 0u64 {
+        s.change_events.push(changed.clone())
+    }
+    s.clone()
+}
+
+pub fn WscpManagedSettingsPresentationService.dispose(mut s: WscpManagedSettingsPresentationService) -> WscpManagedSettingsPresentationService {
+    s.disposed = true
+    s.clone()
+}
+
+// ===========================================================================
+// Preferences validation
+// ===========================================================================
+
+priv fn wscp_json_type_names(schema: WscpJson) -> Vec<str> {
+    let out: Vec<str> = []
+    match WscpJson.field(schema, "type") {
+        .Some(.Str(t)) => out.push(t.clone())
+        .Some(.Arr(items)) => {
+            for it in items {
+                match it { .Str(t) => out.push(t.clone()), _ => {} }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn wscp_contains_str(v: Vec<str>, s: str) -> bool {
+    for x in v { if x == s { return true } }
+    false
+}
+
+priv fn wscp_is_null_empty(v: WscpJson) -> bool {
+    match v {
+        .Null => true
+        .Undef => true
+        .Str(s) => s == ""
+        _ => false
+    }
+}
+
+/// Parse a JS-like numeric value (numbers and trimmed numeric strings). `.None` for booleans,
+/// arrays, null, empty, or non-numeric text.
+pub fn wscp_to_number(v: WscpJson) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n)
+        .Str(s) => {
+            let t = s.trim()
+            if t.is_empty() { return .None }
+            let n = try { std.num.parse_f64(t.clone())? } catch { _ => return .None }
+            .Some(n)
+        }
+        _ => .None
+    }
+}
+
+priv fn wscp_schema_error_prefix(schema: WscpJson, errors: Vec<str>) -> str {
+    if errors.len() == 0u64 { return "" }
+    match WscpJson.field(schema.clone(), "errorMessage") {
+        .Some(.Str(msg)) => {
+            if msg.is_empty() { return wscp_join_errors(errors) }
+            return "${msg} ${wscp_join_errors(errors)}"
+        }
+        _ => wscp_join_errors(errors)
+    }
+}
+
+priv fn wscp_join_errors(errors: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for e in errors {
+        if !first { out.push(" ") }
+        first = false
+        out.push(e.clone())
+    }
+    out
+}
+
+pub fn wscp_get_invalid_type_error(value: WscpJson, type_name: Option<str>, type_names: Vec<str>) -> Option<str> {
+    let types: Vec<str> = []
+    let has_type = false
+    match type_name {
+        .Some(t) => { has_type = true; types.push(t.clone()) }
+        .None => {}
+    }
+    for t in type_names { has_type = true; types.push(t.clone()) }
+    if !has_type { return .None }
+    let ok = false
+    for t in types.clone() {
+        if t == "boolean" {
+            if value is .Bool(_) { ok = true }
+        } else if t == "object" {
+            if value is .Obj(_) { ok = true }
+        } else if t == "null" {
+            if value is .Null { ok = true }
+        } else if t == "array" {
+            if value is .Arr(_) { ok = true }
+        } else if t == "string" {
+            if value is .Str(_) { ok = true }
+        } else if t == "number" || t == "integer" {
+            if value is .Num(_) { ok = true }
+        } else {
+            ok = true
+        }
+    }
+    if !ok { return .Some("Setting has an invalid type, expected {0}. Fix in JSON.".clone()) }
+    .None
+}
+
+pub fn wscp_get_invalid_type_error_json(value: WscpJson, type_name: str) -> Option<str> {
+    wscp_get_invalid_type_error(value, .Some(type_name.clone()), [type_name.clone()])
+}
+
+pub fn wscp_create_validator(schema: WscpJson, value: WscpJson) -> str {
+    let types = wscp_json_type_names(schema.clone())
+    let is_nullable = wscp_contains_str(types.clone(), "null".clone())
+    if is_nullable && wscp_is_null_empty(value.clone()) { return "" }
+    let errors: Vec<str> = []
+    // array validator
+    if wscp_contains_str(types.clone(), "array".clone()) {
+        if wscp_validate_array(schema.clone(), value.clone()) is .Some(err) {
+            if !err.is_empty() { errors.push(err.clone()) }
+        }
+    }
+    // object validator
+    if wscp_contains_str(types.clone(), "object".clone()) {
+        if wscp_validate_object(schema.clone(), value.clone()) is .Some(err) {
+            if !err.is_empty() { errors.push(err.clone()) }
+        }
+    }
+    // boolean
+    if wscp_contains_str(types.clone(), "boolean".clone()) {
+        if !(value is .Bool(_)) {
+            errors.push("Incorrect type. Expected \"boolean\".".clone())
+        }
+    }
+    // numeric
+    let numeric_allowed = wscp_contains_str(types.clone(), "number".clone()) || wscp_contains_str(types.clone(), "integer".clone())
+    let numeric_only = (types.len() == 1u64 || (types.len() == 2u64 && is_nullable)) && numeric_allowed
+    if numeric_only {
+        if wscp_is_null_empty(value.clone()) || value is .Bool(_) || value is .Arr(_) {
+            errors.push("Value must be a number.".clone())
+        } else {
+            match wscp_to_number(value.clone()) {
+                .None => errors.push("Value must be a number.".clone())
+                .Some(n) => {
+                    let nerrs = wscp_validate_numeric(schema.clone(), types.clone(), n)
+                    for e in nerrs { errors.push(e.clone()) }
+                }
+            }
+        }
+    }
+    // string
+    if wscp_contains_str(types.clone(), "string".clone()) {
+        match value {
+            .Str(text) => {
+                let serrs = wscp_validate_string(schema.clone(), text)
+                for e in serrs { errors.push(e.clone()) }
+            }
+            _ => errors.push("Incorrect type. Expected \"string\".".clone())
+        }
+    }
+    wscp_schema_error_prefix(schema, errors)
+}
+
+priv fn wscp_typed_f64(schema: WscpJson, key: str) -> Option<f64> {
+    match WscpJson.field(schema, key) {
+        .Some(.Num(n)) => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn wscp_validate_numeric(schema: WscpJson, types: Vec<str>, n: f64) -> Vec<str> {
+    let errors: Vec<str> = []
+    let has_integer = wscp_contains_str(types.clone(), "integer".clone())
+    let exclusive_max: Option<f64> = .None
+    let exclusive_min: Option<f64> = .None
+    match WscpJson.field(schema.clone(), "exclusiveMaximum") {
+        .Some(.Bool(flag)) => if flag { exclusive_max = wscp_typed_f64(schema.clone(), "maximum") }
+        .Some(.Num(v)) => exclusive_max = .Some(v)
+        _ => {}
+    }
+    match WscpJson.field(schema.clone(), "exclusiveMinimum") {
+        .Some(.Bool(flag)) => if flag { exclusive_min = wscp_typed_f64(schema.clone(), "minimum") }
+        .Some(.Num(v)) => exclusive_min = .Some(v)
+        _ => {}
+    }
+    let maximum = wscp_typed_f64(schema.clone(), "maximum")
+    let minimum = wscp_typed_f64(schema.clone(), "minimum")
+    if exclusive_max is .Some(emax) {
+        if maximum is .None || emax <= (maximum ?? 0.0) {
+            if !(n < emax) { errors.push("Value must be strictly less than.".clone()) }
+        }
+    }
+    if exclusive_min is .Some(emin) {
+        if minimum is .None || emin >= (minimum ?? 0.0) {
+            if !(n > emin) { errors.push("Value must be strictly greater than.".clone()) }
+        }
+    }
+    if maximum is .Some(max) {
+        if exclusive_max is .None || (exclusive_max ?? 0.0) > max {
+            if !(n <= max) { errors.push("Value must be less than or equal to.".clone()) }
+        }
+    }
+    if minimum is .Some(min) {
+        if exclusive_min is .None || (exclusive_min ?? 0.0) < min {
+            if !(n >= min) { errors.push("Value must be greater than or equal to.".clone()) }
+        }
+    }
+    if wscp_typed_f64(schema.clone(), "multipleOf") is .Some(m) {
+        if m == 0.0 {
+            errors.push("Value must be a multiple of.".clone())
+        } else if n % m != 0.0 {
+            errors.push("Value must be a multiple of.".clone())
+        }
+    }
+    if has_integer {
+        if n % 1.0 != 0.0 { errors.push("Value must be an integer.".clone()) }
+    }
+    errors
+}
+
+priv fn wscp_validate_string(schema: WscpJson, value: str) -> Vec<str> {
+    let errors: Vec<str> = []
+    match wscp_typed_f64(schema.clone(), "maxLength") {
+        .Some(max) => if value.len().to_f64() > max { errors.push("Value must be fewer characters long.".clone()) }
+        .None => {}
+    }
+    match wscp_typed_f64(schema.clone(), "minLength") {
+        .Some(min) => if value.len().to_f64() < min { errors.push("Value must be more characters long.".clone()) }
+        .None => {}
+    }
+    match WscpJson.field(schema.clone(), "pattern") {
+        .Some(.Str(pattern)) => {
+            if !pattern.is_empty() {
+                let ok = match aorta.editorcore.js_regex(pattern.clone(), false, false) {
+                    .Some(r) => r.is_match(value.clone())
+                    _ => true
+                }
+                if !ok {
+                    let msg = match WscpJson.field(schema.clone(), "patternErrorMessage") {
+                        .Some(.Str(m)) => m
+                        _ => "Value must match regex.".clone()
+                    }
+                    errors.push(msg.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    match WscpJson.field(schema.clone(), "format") {
+        .Some(.Str(fmt)) => {
+            if fmt == "uri" || fmt == "uri-reference" {
+                if value.is_empty() { errors.push("URI expected.".clone()) }
+                else if !wscp_uri_matches(value.clone(), fmt == "uri") {
+                    errors.push("URI is expected.".clone())
+                }
+            } else if fmt == "color-hex" {
+                if !wscp_is_color_hex(value.clone()) { errors.push("Invalid color format.".clone()) }
+            }
+        }
+        _ => {}
+    }
+    match WscpJson.field(schema.clone(), "enum") {
+        .Some(.Arr(items)) => {
+            let found = false
+            for it in items {
+                if it == .Str(value.clone()) { found = true }
+            }
+            if !found { errors.push("Value is not accepted.".clone()) }
+        }
+        _ => {}
+    }
+    errors
+}
+
+fn wscp_marker() {}
+
+priv fn wscp_uri_matches(value: str, require_scheme: bool) -> bool {
+    if value.is_empty() { return false }
+    // scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
+    let i: u64 = 0
+    let c0 = value.byte(0u64)
+    if !((c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)) { return false }
+    i = 1u64
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == 58u8 {
+            return true
+        }
+        if !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8) {
+            return false
+        }
+        i += 1u64
+    }
+    if require_scheme { false } else { true }
+}
+
+priv fn wscp_is_color_hex(value: str) -> bool {
+    if value.len() < 4u64 { return false }
+    if value.byte(0u64) != 35u8 { return false }
+    let len = value.len() - 1u64
+    if len != 3u64 && len != 4u64 && len != 6u64 && len != 8u64 { return false }
+    let i: u64 = 1u64
+    while i < value.len() {
+        let c = value.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wscp_validate_array(schema: WscpJson, value: WscpJson) -> Option<str> {
+    let items_schema = match WscpJson.field(schema.clone(), "items") {
+        .Some(v) => v
+        .None => return .None
+    }
+    if items_schema is .Arr(_) { return .None }
+    let item_types = wscp_json_type_names(items_schema.clone())
+    if item_types.len() != 1u64 { return .None }
+    let msg = ""
+    match value.clone() {
+        .Null => return .None
+        .Undef => return .None
+        .Arr(items) => {
+            if WscpJson.field(schema.clone(), "uniqueItems") is .Some(.Bool(true)) {
+                let dup = false
+                for i in 0..items.len() {
+                    for j in (i + 1u64)..items.len() {
+                        if items[i] == items[j] { dup = true }
+                    }
+                }
+                if dup { msg.push("Array has duplicate items\n") }
+            }
+            match WscpJson.field(schema.clone(), "minItems") {
+                .Some(.Num(min)) => if items.len().to_f64() < min { msg.push("Array must have at least ${wscp_num_text(min)} items\n") }
+                _ => {}
+            }
+            match WscpJson.field(schema.clone(), "maxItems") {
+                .Some(.Num(max)) => if items.len().to_f64() > max { msg.push("Array must have at most ${wscp_num_text(max)} items\n") }
+                _ => {}
+            }
+            let item_type = item_types[0u64].clone()
+            if item_type == "string" {
+                let all_strings = true
+                for it in items.clone() { if !(it is .Str(_)) { all_strings = false } }
+                if !all_strings {
+                    msg.push("Incorrect type. Expected a string array.\n")
+                    return .Some(msg)
+                }
+                let regex_ok = true
+                match WscpJson.field(items_schema.clone(), "pattern") {
+                    .Some(.Str(pattern)) => {
+                        if aorta.editorcore.js_regex(pattern.clone(), false, false) is .Some(r) {
+                            for it in items.clone() {
+                                match it {
+                                    .Str(v) => if !r.is_match(v.clone()) {
+                                        regex_ok = false
+                                        let m = match WscpJson.field(items_schema.clone(), "patternErrorMessage") {
+                                            .Some(.Str(e)) => e
+                                            _ => "Value '${v}' must match regex.".clone()
+                                        }
+                                        msg.push(m.clone())
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                match WscpJson.field(items_schema.clone(), "enum") {
+                    .Some(.Arr(enums)) => {
+                        for it in items.clone() {
+                            match it {
+                                .Str(v) => {
+                                    let found = false
+                                    for en in enums.clone() { if en == .Str(v.clone()) { found = true } }
+                                    if !found {
+                                        msg.push("Value '${v}' is not one of")
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if item_type == "integer" || item_type == "number" {
+                for it in items.clone() {
+                    let err = wscp_create_validator(items_schema.clone(), it.clone())
+                    if !err.is_empty() {
+                        msg.push("${wscp_json_to_text(it.clone())}: ${err}\n")
+                    }
+                }
+            }
+            if msg.is_empty() { .None } else { .Some(msg) }
+        }
+        _ => .Some("Incorrect type. Expected an array.\n".clone())
+    }
+}
+
+priv fn wscp_validate_object(schema: WscpJson, value: WscpJson) -> Option<str> {
+    if value is .Null || value is .Undef { return .None }
+    let errors: Vec<str> = []
+    match value {
+        .Obj(entries) => {
+            let props = WscpJson.field(schema.clone(), "properties")
+            let pattern_props = WscpJson.field(schema.clone(), "patternProperties")
+            let additional = WscpJson.field(schema.clone(), "additionalProperties")
+            for entry in entries {
+                let key = entry.key.clone()
+                let data = entry.val.clone()
+                let handled = false
+                if props.clone() is .Some(pobj) {
+                    if WscpJson.field(pobj, key.clone()) is .Some(pschema) {
+                        let err = wscp_create_validator(pschema, data.clone())
+                        if !err.is_empty() { errors.push("${key}: ${err}") }
+                        handled = true
+                    }
+                }
+                if !handled {
+                    if pattern_props.clone() is .Some(.Obj(pats)) {
+                        for p in pats {
+                            let matched = match aorta.editorcore.js_regex(p.key.clone(), false, false) {
+                                .Some(r) => r.is_match(key.clone())
+                                _ => false
+                            }
+                            if matched {
+                                let err = wscp_create_validator(p.val.clone(), data.clone())
+                                if !err.is_empty() { errors.push("${key}: ${err}") }
+                                handled = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if !handled {
+                    match additional.clone() {
+                        .Some(.Bool(false)) => errors.push("Property ${key} is not allowed."),
+                        .Some(extra_schema) => {
+                            if !(extra_schema is .Bool(_)) {
+                                let err = wscp_create_validator(extra_schema, data.clone())
+                                if !err.is_empty() { errors.push("${key}: ${err}") }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => errors.push("Incorrect type. Expected an object.".clone())
+    }
+    if errors.len() == 0u64 { return .None }
+    .Some(wscp_schema_error_prefix(schema, errors))
+}
+
+// ===========================================================================
+// Preferences models (DefaultSettings grouping)
+// ===========================================================================
+
+pub const WSCP_DEFAULT_EDITOR_ASSOCIATION_ID: str = "default"
+pub const WSCP_SIDE_BY_SIDE_EDITOR_INPUT_ID: str = "workbench.editorinputs.sidebysideEditorInput"
+pub const WSCP_SPLIT_SETTINGS_EDITOR_ID: str = "workbench.editorinputs.sidebysideEditorInput"
+pub const WSCP_MODAL_GROUP: i64 = -1i64
+pub const WSCP_ACTIVE_GROUP: i64 = -2i64
+pub const WSCP_SIDE_GROUP: i64 = -3i64
+pub const WSCP_TARGET_USER: i64 = 2i64
+pub const WSCP_TARGET_USER_LOCAL: i64 = 3i64
+pub const WSCP_TARGET_USER_REMOTE: i64 = 4i64
+pub const WSCP_TARGET_WORKSPACE: i64 = 5i64
+pub const WSCP_TARGET_WORKSPACE_FOLDER: i64 = 6i64
+pub const WSCP_TARGET_LAYOUT: i64 = 7i64
+
+@derive(Eq, Show)
+pub struct WscpSetting {
+    pub key: str
+    pub value: WscpJson = .Undef
+    pub description: str = ""
+    pub deprecation_message: str = ""
+    pub deprecation_severity: str = ""
+    pub deprecation_show_in_settings: bool = false
+    pub scope: WscpScope = .Window
+    pub kind: str = "string"
+    pub order: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct WscpSettingsSection {
+    pub title: str = ""
+    pub settings: Vec<WscpSetting> = []
+}
+
+@derive(Eq, Show)
+pub struct WscpSettingsGroup {
+    pub id: str
+    pub title: str = ""
+    pub order: Option<i64> = .None
+    pub extension_id: Option<str> = .None
+    pub extension_display_name: Option<str> = .None
+    pub sections: Vec<WscpSettingsSection> = []
+}
+
+@derive(Eq, Show)
+pub struct WscpDefaultSettings {
+    pub target: i64
+    pub registry: WscpConfigRegistry
+}
+
+pub fn WscpDefaultSettings.new(target: i64, registry: WscpConfigRegistry) -> WscpDefaultSettings {
+    WscpDefaultSettings { target: target, registry: registry.clone() }
+}
+
+priv fn wscp_setting_from_prop(p: WscpPropertySchema) -> WscpSetting {
+    WscpSetting {
+        key: p.key.clone()
+        value: p.default_value.clone()
+        description: p.description.clone()
+        deprecation_message: p.deprecation_message.clone()
+        deprecation_severity: p.deprecation_severity.clone()
+        deprecation_show_in_settings: p.deprecation_show_in_settings
+        scope: p.scope
+        kind: p.kind.clone()
+        order: p.order.clone()
+    }
+}
+
+pub fn WscpDefaultSettings.get_registered_groups(d: WscpDefaultSettings) -> Vec<WscpSettingsGroup> {
+    let groups: Vec<WscpSettingsGroup> = []
+    for node in d.registry.nodes.clone() {
+        let found: Option<u64> = .None
+        for i in 0..groups.len() {
+            let g = groups[i].clone()
+            let same_ext = g.extension_id == node.extension_id
+            let same_id = g.id == node.id
+            let same_title = g.title == node.title
+            let either_untitled = g.title.is_empty() || node.title.is_empty()
+            if same_ext && same_id && (same_title || either_untitled) {
+                found = .Some(i)
+                break
+            }
+        }
+        let settings: Vec<WscpSetting> = []
+        for p in node.properties.clone() { settings.push(wscp_setting_from_prop(p.clone())) }
+        match found {
+            .Some(i) => {
+                if groups[i].title.is_empty() && !node.title.is_empty() {
+                    groups[i].title = node.title.clone()
+                }
+                if groups[i].sections.len() == 0u64 {
+                    groups[i].sections.push(WscpSettingsSection { title: "".clone(), settings: settings.clone() })
+                } else {
+                    for s in settings.clone() { groups[i].sections[0u64].settings.push(s.clone()) }
+                }
+            }
+            .None => {
+                let section = WscpSettingsSection { title: "".clone(), settings: settings.clone() }
+                groups.push(WscpSettingsGroup {
+                    id: node.id.clone()
+                    title: node.title.clone()
+                    order: node.order.clone()
+                    extension_id: node.extension_id.clone()
+                    extension_display_name: node.extension_display_name.clone()
+                    sections: [section]
+                })
+            }
+        }
+    }
+    let i: u64 = 1u64
+    while i < groups.len() {
+        let cur = groups[i].clone()
+        let cur_order = cur.order ?? 9007199254740991i64
+        let j = i
+        while j > 0u64 {
+            let prev_order = groups[j - 1u64].order ?? 9007199254740991i64
+            if prev_order > cur_order {
+                groups[j] = groups[j - 1u64].clone()
+                j -= 1u64
+            } else { break }
+        }
+        groups[j] = cur
+        i += 1u64
+    }
+    groups.clone()
+}
+
+pub fn WscpDefaultSettings.find_setting(d: WscpDefaultSettings, key: str) -> Option<WscpSetting> {
+    for g in d.get_registered_groups() {
+        for s in g.sections {
+            for setting in s.settings {
+                if setting.key == key { return .Some(setting.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct WscpSettingsEditorModel {
+    pub uri: str
+    pub target: i64
+    pub groups: Vec<WscpSettingsGroup>
+}
+
+pub fn WscpSettingsEditorModel.from_content(uri: str, target: i64, content: str) -> WscpSettingsEditorModel {
+    let settings: Vec<WscpSetting> = []
+    match wscp_parse_json(content) {
+        .Obj(entries) => {
+            for e in entries {
+                settings.push(WscpSetting { key: e.key.clone(), value: e.val.clone() })
+            }
+        }
+        _ => {}
+    }
+    let section = WscpSettingsSection { title: "".clone(), settings: settings.clone() }
+    let group = WscpSettingsGroup { id: "settings".clone(), title: "".clone(), sections: [section] }
+    WscpSettingsEditorModel { uri: uri.clone(), target: target, groups: [group] }
+}
+
+pub fn WscpSettingsEditorModel.get_preference(m: WscpSettingsEditorModel, key: str) -> Option<WscpSetting> {
+    for g in m.groups.clone() {
+        for s in g.sections {
+            for setting in s.settings {
+                if setting.key == key { return .Some(setting.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+// ===========================================================================
+// Preferences service / editor input (headless routing)
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct WscpSettingsEditorOptions {
+    pub override_editor: str = ""
+    pub target: Option<i64> = .None
+    pub pinned: bool = false
+    pub query: Option<str> = .None
+    pub focus_search: bool = false
+    pub json_editor: bool = false
+    pub reveal_if_opened: bool = false
+    pub group_id: Option<i64> = .None
+    pub open_to_side: bool = false
+    pub folder_uri: Option<str> = .None
+}
+
+pub fn WscpSettingsEditorOptions.new() -> WscpSettingsEditorOptions {
+    WscpSettingsEditorOptions {
+        override_editor: "".clone(), target: .None, pinned: false, query: .None, focus_search: false,
+        json_editor: false, reveal_if_opened: false, group_id: .None, open_to_side: false, folder_uri: .None,
+    }
+}
+
+pub fn wscp_validate_settings_editor_options(options: WscpSettingsEditorOptions) -> WscpSettingsEditorOptions {
+    let out = options.clone()
+    out.override_editor = WSCP_DEFAULT_EDITOR_ASSOCIATION_ID.clone()
+    out.pinned = true
+    out.clone()
+}
+
+pub fn wscp_get_default_settings_resource(target: i64) -> str {
+    if target == WSCP_TARGET_WORKSPACE { "vscode://defaultsettings/workspaceSettings.json".clone() }
+    else if target == WSCP_TARGET_WORKSPACE_FOLDER { "vscode://defaultsettings/resourceSettings.json".clone() }
+    else { "vscode://defaultsettings/settings.json".clone() }
+}
+
+@derive(Eq, Show)
+pub struct WscpOpenedEditor {
+    pub resource: str
+    pub options: WscpSettingsEditorOptions
+    pub group: i64
+    pub untyped: bool
+    pub label: str = ""
+}
+
+@derive(Eq, Show)
+pub struct WscpSplitSettingsEditorInput {
+    pub type_id: str
+    pub editor_id: str
+    pub primary_resource: str
+    pub secondary_resource: str
+    pub name: str
+}
+
+pub fn WscpSplitSettingsEditorInput.new(primary_resource: str, secondary_resource: str) -> WscpSplitSettingsEditorInput {
+    WscpSplitSettingsEditorInput {
+        type_id: WSCP_SIDE_BY_SIDE_EDITOR_INPUT_ID.clone()
+        editor_id: WSCP_SPLIT_SETTINGS_EDITOR_ID.clone()
+        primary_resource: primary_resource.clone()
+        secondary_resource: secondary_resource.clone()
+        name: "settings.json".clone()
+    }
+}
+
+pub fn WscpSplitSettingsEditorInput.matches_request(i: WscpSplitSettingsEditorInput, resource: str, override_editor: str, target: Option<i64>) -> bool {
+    if override_editor != WSCP_SPLIT_SETTINGS_EDITOR_ID { return false }
+    match target {
+        .None => false
+        .Some(t) => resource == i.primary_resource && wscp_get_default_settings_resource(t) == i.secondary_resource
+    }
+}
+
+pub fn WscpSplitSettingsEditorInput.matches_input(i: WscpSplitSettingsEditorInput, other: WscpSplitSettingsEditorInput) -> bool {
+    i.primary_resource == other.primary_resource && i.secondary_resource == other.secondary_resource && i.editor_id == other.editor_id
+}
+
+pub fn WscpSplitSettingsEditorInput.matches_untyped_request(i: WscpSplitSettingsEditorInput, resource: str, options: WscpSettingsEditorOptions) -> bool {
+    if options.target is .None { return false }
+    i.matches_request(resource, options.override_editor.clone(), options.target)
+}
+
+@derive(Eq, Show)
+pub struct WscpEditorRecord {
+    pub resource: str
+    pub matches: Option<WscpSplitSettingsEditorInput> = .None
+}
+
+@derive(Eq, Show)
+pub struct WscpEditorGroup {
+    pub id: i64
+    pub locked: bool = false
+    pub editors: Vec<WscpEditorRecord> = []
+}
+
+@derive(Eq, Show)
+pub struct WscpEditorPart {
+    pub groups: Vec<WscpEditorGroup> = []
+    pub active_group_id: i64 = 1i64
+}
+
+pub fn WscpEditorPart.new() -> WscpEditorPart {
+    WscpEditorPart { groups: [WscpEditorGroup { id: 1i64, locked: false, editors: [] }], active_group_id: 1i64 }
+}
+
+pub fn WscpEditorPart.add_group(mut p: WscpEditorPart, new_id: i64) -> i64 {
+    p.groups.push(WscpEditorGroup { id: new_id, locked: false, editors: [] })
+    new_id
+}
+
+pub fn WscpEditorPart.lock_group(mut p: WscpEditorPart, id: i64, locked: bool) -> WscpEditorPart {
+    for i in 0..p.groups.len() {
+        if p.groups[i].id == id { p.groups[i].locked = locked }
+    }
+    p.clone()
+}
+
+pub fn WscpEditorPart.open_editor(mut p: WscpEditorPart, group_id: i64, record: WscpEditorRecord) -> WscpEditorPart {
+    for i in 0..p.groups.len() {
+        if p.groups[i].id == group_id {
+            p.groups[i].editors.push(record.clone())
+        }
+    }
+    p.clone()
+}
+
+pub fn WscpEditorPart.find_group_for_input(p: WscpEditorPart, input_resource: str, input_matches: Option<WscpSplitSettingsEditorInput>, reveal_if_opened: bool, reveal_if_open_setting: bool) -> i64 {
+    let active = p.active_group_id
+    let matching_group: Option<i64> = .None
+    for g in p.groups.clone() {
+        for e in g.editors.clone() {
+            if e.resource == input_resource {
+                let is_match = match input_matches.clone() {
+                    .Some(inp) => match e.matches.clone() {
+                        .Some(ed) => ed.matches_input(inp.clone()),
+                        .None => false,
+                    }
+                    .None => true,
+                }
+                if is_match { matching_group = .Some(g.id) }
+            }
+        }
+    }
+    if (reveal_if_opened || reveal_if_open_setting) && matching_group is .Some(mg) {
+        return mg
+    }
+    let active_locked = false
+    for g in p.groups.clone() {
+        if g.id == active && g.locked { active_locked = true }
+        if g.locked && matching_group is .Some(mg) && g.id == mg {
+            return g.id
+        }
+    }
+    if active_locked { return 0i64 }
+    active
+}
+
+@derive(Eq, Show)
+pub struct WscpPreferencesService {
+    pub user_settings_resource: str = "file:///User/settings.json"
+    pub workspace_configuration: Option<str> = .None
+    pub workspace_folders: Vec<str> = []
+    pub use_split_json: bool = false
+    pub open_default_settings: bool = false
+    pub reveal_if_open: bool = false
+    pub use_modal: str = "on"
+    pub is_smoke_test: bool = false
+    pub is_extension_test: bool = false
+    pub active_group_id: i64 = 1i64
+    pub groups: Vec<WscpEditorGroup> = []
+    pub modal_groups: Vec<i64> = []
+    pub opened: Vec<WscpOpenedEditor> = []
+    pub layout_settings_resource: Option<str> = .None
+    pub remote_settings_resource: Option<str> = .None
+}
+
+pub fn WscpPreferencesService.new() -> WscpPreferencesService {
+    WscpPreferencesService {
+        user_settings_resource: "file:///User/settings.json".clone()
+        workspace_configuration: .None
+        workspace_folders: []
+        use_split_json: false
+        open_default_settings: false
+        reveal_if_open: false
+        use_modal: "on".clone()
+        is_smoke_test: false
+        is_extension_test: false
+        active_group_id: 1i64
+        groups: [WscpEditorGroup { id: 1i64, locked: false, editors: [] }]
+        modal_groups: []
+        opened: []
+        layout_settings_resource: .None
+        remote_settings_resource: .None
+    }
+}
+
+pub fn WscpPreferencesService.workspace_settings_resource(p: WscpPreferencesService) -> Option<str> {
+    match p.workspace_configuration.clone() {
+        .Some(c) => return .Some(c)
+        .None => {}
+    }
+    if p.workspace_folders.len() > 0u64 {
+        return .Some("${p.workspace_folders[0u64]}/.vscode/settings.json")
+    }
+    .None
+}
+
+pub fn WscpPreferencesService.get_editor_group_from_options(p: WscpPreferencesService, options: WscpSettingsEditorOptions) -> i64 {
+    match options.group_id {
+        .Some(gid) => {
+            if !options.open_to_side {
+                let exists = false
+                for g in p.groups.clone() { if g.id == gid { exists = true } }
+                if exists {
+                    if p.modal_groups.contains(gid) { return WSCP_MODAL_GROUP }
+                    return gid
+                }
+            }
+        }
+        .None => {}
+    }
+    if p.use_modal != "off" && !p.is_smoke_test && !p.is_extension_test {
+        return WSCP_MODAL_GROUP
+    }
+    if options.open_to_side { return WSCP_SIDE_GROUP }
+    match options.group_id {
+        .Some(gid) => {
+            for g in p.groups.clone() { if g.id == gid { return gid } }
+            return p.active_group_id
+        }
+        .None => WSCP_ACTIVE_GROUP
+    }
+}
+
+priv fn wscp_prefs_open(p: WscpPreferencesService, resource: str, options: WscpSettingsEditorOptions) -> WscpPreferencesService {
+    let out = p.clone()
+    let effective = options.clone()
+    match effective.query.clone() {
+        .Some(q) => if !q.is_empty() { effective.json_editor = false }
+        .None => {}
+    }
+    let group = out.get_editor_group_from_options(effective.clone())
+    if !effective.json_editor {
+        let opts = wscp_validate_settings_editor_options(effective.clone())
+        opts.focus_search = true
+        out.opened.push(WscpOpenedEditor { resource: resource.clone(), options: opts.clone(), group: group, untyped: true, label: "Settings".clone() })
+        return out.clone()
+    }
+    if out.use_split_json || out.open_default_settings {
+        let opts = wscp_validate_settings_editor_options(effective.clone())
+        opts.override_editor = WSCP_SPLIT_SETTINGS_EDITOR_ID.clone()
+        match opts.target.clone() {
+            .None => opts.target = .Some(WSCP_TARGET_USER)
+            .Some(_) => {}
+        }
+        out.opened.push(WscpOpenedEditor { resource: resource.clone(), options: opts.clone(), group: group, untyped: true, label: "".clone() })
+        return out.clone()
+    }
+    let opts = wscp_validate_settings_editor_options(effective.clone())
+    out.opened.push(WscpOpenedEditor { resource: resource.clone(), options: opts.clone(), group: group, untyped: true, label: "".clone() })
+    out.clone()
+}
+
+pub fn WscpPreferencesService.open_settings(p: WscpPreferencesService, options: WscpSettingsEditorOptions) -> WscpPreferencesService {
+    let opts = options.clone()
+    opts.target = .Some(WSCP_TARGET_USER_LOCAL)
+    match opts.query.clone() {
+        .Some(q) => if !q.is_empty() { opts.json_editor = false }
+        .None => {}
+    }
+    wscp_prefs_open(p, p.user_settings_resource.clone(), opts)
+}
+
+pub fn WscpPreferencesService.open_user_settings(p: WscpPreferencesService, options: WscpSettingsEditorOptions) -> WscpPreferencesService {
+    let opts = options.clone()
+    opts.target = .Some(WSCP_TARGET_USER_LOCAL)
+    wscp_prefs_open(p, p.user_settings_resource.clone(), opts)
+}
+
+pub fn WscpPreferencesService.open_resource(p: WscpPreferencesService, resource: str, options: WscpSettingsEditorOptions) -> WscpPreferencesService {
+    wscp_prefs_open(p, resource, options)
+}
+
+pub fn WscpPreferencesService.last_opened(p: WscpPreferencesService) -> Option<WscpOpenedEditor> {
+    if p.opened.len() == 0u64 { return .None }
+    .Some(p.opened[p.opened.len() - 1u64].clone())
+}
+
+pub fn WscpPreferencesService.create_split_json_editor_input(p: WscpPreferencesService, target: i64, resource: str) -> WscpSplitSettingsEditorInput {
+    let _ = p
+    WscpSplitSettingsEditorInput.new(resource.clone(), wscp_get_default_settings_resource(target))
+}
+
+pub fn WscpPreferencesService.open_global_keybinding_settings(p: WscpPreferencesService, textual: bool, options: WscpSettingsEditorOptions) -> WscpPreferencesService {
+    let out = p.clone()
+    let opts = options.clone()
+    opts.pinned = true
+    opts.reveal_if_opened = true
+    let group = if !textual { WSCP_MODAL_GROUP } else { out.get_editor_group_from_options(opts.clone()) }
+    let resource = if textual { "file:///User/keybindings.json".clone() } else { "vscode://keybindings".clone() }
+    out.opened.push(WscpOpenedEditor { resource: resource.clone(), options: opts.clone(), group: group, untyped: false, label: "Keyboard Shortcuts".clone() })
+    out.clone()
+}
+
+pub fn WscpPreferencesService.find_split_group(p: WscpPreferencesService, input: WscpSplitSettingsEditorInput, request_resource: str, request_options: WscpSettingsEditorOptions) -> i64 {
+    let part = WscpEditorPart { groups: p.groups.clone(), active_group_id: p.active_group_id }
+    let reveal = request_options.reveal_if_opened || p.reveal_if_open
+    part.find_group_for_input(request_resource, .Some(input.clone()), reveal, false)
+}
+
+// ===========================================================================
+// Keybindings editor model
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct WscpChord {
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub meta: bool = false
+    pub key_label: str
+    pub user_key_label: str
+}
+
+pub fn WscpChord.new(key_label: str, user_key_label: str) -> WscpChord {
+    WscpChord { ctrl: false, shift: false, alt: false, meta: false, key_label: key_label.clone(), user_key_label: user_key_label.clone() }
+}
+
+@derive(Eq, Show)
+pub struct WscpKeybinding {
+    pub first: Option<WscpChord> = .None
+    pub second: Option<WscpChord> = .None
+    pub user_label: str = ""
+    pub aria_label: str = ""
+}
+
+@derive(Eq, Show)
+pub struct WscpRawKeybinding {
+    pub command: str
+    pub when: str = ""
+    pub is_default: bool = true
+    pub extension_id: Option<str> = .None
+    pub system_wide: bool = false
+    pub first: Option<WscpChord> = .None
+    pub second: Option<WscpChord> = .None
+    pub user_label: str = ""
+    pub aria_label: str = ""
+}
+
+@derive(Eq, Show)
+pub struct WscpCommandInfo {
+    pub id: str
+    pub title: str = ""
+    pub category: str = ""
+    pub extension_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct WscpExtensionInfo {
+    pub id: str
+    pub display_name: str = ""
+}
+
+@derive(Eq, Show)
+pub struct WscpKeybindingMatch {
+    pub meta: bool = false
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub key_code: bool = false
+}
+
+@derive(Eq, Show)
+pub struct WscpKeybindingMatches {
+    pub first_part: WscpKeybindingMatch = WscpKeybindingMatch {}
+    pub chord_part: WscpKeybindingMatch = WscpKeybindingMatch {}
+}
+
+@derive(Eq, Show)
+pub struct WscpKeybindingItem {
+    pub command: str
+    pub command_label: str = ""
+    pub command_default_label: str = ""
+    pub when: str = ""
+    pub source: str = "System"
+    pub extension_id: Option<str> = .None
+    pub extension_label: Option<str> = .None
+    pub keybinding: Option<WscpKeybinding> = .None
+    pub is_default: bool = true
+    pub system_wide: bool = false
+}
+
+@derive(Eq, Show)
+pub struct WscpKeybindingEntry {
+    pub id: str
+    pub command_id_matched: bool = false
+    pub command_label_matched: bool = false
+    pub source_matched: bool = false
+    pub when_matched: bool = false
+    pub keybinding_matches: Option<WscpKeybindingMatches> = .None
+    pub item: WscpKeybindingItem
+}
+
+@derive(Eq, Show)
+pub struct WscpKeybindingsEditorModel {
+    pub os: str = "win32"
+    pub commands: Vec<WscpCommandInfo> = []
+    pub extensions: Vec<WscpExtensionInfo> = []
+    pub sorted_by_precedence: Vec<WscpKeybindingItem> = []
+    pub sorted: Vec<WscpKeybindingItem> = []
+}
+
+pub fn WscpKeybindingsEditorModel.new(os: str) -> WscpKeybindingsEditorModel {
+    WscpKeybindingsEditorModel { os: os.clone(), commands: [], extensions: [], sorted_by_precedence: [], sorted: [] }
+}
+
+pub fn WscpKeybindingsEditorModel.register_command(m: WscpKeybindingsEditorModel, c: WscpCommandInfo) -> WscpKeybindingsEditorModel {
+    let out = m.clone()
+    out.commands.push(c.clone())
+    out.clone()
+}
+
+pub fn WscpKeybindingsEditorModel.add_extension(m: WscpKeybindingsEditorModel, e: WscpExtensionInfo) -> WscpKeybindingsEditorModel {
+    let out = m.clone()
+    out.extensions.push(e.clone())
+    out.clone()
+}
+
+priv fn wscp_kb_id(item: WscpKeybindingItem) -> str {
+    let kb = match item.keybinding.clone() {
+        .Some(k) => k.aria_label.clone()
+        .None => "".clone()
+    }
+    let ext = match item.extension_id.clone() {
+        .Some(e) => e
+        .None => item.source.clone()
+    }
+    "${item.command}|${kb}|${item.when}|${ext}|${item.system_wide}"
+}
+
+priv fn wscp_kb_label(m: WscpKeybindingsEditorModel, command: str, action_labels: Vec<(str, str)>) -> str {
+    for c in m.commands.clone() {
+        if c.id == command {
+            if c.category.is_empty() { return c.title.clone() }
+            return "${c.category}: ${c.title}"
+        }
+    }
+    for pair in action_labels.clone() {
+        if pair.0 == command { return pair.1.clone() }
+    }
+    "".clone()
+}
+
+priv fn wscp_kb_make_item(m: WscpKeybindingsEditorModel, raw: WscpRawKeybinding, action_labels: Vec<(str, str)>) -> WscpKeybindingItem {
+    let label = wscp_kb_label(m.clone(), raw.command.clone(), action_labels.clone())
+    let ext_id: Option<str> = raw.extension_id.clone()
+    if raw.is_default && ext_id is .None {
+        for c in m.commands.clone() {
+            if c.id == raw.command {
+                match c.extension_id.clone() {
+                    .Some(e) => ext_id = .Some(e)
+                    .None => {}
+                }
+            }
+        }
+    }
+    if !raw.is_default { ext_id = .None }
+    let source = if raw.is_default {
+        match ext_id.clone() {
+            .Some(_) => "Extension".clone()
+            .None => "System".clone()
+        }
+    } else { "User".clone() }
+    let ext_label: Option<str> = .None
+    match ext_id.clone() {
+        .Some(id) => {
+            for e in m.extensions.clone() {
+                if e.id == id { ext_label = .Some(e.display_name.clone()) }
+            }
+        }
+        .None => {}
+    }
+    let kb: Option<WscpKeybinding> = if raw.first is .None && raw.second is .None {
+        .None
+    } else {
+        .Some(WscpKeybinding { first: raw.first.clone(), second: raw.second.clone(), user_label: raw.user_label.clone(), aria_label: raw.aria_label.clone() })
+    }
+    WscpKeybindingItem {
+        command: raw.command.clone()
+        command_label: label
+        command_default_label: "".clone()
+        when: raw.when.clone()
+        source: source
+        extension_id: ext_id
+        extension_label: ext_label
+        keybinding: kb
+        is_default: raw.is_default
+        system_wide: raw.system_wide
+    }
+}
+
+priv fn wscp_kb_compare(a: WscpKeybindingItem, b: WscpKeybindingItem) -> i64 {
+    let a_kb = a.keybinding is .Some(_)
+    let b_kb = b.keybinding is .Some(_)
+    if a_kb && !b_kb { return -1i64 }
+    if b_kb && !a_kb { return 1i64 }
+    let a_label = !a.command_label.is_empty()
+    let b_label = !b.command_label.is_empty()
+    if a_label && !b_label { return -1i64 }
+    if b_label && !a_label { return 1i64 }
+    if a_label && b_label && a.command_label != b.command_label {
+        if a.command_label < b.command_label { return -1i64 } else { return 1i64 }
+    }
+    if a.command == b.command {
+        if a.is_default { 1i64 } else { -1i64 }
+    } else {
+        if a.command < b.command { -1i64 } else { 1i64 }
+    }
+}
+
+pub fn WscpKeybindingsEditorModel.resolve(m: WscpKeybindingsEditorModel, keybindings: Vec<WscpRawKeybinding>, action_labels: Vec<(str, str)>) -> WscpKeybindingsEditorModel {
+    let out = m.clone()
+    let precedence: Vec<WscpKeybindingItem> = []
+    let bound: Vec<str> = []
+    for raw in keybindings.clone() {
+        if !raw.command.is_empty() {
+            precedence.push(wscp_kb_make_item(out.clone(), raw.clone(), action_labels.clone()))
+            if !bound.contains(raw.command.clone()) { bound.push(raw.command.clone()) }
+        }
+    }
+    for c in out.commands.clone() {
+        if !bound.contains(c.id.clone()) {
+            let raw = WscpRawKeybinding { command: c.id.clone(), when: "".clone(), is_default: true, extension_id: c.extension_id.clone(), system_wide: false, first: .None, second: .None, user_label: "".clone(), aria_label: "".clone() }
+            precedence.push(wscp_kb_make_item(out.clone(), raw, action_labels.clone()))
+        }
+    }
+    let distinct_items: Vec<WscpKeybindingItem> = []
+    let seen: Vec<str> = []
+    for item in precedence.clone() {
+        let id = wscp_kb_id(item.clone())
+        if !seen.contains(id.clone()) {
+            seen.push(id)
+            distinct_items.push(item.clone())
+        }
+    }
+    let sorted: Vec<WscpKeybindingItem> = []
+    for item in distinct_items.clone() { sorted.push(item.clone()) }
+    let i: u64 = 1u64
+    while i < sorted.len() {
+        let cur = sorted[i].clone()
+        let j = i
+        while j > 0u64 {
+            if wscp_kb_compare(sorted[j - 1u64].clone(), cur.clone()) > 0i64 {
+                sorted[j] = sorted[j - 1u64].clone()
+                j -= 1u64
+            } else { break }
+        }
+        sorted[j] = cur
+        i += 1u64
+    }
+    out.sorted_by_precedence = distinct_items
+    out.sorted = sorted
+    out.clone()
+}
+
+priv fn wscp_ic_contains(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let h = haystack.lower()
+    let n = needle.lower()
+    h.contains(n)
+}
+
+priv fn wscp_ic_eq(a: str, b: str) -> bool {
+    a.lower() == b.lower()
+}
+
+priv fn wscp_word_is_alt(word: str) -> bool {
+    let w = word.lower()
+    w == "alt" || w == "option"
+}
+
+priv fn wscp_word_is_ctrl(word: str) -> bool {
+    let w = word.lower()
+    w == "ctrl" || w == "control"
+}
+
+priv fn wscp_word_is_shift(word: str) -> bool {
+    word.lower() == "shift"
+}
+
+priv fn wscp_word_is_meta(word: str) -> bool {
+    let w = word.lower()
+    w == "meta" || w == "cmd" || w == "command" || w == "windows" || w == "win" || w == "super"
+}
+
+priv fn wscp_word_is_modifier(word: str) -> bool {
+    wscp_word_is_alt(word.clone()) || wscp_word_is_ctrl(word.clone()) || wscp_word_is_shift(word.clone()) || wscp_word_is_meta(word.clone())
+}
+
+priv fn wscp_match_key_code(chord: Option<WscpChord>, word: str, complete: bool) -> bool {
+    match chord {
+        .None => false
+        .Some(c) => {
+            let aria = c.key_label.clone()
+            let user_key = c.user_key_label.clone()
+            if complete || aria.len() == 1u64 || word.len() == 1u64 {
+                return wscp_ic_eq(aria.clone(), word.clone()) || wscp_ic_eq(user_key.clone(), word.clone())
+            }
+            wscp_ic_contains(aria.clone(), word.clone()) || wscp_ic_contains(user_key.clone(), word.clone())
+        }
+    }
+}
+
+priv fn wscp_match_part(chord: Option<WscpChord>, part: WscpKeybindingMatch, word: str, complete: bool) -> (bool, WscpKeybindingMatch) {
+    let out = part.clone()
+    let matched = false
+    match chord.clone() {
+        .None => {}
+        .Some(c) => {
+            if c.meta && wscp_word_is_meta(word.clone()) { matched = true; out.meta = true }
+            if c.ctrl && wscp_word_is_ctrl(word.clone()) { matched = true; out.ctrl = true }
+            if c.shift && wscp_word_is_shift(word.clone()) { matched = true; out.shift = true }
+            if c.alt && wscp_word_is_alt(word.clone()) { matched = true; out.alt = true }
+            if wscp_match_key_code(chord.clone(), word.clone(), complete) { matched = true; out.key_code = true }
+        }
+    }
+    (matched, out.clone())
+}
+
+priv fn wscp_any_match(m: WscpKeybindingMatch) -> bool {
+    m.meta || m.ctrl || m.shift || m.alt || m.key_code
+}
+
+priv fn wscp_complete_match(chord: Option<WscpChord>, m: WscpKeybindingMatch) -> bool {
+    match chord {
+        .None => true
+        .Some(c) => {
+            if !m.key_code { return false }
+            if c.meta && !m.meta { return false }
+            if c.alt && !m.alt { return false }
+            if c.ctrl && !m.ctrl { return false }
+            if c.shift && !m.shift { return false }
+            true
+        }
+    }
+}
+
+priv fn wscp_complete_chord_match(chord: Option<WscpChord>) -> WscpKeybindingMatch {
+    let m = WscpKeybindingMatch {}
+    match chord {
+        .None => {}
+        .Some(c) => {
+            m.key_code = true
+            m.meta = c.meta
+            m.alt = c.alt
+            m.ctrl = c.ctrl
+            m.shift = c.shift
+        }
+    }
+    m.clone()
+}
+
+priv fn wscp_match_keybinding(kb: WscpKeybinding, search_value: str, words: Vec<str>, complete: bool) -> Option<WscpKeybindingMatches> {
+    let label_lower = kb.user_label.lower()
+    let aria_lower = kb.aria_label.lower()
+    if (!kb.user_label.is_empty() && wscp_ic_eq(search_value.clone(), label_lower.clone())) ||
+       (!kb.aria_label.is_empty() && wscp_ic_eq(search_value.clone(), aria_lower.clone())) {
+        let matches = WscpKeybindingMatches {
+            first_part: wscp_complete_chord_match(kb.first.clone()),
+            chord_part: wscp_complete_chord_match(kb.second.clone()),
+        }
+        return .Some(matches)
+    }
+    let first_match = WscpKeybindingMatch {}
+    let chord_match = WscpKeybindingMatch {}
+    let matched_count: u64 = 0u64
+    let match_first = true
+    for word in words.clone() {
+        let first_matched = false
+        let chord_matched = false
+        let matches_first_now = match_first && !first_match.key_code
+        let chord_open = !chord_match.key_code
+        if matches_first_now {
+            let res = wscp_match_part(kb.first.clone(), first_match.clone(), word.clone(), complete)
+            first_matched = res.0
+            first_match.meta = res.1.meta
+            first_match.ctrl = res.1.ctrl
+            first_match.shift = res.1.shift
+            first_match.alt = res.1.alt
+            first_match.key_code = res.1.key_code
+        }
+        if chord_open {
+            let res = wscp_match_part(kb.second.clone(), chord_match.clone(), word.clone(), complete)
+            chord_matched = res.0
+            chord_match.meta = res.1.meta
+            chord_match.ctrl = res.1.ctrl
+            chord_match.shift = res.1.shift
+            chord_match.alt = res.1.alt
+            chord_match.key_code = res.1.key_code
+        }
+        if first_matched || chord_matched { matched_count += 1u64 }
+        if first_matched && first_match.key_code {
+            chord_match = WscpKeybindingMatch {}
+        }
+        match_first = matches_first_now && wscp_word_is_modifier(word.clone())
+    }
+    if matched_count != words.len() { return .None }
+    if complete {
+        if !wscp_complete_match(kb.first.clone(), first_match.clone()) { return .None }
+        if wscp_any_match(chord_match.clone()) && !wscp_complete_match(kb.second.clone(), chord_match.clone()) { return .None }
+    }
+    if wscp_any_match(first_match.clone()) || wscp_any_match(chord_match.clone()) {
+        return .Some(WscpKeybindingMatches { first_part: first_match.clone(), chord_part: chord_match.clone() })
+    }
+    .None
+}
+
+priv fn wscp_kb_all_words_in(target: str, words: Vec<str>) -> bool {
+    if target.is_empty() { return false }
+    for w in words.clone() {
+        if !wscp_ic_contains(target.clone(), w.clone()) { return false }
+    }
+    true
+}
+
+priv fn wscp_kb_eval_match(item: WscpKeybindingItem, search_value: str, words: Vec<str>, keybinding_words: Vec<str>, complete: bool) -> WscpKeybindingEntry {
+    let entry = WscpKeybindingEntry { id: wscp_kb_id(item.clone()), item: item.clone() }
+    if !complete {
+        entry.command_id_matched = wscp_kb_all_words_in(item.command.clone(), words.clone())
+        entry.command_label_matched = !item.command_label.is_empty() && wscp_kb_all_words_in(item.command_label.clone(), words.clone())
+        entry.source_matched = wscp_kb_all_words_in(item.source.clone(), words.clone())
+        entry.when_matched = !item.when.is_empty() && wscp_kb_all_words_in(item.when.clone(), words.clone())
+    }
+    match item.keybinding.clone() {
+        .Some(kb) => {
+            match wscp_match_keybinding(kb, search_value.clone(), keybinding_words.clone(), complete) {
+                .Some(m) => entry.keybinding_matches = .Some(m)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    entry.clone()
+}
+
+priv fn wscp_kb_find_ci(haystack: str, needle: str) -> Option<u64> {
+    let h = haystack.lower()
+    let n = needle.lower()
+    if n.is_empty() { return .Some(0u64) }
+    if n.len() > h.len() { return .None }
+    let i: u64 = 0u64
+    while i + n.len() <= h.len() {
+        if h[i..i + n.len()] == n { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn WscpKeybindingsEditorModel.fetch(m: WscpKeybindingsEditorModel, search_value_raw: str, sort_by_precedence: bool) -> Vec<WscpKeybindingEntry> {
+    let items = if sort_by_precedence { m.sorted_by_precedence.clone() } else { m.sorted.clone() }
+    let search_value = search_value_raw.clone()
+    match wscp_kb_find_ci(search_value.clone(), "@command:".clone()) {
+        .Some(pos) => {
+            let rest = search_value[pos + 9u64..].clone()
+            let command = rest.clone()
+            match wscp_kb_find_ci(rest.clone(), "+when:".clone()) {
+                .Some(wp) => command = rest[0u64..wp].clone()
+                .None => {}
+            }
+            command = command.trim().clone()
+            let matched: Vec<WscpKeybindingItem> = []
+            for it in items.clone() {
+                if it.command == command { matched.push(it.clone()) }
+            }
+            match wscp_kb_find_ci(rest.clone(), "+when:".clone()) {
+                .Some(wp) => {
+                    if matched.len() > 0u64 {
+                        let when_value = rest[wp + 6u64..].trim().clone()
+                        let with_when: Vec<WscpKeybindingItem> = []
+                        for it in matched.clone() { if it.when == when_value { with_when.push(it.clone()) } }
+                        if with_when.len() > 0u64 {
+                            let entries: Vec<WscpKeybindingEntry> = []
+                            for it in with_when.clone() { entries.push(WscpKeybindingEntry { id: wscp_kb_id(it.clone()), item: it.clone() }) }
+                            return entries
+                        } else {
+                            let synth = WscpKeybindingItem {
+                                command: command.clone()
+                                command_label: matched[0u64].command_label.clone()
+                                command_default_label: "".clone()
+                                when: when_value.clone()
+                                source: "User".clone()
+                                keybinding: .None
+                                is_default: true
+                            }
+                            let entries: Vec<WscpKeybindingEntry> = []
+                            entries.push(WscpKeybindingEntry { id: wscp_kb_id(synth.clone()), item: synth.clone() })
+                            return entries
+                        }
+                    }
+                }
+                .None => {}
+            }
+            let entries: Vec<WscpKeybindingEntry> = []
+            for it in matched.clone() {
+                entries.push(WscpKeybindingEntry { id: wscp_kb_id(it.clone()), item: it.clone() })
+            }
+            return entries
+        }
+        .None => {}
+    }
+    let filtered: Vec<WscpKeybindingItem> = []
+    for it in items.clone() { filtered.push(it.clone()) }
+    let search = search_value.clone()
+    match wscp_kb_find_ci(search.clone(), "@source:".clone()) {
+        .Some(pos) => {
+            let rest = search[pos + 8u64..].trim().clone()
+            let word = rest.clone()
+            match wscp_kb_find_ci(rest.clone(), " ".clone()) {
+                .Some(sp) => word = rest[0u64..sp].clone()
+                .None => {}
+            }
+            let source_name = word.lower()
+            let next: Vec<WscpKeybindingItem> = []
+            for it in filtered.clone() {
+                let take = if source_name.starts_with("default") || source_name.starts_with("system") {
+                    it.source == "System"
+                } else if source_name.starts_with("user") {
+                    it.source == "User"
+                } else if source_name.starts_with("extension") {
+                    it.source == "Extension"
+                } else { true }
+                if take { next.push(it.clone()) }
+            }
+            filtered.clear()
+            for it in next.clone() { filtered.push(it.clone()) }
+            search = "".clone()
+        }
+        .None => {
+            match wscp_kb_find_ci(search.clone(), "@ext:".clone()) {
+                .Some(pos) => {
+                    let rest = search[pos + 5u64..].trim().clone()
+                    let ext_id = "".clone()
+                    if rest.starts_with("\"") {
+                        match wscp_kb_find_ci(rest[1u64..].clone(), "\"".clone()) {
+                            .Some(end) => ext_id = rest[1u64..1u64 + end].lower().trim().clone()
+                            .None => ext_id = rest.trim_matches("\"").lower().trim().clone()
+                        }
+                    } else {
+                        match wscp_kb_find_ci(rest.clone(), " ".clone()) {
+                            .Some(sp) => ext_id = rest[0u64..sp].lower().trim().clone()
+                            .None => ext_id = rest.lower().trim().clone()
+                        }
+                    }
+                    let next: Vec<WscpKeybindingItem> = []
+                    for it in filtered.clone() {
+                        let id_match = match it.extension_id.clone() {
+                            .Some(id) => id.lower() == ext_id
+                            .None => false
+                        }
+                        let label_match = match it.extension_label.clone() {
+                            .Some(l) => l.lower() == ext_id
+                            .None => false
+                        }
+                        if id_match || label_match { next.push(it.clone()) }
+                    }
+                    filtered.clear()
+                    for it in next.clone() { filtered.push(it.clone()) }
+                    search = "".clone()
+                }
+                .None => {
+                    match wscp_kb_find_ci(search.clone(), "@keybinding:".clone()) {
+                        .Some(pos) => {
+                            let rest = search[pos + 12u64..].trim().clone()
+                            if rest.starts_with("\"") {
+                                search = rest
+                            } else {
+                                let token = rest.clone()
+                                match wscp_kb_find_ci(rest.clone(), " ".clone()) {
+                                    .Some(sp) => token = rest[0u64..sp].clone()
+                                    .None => {}
+                                }
+                                search = "\"${token}\""
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+    search = search.trim().clone()
+    if search.is_empty() {
+        let entries: Vec<WscpKeybindingEntry> = []
+        for it in filtered.clone() {
+            entries.push(WscpKeybindingEntry { id: wscp_kb_id(it.clone()), item: it.clone() })
+        }
+        return entries
+    }
+    let quote_first = search.starts_with("\"")
+    let quote_last = search.ends_with("\"") && search.len() >= 2u64
+    let complete = quote_first && quote_last
+    let text = search.clone()
+    if quote_first { text = text[1u64..].clone() }
+    if quote_last && text.len() >= 1u64 { text = text[0u64..text.len() - 1u64].clone() }
+    text = text.trim().clone()
+    let words: Vec<str> = []
+    for w in text.split(" ") {
+        if !w.is_empty() { words.push(w.clone()) }
+    }
+    let keybinding_words: Vec<str> = []
+    for w in words.clone() {
+        for part in w.split("+") {
+            if !part.is_empty() { keybinding_words.push(part.clone()) }
+        }
+    }
+    let result: Vec<WscpKeybindingEntry> = []
+    for it in filtered.clone() {
+        let ev = wscp_kb_eval_match(it.clone(), text.clone(), words.clone(), keybinding_words.clone(), complete)
+        if ev.command_id_matched || ev.command_label_matched || ev.source_matched || ev.when_matched || ev.keybinding_matches is .Some(_) {
+            result.push(ev.clone())
+        }
+    }
+    result.clone()
+}
