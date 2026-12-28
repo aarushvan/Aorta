@@ -115,7 +115,7 @@ for Scoop, and the setup executable digest for the Inno Setup manifests under `w
 Those three files are not the manifest submitted to WinGet: the supported shape is the portable ZIP
 manifest, the first version is submitted by hand, and later versions go through
 [`winget-release.yml`](../.github/workflows/winget-release.yml). Follow
-[`windows/winget/README.md`](../windows/winget/README.md), and confirm the GitHub latest-release
+[`windows/WINGET.md`](../windows/WINGET.md), and confirm the GitHub latest-release
 endpoint resolves publicly and each package channel serves the updated manifest before advertising
 the corresponding install command. Aorta is not available in WinGet until the checks listed there
 pass.
