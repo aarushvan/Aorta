@@ -75,7 +75,7 @@ The 0.1.0 Mac download is an **unsigned preview**: ad-hoc signed, not notarized,
 brew install --cask aarushvan/tap/aorta
 ```
 
-The cask installs the same unsigned preview; if Gatekeeper blocks first launch, allow it under **System Settings → Privacy & Security → Open Anyway**. The [one-line installer](../README.md#install) (`curl -fsSL https://aarush.tech/Aorta/install.sh | bash`) verifies the DMG's SHA-256 and clears quarantine only if codesign or Gatekeeper checks fail, as they do for this unsigned preview.
+The cask installs the same unsigned preview; if Gatekeeper blocks first launch, allow it under **System Settings → Privacy & Security → Open Anyway**. The [one-line installer](../README.md#install) (`curl -fsSL https://aarush.tech/Aorta/install.sh | bash`) verifies the DMG’s SHA-256 and preserves quarantine. Run `bash install.sh --uninstall` from the source tree to remove the app and managed CLI link while keeping settings.
 
 **Verify the download.** Run `shasum -a 256 Aorta-0.1.0-macos-arm64-unsigned.dmg` and compare with the matching entry in `SHA256SUMS.txt` from the same release (0.1.0: `04d39e3648fbf567f63ff5fa066dc568092f00bfe2f89185d6388acf3ff31600`).
 

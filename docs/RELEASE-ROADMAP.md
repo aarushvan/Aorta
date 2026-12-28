@@ -8,7 +8,7 @@ Homebrew, Scoop, or code-signing action has been performed.
 Snapshot: released `v0.1.0` is tag `6171736`; `main` only adds docs/site/CI changes on top. The
 experimental last-mile app work (channel-aware data dirs, `--doctor`, macOS app-menu actions,
 hardened `install.sh` / `install.ps1`, PE version resources, installer upgrades) is parked on
-branch `wip/v0.1.1-native-integration` (commit `a53544c`) and is **not part of the 0.1.0
+branch `wip/v0.1.1-native-integration` and is **not part of the 0.1.0
 release**. Line references in sections 4–8 refer to that branch unless noted; re-check with
 `rg -n '<symbol>'` before using them.
 
@@ -17,7 +17,7 @@ release**. Line references in sections 4–8 refer to that branch unless noted; 
 | Item | Status | What is left / blocker |
 | --- | --- | --- |
 | Windows Inno installer, portable ZIP, per-user install, optional classic "Open with Aorta" / PATH tasks | **Shipped in 0.1.0** (unsigned) | Authenticode needs a certificate; optional all-users mode, Default Apps entries and uninstall data-removal prompt are parked on the 0.1.1 branch. |
-| `install.ps1`, Scoop bucket, Homebrew tap, `install.sh` | **Shipped in 0.1.0** | `--uninstall`/`--force` hardening is parked on the 0.1.1 branch. WinGet manifest files are ready with the real 0.1.0 hash; upstream `winget-pkgs` PR is pending review. |
+| `install.ps1`, Scoop bucket, Homebrew tap, `install.sh` | **Shipped in 0.1.0** | `--uninstall`/`--force` hardening is parked on the 0.1.1 branch. WinGet manifest files are ready with the real 0.1.0 hash; upstream publication is not confirmed. |
 | macOS unsigned DMG preview, Finder open-file / folder handling | **Shipped in 0.1.0** (ad-hoc, `-unsigned` DMG) | Gatekeeper blocks on clean Macs until Developer ID + notarization; Move-to-Applications guard and app-menu CLI action are parked on the 0.1.1 branch. |
 | Microsoft Store (MSIX) listing | **Blocked on external account** + needs packaging | Partner Center account, identity verification, name reservation, review; no MSIX/`Package.appxmanifest` exists yet. |
 | Windows 11 modern context menu (sparse MSIX + `IExplorerCommand` COM) | **Blocked on external account** + new native code | Needs trusted code-signing cert (or Store identity) and a signed x64 COM DLL, which the Blood/llvm-mingw toolchain does not build today. |
