@@ -276,9 +276,8 @@ while IFS= read -r -d '' f; do
     printf '    archs: %s\n' "$archs"
 
     for arch in $archs; do
-        # shellcheck disable=SC2086  # intentional word splitting of the optional -arch pair
         if [ "$arch" = "unknown" ]; then
-            set -- ""
+            set --
         else
             set -- "-arch" "$arch"
         fi

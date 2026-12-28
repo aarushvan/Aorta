@@ -36,7 +36,7 @@ Use the matching version and `SHA256SUMS.txt` from the same release for every do
 
 ### Windows 10+ (x64)
 
-**Installer (`Aorta-Setup-<version>-x64.exe`)**
+**[Download the Windows installer](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-Setup-0.1.0-x64.exe)**
 
 - Runs as a standard user; it never requests administrator elevation.
 - Installs `Aorta.exe` under `%LOCALAPPDATA%\Programs\Aorta` and adds an **Aorta** Start Menu entry.
@@ -72,10 +72,11 @@ The 0.1.0 Mac download is an **unsigned preview**: ad-hoc signed, not notarized,
 **Homebrew**
 
 ```bash
+brew tap aarushvan/tap
 brew install --cask aarushvan/tap/aorta
 ```
 
-The cask installs the same unsigned preview; if Gatekeeper blocks first launch, allow it under **System Settings → Privacy & Security → Open Anyway**. The [one-line installer](../README.md#install) (`curl -fsSL https://aarush.tech/Aorta/install.sh | bash`) verifies the DMG’s SHA-256 and preserves quarantine. Run `bash install.sh --uninstall` from the source tree to remove the app and managed CLI link while keeping settings.
+If Homebrew requires explicit trust, review the [cask](https://github.com/aarushvan/homebrew-tap/blob/main/Casks/aorta.rb), run `brew trust --cask aarushvan/tap/aorta` after tapping, then retry the install. The cask installs the same unsigned preview; if Gatekeeper blocks first launch, allow it under **System Settings → Privacy & Security → Open Anyway**. The [one-line installer](../README.md#install) (`curl -fsSL https://aarush.tech/Aorta/install.sh | bash`) verifies the DMG’s SHA-256 and preserves quarantine. Run `bash install.sh --uninstall` from the source tree to remove the app and managed CLI link while keeping settings.
 
 **Verify the download.** Run `shasum -a 256 Aorta-0.1.0-macos-arm64-unsigned.dmg` and compare with the matching entry in `SHA256SUMS.txt` from the same release (0.1.0: `04d39e3648fbf567f63ff5fa066dc568092f00bfe2f89185d6388acf3ff31600`).
 

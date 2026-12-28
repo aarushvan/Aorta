@@ -254,9 +254,8 @@ function Get-PeImports {
             $iatRva = Read-U32 $bytes ($o + 12)
             $intRva = Read-U32 $bytes ($o + 16)
             if ($nameRva -eq 0) { break }
-            # Bit 0 (dlattrRva) means the address fields are RVAs. Legacy VA-based descriptors
-            # (pre-VC7) are not produced by modern toolchains and are skipped.
-            if (($attributes -band 1) -eq 0) { continue }
+            # Bit 0 (dlattrRva) means the address fields are RVAs.
+            if (($attributes -band 1) -eq 0) { throw "unsupported VA-based delay-import descriptor $i" }
             $dll = Read-AsciiZ $bytes (Convert-RvaToOffset ([long]$nameRva))
             $lookupRva = $intRva
             if ($lookupRva -eq 0) { $lookupRva = $iatRva }
@@ -437,18 +436,13 @@ if ($pe.DelayRva -ne 0) {
     Write-Line 'Delay dir:    none'
 }
 
-# DLL files sitting beside the executable. A self-contained Aorta.exe needs none; any non-system
-# DLL here is reported as an audit failure.
+# The self-contained layout contains no DLL files beside the executable.
 $exeDir = Split-Path -Parent $exePath
-$sideDlls = @(Get-ChildItem -LiteralPath $exeDir -Filter '*.dll' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+$sideDlls = @(Get-ChildItem -LiteralPath $exeDir -Filter '*.dll' -File -Force | Sort-Object Name)
 if ($sideDlls.Count -gt 0) {
     Write-Line ("Side DLLs:    {0}" -f (($sideDlls | ForEach-Object { $_.Name }) -join ', '))
     foreach ($dll in $sideDlls) {
-        if (-not (Test-SystemDll $dll.Name)) {
-            $failures.Add("app-local DLL beside Aorta.exe: $($dll.Name)")
-        } else {
-            $warnings.Add("system-named DLL beside Aorta.exe: $($dll.Name)")
-        }
+        $failures.Add("app-local DLL beside Aorta.exe: $($dll.Name)")
     }
 } else {
     Write-Line 'Side DLLs:    none'
