@@ -1,7 +1,12 @@
 #import <AppKit/AppKit.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 static NSString *const releasePage = @"https://github.com/aarushvan/Aorta/releases/latest";
@@ -67,20 +72,135 @@ static BOOL command_points_here(NSURL *command) {
         isEqualToString:NSBundle.mainBundle.executableURL.URLByResolvingSymlinksInPath.path];
 }
 
-static NSString *diagnostics(void) {
+static NSString *resolved_executable_path(void) {
+    return NSBundle.mainBundle.executableURL.URLByResolvingSymlinksInPath.path;
+}
+
+static NSString *cpu_arch(void) {
+#if defined(__arm64__)
+    NSString *binaryArch = @"arm64";
+#elif defined(__x86_64__)
+    NSString *binaryArch = @"x86_64";
+#else
+    struct utsname uts;
+    NSString *binaryArch = uname(&uts) == 0 ? [NSString stringWithUTF8String:uts.machine] : @"unknown";
+#endif
+    int translated = 0;
+    size_t size = sizeof(translated);
+    if (sysctlbyname("sysctl.proc_translated", &translated, &size, NULL, 0) == 0 && translated == 1) {
+        return [NSString stringWithFormat:@"%@ (Rosetta)", binaryArch];
+    }
+    return binaryArch;
+}
+
+static NSString *executable_sha256(void) {
+    NSString *path = resolved_executable_path();
+    if (!path.length) return @"unavailable";
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return @"unavailable";
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return @"unavailable";
+    }
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    unsigned char buffer[65536];
+    for (;;) {
+        ssize_t n = read(fd, buffer, sizeof(buffer));
+        if (n > 0) {
+            CC_SHA256_Update(&ctx, buffer, (CC_LONG)n);
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            close(fd);
+            return @"unavailable";
+        }
+    }
+    close(fd);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+static BOOL metal_trace_enabled(void) {
+    const char *value = getenv("BLOOD_UI_METAL_TRACE");
+    if (!value || value[0] < '0' || value[0] > '9') return NO;
+    char *end = NULL;
+    unsigned long n = strtoul(value, &end, 10);
+    return end != value && end && *end == '\0' && n != 0uL;
+}
+
+static NSString *renderer_info(BOOL rendererActive) {
+    BOOL trace = metal_trace_enabled();
+    if (rendererActive) {
+        return trace ? @"Metal (trace enabled)" : @"Metal";
+    }
+    return trace ? @"Metal (not initialized, trace enabled)" : @"Metal (not initialized)";
+}
+
+static NSString *cli_name(void) {
+    return is_nightly() ? @"aorta-nightly" : @"aorta";
+}
+
+static NSString *path_status(void) {
+    const char *rawPath = getenv("PATH");
+    if (!rawPath || !*rawPath) return @"no (PATH unset or empty)";
+    NSString *pathEnv = [NSString stringWithUTF8String:rawPath];
+    if (!pathEnv.length) return @"no (PATH unset or empty)";
+    NSString *name = cli_name();
+    NSString *selfPath = resolved_executable_path();
+    NSFileManager *files = NSFileManager.defaultManager;
+    for (NSString *entry in [pathEnv componentsSeparatedByString:@":"]) {
+        NSString *dir = entry.length ? entry : files.currentDirectoryPath;
+        NSString *candidate = [dir stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if (![files fileExistsAtPath:candidate isDirectory:&isDir] || isDir) continue;
+        if (access(candidate.fileSystemRepresentation, X_OK) != 0) continue;
+        NSString *resolved = [NSURL fileURLWithPath:candidate].URLByResolvingSymlinksInPath.path;
+        return [resolved isEqualToString:selfPath] ? @"yes" : @"another executable takes precedence";
+    }
+    if (command_points_here(local_command())) return @"no (linked outside PATH)";
+    return @"no";
+}
+
+static NSString *diagnostics_for_context(BOOL rendererActive) {
     return [NSString stringWithFormat:
-        @"Aorta %@ (build %@)\nmacOS %@\nBundle ID: %@\nInstall method: %@\nIn Applications: %@\nCLI linked: %@\n",
+        @"Aorta %@ (build %@)\n"
+        "macOS %@\n"
+        "Architecture: %@\n"
+        "Bundle ID: %@\n"
+        "Install method: %@\n"
+        "In Applications: %@\n"
+        "Executable SHA-256: %@\n"
+        "Renderer: %@\n"
+        "CLI linked: %@\n"
+        "%@ on PATH: %@\n",
         bundle_value(@"CFBundleShortVersionString") ?: @"development",
         bundle_value(@"CFBundleVersion") ?: @"unknown",
         NSProcessInfo.processInfo.operatingSystemVersionString,
+        cpu_arch(),
         NSBundle.mainBundle.bundleIdentifier ?: @"unbundled",
-        install_method(), in_applications() ? @"yes" : @"no",
-        brew_managed() || command_points_here(local_command()) ? @"yes" : @"no"];
+        install_method(),
+        in_applications() ? @"yes" : @"no",
+        executable_sha256(),
+        renderer_info(rendererActive),
+        brew_managed() || command_points_here(local_command()) ? @"yes" : @"no",
+        cli_name(),
+        path_status()];
+}
+
+static NSString *diagnostics(void) {
+    return diagnostics_for_context(YES);
 }
 
 void aorta_mac_doctor(void) {
     @autoreleasepool {
-        fputs(diagnostics().UTF8String, stdout);
+        fputs(diagnostics_for_context(NO).UTF8String, stdout);
     }
 }
 
@@ -195,7 +315,7 @@ static BOOL stable_version(NSString *value) {
 }
 
 - (void)checkForUpdatesAutomatically {
-    if (!in_applications() || is_nightly()) return;
+    if (!in_applications() || is_nightly() || [NSProcessInfo.processInfo.environment[@"AORTA_NO_UPDATE_CHECK"] isEqualToString:@"1"]) return;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
     NSTimeInterval last = [defaults doubleForKey:@"LastReleaseCheck"];

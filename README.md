@@ -29,23 +29,50 @@
 
 [See the native Mac diff view](docs/screenshots/aorta-diff-mac.png) · [Try the browser sample](https://aarush.tech/Aorta/#playground)
 
-**Windows 10+ · x64 — ready to run:** **[Portable ZIP (5.6 MB)](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-0.1.0-windows-x64.zip)** · **[Installer (6.1 MB)](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-Setup-0.1.0-x64.exe)** · [Checksums & release notes](https://github.com/aarushvan/Aorta/releases/tag/v0.1.0)
+**Windows 10+ · x64** — **[Installer (6.12 MiB, recommended)](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-Setup-0.1.0-x64.exe)** · [Portable ZIP (5.59 MiB)](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-0.1.0-windows-x64.zip) · [Release notes & checksums](https://github.com/aarushvan/Aorta/releases/tag/v0.1.0)
+
+If you trust the verified download and SmartScreen warns, click **More info → Run anyway**. The Windows preview is **unsigned**, so SmartScreen may warn; compare its SHA-256 with [`SHA256SUMS.txt`](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/SHA256SUMS.txt) ([verification details](SECURITY.md)). The installer is per-user and needs no administrator prompt. For the portable ZIP, unzip and run `Aorta\Aorta.cmd` (it keeps data in `data\` beside the app). Windows 10+ x64 only; Windows on ARM64 is not supported.
+
+PowerShell one-liner (downloads the installer, verifies its SHA-256, then runs it):
 
 ```powershell
 irm https://aarush.tech/Aorta/install.ps1 | iex
 ```
 
-The Windows preview is **unsigned**, so SmartScreen may warn. Verify the SHA-256 against [`SHA256SUMS.txt`](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/SHA256SUMS.txt) using the [security policy](SECURITY.md). For the portable ZIP, unzip and run `Aorta\Aorta.cmd` (it keeps data in `data\` beside the app). The installer is per-user and needs no administrator prompt. Windows 10+ x64 only; Windows on ARM64 is not supported.
+To install with Scoop and keep settings across updates, run the following commands. Use `scoop update aorta` for new versions.
 
-**macOS 15+ · Apple silicon — build from source for now.** No signed, notarized Mac binary is published yet; public Mac downloads wait for Apple Developer ID signing and notarization. [Download the source ZIP](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-0.1.0-source.zip), extract it, install Xcode Command Line Tools 16.3 or newer (`xcode-select --install`), then run this in the extracted folder:
-
-```bash
-bash mac/setup.sh
+```powershell
+scoop bucket add aorta https://github.com/aarushvan/scoop-bucket
+scoop install aorta/aorta
 ```
 
-[Setup](mac/setup.sh) finds Blood 0.0.23 or downloads and verifies a temporary compiler (130 MB). It builds Aorta locally, checks the ad-hoc signature and installs **Aorta.app** in Applications or your user Applications folder. Open Aorta in Finder, then choose **File → Open Folder**. To open the current folder from Terminal, run `~/.local/bin/aorta .`.
+The [PowerShell installer](install.ps1) supports `-Uninstall` and `-Force`. For portable installs, include `-Portable` when updating or removing Aorta.
 
-To update, quit Aorta, move the previous app to Trash and repeat with a fresh ZIP. Your settings and projects stay in place. For a local disk image, see [Build & test from source](#build--test-from-source).
+**macOS 15+ · Apple silicon** — **[DMG download (6.29 MiB, unsigned preview)](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-0.1.0-macos-arm64-unsigned.dmg)**
+
+1. Open the DMG, drag **Aorta.app** to **Applications**, then eject the disk image.
+2. Try opening Aorta. On macOS 15 Sequoia and later, Control-click → **Open** no longer reliably bypasses Gatekeeper: go to **System Settings → Privacy & Security** and click **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/Aorta.app`.
+3. Open Aorta from Applications, then choose **File → Open Folder**. To open the current folder from Terminal, run `/Applications/Aorta.app/Contents/MacOS/aorta .`.
+
+> **Unsigned preview:** the 0.1.0 Mac DMG is **ad-hoc signed, not notarized**, and labeled `-unsigned`. Gatekeeper will warn on first launch; Developer ID signing and notarization are still pending. Verify it with `shasum -a 256 Aorta-0.1.0-macos-arm64-unsigned.dmg` against [`SHA256SUMS.txt`](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/SHA256SUMS.txt) ([verification details](SECURITY.md)).
+
+To install with Homebrew, review the [cask](https://github.com/aarushvan/homebrew-tap/blob/main/Casks/aorta.rb) first. If Homebrew asks for explicit trust, run `brew trust --cask aarushvan/tap/aorta` after tapping.
+
+```bash
+brew tap aarushvan/tap
+brew install --cask aarushvan/tap/aorta
+```
+
+Alternatively, the [Mac installation script](install.sh) verifies the checksum and preserves Gatekeeper protections. Run it again to update. Use `bash install.sh --uninstall` from the source tree to remove the app while keeping settings.
+
+Apple silicon only (no Intel or Universal build), macOS 15+ only. To update, quit Aorta, move the previous app to Trash and repeat with a fresh DMG; settings and projects stay in place.
+
+<details>
+<summary><b>Fallback: build from source</b></summary>
+
+[Download the source ZIP](https://github.com/aarushvan/Aorta/releases/download/v0.1.0/Aorta-0.1.0-source.zip), extract it, install Xcode Command Line Tools 16.3 or newer (`xcode-select --install`), then run `bash mac/setup.sh` in the extracted folder. [Setup](mac/setup.sh) finds Blood 0.0.23 or downloads and verifies a temporary compiler (130 MB), builds Aorta locally, checks the ad-hoc signature and installs **Aorta.app** in Applications or your user Applications folder.
+
+</details>
 
 Linux desktop support is pending. [Browse all releases](https://github.com/aarushvan/Aorta/releases) · [Release verification](SECURITY.md) · [Windows packaging](windows/README.md) · [Mac packaging](mac/PACKAGING.md)
 
