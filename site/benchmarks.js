@@ -312,7 +312,7 @@
       super();
       this.attachShadow({ mode: 'open' });
       this.platform = 'macos';
-      this.selection = 'ready';
+      this.selection = 'workspace:ready';
       this.current = null;
       this.reduced = matchMedia('(prefers-reduced-motion: reduce)');
       this._frame = 0;
