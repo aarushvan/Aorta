@@ -1520,8 +1520,8 @@ pub struct SurfaceOpts {
     pub guides: bool = true
     pub brackets: bool = true
     pub word_hl: bool = true
-    /// `editor.guides.bracketPairs`: active-pair bracket guides (VS Code default is off).
-    pub bracket_guides: bool = false
+    /// `editor.guides.bracketPairs`: highlight the active bracket scope.
+    pub bracket_guides: bool = true
     /// `editor.renderWhitespace`; the VS Code default renders whitespace inside selections.
     pub ws: aorta.preferences.RenderWhitespace = .Selection
 }
@@ -1591,6 +1591,9 @@ pub struct Surface {
     pub pairs_rev: u64 = 0
     pub pairs_ok: bool = false
     pub pairs_has_brackets: bool = true
+    // Shares the pair cache's revision. Zero tab size means there is no index.
+    pub bracket_index: aorta.bracketcolor.Index = aorta.bracketcolor.Index {}
+    pub bracket_tab: u64 = 0
 }
 
 pub fn Surface.new() -> Surface { Surface {} }
@@ -1995,10 +1998,28 @@ pub fn Buffer.surface_sync_folds(mut b: Buffer, selection: Vec<u64>) {
     b.surf.fold_ok = true
 }
 
+/// Limit the additional whole-document colour index independently of command matching.
+priv const BRACKETCOLOR_MAX_BYTES: u64 = 262_144
+
+priv fn Buffer.surface_brackets_ready(b: Buffer) -> bool {
+    b.len() <= BRACKETCOLOR_MAX_BYTES && b.surf.pairs_ok && b.surf.pairs_rev == b.rev()
+        && b.surf.bracket_tab == b.surface_tab() && b.surf.bracket_index.status() == .Ready
+}
+
 /// Cached `bracket_pairs(text)` for the current revision (used by frame drawing and commands).
 /// Also keeps the paired bracket offsets sorted so an unmatched opener can be left plain in O(log n).
+/// For buffers up to `BRACKETCOLOR_MAX_BYTES`, also caches `aorta.bracketcolor.Index`.
 pub fn Buffer.surface_sync_pairs(mut b: Buffer) {
-    if b.surf.pairs_ok && b.surf.pairs_rev == b.rev() { return }
+    let tab = b.surface_tab()
+    if b.surf.pairs_ok && b.surf.pairs_rev == b.rev() {
+        if b.surf.bracket_tab != 0 && b.surf.bracket_tab != tab && b.len() <= BRACKETCOLOR_MAX_BYTES {
+            b.surf.bracket_index = aorta.bracketcolor.scan(b.surface_text(), tab.to_u32())
+            b.surf.bracket_tab = tab
+        }
+        return
+    }
+    b.surf.bracket_index = aorta.bracketcolor.Index {}
+    b.surf.bracket_tab = 0
     if b.len() > LARGE_FILE_SURFACE_BYTES {
         b.surf.pairs = []
         b.surf.pair_opens = []
@@ -2038,6 +2059,10 @@ pub fn Buffer.surface_sync_pairs(mut b: Buffer) {
     b.surf.pairs_rev = b.rev()
     b.surf.pairs_has_brackets = has_brackets
     b.surf.pairs_ok = true
+    if has_brackets && text.len() <= BRACKETCOLOR_MAX_BYTES {
+        b.surf.bracket_index = aorta.bracketcolor.scan(text, tab.to_u32())
+        b.surf.bracket_tab = tab
+    }
 }
 
 /// Sort parallel `keys`/`vals` by `keys` ascending (bottom-up merge sort, stable).
@@ -3181,22 +3206,37 @@ pub fn surface_bracket_unexpected(pal: aorta.themes.Palette) -> ui.Color {
     ui.Color.from_rgb(0xFF1212, 204.0 / 255.0)
 }
 
-/// Bracket pool colour from the active theme's editorBracketHighlight.foreground1..6 (skipping
-/// transparent entries, level % pool length), falling back to the default palette if no matcher.
-priv fn surface_theme_bracket_color(s: App, level: u64) -> ui.Color {
-    let m = s.syntax_theme
-    if m.valid && m.bracket_pool.len() > 0u64 {
-        let slot = level % m.bracket_pool.len()
-        return ui.Color.from_rgb(m.bracket_pool[slot], 1.0)
-    }
-    surface_bracket_color(s.pal, level)
-}
-
 priv fn surface_theme_bracket_unexpected(s: App) -> ui.Color {
     let m = s.syntax_theme
     if m.valid { return ui.Color.from_rgb(m.unexpected, 1.0) }
     let c = if s.pal.dark { 0xFF1212u32 } else { 0xFF1212u32 }
     ui.Color.from_rgb(c, 204.0 / 255.0)
+}
+
+/// ThemeMatcher resolves the theme once. Fill missing slots in the default
+/// three-colour palettes without looking up theme strings per glyph.
+priv fn surface_bracket_slot_color(s: App, slot: u32) -> ui.Color {
+    if slot == aorta.bracketcolor.ERROR_SLOT { return surface_theme_bracket_unexpected(s) }
+    let m = s.syntax_theme
+    if m.valid && slot.to_u64() < m.bracket_pool.len() {
+        return ui.Color.from_rgb(m.bracket_pool[slot.to_u64()], 1.0)
+    }
+    if slot < 3 { return surface_bracket_color(s.pal, slot.to_u64()) }
+    let hex: u32 = if s.pal.dark {
+        match slot { 3 => 0x4EC9B0, 4 => 0xCE9178, _ => 0xB5CEA8 }
+    } else {
+        match slot { 3 => 0x0E7C7B, 4 => 0x8A3AB9, _ => 0xA66300 }
+    }
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+priv fn surface_bracket_guide_color(s: App, guide: aorta.bracketcolor.Guide) -> ui.Color {
+    if s.theme_full is .Some(t) {
+        if t.rgba(aorta.bracketcolor.guide_theme_key(guide)) is .Some(c) {
+            if c.a != 0u8 { return ui.Color.from_rgb(c.over(t.ui.editor.bg).to_u32(), 1.0) }
+        }
+    }
+    surface_bracket_slot_color(s, guide.pair.slot).with_alpha(0.55)
 }
 
 /// `editorBracketMatch.background` (Dark 2026 #3994BC55, Light 2026 #0069CC40).
@@ -3393,13 +3433,42 @@ priv fn surface_inlay_look(pal: aorta.themes.Palette) -> aorta.inlay.Look {
     }
 }
 
-priv fn surface_inlay_layout(s: App, b: Buffer, frame: aorta.inlay.Frame, focused: bool) -> aorta.inlay.Layout {
+/// Group hints by visible slot, excluding folded lines. The provider may
+/// return hints out of order. The active document owns the LSP hint list
+/// even while Find or the palette has keyboard focus.
+priv fn surface_inlay_rows(s: App, b: Buffer, first: u64, stop: u64) -> Vec<Vec<aorta.inlay.Hint>> {
+    let rows: Vec<Vec<aorta.inlay.Hint>> = []
     let hints: view aorta.inlay.Inlays = s.lsp.inlays
-    if !focused || !hints.is_shown() || !hints.is_current(b.rev()) || hints.is_empty() {
-        return aorta.inlay.empty_layout(frame)
+    if first >= stop || !hints.is_shown() || !hints.is_current(b.rev()) || hints.is_empty() { return rows }
+    if s.active >= s.bufs.len() || s.bufs[s.active].id != b.id { return rows }
+    let fm = b.surf.fm
+    let lo = b.row_span(fold_model_line(fm, first)).0
+    let hi = b.row_span(fold_model_line(fm, stop - 1)).1
+    for i in 0..hints.len() {
+        if hints.hint_at(i) is .Some(h) {
+            if h.at < lo || h.at > hi { continue }
+            let row = b.row_of(h.at)
+            if fold_is_hidden(fm, row) { continue }
+            let slot = fold_view_line(fm, row)
+            if slot < first || slot >= stop { continue }
+            if rows.is_empty() {
+                for _ in first..stop { rows.push([]) }
+            }
+            let local = h
+            local.at -= b.starts[row]
+            rows[slot - first].push(move local)
+        }
     }
-    // The default line budget truncates label parts at grapheme boundaries in the module.
-    hints.layout_settings(b.full_text(), b.rev(), frame, aorta.inlay.Settings {}, s.code_font_size(), "", false, false, false, false)
+    rows
+}
+
+/// Reuse the bounded line slice already fetched for paint. The module's
+/// grapheme snapping, label budget and pill padding are all row-local.
+priv fn surface_inlay_layout(s: App, line: str, hints: Vec<aorta.inlay.Hint>, frame: aorta.inlay.Frame) -> Vec<aorta.inlay.Placed> {
+    let local = frame
+    local.top = 0.0
+    let lay = aorta.inlay.layout_with(line, hints, local, aorta.inlay.Settings {}, s.code_font_size(), "")
+    std.mem.replace(mut lay.items, [])
 }
 
 priv fn surface_paint_inlays(mut v: ui.View<Msg>, hints: [aorta.inlay.Placed], frame: aorta.inlay.Frame, y: f32, font: ui.Font, look: aorta.inlay.Look, zoom: f32) {
@@ -3557,7 +3626,7 @@ pub fn surface_draw_row(s: App, mut v: ui.View<Msg>, line: str, spans: Vec<synta
             } else if !paint.matched {
                 ink
             } else {
-                surface_theme_bracket_color(s, paint.level)
+                surface_bracket_slot_color(s, (paint.level % aorta.bracketcolor.COLOR_SLOTS.to_u64()).to_u32())
             }
             if col >= left_col && col <= right_col {
                 let ic = if has_hints { inlay_cells(hints_view, col) } else { 0u64 }
@@ -3674,6 +3743,42 @@ priv fn surface_gutter_row_at(s: App, b: Buffer, mut v: ui.View<Msg>, row: u64, 
     }
 }
 
+/// Query only painted rows, reusing the same output for the entire frame.
+/// The byte limit also excludes the unpainted tail of a minified line.
+priv fn surface_indexed_brackets(b: Buffer, row: u64, start: u64, end: u64, mut viewport: aorta.bracketcolor.Viewport, mut paints: Vec<BracketPaint>) {
+    let opts = aorta.bracketcolor.Options { span_end: end }
+    aorta.bracketcolor.query(b.surf.bracket_index, row, row + 1, .None, opts, mut viewport)
+    for span in viewport.spans {
+        let at = span.at.offset.to_u64()
+        if at < start { continue }
+        let error = span.slot == aorta.bracketcolor.ERROR_SLOT
+        paints.push(BracketPaint { at: at - start, level: span.slot.to_u64(), invalid: error, matched: !error })
+    }
+}
+
+@derive(Copy)
+priv struct ScopeGuide {
+    first: u64 = 0
+    end: u64 = 0
+    x: f32 = 0.0
+    color: ui.Color = ui.Color.clear()
+}
+
+priv fn surface_scope_guide(s: App, b: Buffer, first: u64, last: u64, x0: f32, cell: f32, gut: f32, width: f32, mut viewport: aorta.bracketcolor.Viewport) -> ScopeGuide {
+    if !s.surf.opts.bracket_guides || b.anchor != b.caret || !b.surface_brackets_ready() { return ScopeGuide {} }
+    let opts = aorta.bracketcolor.Options { colorize: false, guides: .Active, horizontal: .Off }
+    aorta.bracketcolor.query(b.surf.bracket_index, first, last + 1, .Some(b.caret), opts, mut viewport)
+    for guide in viewport.guides {
+        if guide.vertical is .Some(segment) {
+            let x = (x0 + segment.column.to_f32() * cell).floor()
+            if x >= gut.floor() && x < width {
+                return ScopeGuide { first: segment.first_line.to_u64(), end: segment.end_line.to_u64(), x, color: surface_bracket_guide_color(s, guide) }
+            }
+        }
+    }
+    ScopeGuide {}
+}
+
 /// Paint the unwrapped viewport: `first..stop` are visible slots of the folding model.
 /// Reads each visible row through `Buffer.slice` instead of copying the whole document text.
 /// Returns the max display column of rendered rows so `draw_minimap_overlay_with_cols` skips reslicing.
@@ -3691,9 +3796,11 @@ priv fn surface_paint_plain(s: App, b: Buffer, mut v: ui.View<Msg>, mono: ui.Fon
     let left_col = if b.left > 0.0 { (b.left / cell).to_u64() } else { 0u64 }
     let right_col = ((b.left + width) / cell).to_u64() + 1
     let x0 = gut - b.left
+    let first_row = if has_hidden { fold_model_line(fm, first) } else { first }
+    let last_row = if stop > first { if has_hidden { fold_model_line(fm, stop - 1) } else { stop - 1 } } else { first_row }
     let inlay_frame = aorta.inlay.Frame { x: gut, w: ui.nonneg_f32(width - gut), h: height, top: b.top, left: b.left, row_h: row_h, cell: cell }
-    let inlay_lay = surface_inlay_layout(s, b, inlay_frame, focused)
-    let has_inlays = !inlay_lay.is_empty()
+    let inlay_rows = surface_inlay_rows(s, b, first, stop)
+    let has_inlays = !inlay_rows.is_empty()
     let inlay_look = if has_inlays { surface_inlay_look(pal) } else { aorta.inlay.Look {} }
     let zoom = chrome_window_zoom(s.ux.scale)
     let tab = b.surface_tab()
@@ -3741,10 +3848,11 @@ priv fn surface_paint_plain(s: App, b: Buffer, mut v: ui.View<Msg>, mono: ui.Fon
     let row_count = b.starts.len()
     let buf_len = b.len()
     let has_multi = b.multi is .Some(_)
-    let first_row = if has_hidden { fold_model_line(fm, first) } else { first }
-    let last_row = if stop > first { if has_hidden { fold_model_line(fm, stop - 1) } else { stop - 1 } } else { first_row }
     let active = if s.surf.opts.guides { guide_active(b, caret_row, first_row, last_row, tab, unit) } else { ActiveGuide {} }
-    let stack = if do_brackets { b.surface_bracket_stack(first_row) } else { [] }
+    let indexed = do_brackets && b.surface_brackets_ready()
+    let viewport = aorta.bracketcolor.Viewport {}
+    let scope = surface_scope_guide(s, b, first_row, last_row, x0, cell, gut, width, mut viewport)
+    let stack = if do_brackets && !indexed { b.surface_bracket_stack(first_row) } else { [] }
     let lexer = b.lexer_at(first_row)
     let prev_row: i64 = -1
     let line_cap = right_col * 4u64 + 512u64
@@ -3768,7 +3876,7 @@ priv fn surface_paint_plain(s: App, b: Buffer, mut v: ui.View<Msg>, mono: ui.Fon
                     let _ = b.doc.rope.push_range(slo, shi, mut row_text)
                     let skipped: view str = row_text
                     aorta.grammars.lex_line(mut lexer, skipped, mut spans)
-                    if do_brackets {
+                    if do_brackets && !indexed {
                         bpaints.clear()
                         bracket_walk_row(skipped, spans, mut stack, mut bpaints)
                     }
@@ -3776,7 +3884,7 @@ priv fn surface_paint_plain(s: App, b: Buffer, mut v: ui.View<Msg>, mono: ui.Fon
                 }
             } else {
                 lexer = b.lexer_at(row)
-                if do_brackets { stack = b.surface_bracket_stack(row) }
+                if do_brackets && !indexed { stack = b.surface_bracket_stack(row) }
             }
         }
         prev_row = row.to_i64()
@@ -3899,10 +4007,15 @@ priv fn surface_paint_plain(s: App, b: Buffer, mut v: ui.View<Msg>, mono: ui.Fon
                 lvl += 1
             }
         }
+        if row >= scope.first && row < scope.end {
+            sfill(mut v, scope.x, y, 1.0, row_h, scope.color)
+        }
         // text: lexer tones (or TextMate spans when the worker cache covers this row), brackets, whitespace
         aorta.grammars.lex_line(mut lexer, line, mut spans)
         bpaints.clear()
-        if do_brackets {
+        if indexed {
+            surface_indexed_brackets(b, row, a, end, mut viewport, mut bpaints)
+        } else if do_brackets {
             bracket_walk_row(line, spans, mut stack, mut bpaints)
             for k in 0..bpaints.len() {
                 if !bpaints[k].invalid && !bpaints[k].matched && b.surface_bracket_paired(a + bpaints[k].at) { bpaints[k].matched = true }
@@ -3941,7 +4054,17 @@ priv fn surface_paint_plain(s: App, b: Buffer, mut v: ui.View<Msg>, mono: ui.Fon
             ws_marks.clear()
             for x in whitespace_marks(line, ws_mode, ws_sels, line.len()) { ws_marks.push(x) }
         }
-        let row_hints: Vec<aorta.inlay.Placed> = if has_inlays { inlay_lay.row_hints(row) } else { [] }
+        let row_hints: Vec<aorta.inlay.Placed> = if has_inlays && !inlay_rows[slot - first].is_empty() {
+            if line_truncated {
+                let vis_hints: Vec<aorta.inlay.Hint> = []
+                for h in inlay_rows[slot - first] {
+                    if h.at <= line.len() { vis_hints.push(h.clone()) }
+                }
+                if vis_hints.is_empty() { [] } else { surface_inlay_layout(s, line, vis_hints, inlay_frame) }
+            } else {
+                surface_inlay_layout(s, line, inlay_rows[slot - first], inlay_frame)
+            }
+        } else { [] }
         if tm_ready && row >= cache.base && row < cache.next && row - cache.base < cache.rows.len() {
             if s.sem_overlay_row(b, row, a, z, cache.rows[row - cache.base].spans, mut sem_rich) {
                 surface_draw_row(s, mut v, line, spans, sem_rich, bpaints, x0, y, row_h, cell, left_col, right_col, mono, ws_marks, colors, row_hints)
@@ -4226,6 +4349,9 @@ priv fn surface_paint_wrapped_layout(s: App, b: Buffer, mut v: ui.View<Msg>, tex
         frows[frow_count - 1u64]
     } else { min_row }
     let active = guide_active(b, caret_row, min_row, max_row, tab, unit)
+    let indexed = colorize && b.surface_brackets_ready()
+    let viewport = aorta.bracketcolor.Viewport {}
+    let scope = surface_scope_guide(s, b, min_row, max_row, x_base, cell, gut, width, mut viewport)
     let lexer = b.lexer_at(min_row)
     while r < vrows {
         let slot = if cached { r } else { first + r }
@@ -4496,6 +4622,9 @@ priv fn surface_paint_wrapped_layout(s: App, b: Buffer, mut v: ui.View<Msg>, tex
                         lvl += 1
                     }
                 }
+                if logical_row >= scope.first && logical_row < scope.end {
+                    sfill(mut v, scope.x, y, 1.0, row_h, scope.color)
+                }
                 // syntax spans and bracket paints for the logical row (cached per logical row).
                 // Consecutive logical rows share the incremental lexer; fold jumps resync from marks.
                 if last_line != logical_row.to_i64() {
@@ -4506,7 +4635,9 @@ priv fn surface_paint_wrapped_layout(s: App, b: Buffer, mut v: ui.View<Msg>, tex
                     spans.clear()
                     aorta.grammars.lex_line(mut lexer, line, mut spans)
                     bpaints.clear()
-                    if colorize {
+                    if indexed {
+                        surface_indexed_brackets(b, logical_row, a, z, mut viewport, mut bpaints)
+                    } else if colorize {
                         if !bstack_ready {
                             bstack = b.surface_bracket_stack(logical_row)
                             bstack_ready = true
@@ -4713,7 +4844,7 @@ priv fn surface_draw_debug_hover(s: App, b: Buffer, mut v: ui.View<Msg>, gut: f3
             if tx + tw > width - 6.0 { tx = width - tw - 6.0 }
             if tx < 4.0 { tx = 4.0 }
             sfill(mut v, tx - 1.0, ty - 1.0, tw + 2.0, 24.0, col(s.pal.edge))
-            sfill(mut v, tx, ty, tw, 22.0, ui.Color.from_rgb(0x202122, 1.0))
+            sfill(mut v, tx, ty, tw, 22.0, col(s.pal.raised))
             stext(mut v, tip, ui.Rect.new(tx + 8.0, ty, tw, 22.0), col(s.pal.text), mono)
         }
     }
@@ -4979,16 +5110,19 @@ pub fn App.surface_draw_code_in_box(s: App, b: Buffer, mut v: ui.View<Msg>, widt
             max_cols_cached = mc.to_i64()
             d_rows = if perf_on { std.perf.now_ns() - pt_rows } else { 0u64 }
         }
-        breadcrumb_divider(mut v, width, s.pal, chrome_window_zoom(s.ux.scale))
         if s.sticky_on && !FoldingModel.has_hidden(b.surf.fm) {
             draw_nav_sticky(s, b, mut v, gut, width, height, cell, mono)
         }
         let pt_mapdraw = if perf_on { std.perf.now_ns() } else { 0u64 }
         draw_minimap_overlay_with_cols(s, b, mut v, width, height, max_cols_cached)
         let d_mapdraw = if perf_on { std.perf.now_ns() - pt_mapdraw } else { 0u64 }
-        if interactive { s.draw_peek(mut v, zone) }
+        let over = v.open_row("code-overlays", ui.Box { h: .Fixed(0.0) })
+        v.decorative()
+        breadcrumb_divider(mut v, width, s.pal, chrome_window_zoom(s.ux.scale))
         // Debug value on hover while paused: the variable under the pointer.
         surface_draw_debug_hover(s, b, mut v, gut, width, cell, mono, row_h)
+        v.end(move over)
+        if interactive { s.draw_peek(mut v, zone) }
         v.spacer("fill", .Fill, .Fill)
         if perf_on {
             let d_all = std.perf.now_ns() - pt_all
@@ -6944,15 +7078,14 @@ test "editor surface paints themed inlay capsules with grapheme-safe truncation"
         ]
         assert s.lsp.inlays.accept(rev, move hints)
         let frame = aorta.inlay.Frame { x: 50.0, w: 750.0, h: 300.0, row_h: s.row_h(), cell: s.cell }
-        let lay = surface_inlay_layout(s, s.bufs[0], frame, true)
-        let placed = lay.row_hints(0u64)
+        let rows = surface_inlay_rows(s, s.bufs[0], 0, 1)
+        let placed = surface_inlay_layout(s, "foo(bar)", rows[0], frame)
         assert placed.len() == 2u64
         assert placed[0].label == "int" && !placed[0].truncated
         assert placed[1].truncated && placed[1].label == "${prefix}\u{2026}"
         assert placed[1].parts[0].label == placed[1].label
         assert placed[0].pill_pad_x < placed[1].pill_pad_x
         assert placed[0].pill_x + placed[0].pill_w <= placed[1].pill_x + 0.001
-        assert surface_inlay_layout(s, s.bufs[0], frame, false).is_empty()
 
         for pal in [aorta.themes.dark_2026(), aorta.themes.light_2026()] {
             s.pal = pal.clone()
@@ -6979,6 +7112,148 @@ test "editor surface paints themed inlay capsules with grapheme-safe truncation"
         }
 
         s.bufs[0].insert("x")
-        assert surface_inlay_layout(s, s.bufs[0], frame, true).is_empty()
+        assert surface_inlay_rows(s, s.bufs[0], 0, 1).is_empty()
     }
+}
+
+test "editor surface inlay layout stays visible unfocused and slices only visible rows" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App { w: 900.0, h: 300.0 }
+        let line = "let x = foo(bar);\n"
+        let big = line.repeat(20_000u64)
+        s.bufs.push(Buffer.new(7, .Some("big.rs"), "big.rs", big))
+        s.settle(false)
+        let rev = s.bufs[0].rev()
+        let far_at = s.bufs[0].row_span(15_000u64).0 + 5u64
+        let hints: Vec<aorta.inlay.Hint> = [
+            aorta.inlay.Hint { at: 5u64, kind: .Some(.Type), label: ": i32" }
+            aorta.inlay.Hint { at: far_at, kind: .Some(.Type), label: ": offscreen" }
+        ]
+        assert s.lsp.inlays.accept(rev, move hints)
+        let near = surface_inlay_rows(s, s.bufs[0], 0, 10)
+        assert near.len() == 10 && near[0].len() == 1 && near[0][0].label == ": i32"
+        assert surface_inlay_rows(s, s.bufs[0], 10, 20).is_empty()
+        let far = surface_inlay_rows(s, s.bufs[0], 14_999, 15_005)
+        assert far[1].len() == 1 && far[1][0].at == 5 && far[1][0].label == ": offscreen"
+        let v = ui.View.new<Msg>(8192, s.w, s.h)
+        s.surface_draw_code_in(s.bufs[0], mut v, s.code_w(), false)
+        let look = surface_inlay_look(s.pal)
+        let pills = 0u64
+        for paint in v.decl.paints {
+            if paint.mark.fill == look.type_bg { pills += 1 }
+        }
+        assert pills == 1
+    }
+}
+
+test "editor surface light-theme debug hover uses pal.raised" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App { w: 800.0, h: 420.0 }
+        s.pal = aorta.themes.light_2026()
+        s.minimap_on = true
+        s.new_file()
+        s.bufs[0].insert("let answer = 42;\n")
+        s.settle(false)
+        s.debug.state = .Stopped { reason: "breakpoint" }
+        s.debug.variables.push(aorta.debugview.Variable { name: "answer", value: "42", type_name: "i32" })
+        s.debug_hover_row = .Some(0u64)
+        s.debug_hover_col = .Some(5u64)
+        let v = ui.View.new<Msg>(8192, s.w, s.h)
+        s.surface_draw_code_in(s.bufs[0], mut v, s.code_w(), true)
+        let want = col(s.pal.raised)
+        let saw_raised = false
+        for p in v.decl.paints {
+            if p.mark.at.h == 22.0 {
+                if p.mark.fill == want { saw_raised = true }
+            }
+        }
+        assert saw_raised
+        // Breadcrumb divider spans full editor width and paints after minimap/scrollbar fill.
+        let code_w = s.code_w()
+        let divider_idx: i64 = -1i64
+        let map_fill_idx: i64 = -1i64
+        for idx in 0..v.decl.paints.len() {
+            let m = v.decl.paints[idx].mark
+            if m.at.y == 0.0 && m.at.x == 0.0 && m.at.h <= 1.5 && m.at.w >= code_w - 1.5 {
+                divider_idx = idx.to_i64()
+            }
+            if m.at.y == 0.0 && m.at.x > 0.0 && m.at.right() >= code_w - 1.0 && m.at.h >= s.code_h() - 1.0 {
+                map_fill_idx = idx.to_i64()
+            }
+        }
+        assert divider_idx >= 0i64 && map_fill_idx >= 0i64 && divider_idx > map_fill_idx
+    }
+}
+
+test "editor surface paints bracketcolor depth slots and active scope guides" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let s = App { w: 900.0, h: 420.0 }
+        s.new_file()
+        let src = "fn f<'a>(x: &'a [u8]) {\n  let y = (((((1)))));\n  let z = ])\n}\n"
+        s.bufs[0].insert(src)
+        // Place caret inside the multi-line outer `{ ... }` scope.
+        let inside = s.bufs[0].row_span(1u64).0 + 4u64
+        s.bufs[0].move_to(inside, false)
+        s.settle(true)
+        assert s.bufs[0].surface_brackets_ready()
+
+        // Verify all 6 theme-aware depth colors are distinct on both dark and light themes.
+        for pal in [aorta.themes.dark_2026(), aorta.themes.light_2026()] {
+            s.pal = pal.clone()
+            let c0 = surface_bracket_slot_color(s, 0u32)
+            let c1 = surface_bracket_slot_color(s, 1u32)
+            let c2 = surface_bracket_slot_color(s, 2u32)
+            let c3 = surface_bracket_slot_color(s, 3u32)
+            let c4 = surface_bracket_slot_color(s, 4u32)
+            let c5 = surface_bracket_slot_color(s, 5u32)
+            let cerr = surface_bracket_slot_color(s, aorta.bracketcolor.ERROR_SLOT)
+            assert c0 != c1 && c1 != c2 && c2 != c3 && c3 != c4 && c4 != c5 && c5 != c0
+            assert cerr == surface_theme_bracket_unexpected(s)
+        }
+
+        s.pal = aorta.themes.dark_2026()
+        let v = ui.View.new<Msg>(8192, s.w, s.h)
+        s.surface_draw_code_in(s.bufs[0], mut v, s.code_w(), true)
+        // Check that bracket depth colors (including slot 3+) and unexpected closer error color painted.
+        let saw_slot0 = false
+        let saw_slot3 = false
+        let saw_err = false
+        let want0 = surface_bracket_slot_color(s, 0u32)
+        let want3 = surface_bracket_slot_color(s, 3u32)
+        let want_err = surface_bracket_slot_color(s, aorta.bracketcolor.ERROR_SLOT)
+        for pt in v.decl.paint_texts {
+            let ink = ui.Color.srgb(pt.rgb[0], pt.rgb[1], pt.rgb[2], pt.color_a)
+            if ink == want0 { saw_slot0 = true }
+            if ink == want3 { saw_slot3 = true }
+            if ink == want_err { saw_err = true }
+        }
+        assert saw_slot0 && saw_slot3 && saw_err
+
+        // Check active vertical bracket scope guide painted (1px wide, full row_h, using guide color).
+        let saw_vguide = false
+        for pr in v.decl.paints {
+            if pr.mark.at.w == 1.0 && pr.mark.at.h == s.row_h() && pr.mark.fill.a > 0.4 && pr.mark.fill.a < 0.9 {
+                if pr.mark.fill.r == want0.r && pr.mark.fill.g == want0.g && pr.mark.fill.b == want0.b {
+                    saw_vguide = true
+                }
+            }
+        }
+        assert saw_vguide
+    }
+}
+
+test "editor surface bracket index respects 256 KiB and tab changes" {
+    let text = " ".repeat(BRACKETCOLOR_MAX_BYTES - 2)
+    text.push("()")
+    let b = Buffer.new(7, .None, "cap.rs", text)
+    b.surface_sync_pairs()
+    assert b.surface_brackets_ready()
+    b.indent_size = if b.surface_tab() == 2 { 4 } else { 2 }
+    assert !b.surface_brackets_ready()
+    b.surface_sync_pairs()
+    assert b.surface_brackets_ready()
+    b.insert("x")
+    assert !b.surface_brackets_ready()
+    b.surface_sync_pairs()
+    assert b.surf.bracket_index.line_count() == 0 && !b.surface_brackets_ready()
 }
