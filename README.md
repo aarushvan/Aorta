@@ -1,7 +1,7 @@
 [![BloodPkg](https://bloodpkg.org/badge/aarushvan/aorta.svg)](https://bloodpkg.org/pkg/aarushvan/aorta/)
 
 <p align="center">
-  <img src="brand/aorta-banner.png" alt="Aorta — Native VS Code-class editor written in Blood" width="100%">
+  <img src="brand/banner-next/banner-next.jpg" alt="Aorta — Native code editor written in Blood. Linux, Windows, macOS." width="100%">
 </p>
 
 <p align="center">

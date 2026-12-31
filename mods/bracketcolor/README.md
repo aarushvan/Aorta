@@ -49,8 +49,9 @@ cycle by nesting depth, with the same slot on both ends of a pair.
 
 ## Cost and verification
 
-The scanner reserves bounded buffers before its single pass over the source.
-Opener links serve as the stack. A range-minimum tree built over line indents
+The scanner reserves bounded buffers before its single pass over the source and
+skips runs of plain ASCII in code, comments and strings without changing columns,
+indentation, escapes, token positions or nesting. Opener links serve as the stack. A range-minimum tree built over line indents
 keeps guide geometry independent of the number of rows crossed. Viewport
 queries binary-search the bracket index and reuse the caller's output vectors.
 

@@ -86,7 +86,7 @@ If Homebrew requires explicit trust, review the [cask](https://github.com/aarush
 
 ## First launch and workspace trust
 
-On a window with no folder open, Aorta shows a **Welcome** tab with starting actions, recent folders and walkthrough content. You can reopen it at any time with the **Welcome** command in the Command Palette.
+On a window with no folder open, Aorta shows a **Welcome** tab with starting actions, recent folders and walkthrough content. You can reopen it at any time with the **Welcome** command in the Command Palette. You can also translate the Welcome page with a [local display language pack](DISPLAY-LANGUAGE.md).
 
 When you open a folder, a `.code-workspace` file or another workspace, Aorta uses **Workspace Trust** (the same idea as VS Code's Restricted Mode):
 

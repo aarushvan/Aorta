@@ -52,6 +52,13 @@ network, views or handles.
   when it fits), `truncate(..., TruncateMode)`, `truncate_path`, plus helpers `utf8_len`,
   `utf8_offset`, `utf8_tail_offset`, `utf8_next`, `utf8_prev`, `ellipsis`. Lengths count Unicode
   code points including the ellipsis.
+- **Accessible spoken names**: `TabA11yState { selected, dirty, pinned, preview }`,
+  `accessible_tab_name(label, state)`, `accessible_name(path, others, state)`,
+  `accessible_name_in(path, others, flavor, state)` and
+  `TabLabels.accessible_name(index, state)`. Spoken names use the full untruncated distinguishing
+  label and append state in a stable order (`pinned`, `preview`, `selected`, `unsaved changes`);
+  no flags returns the label unchanged and out-of-range cache indices return `""`. These helpers
+  allocate only when called, so the default draw path (`at_view`/`label_eq`) is unchanged.
 - **Rich tooltips**: `tooltip_parts(path, others)` / `tooltip_parts_in(...) -> TabTooltip`
   (`name`, `detail`, `path`), `TabTooltip.text` (label then full path), `tooltip`, `tooltip_in`,
   `tooltip_path`, `tooltip_path_in`, and `tooltip_with_home` (POSIX `~` abbreviation).
@@ -83,10 +90,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane tablabels
 ok: check
 
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane tablabels test mods/tablabels --engine native
-ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0
+ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
 ```
 
-The 18 tests cover unique short names; one-parent and multi-parent collisions; three-way and
+The 30 tests cover accessible spoken names for selected/dirty/pinned/preview tabs and cached
+zero-allocation lookup; unique short names; one-parent and multi-parent collisions; three-way and
 mixed duplicate groups; drive roots and drive letter case; UNC servers, shares and forward-slash
 UNC; verbatim drive and UNC prefixes; rooted and drive-relative paths; mixed, forward and
 repeated separators; trailing separators and root-only/empty paths; identical paths and passing

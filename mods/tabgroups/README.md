@@ -65,6 +65,7 @@ Types:
   doc comments on each value; `Replaced(old)` carries the clean preview tab that was overwritten.
 - `@derive(Copy, Eq) pub struct Tab { pub id: u64, pub kind: TabKind, pub dirty: bool = false }`
 - `@derive(Copy, Eq) pub struct ClosedTab { pub id: u64, pub kind: TabKind, pub index: u64 }`
+- `@derive(Copy, Eq) pub struct TabFocus { pub id: u64, pub index: u64, pub count: u64, pub kind: TabKind, pub dirty: bool }` — snapshot of the focused tab for assistive announcements. `TabFocus.position_text()` returns `"tab N of M"` (1-based) and allocates only when called.
 - `pub struct TabGroups` — created with `TabGroups.new()`; fields are private.
 
 Read calls:
@@ -78,6 +79,7 @@ Read calls:
 | `TabGroups.ids(s)` | `Vec<u64>` | Ids left to right (snapshot). |
 | `TabGroups.active(s)` | `Option<u64>` | Active id; `.None` only when empty. |
 | `TabGroups.active_index(s)` | `Option<u64>` | Display position of the active tab; `.None` only when empty. O(1). |
+| `TabGroups.focus(s)` | `Option<TabFocus>` | Active id, display index, strip count, role and dirty flag for accessibility announcements after clicks/`cycle`; zero allocations. |
 | `TabGroups.index_of(s, id)` | `Option<u64>` | Display index of `id`. |
 | `TabGroups.contains(s, id)` | `bool` | Whether `id` is open. |
 | `TabGroups.tab_of(s, id)` | `Option<Tab>` | Snapshot of one open tab. |
@@ -272,21 +274,21 @@ Real output:
 query-v2 test scope=reaching
 aorta.tabgroups.tabgroups random operations keep the strip invariants (depth 0, Direct) native
   pass cases=8
-ok listed=0 picked=43 executed=43 passed=43 failed=0 skipped=0 refused=0
+ok listed=0 picked=44 executed=44 passed=44 failed=0 skipped=0 refused=0
 ```
 
 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\hb.ps1 -Lane tabgroups check mods/tabgroups`
 prints `ok: check`. `build` is not applicable: this is a library package with no `entry:` and no
 `main`, like the other pure mods; the lane's check and native tests compile it fully.
 
-The suite is in `tabgroups_tests.blood` (36 tests) and `ui_polish_tests.blood` (7 tests), 43 total:
+The suite is in `tabgroups_tests.blood` (37 tests) and `ui_polish_tests.blood` (7 tests), 44 total:
 empty strip, normal/pinned/preview opens, the
 `OpenResult` cases, in-place preview replacement and promotion, dirty preview protection for both
 preview and normal opens, pin/unpin ordering and active retention, pinned-boundary refusal for
 moves and clamping for drags, drag drop/replace/cancel and drag clearing by structural changes,
 close focus rules, reopen order/roles/clamped slots, stale-entry skipping, duplicate-id history
 replacement, `MAX_CLOSED` trimming, `clear_closed`, dirty lifetime, boundary ids (0 and `u64`
-maximum), `activate`, `cycle` (including entering a strip with no active id and `active_index` tracking focus), `std.Storable` with clone independence, a seeded 300-step
+maximum), `activate`, `cycle` (including entering a strip with no active id and `active_index` tracking focus), `focus` position/role/dirty across shortcut traversal with zero allocations, `std.Storable` with clone independence, a seeded 300-step
 mixed-operation invariant test, plus drop-zone geometry/hit-testing/crispness, active-group
 indicator styling and content insets, and empty-group watermark/hint helpers. Tests use no files,
 network, clock, processes or settings.

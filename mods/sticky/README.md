@@ -43,7 +43,10 @@ document lines plus a viewport `top` and `height` into the scope headers to pin 
   `ensure(lines, revision) -> bool`, `all()`, `scope_count()`, `compute(top, height)`,
   `enclosing(row)` and `innermost(row)`. Build/ensure once per document revision, then indexed
   lookups binary-search sorted headers and walk a parent chain in O(log n + depth) with no line
-  rescan; `builds` counts full scans and does not change during lookups.
+  rescan; `builds` counts full scans and does not change during lookups. Repeated queries after
+  `ensure` reuses the stack without allocating a temporary chain: a non-empty `compute` or
+  `enclosing` allocates only its returned list, empty results and `innermost` allocate nothing,
+  and `all` allocates once for its copy.
 
 A `Vec<str>` argument is accepted wherever `[str]` is declared (auto-borrow).
 
