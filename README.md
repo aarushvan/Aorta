@@ -31,7 +31,7 @@
 
 [See the native Mac diff view](docs/screenshots/aorta-diff-mac.png) · [Try the browser sample](https://aarush.tech/Aorta/#playground)
 
-**Windows 10+ · x64** — **[Installer (6.16 MiB, recommended)](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/Aorta-Setup-0.1.3.5-x64.exe)** · [Portable ZIP (5.64 MiB)](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/Aorta-0.1.3.5-windows-x64.zip) · [Release notes & checksums](https://github.com/aarushvan/Aorta/releases/tag/v0.1.3.5)
+**Windows 10+ · x64** — **[Installer (6.16 MiB, recommended)](https://github.com/aarushvan/Aorta/releases/download/v0.1.7/Aorta-Setup-0.1.7-x64.exe)** · [Portable ZIP (5.64 MiB)](https://github.com/aarushvan/Aorta/releases/download/v0.1.7/Aorta-0.1.7-windows-x64.zip) · [Release notes & checksums](https://github.com/aarushvan/Aorta/releases/tag/v0.1.3.5)
 
 If you trust the verified download and SmartScreen warns, click **More info → Run anyway**. The Windows preview is **unsigned**, so SmartScreen may warn; compare its SHA-256 with [`SHA256SUMS.txt`](https://github.com/aarushvan/Aorta/releases/download/v0.1.3.5/SHA256SUMS.txt) ([verification details](SECURITY.md)). The installer is per-user and needs no administrator prompt. For the portable ZIP, unzip and run `Aorta\Aorta.cmd` (it keeps data in `data\` beside the app). Windows 10+ x64 only; Windows on ARM64 is not supported.
 
