@@ -17,12 +17,12 @@
 
 ![Aorta editing Blood source on Windows with Explorer, breadcrumbs and minimap](docs/screenshots/aorta-editor-hero.png)
 
-| Metric (Apple M5, 5-run median, 513 MB `vscode` repo) | **Aorta `0.1.7`** | Aorta `0.1.0` | Winc `0.4.0` | RS Code `1.151` | VSCodium `1.143` |
+| Metric (Apple M5, 5-run median, 513 MB `vscode` repo) | **Aorta `0.1.7`** | Aorta `0.1.0` | RS Code `1.151` | VSCodium `1.143` | VS Code `1.151` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **App bundle size (arm64)** | **15 MiB** (13.4 MiB bin) | 14 MiB | 22 MiB | 388 MiB | 583 MiB |
-| **Window visible** | **200 ms** | 180 ms | 200 ms | 390 ms | 330 ms |
-| **Ready (CPU quiet) / CPU used** | **1.85 s / 0.41 s** | 1.87 s / 0.44 s | 0.77 s / 0.28 s | 2.00 s / 1.38 s | 6.81 s / 4.18 s |
-| **Peak / idle RAM (`phys_footprint`)** | **133 / 57 MiB** | 165 / 82 MiB | 39 / 34 MiB | 269 / 184 MiB | 852 / 411 MiB |
+| **App bundle size (arm64)** | **15 MiB** (13.4 MiB bin) | 14 MiB | 388 MiB | 583 MiB | 940 MiB |
+| **Window visible** | **200 ms** | 180 ms | 390 ms | 330 ms | 260 ms |
+| **Ready (CPU quiet) / CPU used** | **1.85 s / 0.41 s** | 1.87 s / 0.44 s | 2.00 s / 1.38 s | 6.81 s / 4.18 s | 11.29 s / 5.79 s |
+| **Peak / idle RAM (`phys_footprint`)** | **133 / 57 MiB** | 165 / 82 MiB | 269 / 184 MiB | 852 / 411 MiB | 1,253 / 700 MiB |
 
 <sub>Measured on Apple M5 with RSCode's own `port/tools/perf/bench` (`RUNS=5`, `IDLE_FROM=60`, `IDLE_SECONDS=30`, opening the 513 MB `microsoft/vscode` 1.151.0 checkout). On Windows x64 (`v0.1.7`), Aorta ships as a **14.88 MiB** native exe (**6.07 MiB** portable ZIP; **328 ms** cold launch, **113 / 153 MiB** idle RAM vs VS Code's 4,704 ms / 1,578 MiB). Full methodology & raw samples in [Benchmarks](#benchmarks) ([macOS](bench/RESULTS-MAC.md) · [Windows](bench/RESULTS.md)).</sub>
 
@@ -146,11 +146,11 @@ The ledger measures **mapped code coverage**, not feature-for-feature identity w
 
 ## Benchmarks
 
-![Aorta v0.1.7 Apple M5 benchmarks vs Aorta v0.1.0, Winc, RSCode and VSCodium](bench/aorta-v0.1.7-mac-chart.png)
+![Aorta v0.1.7 Apple M5 benchmarks vs Aorta v0.1.0, RSCode, VSCodium and VS Code](bench/aorta-v0.1.7-mac-chart.png)
 
 On Apple M5 (`v0.1.7`, 5-run median opening the 513 MB `microsoft/vscode` 1.151.0 checkout with RSCode's `port/tools/perf/bench`), Aorta opens a visible window in **200 ms**, reaches CPU quiet in **1.85 s** using **0.41 s CPU**, peaks at **133 MiB** `phys_footprint`, and settles to **57 MiB** idle RAM at 90 s (**-30%** vs Aorta `0.1.0`'s 82 MiB, **3.2x** less than RSCode's 184 MiB, **7.2x** less than VSCodium's 411 MiB, and **12.3x** less than VS Code's 700 MiB) inside a **15 MiB** `.app` bundle (`13.42 MiB` arm64 binary). On Windows x64, Aorta `v0.1.7` builds to a **14.88 MiB** native exe (**6.07 MiB** portable ZIP), and the Windows x64 benchmark reached CPU quiet in **328 ms** on empty cold launch with **113 / 153 MiB** idle RAM (vs VS Code's 4,704 ms / 1,578 MiB).
 
-- **[`bench/RESULTS-MAC.md`](bench/RESULTS-MAC.md)** — Apple M5 (`port/tools/perf/bench`): Aorta `0.1.7` vs **Aorta `0.1.0`** vs **Winc** vs **RS Code** vs **VSCodium** vs **VS Code** ([raw TSV](bench/mac-rscode-bench.tsv))
+- **[`bench/RESULTS-MAC.md`](bench/RESULTS-MAC.md)** — Apple M5 (`port/tools/perf/bench`): Aorta `0.1.7` vs **Aorta `0.1.0`** vs **RS Code** vs **VSCodium** vs **VS Code** ([raw TSV](bench/mac-rscode-bench.tsv))
 - **[`bench/RESULTS.md`](bench/RESULTS.md)** — Windows x64 (`bench/bench.ps1`): Aorta vs **VS Code** vs **RS Code**
 
 ---

@@ -8,23 +8,22 @@
 
   const EDITORS = [
     { id: 'aorta', name: 'Aorta', color: '#ff4538' },
-    { id: 'winc', name: 'Winc', color: '#d8d1c5' },
     { id: 'rscode', name: 'RS Code', color: '#f3eee3' },
     { id: 'vscodium', name: 'VSCodium', color: '#6b655d' },
     { id: 'vscode', name: 'VS Code', color: '#8e877c' },
   ];
 
   const EDITOR_META = {
-    macos: { aorta: '0.1.7', winc: '0.4.0', rscode: '1.151.0.5', vscodium: '1.143.17232', vscode: '1.151.1' },
-    windows: { aorta: '0.1.2', winc: '', rscode: '1.151.0.5', vscodium: '', vscode: '1.151.1' },
+    macos: { aorta: '0.1.7', rscode: '1.151.0.5', vscodium: '1.143.17232', vscode: '1.151.1' },
+    windows: { aorta: '0.1.2', rscode: '1.151.0.5', vscodium: '', vscode: '1.151.1' },
   };
 
-  // values are medians in the order [aorta, winc, rscode, vscodium, vscode] (null = not measured on platform).
+  // values are medians in the order [aorta, rscode, vscodium, vscode] (null = not measured on platform).
   const m = (kind, label, definition, values, unit, decimals, note) => ({
     kind, label, definition, values, unit, decimals, note: note || '',
   });
   const mw = (kind, label, definition, [aorta, vscode, rscode], unit, decimals, note) =>
-    m(kind, label, definition, [aorta, null, rscode, null, vscode], unit, decimals, note);
+    m(kind, label, definition, [aorta, rscode, null, vscode], unit, decimals, note);
 
   const WINDOWS_GROUPS = [
     {
@@ -98,19 +97,19 @@
     label: 'Workspace · real VS Code checkout',
     method: 'Measured with RSCode’s own bench on a 10-core Apple M5 MacBook Pro, macOS 27.4: one warm-up plus five measured runs in rotation, warm file cache, 60–90 s idle window, 513 MB microsoft/vscode 1.151.0 checkout (v0.1.7 Dec 31 run; VS Code 1.151.1 reference from same M5 machine).',
     metrics: [
-      m('bundle', 'App bundle size', 'Installed macOS arm64 .app bundle size on disk.', [15, 22, 388, 583, 940], 'MiB', 0),
-      m('window', 'Window visible', 'Launch to the first on-screen layer-0 window wider than 400 pt.', [0.20, 0.20, 0.39, 0.33, 0.26], 's', 2),
-      m('ready', 'Ready, CPU quiet', 'Four consecutive quiet 0.5 s samples: tree CPU grows by under 0.05 s each.', [1.85, 0.77, 2.00, 6.81, 11.29], 's', 2),
-      m('cpu', 'CPU until ready', 'Summed tree CPU time at the start of the first quiet sample.', [0.41, 0.28, 1.38, 4.18, 5.79], 's CPU', 2),
-      m('idle', 'Idle CPU, 60–90 s', 'Tree CPU delta across the 30 s idle window, as a share of one core.', [0.1, 0.0, 0.3, 0.3, 0.4], '% of one core', 1),
-      m('quit', 'Quit', 'Quit Apple event until every process in the tree is gone.', [0.11, 0.05, 0.11, 0.12, 1.18], 's', 2),
-      m('peak_ws', 'Peak memory, footprint', 'Largest sampled tree phys_footprint from launch through the end of idle.', [133, 39, 269, 852, 1253], 'MiB', 0),
-      m('peak_rss', 'Peak memory, RSS', 'Largest sampled tree resident set size from launch through the end of idle.', [120, 112, 369, 1441, 1900], 'MiB', 0),
-      m('sum_peak_ws', 'Sum of per-process peak footprint', 'Kernel lifetime phys_footprint peak summed over every process ever in the tree.', [138, 42, 380, 1191, 1574], 'MiB', 0),
-      m('sum_peak_rss', 'Sum of per-process peak RSS', 'Kernel lifetime RSS peak summed over every process ever in the tree.', [120, 113, 587, 2012, 2259], 'MiB', 0),
-      m('end_ws', 'Memory at 90 s, footprint', 'Tree phys_footprint at the end of the 60–90 s idle window.', [57, 34, 184, 411, 700], 'MiB', 0),
-      m('end_rss', 'Memory at 90 s, RSS', 'Tree resident set size at the end of the 60–90 s idle window.', [115, 112, 325, 1220, 1584], 'MiB', 0),
-      m('exthost', 'Extension host footprint', 'phys_footprint of the extension host process; Aorta and Winc run none.', [0, 0, 77, 84, 104], 'MiB', 0, 'Aorta and Winc run no extension-host process, so their footprint is 0 MiB.'),
+      m('bundle', 'App bundle size', 'Installed macOS arm64 .app bundle size on disk.', [15, 388, 583, 940], 'MiB', 0),
+      m('window', 'Window visible', 'Launch to the first on-screen layer-0 window wider than 400 pt.', [0.20, 0.39, 0.33, 0.26], 's', 2),
+      m('ready', 'Ready, CPU quiet', 'Four consecutive quiet 0.5 s samples: tree CPU grows by under 0.05 s each.', [1.85, 2.00, 6.81, 11.29], 's', 2),
+      m('cpu', 'CPU until ready', 'Summed tree CPU time at the start of the first quiet sample.', [0.41, 1.38, 4.18, 5.79], 's CPU', 2),
+      m('idle', 'Idle CPU, 60–90 s', 'Tree CPU delta across the 30 s idle window, as a share of one core.', [0.1, 0.3, 0.3, 0.4], '% of one core', 1),
+      m('quit', 'Quit', 'Quit Apple event until every process in the tree is gone.', [0.11, 0.11, 0.12, 1.18], 's', 2),
+      m('peak_ws', 'Peak memory, footprint', 'Largest sampled tree phys_footprint from launch through the end of idle.', [133, 269, 852, 1253], 'MiB', 0),
+      m('peak_rss', 'Peak memory, RSS', 'Largest sampled tree resident set size from launch through the end of idle.', [120, 369, 1441, 1900], 'MiB', 0),
+      m('sum_peak_ws', 'Sum of per-process peak footprint', 'Kernel lifetime phys_footprint peak summed over every process ever in the tree.', [138, 380, 1191, 1574], 'MiB', 0),
+      m('sum_peak_rss', 'Sum of per-process peak RSS', 'Kernel lifetime RSS peak summed over every process ever in the tree.', [120, 587, 2012, 2259], 'MiB', 0),
+      m('end_ws', 'Memory at 90 s, footprint', 'Tree phys_footprint at the end of the 60–90 s idle window.', [57, 184, 411, 700], 'MiB', 0),
+      m('end_rss', 'Memory at 90 s, RSS', 'Tree resident set size at the end of the 60–90 s idle window.', [115, 325, 1220, 1584], 'MiB', 0),
+      m('exthost', 'Extension host footprint', 'phys_footprint of the extension host process; Aorta runs none.', [0, 77, 84, 104], 'MiB', 0, 'Aorta runs no extension-host process, so its footprint is 0 MiB.'),
     ],
   };
 
