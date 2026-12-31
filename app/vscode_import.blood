@@ -249,8 +249,142 @@ priv fn vi_write_settings(dest: str, existing: str, next: str) -> SettingsWrite 
     out
 }
 
-priv fn vi_ext_manifest_has_code(raw: str) -> bool {
-    raw.contains("\"main\"") || raw.contains("\"browser\"") || raw.contains("\"activationEvents\"")
+/// Bounds for copying an extension directory into Aorta's own extensions folder.
+const VI_COPY_MAX_FILES: u64 = 16_000u64
+const VI_COPY_MAX_BYTES: u64 = 128_000_000u64
+const VI_COPY_MAX_DEPTH: u64 = 24u64
+
+priv fn vi_safe_ext_folder(folder: str) -> bool {
+    if folder.is_empty() || folder == "." || folder == ".." || folder.starts_with(".") { return false }
+    for i in 0..folder.len() {
+        let c = folder.byte(i)
+        if c < 32u8 || c == 127u8 || c == 47u8 || c == 92u8 || c == 58u8 { return false }
+    }
+    aorta.extensions.safe_icon_path(folder) == folder
+}
+
+priv fn vi_copy_dir_rec(src: str, dst: str, mut files: u64, mut bytes: u64, depth: u64) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > VI_COPY_MAX_DEPTH { return .Err("extension directory nesting exceeds limit") }
+    let entries = try { std.sys.Fs.list(src.clone())? } catch { _ => return .Err("could not list extension folder") }
+    try { std.sys.Fs.make_dir_all(dst.clone())? } catch { _ => return .Err("could not create staging folder") }
+    for e in entries {
+        if e.name == "." || e.name == ".." || e.name == ".git" || e.name == "node_modules" { continue }
+        if e.kind is std.sys.FileKind.Symlink || e.kind is std.sys.FileKind.Other { continue }
+        let src_child = std.path.join(src.clone(), e.name.clone())
+        let dst_child = std.path.join(dst.clone(), e.name.clone())
+        let st = try { std.sys.Fs.stat(src_child.clone())? } catch { _ => return .Err("could not stat ${e.name}") }
+        if st.kind is std.sys.FileKind.Dir {
+            vi_copy_dir_rec(src_child, dst_child, mut files, mut bytes, depth + 1u64)?
+        } else if st.kind is std.sys.FileKind.File {
+            if files + 1u64 > VI_COPY_MAX_FILES { return .Err("extension has too many files") }
+            if bytes > VI_COPY_MAX_BYTES || st.len > VI_COPY_MAX_BYTES - bytes {
+                return .Err("extension exceeds 128 MB copy limit")
+            }
+            let copied = try { std.sys.Fs.copy_file_with(src_child, dst_child, std.sys.CopyOptions {})? } catch {
+                _ => return .Err("could not copy ${e.name}")
+            }
+            files += 1u64
+            if copied > VI_COPY_MAX_BYTES - bytes {
+                return .Err("extension exceeds 128 MB copy limit")
+            }
+            bytes += copied
+        }
+    }
+    .Ok(())
+}
+
+/// Safely copies one VS Code extension folder into Aorta's extensions directory without modifying
+/// the source. Skips symlinks, special files, `.git`, and `node_modules`; enforces file/byte/depth
+/// bounds; stages inside `<data_dir>/extensions` and atomically renames into `dst_dir`.
+/// Returns `.Ok(false)` when `dst_dir/package.json` already exists (idempotent).
+priv fn vi_copy_ext_folder(src_dir: str, dst_dir: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if src_dir.is_empty() || dst_dir.is_empty() { return .Err("invalid extension path") }
+    if vi_file_exists(std.path.join(dst_dir.clone(), "package.json")) { return .Ok(false) }
+    let already = try { std.sys.Fs.exists(dst_dir.clone())? } catch { _ => return .Err("could not inspect destination") }
+    if already { return .Err("destination already exists") }
+    let src_st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(src_dir.clone()))? } catch {
+        _ => return .Err("source extension folder not accessible")
+    }
+    if !(src_st.kind is std.sys.FileKind.Dir) { return .Err("source extension is not a directory") }
+    let parent = parent_folder(dst_dir.clone())
+    if parent.is_empty() { return .Err("invalid destination directory") }
+    try { std.sys.Fs.make_dir_all(parent.clone())? } catch { _ => return .Err("could not create extensions folder") }
+    let scratch = try {
+        let temp = std.r#test.TempDir.new_in(parent.clone(), ".vi-stage")?
+        std.r#test.TempDir.keep(move temp)
+    } catch { _ => return .Err("could not create staging directory") }
+    defer { let _ = try { std.sys.Fs.remove_tree(scratch.clone())? } catch { _ => () } }
+    let staging = std.path.join(scratch, "payload")
+    let files = 0u64
+    let bytes = 0u64
+    vi_copy_dir_rec(src_dir, staging.clone(), mut files, mut bytes, 0u64)?
+    if !vi_file_exists(std.path.join(staging.clone(), "package.json")) {
+        return .Err("staged extension is missing package.json")
+    }
+    try { std.sys.Fs.rename(staging, dst_dir)? } catch { _ => return .Err("could not move extension into place") }
+    .Ok(true)
+}
+
+/// Fallback editor profile folders (Cursor, Windsurf, VSCodium) checked when neither VS Code
+/// nor Code - Insiders has any profile or extensions folder on disk.
+pub fn vscode_fallback_dirs_current() -> Vec<VsCodeDirs> needs { std.sys.Env } {
+    let out: Vec<VsCodeDirs> = []
+    let windows = std.os.target() is .Windows
+    let mac = std.os.target() is .MacOs
+    let home: Option<str> = if windows {
+        match std.sys.Env.var("USERPROFILE") {
+            .Some(v) => .Some(v)
+            .None => std.sys.Env.var("HOME")
+        }
+    } else {
+        std.sys.Env.var("HOME")
+    }
+    let support: Option<str> = if windows {
+        match std.sys.Env.var("APPDATA") {
+            .Some(base) => .Some(base.clone())
+            .None => match home {
+                .Some(base) => .Some(std.path.join(std.path.join(base.clone(), "AppData"), "Roaming"))
+                .None => .None
+            }
+        }
+    } else if mac {
+        match home {
+            .Some(h) => .Some(std.path.join(std.path.join(h.clone(), "Library"), "Application Support"))
+            .None => .None
+        }
+    } else {
+        match home {
+            .Some(h) => .Some(std.path.join(h.clone(), ".config"))
+            .None => .None
+        }
+    }
+    let .Some(h) = home else { return out }
+    let .Some(sup) = support else { return out }
+    out.push(VsCodeDirs {
+        user_dir: std.path.join(std.path.join(sup.clone(), "Cursor"), "User")
+        extensions_dir: std.path.join(std.path.join(h.clone(), ".cursor"), "extensions")
+    })
+    out.push(VsCodeDirs {
+        user_dir: std.path.join(std.path.join(sup.clone(), "Windsurf"), "User")
+        extensions_dir: std.path.join(std.path.join(h.clone(), ".windsurf"), "extensions")
+    })
+    out.push(VsCodeDirs {
+        user_dir: std.path.join(std.path.join(sup.clone(), "VSCodium"), "User")
+        extensions_dir: std.path.join(std.path.join(h.clone(), ".vscode-oss"), "extensions")
+    })
+    out
+}
+
+priv fn vi_any_dir_on_disk(candidates: Vec<VsCodeDirs>) -> bool needs { std.sys.Fs } {
+    for c in candidates {
+        if vi_file_exists(std.path.join(c.user_dir.clone(), "settings.json"))
+            || vi_file_exists(std.path.join(c.user_dir.clone(), "keybindings.json"))
+            || vi_dir_exists(c.extensions_dir.clone())
+            || vi_dir_exists(c.user_dir.clone()) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn vi_eq_ascii_ci(a: str, b: str) -> bool {
@@ -286,6 +420,7 @@ priv fn vi_join(parts: Vec<str>, sep: str) -> str {
 /// extensions as data-only (compatible/imported) vs skipped (JS/runtime).
 pub fn App.import_from_vscode_at(mut s: App, user_dir: str, ext_dir: str) -> aorta.welcome.ImportSummary needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let summary = aorta.welcome.ImportSummary { ran: true, ok: false }
+    let data_dir = s.vscode_import_data_dir()
     let anything = false
     let wanted_theme: Option<str> = .None
     let settings_added: u64 = 0u64
@@ -435,9 +570,12 @@ pub fn App.import_from_vscode_at(mut s: App, user_dir: str, ext_dir: str) -> aor
         let applied_name = ""
         let cached: u64 = 0u64
         for entry in discovered {
-            if cached >= 32u64 { break }
+            if cached >= 128u64 { break }
             let th_opt: Option<aorta.vscode.Theme> = try { .Some(aorta.vscode.load_theme(entry.path.clone())?) } catch { _ => .None }
             let .Some(th) = th_opt else { continue }
+            if !data_dir.is_empty() {
+                theme_persist_imported_at(data_dir.clone(), aorta.vscode.clone_theme(th))
+            }
             let is_wanted = match wanted_theme {
                 .Some(w) => vi_eq_ascii_ci(entry.label, w.clone()) || vi_eq_ascii_ci(th.name, w.clone())
                 .None => false
@@ -470,16 +608,42 @@ pub fn App.import_from_vscode_at(mut s: App, user_dir: str, ext_dir: str) -> aor
             summary.themes_note = "Themes: none found in extensions folder"
         }
 
-        // 4. Local extensions classification: data-only vs JS/runtime
-        let scan = aorta.extensions.scan(ext_dir)
+        // 4. Local extensions: classify and copy compatible extensions into Aorta's extensions folder
+        let aorta_ext_dir = if data_dir.is_empty() { "".clone() } else { std.path.join(data_dir.clone(), "extensions") }
+        let scan = aorta.extensions.scan(ext_dir.clone())
         for d in scan.found {
+            let folder = d.folder.clone()
+            let needs_rt = d.manifest.needs_runtime
             let raw = try { std.sys.Fs.read_text(d.manifest_path.clone())? } catch { _ => "" }
-            let entry = aorta.extview.build_entry(d, raw.clone(), true, ext_dir.clone())
+            let entry = aorta.extview.build_entry(d, raw, true, ext_dir.clone())
             if entry.support is .Works {
-                summary.imported_extensions.push(entry.id.clone())
+                if !aorta_ext_dir.is_empty() && vi_safe_ext_folder(folder.clone()) {
+                    let src = std.path.join(ext_dir.clone(), folder.clone())
+                    let dst = std.path.join(aorta_ext_dir.clone(), folder)
+                    match vi_copy_ext_folder(src, dst) {
+                        .Ok(_) => summary.imported_extensions.push(entry.id.clone())
+                        .Err(reason) => summary.skipped_extensions.push("${entry.id} (copy failed: ${reason})")
+                    }
+                } else {
+                    summary.imported_extensions.push(entry.id.clone())
+                }
             } else {
-                let reason = if vi_ext_manifest_has_code(raw) { "JS/runtime" } else { "unsupported" }
+                let reason = if needs_rt { "JS/runtime" } else { "unsupported" }
                 summary.skipped_extensions.push("${entry.id} (${reason})")
+            }
+        }
+        if !aorta_ext_dir.is_empty() {
+            s.extview.reload(aorta_ext_dir)
+            s.extview.load_icons()
+            s.trust_refresh_page()
+            s.snip.svc_key = "".clone()
+            s.snippet_sync_dir(data_dir.clone())
+            let imp_n = summary.imported_extensions.len()
+            let skip_n = summary.skipped_extensions.len()
+            s.extview.message = if skip_n > 0u64 {
+                "Imported ${imp_n} extension(s) from VS Code (${skip_n} skipped)"
+            } else {
+                "Imported ${imp_n} extension(s) from VS Code"
             }
         }
         if !summary.imported_extensions.is_empty() || !summary.skipped_extensions.is_empty() {
@@ -521,10 +685,18 @@ pub fn App.import_from_vscode_at(mut s: App, user_dir: str, ext_dir: str) -> aor
 }
 
 /// Welcome screen "Import from VS Code" action and command palette entry using the active
-/// platform VS Code profile folders (stable Code, or Code - Insiders when stable has no profile).
+/// platform VS Code profile folders (stable Code, or Code - Insiders, falling back to
+/// Cursor, Windsurf, or VSCodium when neither VS Code flavor exists on disk).
 pub fn App.import_from_vscode(mut s: App) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let user_dir = vscode_user_dir() ?? ""
-    let ext_dir = vscode_extensions_dir() ?? ""
+    let cands = vscode_dirs_current()
+    let chosen = if vi_any_dir_on_disk(cands.clone()) {
+        pick_vscode_dirs(cands)
+    } else {
+        let fb = vscode_fallback_dirs_current()
+        if vi_any_dir_on_disk(fb.clone()) { pick_vscode_dirs(fb) } else { pick_vscode_dirs(cands) }
+    }
+    let user_dir = match chosen { .Some(c) => c.user_dir.clone(), .None => "".clone() }
+    let ext_dir = match chosen { .Some(c) => c.extensions_dir.clone(), .None => "".clone() }
     let _ = s.import_from_vscode_at(user_dir, ext_dir)
 }
 
@@ -814,5 +986,102 @@ test "vscode settings.json parse failures are reported without clobbering live p
         assert summary.settings_note.contains("failed to parse settings.json")
         assert s.prefs.tab_size == before
         assert !(std.sys.Fs.exists(settings_user_path(data_dir))?)
+    }
+}
+
+test "vscode import physically copies compatible extensions, activates snippets, persists all themes, and is idempotent" {
+    provide { std.sys.Host, aorta.files.FilesShell } {
+        let d = "$"
+        let temp = std.r#test.TempDir.with_prefix("aorta-vscode-issue4")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let user_dir = temp.join("Code/User")?
+        let ext_dir = temp.join("vscode-extensions")?
+        let data_dir = temp.join("data")?
+        std.sys.Fs.make_dir_all(user_dir.clone())?
+        std.sys.Fs.make_dir_all(ext_dir.clone())?
+
+        let settings_text = "{\"workbench.colorTheme\":\"Hybrid Dark\"}\n"
+        std.sys.write_text(std.path.join(user_dir.clone(), "settings.json"), settings_text.clone())?
+
+        // 1. Hybrid theme + snippet extension with "main" and "semanticTokenScopes"
+        // Also includes .git, node_modules, and an interior symlink that must NOT be copied.
+        let hyb_dir = std.path.join(ext_dir.clone(), "acme.hybrid-1.0.0")
+        std.sys.Fs.make_dir_all(std.path.join(hyb_dir.clone(), "themes"))?
+        std.sys.Fs.make_dir_all(std.path.join(hyb_dir.clone(), "snippets"))?
+        std.sys.Fs.make_dir_all(std.path.join(hyb_dir.clone(), ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(hyb_dir.clone(), "node_modules/pkg"))?
+        let hyb_pkg = "{\"name\":\"hybrid\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"displayName\":\"Hybrid Pack\",\"main\":\"./dist/ext.js\",\"contributes\":{\"themes\":[{\"label\":\"Hybrid Dark\",\"uiTheme\":\"vs-dark\",\"path\":\"./themes/dark.json\"}],\"snippets\":[{\"language\":\"blood\",\"path\":\"./snippets/blood.json\"}],\"semanticTokenScopes\":[{\"language\":\"blood\"}]}}"
+        std.sys.write_text(std.path.join(hyb_dir.clone(), "package.json"), hyb_pkg.clone())?
+        std.sys.write_text(std.path.join(hyb_dir.clone(), "themes/dark.json"), "{\"name\":\"Hybrid Dark\",\"type\":\"dark\",\"colors\":{\"editor.background\":\"#111213\",\"editor.foreground\":\"#EAEAEA\"}}")?
+        std.sys.write_text(std.path.join(hyb_dir.clone(), "snippets/blood.json"), "{\"HybFn\":{\"prefix\":\"hfn\",\"body\":\"fn ${d}{1:go}() {$0}\",\"description\":\"hybrid snippet\"}}")?
+        std.sys.write_text(std.path.join(hyb_dir.clone(), ".git/HEAD"), "ref: refs/heads/main\n")?
+        std.sys.write_text(std.path.join(hyb_dir.clone(), "node_modules/pkg/index.js"), "module.exports = {}\n")?
+        let secret = temp.join("secret.txt")?
+        std.sys.write_text(secret.clone(), "do-not-copy")?
+        std.sys.Fs.symlink(secret, std.path.join(hyb_dir.clone(), "leak-link"))?
+
+        // 2. Second theme extension with empty "activationEvents": [] (inactive theme must also persist!)
+        let sec_dir = std.path.join(ext_dir.clone(), "acme.calm-2.0.0")
+        std.sys.Fs.make_dir_all(std.path.join(sec_dir.clone(), "themes"))?
+        std.sys.write_text(std.path.join(sec_dir.clone(), "package.json"), "{\"name\":\"calm\",\"publisher\":\"acme\",\"version\":\"2.0.0\",\"displayName\":\"Calm Theme\",\"activationEvents\":[],\"contributes\":{\"themes\":[{\"label\":\"Calm Extra\",\"uiTheme\":\"vs-dark\",\"path\":\"./themes/calm.json\"}]}}")?
+        std.sys.write_text(std.path.join(sec_dir.clone(), "themes/calm.json"), "{\"name\":\"Calm Extra\",\"type\":\"dark\",\"colors\":{\"editor.background\":\"#1B1E24\",\"editor.foreground\":\"#DCDFE4\"}}")?
+
+        // 3. Pure JS extension (must be skipped)
+        let js_dir = std.path.join(ext_dir.clone(), "acme.js-runner-1.0.0")
+        std.sys.Fs.make_dir_all(js_dir.clone())?
+        std.sys.write_text(std.path.join(js_dir.clone(), "package.json"), "{\"name\":\"js-runner\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"main\":\"./out.js\",\"contributes\":{\"commands\":[{\"command\":\"acme.run\",\"title\":\"Run\"}]}}")?
+
+        let s = App {}
+        s.session_dir = data_dir.clone()
+        let summary = s.import_from_vscode_at(user_dir.clone(), ext_dir.clone())
+        assert summary.ran && summary.ok
+        assert summary.imported_extensions.len() == 2u64
+        assert summary.skipped_extensions.len() == 1u64
+        assert summary.skipped_extensions[0].contains("acme.js-runner")
+        assert summary.skipped_extensions[0].contains("JS/runtime")
+
+        // Physical copy landed in <data_dir>/extensions, skipping .git, node_modules and symlinks.
+        let dst_hyb = std.path.join(std.path.join(data_dir.clone(), "extensions"), "acme.hybrid-1.0.0")
+        let dst_calm = std.path.join(std.path.join(data_dir.clone(), "extensions"), "acme.calm-2.0.0")
+        let dst_js = std.path.join(std.path.join(data_dir.clone(), "extensions"), "acme.js-runner-1.0.0")
+        assert vi_file_exists(std.path.join(dst_hyb.clone(), "package.json"))
+        assert vi_file_exists(std.path.join(dst_calm.clone(), "package.json"))
+        assert !(std.sys.Fs.exists(dst_js)?)
+        assert !(std.sys.Fs.exists(std.path.join(dst_hyb.clone(), ".git"))?)
+        assert !(std.sys.Fs.exists(std.path.join(dst_hyb.clone(), "node_modules"))?)
+        assert !(std.sys.Fs.exists(std.path.join(dst_hyb.clone(), "leak-link"))?)
+
+        // Extview reloaded immediately with both imported extensions and clear message.
+        assert s.extview.entries.len() == 2u64
+        assert s.extview.message.contains("Imported 2 extension(s) from VS Code")
+        assert s.extview.message.contains("1 skipped")
+
+        // Snippets activated immediately!
+        let snips = s.snip.svc.get_snippets_sync("blood".clone(), .None, aorta.snippet.GetOptions {})
+        assert snips.len() == 1u64 && snips[0].prefix == "hfn"
+
+        // BOTH themes persisted under <data_dir>/User/themes/ and survive restart on a fresh App.
+        let themes_dir = imported_themes_dir(data_dir.clone())
+        assert vi_file_exists(std.path.join(themes_dir.clone(), "${theme_slug("Hybrid Dark")}.json"))
+        assert vi_file_exists(std.path.join(themes_dir.clone(), "${theme_slug("Calm Extra")}.json"))
+
+        let fresh = App {}
+        fresh.settings_load_at(data_dir.clone())
+        let cmds = ui.Cmds.new<Msg>()
+        fresh.open_theme_picker(mut cmds)
+        assert fresh.theme_use_name("Hybrid Dark")
+        assert fresh.pal.bg == aorta.themes.rgb(0x111213)
+        assert fresh.theme_use_name("Calm Extra")
+        assert fresh.pal.bg == aorta.themes.rgb(0x1B1E24)
+
+        // Idempotent on re-run: no error, no clobber, VS Code source untouched.
+        let marker = std.path.join(dst_hyb.clone(), "marker.txt")
+        std.sys.write_text(marker.clone(), "kept")?
+        let summary2 = s.import_from_vscode_at(user_dir.clone(), ext_dir.clone())
+        assert summary2.ran && summary2.ok
+        assert summary2.imported_extensions.len() == 2u64
+        assert std.sys.Fs.read_text(marker)? == "kept"
+        assert std.sys.Fs.read_text(std.path.join(user_dir, "settings.json"))? == settings_text
+        assert std.sys.Fs.read_text(std.path.join(hyb_dir, "package.json"))? == hyb_pkg
     }
 }
