@@ -252,6 +252,9 @@ class RefreshPackagesTests(unittest.TestCase):
             self.assertFalse(out.exists())
 
     def test_portable_generator_matches_tested_workflow_schema(self) -> None:
+        scoop = json.loads((REPO_ROOT / "windows/scoop/aorta.json").read_text(encoding="utf-8"))
+        package_version = scoop["version"]
+        zip_metadata = scoop["architecture"]["64bit"]
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "portable"
             proc = subprocess.run(
@@ -271,7 +274,7 @@ class RefreshPackagesTests(unittest.TestCase):
                     [
                         "# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.10.0.schema.json",
                         "PackageIdentifier: aarushvan.Aorta",
-                        "PackageVersion: 0.1.2",
+                        f"PackageVersion: {package_version}",
                         "DefaultLocale: en-US",
                         "ManifestType: version",
                         "ManifestVersion: 1.10.0",
@@ -285,7 +288,7 @@ class RefreshPackagesTests(unittest.TestCase):
                     [
                         "# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json",
                         "PackageIdentifier: aarushvan.Aorta",
-                        "PackageVersion: 0.1.2",
+                        f"PackageVersion: {package_version}",
                         "InstallerType: zip",
                         "NestedInstallerType: portable",
                         "NestedInstallerFiles:",
@@ -296,15 +299,15 @@ class RefreshPackagesTests(unittest.TestCase):
                         "  - arm64",
                         "Installers:",
                         "  - Architecture: x64",
-                        "    InstallerUrl: https://github.com/aarushvan/Aorta/releases/download/v0.1.2/Aorta-0.1.2-windows-x64.zip",
-                        "    InstallerSha256: 1B0159A7489B33E89F5DFD591CF71C71906240E6F0DE1800AC63D1E20C435D7D",
+                        f"    InstallerUrl: {zip_metadata['url']}",
+                        f"    InstallerSha256: {zip_metadata['hash'].upper()}",
                         "ManifestType: installer",
                         "ManifestVersion: 1.10.0",
                         "",
                     ]
                 ),
             )
-            self.assertIn("PackageVersion: 0.1.2", locale)
+            self.assertIn(f"PackageVersion: {package_version}", locale)
             self.assertIn("ManifestType: defaultLocale", locale)
             self.assertTrue(locale.endswith("\n"))
             for name in (
