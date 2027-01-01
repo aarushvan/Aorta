@@ -12,7 +12,7 @@
 %global _build_id_links none
 %global _binary_payload w2.xzdio
 %{!?aorta_rpm_arch:%global aorta_rpm_arch %{_arch}}
-%{!?aorta_version:%global aorta_version 0.1.7}
+%{!?aorta_version:%global aorta_version 0.1.8}
 
 Name:           aorta
 Version:        %{aorta_version}
