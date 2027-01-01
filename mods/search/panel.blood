@@ -134,6 +134,9 @@ pub struct Panel {
     tree_view: bool = false
     /// Folded folder rows in tree view.
     folded: Vec<str> = []
+    /// Bumped whenever the indexed result set changes (add, reset, dismiss), so a context menu
+    /// opened on one result cannot apply Replace/Dismiss to a different result after it changes.
+    priv rev: u64 = 0
     /// Scheduled search-on-type sequence; 0 when nothing is scheduled.
     pending: u64 = 0
     pending_delay_ms: u64 = 0
@@ -184,6 +187,14 @@ priv struct RowCache {
     folders: Vec<FolderRow> = []
 }
 
+/// The result row a context menu was opened on. `Blank` is the empty list area below the rows.
+pub enum MenuTarget {
+    Hit { group: u64, hit: u64 }
+    File { group: u64 }
+    Folder { path: str }
+    Blank
+}
+
 /// What the user did. The view sends these through the caller's mapping.
 pub enum Act {
     Term(str)
@@ -207,6 +218,15 @@ pub enum Act {
     FoldDir(str)
     Keep(u64)
     Open { group: u64, hit: u64 }
+    /// Right click on a result row at window points `x`, `y`, targeting the row under the pointer.
+    ContextMenu { x: f32, y: f32, target: MenuTarget }
+    /// Context-menu clipboard text captured when the menu opened.
+    MenuCopy(str)
+    /// Context-menu result actions bound to the result revision they were opened on.
+    MenuReplace { group: u64, hit: u64, rev: u64 }
+    MenuReplaceFile { group: u64, rev: u64 }
+    MenuDismiss { group: u64, hit: Option<u64>, rev: u64 }
+    MenuDismissFolder { path: str, rev: u64 }
     /// F4 / Shift+F4: pick and open the next / previous visible match (`Focus Next/Previous Search Result`).
     StepMatch { back: bool }
     /// Points down, and the height of the result list.
@@ -328,6 +348,7 @@ pub fn Panel.pending_wait_ms(p: Panel, now_ns: u64) -> u64 {
 }
 
 fn Panel.reset(mut p: Panel) {
+    p.rev += 1
     p.groups = []
     p.order = []
     p.counts = Counts {}
@@ -384,6 +405,7 @@ priv fn ascii_lower(c: u8) -> u8 {
 /// Add one file's hits, keeping files sorted by path. A file may arrive in several parts.
 fn Panel.add(mut p: Panel, move f: FileHits) {
     // New groups change row counts and offsets; rebuild the index on the next navigation.
+    p.rev += 1
     p.invalidate_rows()
     let n = p.order.len()
     // Fast path for the common case where hits arrive in path order: append without a
@@ -521,6 +543,26 @@ pub fn Panel.on(mut p: Panel, move a: Act) -> Want {
             .None
         }
         .Open { group, hit } => p.open_hit(group, hit),
+        .ContextMenu { .. } => .None,
+        .MenuCopy(_) => .None,
+        .MenuReplace { group, hit, rev } => if rev == p.rev && p.can_replace_one(group, hit) { .ApplyHit { group, hit } } else { .None },
+        .MenuReplaceFile { group, rev } => if rev == p.rev && p.can_replace_file(group) { .ApplyFile { group } } else { .None },
+        .MenuDismiss { group, hit, rev } => {
+            if rev == p.rev {
+                p.dismiss(group, hit)
+                p.invalidate_rows()
+                p.reconcile_cursor()
+            }
+            .None
+        }
+        .MenuDismissFolder { path, rev } => {
+            if rev == p.rev {
+                p.dismiss_folder(path)
+                p.invalidate_rows()
+                p.reconcile_cursor()
+            }
+            .None
+        }
         .StepMatch { back } => p.step_match(back),
         .Scroll { dy, view } => { p.scroll_to(p.top + dy, view); .None }
         .Step { down, view } => { p.step(down, view); .None }
@@ -751,6 +793,21 @@ priv fn Panel.dismiss(mut p: Panel, g: u64, hit: Option<u64>) {
             if p.groups[g].file.hits.is_empty() { p.groups[g].gone = true }
         }
     }
+    p.rev += 1
+}
+
+/// Dismiss every visible file under a folder path (tree view folder row).
+priv fn Panel.dismiss_folder(mut p: Panel, path: str) {
+    if path.is_empty() { return }
+    let prefix = "${path}/"
+    for i in 0..p.groups.len() {
+        if p.groups[i].gone { continue }
+        if p.groups[i].file.rel.starts_with(prefix.clone()) {
+            p.groups[i].gone = true
+            p.groups[i].open = false
+        }
+    }
+    p.rev += 1
 }
 
 /// Collapse every expanded file/folder, or expand all when nothing is expanded.
@@ -801,6 +858,104 @@ pub fn Panel.match_spans(p: Panel, path: str) -> Vec<MatchSpan> {
         for h in g.file.hits {
             if h.hi > h.lo { out.push(MatchSpan { lo: h.lo, hi: h.hi }) }
         }
+    }
+    out
+}
+
+/// Revision of the current result set; context-menu result actions carry it so they only apply
+/// to the exact results they were opened on.
+pub fn Panel.result_rev(p: Panel) -> u64 { p.rev }
+
+/// Whether a context-menu target still names a visible result.
+pub fn Panel.target_valid(p: Panel, target: MenuTarget) -> bool {
+    match target {
+        .Hit { group, hit } => group < p.groups.len() && !p.groups[group].gone && hit < p.groups[group].file.hits.len(),
+        .File { group } => group < p.groups.len() && !p.groups[group].gone,
+        .Folder { path } => {
+            let prefix = "${path}/"
+            for gi in p.order {
+                let g = p.groups[gi]
+                if !g.gone && g.keep && g.file.rel.starts_with(prefix.clone()) { return true }
+            }
+            false
+        }
+        .Blank => p.visible().1 > 0u64,
+    }
+}
+
+priv fn menu_hit_line(h: Hit) -> str {
+    let col: u64 = h.col
+    if col == 0u64 {
+        col = 1u64
+        let lim = if h.at <= h.excerpt.len() { h.at } else { h.excerpt.len() }
+        for i in 0..lim {
+            if (h.excerpt.byte(i) & 0xC0u8) != 0x80u8 { col += 1 }
+        }
+    }
+    "${h.line},${col}: ${h.excerpt}"
+}
+
+priv fn file_hits_menu_text(f: FileHits) -> str {
+    let out = f.path.clone()
+    for h in f.hits {
+        out.push("\n  ")
+        out.push(menu_hit_line(h))
+    }
+    out
+}
+
+/// Clipboard text for Copy: a match line (`line,col: text`), a file (path plus its match
+/// lines) or every file under a tree folder.
+pub fn Panel.copy_text(p: Panel, target: MenuTarget) -> str {
+    match target {
+        .Hit { group, hit } => {
+            if group < p.groups.len() && hit < p.groups[group].file.hits.len() {
+                return menu_hit_line(p.groups[group].file.hits[hit])
+            }
+            ""
+        }
+        .File { group } => {
+            if group < p.groups.len() { return file_hits_menu_text(p.groups[group].file.clone()) }
+            ""
+        }
+        .Folder { path } => {
+            let prefix = "${path}/"
+            let out = ""
+            let first = true
+            for gi in p.order {
+                let g = p.groups[gi]
+                if g.gone || !g.keep { continue }
+                if !g.file.rel.starts_with(prefix.clone()) { continue }
+                if !first { out.push("\n\n") }
+                out.push(file_hits_menu_text(g.file.clone()))
+                first = false
+            }
+            out
+        }
+        .Blank => "",
+    }
+}
+
+/// Clipboard text for Copy Path (a file or folder; folder resolution belongs to the app).
+pub fn Panel.copy_path_text(p: Panel, target: MenuTarget) -> str {
+    match target {
+        .Hit { group, .. } => if group < p.groups.len() { p.groups[group].file.path.clone() } else { "" },
+        .File { group } => if group < p.groups.len() { p.groups[group].file.path.clone() } else { "" },
+        .Folder { path } => path.clone(),
+        .Blank => "",
+    }
+}
+
+/// Clipboard text for Copy All: every visible file and match in result order.
+pub fn Panel.copy_all_text(p: Panel) -> str {
+    let out = ""
+    let first = true
+    for gi in p.order {
+        let g = p.groups[gi]
+        if g.gone || !g.keep { continue }
+        if !first { out.push("\n\n") }
+        out.push(file_hits_menu_text(g.file.clone()))
+        first = false
     }
     out
 }
@@ -1698,6 +1853,55 @@ priv fn hl_span<Msg>(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId
     }
 }
 
+/// Row under pointer y (relative to the result list viewport) for a right-click menu.
+priv fn row_menu_target(p: Panel, list_h: f32, y: f32) -> Option<MenuTarget> {
+    if !(y >= 0.0) || !(list_h > 0.0) || y >= list_h { return .None }
+    let cached = p.cache.valid && p.cache.tree == p.tree_view
+    let local_rows: Vec<Lay> = []
+    let local_folders: Vec<FolderRow> = []
+    let count: u64 = 0
+    if cached {
+        count = p.cache.rows
+    } else if p.tree_view {
+        let (rs, fs) = tree_rows_of(p)
+        count = rs.len()
+        local_rows = move rs
+        local_folders = move fs
+    } else {
+        count = flat_count_scan(p)
+    }
+    if count == 0 { return .None }
+    let topc = visible_top(p, count, list_h)
+    let row = ((y + topc) / ROW).to_u64()
+    if row >= count { return .None }
+    if p.tree_view {
+        let nrows = if cached { p.cache.tree_rows.len() } else { local_rows.len() }
+        if row >= nrows { return .None }
+        let kind = if cached { p.cache.tree_rows[row].kind } else { local_rows[row].kind }
+        match kind {
+            .File(g) => if g < p.groups.len() && !p.groups[g].gone { return .Some(.File { group: g }) },
+            .Hit { group, hit } => if group < p.groups.len() && hit < p.groups[group].file.hits.len() { return .Some(.Hit { group, hit }) },
+            .Folder(fi) => {
+                let nfolders = if cached { p.cache.folders.len() } else { local_folders.len() }
+                if fi < nfolders {
+                    let path = if cached { p.cache.folders[fi].path.clone() } else { local_folders[fi].path.clone() }
+                    return .Some(.Folder { path: path })
+                }
+            }
+        }
+        return .None
+    }
+    let lays = if cached { flat_slice_cached(p, row, 1) } else { flat_slice_scan(p, row, 1) }
+    if lays.len() > 0 {
+        match lays[0].kind {
+            .File(g) => if g < p.groups.len() && !p.groups[g].gone { return .Some(.File { group: g }) },
+            .Hit { group, hit } => if group < p.groups.len() && hit < p.groups[group].file.hits.len() { return .Some(.Hit { group, hit }) },
+            .Folder(_) => ()
+        }
+    }
+    .None
+}
+
 priv fn draw_rows<Msg>(mut v: ui.View<Msg>, p: Panel, look: Look, ic: Icons, w: f32, list_h: f32, file_icon: |str, bool| -> FileGlyph, send: fn(move Act) -> Msg) {
     // The row index is cached on the panel (warmed by Engine.poll and by navigation actions).
     // Only a frame drawn before any cache exists falls back to a one-off local build.
@@ -1918,7 +2122,17 @@ priv fn draw_rows<Msg>(mut v: ui.View<Msg>, p: Panel, look: Look, ic: Icons, w: 
     }
     v.end(move area)
     v.on_input { move e => match e.kind {
-        .Wheel { dy, .. } => .Send(send(.Scroll { dy, view: list_h }))
+        .Wheel { dy, .. } => .Send(send(.Scroll { dy, view: list_h })),
+        .Down { button, .. } => if button == .Right {
+            let wx = e.rect.x + e.x
+            let wy = e.rect.y + e.y
+            match row_menu_target(p, list_h, e.y) {
+                .Some(target) => .Send(send(.ContextMenu { x: wx, y: wy, target: target })),
+                .None => if p.visible().1 > 0u64 {
+                    .Send(send(.ContextMenu { x: wx, y: wy, target: MenuTarget.Blank }))
+                } else { .Pass }
+            }
+        } else { .Pass },
         _ => .Pass
     } }
 }
@@ -2182,4 +2396,75 @@ pub fn search_panel<Msg>(mut v: ui.View<Msg>, p: Panel, look: Look, ic: Icons, w
     }
     v.end(move head)
     if list_h >= ROW { draw_rows(mut v, p, look, ic, w, list_h, file_icon, send) }
+}
+
+test "search context menu: rows target the exact result, copy snapshots text and revision guards actions" {
+    let p = Panel.new()
+    p.add(FileHits { rel: "src/a.blood", path: "/w/src/a.blood", hits: [Hit { lo: 4, hi: 9, line: 2, excerpt: "let match = match", at: 4, len: 5, with: "next" }] })
+    p.add(FileHits { rel: "src/b.blood", path: "/w/src/b.blood", hits: [Hit { lo: 0, hi: 3, line: 1, excerpt: "cat", at: 0, len: 3 }] })
+    p.add(FileHits { rel: "top.blood", path: "/w/top.blood", hits: [Hit { lo: 0, hi: 3, line: 1, excerpt: "cat", at: 0, len: 3 }] })
+    p.ensure_rows()
+    // Flat rows: src/a file (0), hit (1), src/b file (2), hit (3), top file (4), hit (5).
+    match row_menu_target(p, 200.0, 22.0 * 1.5 + 1.0) {
+        .Some(.Hit { group, hit }) => assert group == 0u64 && hit == 0u64,
+        _ => assert false
+    }
+    match row_menu_target(p, 200.0, 22.0 * 4.5) {
+        .Some(.File { group }) => assert group == 2u64,
+        _ => assert false
+    }
+    match row_menu_target(p, 200.0, 22.0 * 4.5) { .Some(.File { group }) => assert p.groups[group].file.rel == "top.blood", _ => assert false }
+    assert row_menu_target(p, 200.0, 190.0) is .None
+    // Tree rows: folder src (0), file src/a (1), hit (2), file src/b (3), hit (4), top file (5), hit (6).
+    p.tree_view = true
+    p.ensure_rows()
+    match row_menu_target(p, 200.0, 5.0) {
+        .Some(.Folder { path }) => assert path == "src",
+        _ => assert false
+    }
+    // Copy text is captured from the target; folder copy path is the relative dir for the app.
+    p.tree_view = false
+    p.ensure_rows()
+    assert p.copy_text(.Hit { group: 0u64, hit: 0u64 }) == "2,5: let match = match"
+    assert p.copy_text(.File { group: 0u64 }) == "/w/src/a.blood\n  2,5: let match = match"
+    assert p.copy_text(.Folder { path: "src" }) == "/w/src/a.blood\n  2,5: let match = match\n\n/w/src/b.blood\n  1,1: cat"
+    assert p.copy_path_text(.File { group: 0u64 }) == "/w/src/a.blood"
+    assert p.copy_path_text(.Folder { path: "src" }) == "src"
+    assert p.copy_all_text().contains("/w/top.blood\n  1,1: cat")
+    assert p.target_valid(.Folder { path: "src" }) && !p.target_valid(.Folder { path: "missing" })
+
+    // Replace is offered only on a finished preview, and a stale revision cannot apply it.
+    let q = Panel.new()
+    q.add(FileHits { rel: "src/a.blood", path: "/w/src/a.blood", hits: [Hit { lo: 4, hi: 9, line: 2, excerpt: "let match", at: 4, len: 5, with: "next" }] })
+    q.q.replace = .Some("next")
+    q.previewed = true
+    q.done = true
+    let rev = q.result_rev()
+    assert q.can_replace_one(0u64, 0u64)
+    q.add(FileHits { rel: "src/new.blood", path: "/w/src/new.blood", hits: [Hit { lo: 0, hi: 3, line: 1, excerpt: "cat", at: 0, len: 3 }] })
+    assert q.result_rev() != rev
+    assert q.on(.MenuReplace { group: 0u64, hit: 0u64, rev: rev }) is .None
+    let fresh = q.result_rev()
+    assert q.on(.MenuReplace { group: 0u64, hit: 0u64, rev: fresh }) is .ApplyHit { group: 0u64, hit: 0u64 }
+    q.applying = false
+    assert q.on(.MenuReplaceFile { group: 0u64, rev: rev }) is .None
+    // A stale Dismiss does nothing; the current revision dismisses the targeted hit.
+    assert q.on(.MenuDismiss { group: 0u64, hit: Option<u64>.Some(0u64), rev: rev }) is .None
+    assert q.groups[0].file.hits.len() == 1
+    let now = q.result_rev()
+    let _ = q.on(.MenuDismiss { group: 0u64, hit: Option<u64>.Some(0u64), rev: now })
+    assert q.groups[0].file.hits.is_empty() && q.groups[0].gone
+
+    // Folder Dismiss removes every file under that folder, leaving other results intact.
+    let t = Panel.new()
+    t.add(FileHits { rel: "src/a.blood", path: "/w/src/a.blood", hits: [Hit { lo: 0, hi: 3, line: 1, excerpt: "cat", at: 0, len: 3 }] })
+    t.add(FileHits { rel: "src/deep/b.blood", path: "/w/src/deep/b.blood", hits: [Hit { lo: 0, hi: 3, line: 1, excerpt: "cat", at: 0, len: 3 }] })
+    t.add(FileHits { rel: "top.blood", path: "/w/top.blood", hits: [Hit { lo: 0, hi: 3, line: 1, excerpt: "cat", at: 0, len: 3 }] })
+    let old = t.result_rev()
+    t.add(FileHits { rel: "zzz.blood", path: "/w/zzz.blood", hits: [Hit { lo: 0, hi: 3, line: 1, excerpt: "cat", at: 0, len: 3 }] })
+    let _ = t.on(.MenuDismissFolder { path: "src", rev: old })
+    assert t.visible() == (4u64, 4u64)
+    let cur = t.result_rev()
+    let _ = t.on(.MenuDismissFolder { path: "src", rev: cur })
+    assert t.visible() == (2u64, 2u64)
 }
