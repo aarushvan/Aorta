@@ -1,0 +1,1022 @@
+/// Native tests for `aorta.exthost`: activation events, lazy launch planning & argv validation,
+/// JSON-RPC 2.0 codec/framing, contribution registry dispatch, crash backoff, and `std.Storable`.
+namespace aorta.exthost
+
+priv fn needs_storable<T: std.Storable>() {}
+
+priv fn jv(text: str) -> std.json.Value {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(v) => v
+        .None => .Null
+    }
+}
+
+priv fn sample_extension(id: str) -> ExecutableExtension {
+    ExecutableExtension.new(id, .Node, "extension.js", "/opt/extensions/${id}", [
+        .Language { id: "rust" },
+        .Command { id: "aorta.hello" },
+    ])
+}
+
+priv fn ready_extension(mut r: ExtHostRegistry, id: str) -> bool fails { HostError } {
+    let _ = r.register_extension(sample_extension(id))?
+    let started = r.activate_extension(id, .Language { id: "rust" })?
+    assert started
+    assert r.mark_ready(id)?
+    true
+}
+
+test "activation events parse, serialize, and reject malformed text" {
+    assert parse_activation_event("*")? == .Wildcard
+    assert parse_activation_event("onUri")? == .Uri
+    assert parse_activation_event("onStartupFinished")? == .StartupFinished
+    assert parse_activation_event("onLanguage:rust")? == .Language { id: "rust" }
+    assert parse_activation_event("onCommand:aorta.hello")? == .Command { id: "aorta.hello" }
+    assert parse_activation_event("onView:aorta.sidebar")? == .View { id: "aorta.sidebar" }
+    assert parse_activation_event("workspaceContains:**/*.toml")? == .WorkspaceContains { glob: "**/*.toml" }
+
+    let events: Vec<ActivationEvent> = [
+        .Wildcard, .Uri, .StartupFinished,
+        .Language { id: "rust" }, .Command { id: "aorta.hello" },
+        .View { id: "aorta.sidebar" }, .WorkspaceContains { glob: "**/*.toml" },
+    ]
+    for ev in events {
+        assert parse_activation_event(ActivationEvent.to_text(ev))? == ev
+    }
+
+    let bad: Vec<str> = [
+        "", "onDebug", "onLanguage:", "onLanguage:bad lang", "onCommand:",
+        "onView:", "workspaceContains:", "workspaceContains:bad glob",
+        "onUri ", "*x", "onStartupFinished\n",
+    ]
+    for text in bad {
+        let err: Option<HostError> = try { let _ = parse_activation_event(text)?; .None } catch { e => .Some(e) }
+        match err {
+            .Some(e) => assert e == .InvalidActivationEvent
+            .None => assert false
+        }
+    }
+}
+
+test "activation matching handles wildcard, case-insensitive ids, and distinct event kinds" {
+    assert matches_activation(.Wildcard, .Language { id: "rust" })
+    assert matches_activation(.Wildcard, .Uri)
+    assert !matches_activation(.Language { id: "rust" }, .Wildcard)
+
+    assert matches_activation(.Language { id: "RUST" }, .Language { id: "rust" })
+    assert !matches_activation(.Language { id: "rust" }, .Command { id: "rust" })
+    assert matches_activation(.Command { id: "Aorta.Hello" }, .Command { id: "aorta.hello" })
+    assert matches_activation(.View { id: "aorta.VIEW" }, .View { id: "aorta.view" })
+    assert matches_activation(.Uri, .Uri)
+    assert !matches_activation(.Uri, .StartupFinished)
+    assert matches_activation(.StartupFinished, .StartupFinished)
+
+    assert matches_activation(.WorkspaceContains { glob: "**/*.rs" }, .WorkspaceContains { glob: "crates/aorta/src/main.rs" })
+    assert !matches_activation(.WorkspaceContains { glob: "**/*.rs" }, .WorkspaceContains { glob: "crates/aorta/src/main.ts" })
+}
+
+test "workspaceContains glob matcher supports **, *, ?, and character classes" {
+    assert glob_match("**/*.rs", "main.rs")
+    assert glob_match("**/*.rs", "src/mods/exthost/exthost.rs")
+    assert glob_match("src/*.ts", "src/index.ts")
+    assert !glob_match("src/*.ts", "src/nested/index.ts")
+    assert glob_match("src/*.ts", "src/index.js") == false
+    assert glob_match("package.json", "package.json")
+    assert glob_match("?.md", "a.md")
+    assert !glob_match("?.md", "ab.md")
+    assert glob_match("node[0-9].json", "node4.json")
+    assert !glob_match("node[!0-9].json", "node4.json")
+
+    // Malformed/unclosed bracket falls back to a literal '['.
+    assert glob_match("a[b", "a[b")
+    assert !glob_match("a[b", "ac")
+}
+
+test "runtime kinds, host states, and default runtime configurations" {
+    assert HostRuntimeKind.name(.Node) == "node"
+    assert HostRuntimeKind.name(.Bun) == "bun"
+    assert HostRuntimeKind.name(.Deno) == "deno"
+    assert HostRuntimeKind.name(.NativeSubprocess) == "native"
+
+    assert HostState.name(.Stopped) == "stopped"
+    assert HostState.name(.Starting) == "starting"
+    assert HostState.name(.Ready) == "ready"
+    assert HostState.name(.Crashed) == "crashed"
+    assert HostState.name(.Disabled) == "disabled"
+    assert HostState.is_running(.Starting)
+    assert HostState.is_running(.Ready)
+    assert !HostState.is_running(.Stopped)
+    assert !HostState.is_running(.Crashed)
+    assert !HostState.is_running(.Disabled)
+
+    let node = HostRuntimeConfig.default_for(.Node)
+    assert node.kind == .Node && node.program == "node"
+    assert node.max_restarts == DEFAULT_MAX_RESTARTS
+    assert node.backoff_base_ms == DEFAULT_BACKOFF_BASE_MS
+    assert node.backoff_max_ms == DEFAULT_BACKOFF_MAX_MS
+    assert node.max_frame_bytes == MAX_FRAME_BYTES
+    assert HostRuntimeConfig.default_for(.Bun).program == "bun"
+    assert HostRuntimeConfig.default_for(.Deno).program == "deno"
+    assert HostRuntimeConfig.default_for(.NativeSubprocess).program == "aorta-exthost"
+}
+
+test "build_host_argv produces safe stdio argv for Node, Bun, Deno, and native hosts" {
+    let node_cfg = HostRuntimeConfig {
+        kind: .Node
+        program: "node"
+        shim_path: "/opt/aorta/host.mjs"
+    }
+    let node_plan = ExtHostPlan.from_config(node_cfg, "pub.ext", "/home/u/ext", .Language { id: "rust" })
+    node_plan.cwd = .Some("/home/u")
+    node_plan.extra_args = ["--trace", "info"]
+    let argv = build_host_argv(node_plan)?
+    assert argv == [
+        "node", "/opt/aorta/host.mjs",
+        "--stdio", "--aorta-exthost",
+        "--extension-path", "/home/u/ext",
+        "--extension-id", "pub.ext",
+        "--activation-event", "onLanguage:rust",
+        "--", "--trace", "info",
+    ]
+
+    let bun_cfg = HostRuntimeConfig.default_for(.Bun)
+    bun_cfg.shim_path = "/opt/aorta/host.mjs"
+    let bun_argv = build_host_argv(ExtHostPlan.from_config(bun_cfg, "pub.bun", "/home/u/bun", .Uri))?
+    assert bun_argv[0] == "bun"
+    assert bun_argv[1] == "/opt/aorta/host.mjs"
+    assert bun_argv[9] == "onUri"
+    assert bun_argv.len() == 10u64
+
+    let deno_cfg = HostRuntimeConfig.default_for(.Deno)
+    deno_cfg.shim_path = "/opt/aorta/host.ts"
+    let deno_argv = build_host_argv(ExtHostPlan.from_config(deno_cfg, "pub.deno", "/home/u/deno", .StartupFinished))?
+    assert deno_argv[0] == "deno"
+    assert deno_argv[1] == "run"
+    assert deno_argv[2] == "--quiet"
+    assert deno_argv[3] == "--no-prompt"
+    assert deno_argv[4] == "--allow-read=/home/u/deno"
+    assert deno_argv[5] == "/opt/aorta/host.ts"
+    assert deno_argv[6] == "--stdio"
+
+    let native_cfg = HostRuntimeConfig.default_for(.NativeSubprocess)
+    let native_argv = build_host_argv(ExtHostPlan.from_config(native_cfg, "pub.native", "/home/u/native", .Command { id: "run" }))?
+    assert native_argv[0] == "aorta-exthost"
+    assert native_argv[1] == "--stdio"
+    assert native_argv[8] == "onCommand:run"
+    assert native_argv.len() == 9u64
+}
+
+test "build_host_argv rejects injection attempts, control bytes, and bad identifiers" {
+    let base = ExtHostPlan.from_config(
+        HostRuntimeConfig { kind: .Node, program: "node", shim_path: "/opt/aorta/host.mjs" },
+        "pub.ext", "/home/u/ext", .Uri,
+    )
+
+    let bad_programs: Vec<str> = ["node; rm -rf /", "-node", "$$(whoami)", "node --inspect", "node\n"]
+    for p in bad_programs {
+        let plan = base.clone()
+        plan.program = p.clone()
+        let err: Option<HostError> = try { let _ = build_host_argv(plan)?; .None } catch { e => .Some(e) }
+        match err {
+            .Some(e) => assert e == .InjectionRejected || e == .InvalidProgram
+            .None => assert false
+        }
+    }
+
+    let bad_paths: Vec<str> = ["-evil", "a;b", "$$HOME", "a`b`", "a\nb", "a|b"]
+    for p in bad_paths {
+        let plan = base.clone()
+        plan.extension_path = p.clone()
+        let err: Option<HostError> = try { let _ = build_host_argv(plan)?; .None } catch { e => .Some(e) }
+        match err {
+            .Some(e) => assert e == .InjectionRejected
+            .None => assert false
+        }
+    }
+
+    let bad_shim = base.clone()
+    bad_shim.shim_path = "/opt/host $$(id).mjs"
+    let shim_err: Option<HostError> = try { let _ = build_host_argv(bad_shim)?; .None } catch { e => .Some(e) }
+    match shim_err {
+        .Some(e) => assert e == .InjectionRejected
+        .None => assert false
+    }
+
+    let bad_id = base.clone()
+    bad_id.extension_id = "bad id"
+    let id_err: Option<HostError> = try { let _ = build_host_argv(bad_id)?; .None } catch { e => .Some(e) }
+    match id_err {
+        .Some(e) => assert e == .InvalidExtensionId
+        .None => assert false
+    }
+
+    let deno = base.clone()
+    deno.runtime = .Deno
+    deno.extension_path = "/home/u/ext,extra"
+    let deno_err: Option<HostError> = try { let _ = build_host_argv(deno)?; .None } catch { e => .Some(e) }
+    match deno_err {
+        .Some(e) => assert e == .InjectionRejected
+        .None => assert false
+    }
+
+    let bad_extra = base.clone()
+    bad_extra.extra_args = ["ok", "x&y"]
+    let extra_err: Option<HostError> = try { let _ = build_host_argv(bad_extra)?; .None } catch { e => .Some(e) }
+    match extra_err {
+        .Some(e) => assert e == .InjectionRejected
+        .None => assert false
+    }
+
+    let empty_extra = base.clone()
+    empty_extra.extra_args = [""]
+    let empty_err: Option<HostError> = try { let _ = build_host_argv(empty_extra)?; .None } catch { e => .Some(e) }
+    match empty_err {
+        .Some(e) => assert e == .InvalidArgument
+        .None => assert false
+    }
+
+    let bad_cwd = base.clone()
+    bad_cwd.cwd = .Some("/tmp/$$(id)")
+    let cwd_err: Option<HostError> = try { let _ = build_host_argv(bad_cwd)?; .None } catch { e => .Some(e) }
+    match cwd_err {
+        .Some(e) => assert e == .InjectionRejected
+        .None => assert false
+    }
+
+    // Extra args live after the `--` terminator, so a flag-like value is allowed there.
+    let ok_extra = base.clone()
+    ok_extra.extra_args = ["-v", "--mode=strict"]
+    let ok_argv = build_host_argv(ok_extra)?
+    assert ok_argv[ok_argv.len() - 1u64] == "--mode=strict"
+}
+
+test "RPC message constructors expose ids, methods, and notification status" {
+    let req = RpcMessage.request(7u64, "initialize", .None)
+    assert RpcMessage.id(req) == .Some(7u64)
+    assert RpcMessage.method(req) == .Some("initialize")
+    assert !RpcMessage.is_notification(req)
+    match req {
+        .Request { params, .. } => assert params is .None
+        _ => assert false
+    }
+
+    let note = RpcMessage.notification("$$log", .Some(jv("{\"message\":\"hi\"}")))
+    assert RpcMessage.id(note) == .None
+    assert RpcMessage.method(note) == .Some("$$log")
+    assert RpcMessage.is_notification(note)
+
+    let resp = RpcMessage.response(7u64, .Null)
+    assert RpcMessage.id(resp) == .Some(7u64)
+    assert RpcMessage.method(resp) is .None
+
+    let err = RpcMessage.error(9u64, -32601i64, "nope", .None)
+    assert RpcMessage.id(err) == .Some(9u64)
+    assert RpcMessage.method(err) is .None
+}
+
+test "JSON-RPC encode/decode round-trips all four message kinds and rejects bad envelopes" {
+    let req = RpcMessage.request(1u64, "workspace/execute", .Some(jv("{\"a\":1}")))
+    let req_text = encode_rpc_message(req)?
+    assert req_text.contains("\"jsonrpc\":\"2.0\"")
+    assert req_text.contains("\"method\":\"workspace/execute\"")
+    match decode_rpc_message(req_text)? {
+        .Request { id, method, params } => {
+            assert id == 1u64 && method == "workspace/execute"
+            assert params is .Some(p) && (p.get("a") ?? .Null).as_u64() == .Some(1u64)
+        }
+        _ => assert false
+    }
+
+    let note = RpcMessage.notification("telemetry/event", .None)
+    match decode_rpc_message(encode_rpc_message(note)?)? {
+        .Notification { method, params } => assert method == "telemetry/event" && params is .None
+        _ => assert false
+    }
+
+    let ok = RpcMessage.response(2u64, jv("{\"ok\":true}"))
+    match decode_rpc_message(encode_rpc_message(ok)?)? {
+        .Response { id, result } => assert id == 2u64 && (result.get("ok") ?? .Null).as_bool() == .Some(true)
+        _ => assert false
+    }
+
+    let bad = RpcMessage.error(3u64, -32602i64, "bad params", .Some(jv("{\"field\":\"x\"}")))
+    match decode_rpc_message(encode_rpc_message(bad)?)? {
+        .ErrorResponse { id, code, message, data } => {
+            assert id == 3u64 && code == -32602i64 && message == "bad params"
+            assert data is .Some(d) && (d.get("field") ?? .Null).as_str() == .Some("x")
+        }
+        _ => assert false
+    }
+
+    let empty_method: Option<HostError> = try { let _ = encode_rpc_message(RpcMessage.request(1u64, "", .None))?; .None } catch { e => .Some(e) }
+    match empty_method {
+        .Some(e) => assert e == .InvalidRpcMessage
+        .None => assert false
+    }
+
+    let invalid: Vec<(str, HostError)> = [
+        ("{bad json", .InvalidJson),
+        ("{}", .InvalidRpcMessage),
+        ("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"x\"}", .InvalidRpcMessage),
+        ("{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"x\"}", .InvalidRpcMessage),
+        ("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null,\"error\":{\"code\":1,\"message\":\"x\"}}", .InvalidRpcMessage),
+        ("{\"jsonrpc\":\"2.0\",\"id\":1}", .InvalidRpcMessage),
+        ("{\"jsonrpc\":\"2.0\",\"method\":\"\"}", .InvalidRpcMessage),
+    ]
+    for pair in invalid {
+        let (text, expected) = pair
+        let err: Option<HostError> = try { let _ = decode_rpc_message(text)?; .None } catch { e => .Some(e) }
+        match err {
+            .Some(e) => assert e == expected
+            .None => assert false
+        }
+    }
+}
+
+test "Content-Length framing round-trips and accepts case-insensitive and extra headers" {
+    let msg = build_activate_by_event(5u64, .Language { id: "rust" })
+    let framed = frame_rpc_message(msg)?
+    assert framed.starts_with("Content-Length: ")
+    assert framed.contains("\r\n\r\n")
+    match parse_rpc_frame(framed)? {
+        .Request { id, method, params } => {
+            assert id == 5u64 && method == "$$activateByEvent"
+            match params {
+                .Some(p) => assert (p.at(0) ?? .Null).as_str() == .Some("onLanguage:rust")
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let body = encode_rpc_message(RpcMessage.notification("$$log", .None))?
+    let custom = "content-LENGTH: ${body.len()}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\nX-Aorta: 1\r\n\r\n${body}"
+    match parse_rpc_frame(custom)? {
+        .Notification { method, .. } => assert method == "$$log"
+        _ => assert false
+    }
+}
+
+test "parse_rpc_frame rejects malformed, truncated, duplicate, and oversized frames" {
+    let body = encode_rpc_message(RpcMessage.request(1u64, "ping", .None))?
+    let cases: Vec<(str, HostError)> = [
+        ("", .FrameIncomplete),
+        ("X-Test: yes\r\n\r\n", .FrameMissingContentLength),
+        ("Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}", .FrameDuplicateContentLength),
+        ("Content-Length: 2x\r\n\r\n{}", .FrameInvalidContentLength),
+        ("Content-Length: \r\n\r\n{}", .FrameInvalidContentLength),
+        ("Content-Length: 2\n\n{}", .FrameInvalidHeader),
+        ("Bad Header: x\r\n\r\n{}", .FrameInvalidHeader),
+        ("Content-Length: 999999999\r\n\r\nx", .FrameTooLarge),
+        ("Content-Length: 4\r\n\r\n{}", .FrameIncomplete),
+        ("Content-Length: 2\r\n\r\n{}x", .FrameTrailingData),
+        ("Content-Length: 2\r\n\r\n{}", .InvalidRpcMessage),
+    ]
+    for pair in cases {
+        let (text, expected) = pair
+        let err: Option<HostError> = try { let _ = parse_rpc_frame(text)?; .None } catch { e => .Some(e) }
+        match err {
+            .Some(e) => assert e == expected
+            .None => assert false
+        }
+    }
+    let ok_frame = "Content-Length: ${body.len()}\r\n\r\n${body}"
+    assert parse_rpc_frame(ok_frame)? is .Request { .. }
+}
+
+test "registry registration validation and lazy activation transitions" {
+    let r = ExtHostRegistry.new()
+    assert r.extension_count() == 0u64
+    assert r.extension("pub.ext") is .None
+    assert r.host_state("pub.ext") is .None
+
+    let ext = r.register_extension(sample_extension("pub.ext"))?
+    assert ext.state == .Stopped
+    assert r.extension_count() == 1u64
+    assert r.host_state("pub.ext") == .Some(.Stopped)
+    assert !r.is_activated("pub.ext")
+
+    let dup: Option<HostError> = try { let _ = r.register_extension(sample_extension("pub.ext"))?; .None } catch { e => .Some(e) }
+    match dup {
+        .Some(e) => assert e == .DuplicateExtension
+        .None => assert false
+    }
+
+    let bad_id: Option<HostError> = try { let _ = r.register_extension(sample_extension("Bad Id"))?; .None } catch { e => .Some(e) }
+    match bad_id {
+        .Some(e) => assert e == .InvalidExtensionId
+        .None => assert false
+    }
+
+    let bad_entry = sample_extension("pub.bad")
+    bad_entry.entry = ""
+    let entry_err: Option<HostError> = try { let _ = r.register_extension(bad_entry)?; .None } catch { e => .Some(e) }
+    match entry_err {
+        .Some(e) => assert e == .InvalidArgument
+        .None => assert false
+    }
+
+    let disabled_ext = sample_extension("pub.off")
+    disabled_ext.state = .Disabled
+    let stored_disabled = r.register_extension(disabled_ext)?
+    assert stored_disabled.state == .Disabled
+    assert !r.activate_extension("pub.off", .Language { id: "rust" })?
+    assert !r.is_activated("pub.off")
+
+    // Lazy: registering and querying never starts the host.
+    assert r.should_activate("pub.ext", .Language { id: "RUST" })
+    assert !r.should_activate("pub.ext", .Language { id: "python" })
+    assert !r.should_activate("pub.ext", .Command { id: "other" })
+    assert !r.activate_extension("pub.ext", .Command { id: "other" })?
+    assert r.host_state("pub.ext") == .Some(.Stopped)
+    assert !r.activate_extension("pub.ext", .Wildcard)?
+}
+
+test "activation transitions Starting to Ready and rejects unknown extensions" {
+    let r = ExtHostRegistry.new()
+    let _ = r.register_extension(sample_extension("pub.ext"))?
+    assert r.host_state("pub.ext") == .Some(.Stopped)
+    assert !r.is_activated("pub.ext")
+
+    assert r.activate_extension("pub.ext", .Command { id: "AORTA.HELLO" })?
+    assert r.host_state("pub.ext") == .Some(.Starting)
+    assert !r.is_activated("pub.ext")
+    // A second activation while Starting is a no-op.
+    assert !r.activate_extension("pub.ext", .Language { id: "rust" })?
+    assert !r.should_activate("pub.ext", .Language { id: "rust" })
+
+    assert r.mark_ready("pub.ext")?
+    assert r.is_activated("pub.ext")
+    assert r.host_state("pub.ext") == .Some(.Ready)
+    assert !r.mark_ready("pub.ext")?
+
+    let unknown: Option<HostError> = try { let _ = r.activate_extension("ghost.ext", .Wildcard)?; .None } catch { e => .Some(e) }
+    match unknown {
+        .Some(e) => assert e == .UnknownExtension
+        .None => assert false
+    }
+    let ghost_ready: Option<HostError> = try { let _ = r.mark_ready("ghost.ext")?; .None } catch { e => .Some(e) }
+    match ghost_ready {
+        .Some(e) => assert e == .UnknownExtension
+        .None => assert false
+    }
+}
+
+test "dispatch_rpc registers and unregisters commands for active hosts" {
+    let r = ExtHostRegistry.new()
+    let _ = ready_extension(mut r, "pub.a")?
+    let _ = ready_extension(mut r, "pub.b")?
+
+    // Notification (no id) registers with handlerId.
+    let note = RpcMessage.notification("$$registerCommand", .Some(jv("{\"id\":\"aorta.hello\",\"handlerId\":42}")))
+    match r.dispatch_rpc("pub.a", note) {
+        .Applied { kind, id, reply } => {
+            assert kind == "command" && id == "aorta.hello" && reply is .None
+        }
+        _ => assert false
+    }
+    let cmd = r.command("aorta.hello")
+    assert cmd is .Some(c) && c.handler_id == 42u64 && c.extension_id == "pub.a"
+    assert r.command_owner("aorta.hello") == .Some("pub.a")
+
+    // Request (with id) registers using `command`/`handler` aliases and gets a Response reply.
+    let req = RpcMessage.request(9u64, "$$registerCommand", .Some(jv("{\"command\":\"aorta.second\",\"handler\":7}")))
+    match r.dispatch_rpc("pub.a", req) {
+        .Applied { kind, id, reply } => {
+            assert kind == "command" && id == "aorta.second"
+            match reply {
+                .Some(m) => match m {
+                    .Response { id: rid, .. } => assert rid == 9u64
+                    _ => assert false
+                }
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert r.command("aorta.second") is .Some(c) && c.handler_id == 7u64
+
+    // Same extension may update its handler; another extension may not steal the id.
+    let _ = r.register_command("pub.a", "aorta.hello", 99u64)?
+    assert r.command("aorta.hello") is .Some(c) && c.handler_id == 99u64
+    let steal = RpcMessage.request(10u64, "$$registerCommand", .Some(jv("{\"id\":\"aorta.hello\"}")))
+    match r.dispatch_rpc("pub.b", steal) {
+        .Rejected { reason, reply } => {
+            assert reason.contains("already registered")
+            match reply {
+                .Some(m) => match m {
+                    .ErrorResponse { id, code, .. } => assert id == 10u64 && code == -32602i64
+                    _ => assert false
+                }
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // Unregister notification; second unregister is Ignored.
+    let unreg = RpcMessage.notification("$$unregisterCommand", .Some(jv("{\"id\":\"aorta.hello\"}")))
+    match r.dispatch_rpc("pub.a", unreg) {
+        .Applied { kind, id, reply } => assert kind == "command" && id == "aorta.hello" && reply is .None
+        _ => assert false
+    }
+    assert r.command("aorta.hello") is .None
+    match r.dispatch_rpc("pub.a", unreg) {
+        .Ignored { kind, reply } => assert kind == "command" && reply is .None
+        _ => assert false
+    }
+
+    // Commands cannot be registered when the host is not running, or for unknown extensions.
+    let stopped = RpcMessage.notification("$$registerCommand", .Some(jv("{\"id\":\"stopped.cmd\"}")))
+    match r.dispatch_rpc("pub.a", RpcMessage.response(1u64, .Null)) {
+        .Ignored { kind, reply } => assert kind == "response" && reply is .None
+        _ => assert false
+    }
+    match r.dispatch_rpc("ghost", stopped.clone()) {
+        .Rejected { reason, reply } => assert reason.contains("unknown extension") && reply is .None
+        _ => assert false
+    }
+}
+
+test "outgoing $$executeCommand and $$activateByEvent requests allocate ids and validate args" {
+    let r = ExtHostRegistry.new()
+    let req = r.execute_command_request("aorta.hello", [jv("\"arg1\""), jv("2")])?
+    match req {
+        .Request { id, method, params } => {
+            assert id == 1u64 && method == "$$executeCommand"
+            match params {
+                .Some(p) => {
+                    match p.at(0) ?? .Null {
+                        .Str { value } => assert value == "aorta.hello"
+                        _ => assert false
+                    }
+                    let args = p.at(1) ?? .Null
+                    assert args.is_array()
+                    assert (args.at(0) ?? .Null).as_str() == .Some("arg1")
+                    assert (args.at(1) ?? .Null).as_u64() == .Some(2u64)
+                }
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let ev = r.activate_by_event_request(.Command { id: "aorta.hello" })
+    match ev {
+        .Request { id, method, params } => {
+            assert id == 2u64 && method == "$$activateByEvent"
+            match params {
+                .Some(p) => assert (p.at(0) ?? .Null).as_str() == .Some("onCommand:aorta.hello")
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert r.next_request_id() == 3u64
+    assert r.next_request_id() == 4u64
+
+    let built = build_execute_command(77u64, "workbench.action.save", [])?
+    match built {
+        .Request { id, method, .. } => assert id == 77u64 && method == "$$executeCommand"
+        _ => assert false
+    }
+    let bad: Option<HostError> = try { let _ = build_execute_command(1u64, "", [])?; .None } catch { e => .Some(e) }
+    match bad {
+        .Some(e) => assert e == .InvalidCommandId
+        .None => assert false
+    }
+}
+
+test "dispatch_rpc registers providers through generic and alias methods and enforces selectors" {
+    let r = ExtHostRegistry.new()
+    let _ = ready_extension(mut r, "pub.a")?
+
+    let reg = RpcMessage.notification("$$registerProvider", .Some(jv(
+        "{\"kind\":\"completion\",\"handle\":11,\"selector\":{\"language\":\"rust\",\"scheme\":\"file\"},\"triggerCharacters\":[\".\",\":\"]}"
+    )))
+    match r.dispatch_rpc("pub.a", reg) {
+        .Applied { kind, id, reply } => assert kind == "provider" && id == "completion:11" && reply is .None
+        _ => assert false
+    }
+    assert r.provider_count(.Completion) == 1u64
+    let found = r.find_provider(.Completion, "RUST", "file")
+    match found {
+        .Some(p) => {
+            assert p.handle == 11u64 && p.language == "rust" && p.scheme == "file"
+            assert p.trigger_characters == [".", ":"]
+            assert p.kind == .Completion
+        }
+        .None => assert false
+    }
+    assert r.find_provider(.Completion, "rust", "untitled") is .None
+    assert r.find_provider(.Hover, "rust", "file") is .None
+
+    // Alias notification with positional array params.
+    let hover = RpcMessage.notification("$$registerHoverProvider", .Some(jv("[22,{\"language\":\"rust\"}]")))
+    match r.dispatch_rpc("pub.a", hover) {
+        .Applied { kind, id, .. } => assert kind == "provider" && id == "hover:22"
+        _ => assert false
+    }
+    let def = RpcMessage.notification("$$registerDefinitionProvider", .Some(jv("{\"handle\":33,\"language\":\"rust\"}")))
+    match r.dispatch_rpc("pub.a", def) {
+        .Applied { kind, id, .. } => assert kind == "provider" && id == "definition:33"
+        _ => assert false
+    }
+    let code_action = RpcMessage.notification("$$registerCodeActionProvider", .Some(jv("{\"id\":44,\"selector\":\"rust\"}")))
+    match r.dispatch_rpc("pub.a", code_action) {
+        .Applied { kind, id, .. } => assert kind == "provider" && id == "codeAction:44"
+        _ => assert false
+    }
+    assert r.provider_count(.Hover) == 1u64
+    assert r.provider_count(.Definition) == 1u64
+    assert r.provider_count(.CodeAction) == 1u64
+    assert parse_provider_kind("code-action") == .Some(.CodeAction)
+    assert parse_provider_kind("completion") == .Some(.Completion)
+    assert parse_provider_kind("unknown") is .None
+
+    // Unregister by handle removes all providers under that handle.
+    let unreg = RpcMessage.notification("$$unregisterProvider", .Some(jv("{\"handle\":11}")))
+    match r.dispatch_rpc("pub.a", unreg) {
+        .Applied { kind, .. } => assert kind == "provider"
+        _ => assert false
+    }
+    assert r.provider_count(.Completion) == 0u64
+    let again = RpcMessage.notification("$$unregisterProvider", .Some(jv("{\"handle\":11}")))
+    match r.dispatch_rpc("pub.a", again) {
+        .Ignored { kind, .. } => assert kind == "provider"
+        _ => assert false
+    }
+
+    let bad_kind = RpcMessage.notification("$$registerProvider", .Some(jv("{\"kind\":\"telepathy\",\"handle\":1}")))
+    match r.dispatch_rpc("pub.a", bad_kind) {
+        .Rejected { reason, reply } => assert reason == "Invalid JSON-RPC params." && reply is .None
+        _ => assert false
+    }
+    let bad_trigger = RpcMessage.notification("$$registerProvider", .Some(jv(
+        "{\"kind\":\"hover\",\"handle\":2,\"triggerCharacters\":[\"\"]}"
+    )))
+    match r.dispatch_rpc("pub.a", bad_trigger) {
+        .Rejected { .. } => ()
+        _ => assert false
+    }
+}
+
+test "dispatch_rpc manages status bar items, language servers, and debug adapters" {
+    let r = ExtHostRegistry.new()
+    let _ = ready_extension(mut r, "pub.a")?
+
+    let item = RpcMessage.notification("$$registerStatusBarItem", .Some(jv(
+        "{\"handle\":3,\"text\":\"$$(rocket) Aorta\",\"tooltip\":\"Ready\",\"alignment\":\"right\",\"priority\":10}"
+    )))
+    match r.dispatch_rpc("pub.a", item) {
+        .Applied { kind, id, .. } => assert kind == "statusBar" && id == "3"
+        _ => assert false
+    }
+    let stored = r.status_item("pub.a", 3u64)
+    match stored {
+        .Some(s) => {
+            assert s.text == "$$(rocket) Aorta" && s.tooltip == "Ready"
+            assert s.alignment == "right" && s.priority == 10u64
+        }
+        .None => assert false
+    }
+    // Numeric alignment 1 maps to "right".
+    let numeric = RpcMessage.notification("$$registerStatusBarItem", .Some(jv("{\"handle\":4,\"text\":\"L\",\"alignment\":1}")))
+    match r.dispatch_rpc("pub.a", numeric) {
+        .Applied { .. } => ()
+        _ => assert false
+    }
+    assert r.status_item("pub.a", 4u64) is .Some(s) && s.alignment == "right"
+
+    let bad_align = RpcMessage.notification("$$registerStatusBarItem", .Some(jv("{\"handle\":5,\"text\":\"x\",\"alignment\":\"center\"}")))
+    match r.dispatch_rpc("pub.a", bad_align) {
+        .Rejected { .. } => ()
+        _ => assert false
+    }
+
+    let dispose = RpcMessage.notification("$$disposeStatusBarItem", .Some(jv("{\"handle\":3}")))
+    match r.dispatch_rpc("pub.a", dispose) {
+        .Applied { kind, id, .. } => assert kind == "statusBar" && id == "3"
+        _ => assert false
+    }
+    assert r.status_item("pub.a", 3u64) is .None
+
+    let lsp = RpcMessage.notification("$$registerLanguageServer", .Some(jv(
+        "{\"id\":\"rust-analyzer\",\"language\":\"rust\",\"command\":\"rust-analyzer\",\"args\":[\"--stdio\"],\"transport\":\"pipe\"}"
+    )))
+    match r.dispatch_rpc("pub.a", lsp) {
+        .Applied { kind, id, .. } => assert kind == "languageServer" && id == "rust-analyzer"
+        _ => assert false
+    }
+    let server = r.language_server("rust-analyzer")
+    match server {
+        .Some(s) => {
+            assert s.language == "rust" && s.command == "rust-analyzer"
+            assert s.args == ["--stdio"] && s.transport == "pipe"
+        }
+        .None => assert false
+    }
+    let bad_lsp = RpcMessage.notification("$$registerLanguageServer", .Some(jv(
+        "{\"id\":\"evil\",\"language\":\"rust\",\"command\":\"rust-analyzer\",\"args\":[\"x;rm\"]}"
+    )))
+    match r.dispatch_rpc("pub.a", bad_lsp) {
+        .Rejected { .. } => ()
+        _ => assert false
+    }
+    let unreg_lsp = RpcMessage.notification("$$unregisterLanguageServer", .Some(jv("{\"id\":\"rust-analyzer\"}")))
+    match r.dispatch_rpc("pub.a", unreg_lsp) {
+        .Applied { kind, .. } => assert kind == "languageServer"
+        _ => assert false
+    }
+    assert r.language_server("rust-analyzer") is .None
+
+    // Debug adapter descriptors: executable, server, and inline variants.
+    let dap_exec = RpcMessage.notification("$$registerDebugAdapter", .Some(jv(
+        "{\"debugType\":\"aorta-node\",\"kind\":\"executable\",\"program\":\"node\",\"args\":[\"adapter.js\"]}"
+    )))
+    match r.dispatch_rpc("pub.a", dap_exec) {
+        .Applied { kind, id, .. } => assert kind == "debugAdapter" && id == "aorta-node"
+        _ => assert false
+    }
+    let d1 = r.debug_adapter("AORTA-NODE")
+    match d1 {
+        .Some(.Executable { debug_type, program, args, .. }) => {
+            assert debug_type == "aorta-node" && program == "node" && args == ["adapter.js"]
+        }
+        _ => assert false
+    }
+
+    let dap_server = RpcMessage.notification("$$registerDebugAdapter", .Some(jv(
+        "{\"debugType\":\"aorta-server\",\"kind\":\"server\",\"host\":\"127.0.0.1\",\"port\":5678}"
+    )))
+    match r.dispatch_rpc("pub.a", dap_server) {
+        .Applied { kind, id, .. } => assert kind == "debugAdapter" && id == "aorta-server"
+        _ => assert false
+    }
+    let d2 = r.debug_adapter("aorta-server")
+    match d2 {
+        .Some(.Server { host, port, .. }) => assert host == "127.0.0.1" && port == 5678u16
+        _ => assert false
+    }
+
+    let dap_inline = RpcMessage.notification("$$registerDebugAdapter", .Some(jv(
+        "{\"debugType\":\"aorta-inline\",\"kind\":\"inline\",\"implementation\":\"aorta.inlineAdapter\"}"
+    )))
+    match r.dispatch_rpc("pub.a", dap_inline) {
+        .Applied { kind, id, .. } => assert kind == "debugAdapter" && id == "aorta-inline"
+        _ => assert false
+    }
+    let d3 = r.debug_adapter("aorta-inline")
+    match d3 {
+        .Some(.Inline { implementation, debug_type, .. }) => {
+            assert implementation == "aorta.inlineAdapter" && debug_type == "aorta-inline"
+            assert DebugAdapterDescriptor.debug_type(.Inline {
+                extension_id: "pub.a"
+                debug_type: "x"
+                implementation: "i"
+            }) == "x"
+        }
+        _ => assert false
+    }
+
+    let bad_port = RpcMessage.notification("$$registerDebugAdapter", .Some(jv(
+        "{\"debugType\":\"bad\",\"kind\":\"server\",\"port\":0}"
+    )))
+    match r.dispatch_rpc("pub.a", bad_port) {
+        .Rejected { .. } => ()
+        _ => assert false
+    }
+
+    let unreg_dap = RpcMessage.notification("$$unregisterDebugAdapter", .Some(jv("{\"debugType\":\"aorta-node\"}")))
+    match r.dispatch_rpc("pub.a", unreg_dap) {
+        .Applied { kind, .. } => assert kind == "debugAdapter"
+        _ => assert false
+    }
+    assert r.debug_adapter("aorta-node") is .None
+}
+
+test "dispatch_rpc rejects unknown methods, bad params, and non-running hosts cleanly" {
+    let r = ExtHostRegistry.new()
+    let _ = r.register_extension(sample_extension("pub.stopped"))?
+
+    let unknown = RpcMessage.request(4u64, "$$teleport", .Some(jv("{}")))
+    match r.dispatch_rpc("pub.stopped", unknown) {
+        .Rejected { reply, .. } => {
+            match reply {
+                .Some(m) => match m {
+                    .ErrorResponse { id, code, .. } => assert id == 4u64 && code == -32601i64
+                    _ => assert false
+                }
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let _ = ready_extension(mut r, "pub.a")?
+    let log = RpcMessage.notification("$$log", .Some(jv("{\"message\":\"hello\"}")))
+    match r.dispatch_rpc("pub.a", log) {
+        .Ignored { kind, reply } => assert kind == "log" && reply is .None
+        _ => assert false
+    }
+    let err_reply = RpcMessage.error(1u64, -32603i64, "failure", .None)
+    match r.dispatch_rpc("pub.a", err_reply) {
+        .Ignored { kind, reply } => assert kind == "errorResponse" && reply is .None
+        _ => assert false
+    }
+
+    let missing_id = RpcMessage.notification("$$registerCommand", .Some(jv("{}")))
+    match r.dispatch_rpc("pub.a", missing_id) {
+        .Rejected { reason, .. } => assert reason == "Invalid JSON-RPC params."
+        _ => assert false
+    }
+    let non_object = RpcMessage.request(5u64, "$$registerProvider", .Some(jv("\"oops\"")))
+    match r.dispatch_rpc("pub.a", non_object) {
+        .Rejected { reply, .. } => {
+            match reply {
+                .Some(m) => match m {
+                    .ErrorResponse { id, code, .. } => assert id == 5u64 && code == -32602i64
+                    _ => assert false
+                }
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    let stopped_cmd = RpcMessage.notification("$$registerCommand", .Some(jv("{\"id\":\"x.y\"}")))
+    match r.dispatch_rpc("pub.stopped", stopped_cmd) {
+        .Rejected { reason, .. } => assert reason.contains("not starting or ready")
+        _ => assert false
+    }
+}
+
+test "crash backoff is deterministic, capped, and exhausts the restart budget" {
+    let r = ExtHostRegistry.new()
+    r.backoff_base_ms = 100u64
+    r.backoff_max_ms = 350u64
+    let _ = r.register_extension(sample_extension("pub.ext"))?
+    assert r.activate_extension("pub.ext", .Language { id: "rust" })?
+    assert r.mark_ready("pub.ext")?
+
+    let p1 = r.report_crash("pub.ext", 1000u64, "segment fault")?
+    assert p1.allowed && !p1.exhausted && p1.attempt == 1u64
+    assert p1.delay_ms == 100u64 && p1.restart_at_ms == 1100u64
+    assert r.host_state("pub.ext") == .Some(.Crashed)
+    assert r.extension("pub.ext") is .Some(e) && e.crash_count == 1u64 && e.last_error == "segment fault"
+
+    // Still inside backoff window.
+    assert !r.begin_restart("pub.ext", 1099u64)?
+    assert r.begin_restart("pub.ext", 1100u64)?
+    assert r.host_state("pub.ext") == .Some(.Starting)
+    assert r.extension("pub.ext") is .Some(e) && e.restarts_used == 1u64
+    assert r.mark_ready("pub.ext")?
+    assert r.extension("pub.ext") is .Some(e) && e.consecutive_crashes == 0u64
+
+    let p2 = r.report_crash("pub.ext", 2000u64, "oom")?
+    assert p2.allowed && p2.attempt == 2u64 && p2.delay_ms == 200u64 && p2.restart_at_ms == 2200u64
+    assert r.begin_restart("pub.ext", 2200u64)?
+    assert r.mark_ready("pub.ext")?
+
+    // attempt 3 would be 400ms, capped at backoff_max_ms = 350ms.
+    let p3 = r.report_crash("pub.ext", 3000u64, "panic")?
+    assert p3.allowed && p3.attempt == 3u64 && p3.delay_ms == 350u64 && p3.restart_at_ms == 3350u64
+    assert r.begin_restart("pub.ext", 3350u64)?
+    assert r.mark_ready("pub.ext")?
+
+    let p4 = r.report_crash("pub.ext", 4000u64, "fatal")?
+    assert !p4.allowed && p4.exhausted && p4.attempt == 3u64 && p4.delay_ms == 0u64
+    assert r.host_state("pub.ext") == .Some(.Crashed)
+    assert !r.begin_restart("pub.ext", 999999u64)?
+
+    // Disable/re-enable grants a fresh restart budget and stops the crash loop.
+    assert r.disable_extension("pub.ext")?
+    assert r.host_state("pub.ext") == .Some(.Disabled)
+    assert !r.disable_extension("pub.ext")?
+    assert r.enable_extension("pub.ext")?
+    assert r.host_state("pub.ext") == .Some(.Stopped)
+    assert r.extension("pub.ext") is .Some(e) && e.restarts_used == 0u64 && e.consecutive_crashes == 0u64
+    assert r.activate_extension("pub.ext", .Language { id: "rust" })?
+
+    // Crash reporting requires a running host.
+    let fresh = ExtHostRegistry.new()
+    let _ = fresh.register_extension(sample_extension("pub.ext"))?
+    let not_running: Option<HostError> = try { let _ = fresh.report_crash("pub.ext", 1u64, "x")?; .None } catch { e => .Some(e) }
+    match not_running {
+        .Some(e) => assert e == .HostNotRunning
+        .None => assert false
+    }
+    let unknown: Option<HostError> = try { let _ = fresh.report_crash("ghost.ext", 1u64, "x")?; .None } catch { e => .Some(e) }
+    match unknown {
+        .Some(e) => assert e == .UnknownExtension
+        .None => assert false
+    }
+}
+
+test "shutdown and reset clean contributions, states, and counters" {
+    let r = ExtHostRegistry.new()
+    let _ = ready_extension(mut r, "pub.a")?
+    let _ = ready_extension(mut r, "pub.b")?
+    let _ = r.register_extension(sample_extension("pub.off"))?
+    let _ = r.disable_extension("pub.off")?
+
+    let _ = r.register_command("pub.a", "aorta.hello", 1u64)?
+    let _ = r.register_provider("pub.a", RegisteredProvider {
+        extension_id: "pub.a"
+        handle: 9u64
+        kind: .Completion
+        language: "rust"
+    })?
+    let _ = r.register_status_bar_item("pub.a", StatusBarItem {
+        extension_id: "pub.a"
+        handle: 2u64
+        text: "Aorta"
+    })?
+    let _ = r.register_language_server(LanguageServerDescriptor {
+        extension_id: "pub.a"
+        id: "lsp"
+        language: "rust"
+        command: "rust-analyzer"
+    })?
+    let _ = r.register_debug_adapter(.Inline {
+        extension_id: "pub.a"
+        debug_type: "aorta-inline"
+        implementation: "aorta.inlineAdapter"
+    })?
+    let _ = r.execute_command_request("aorta.hello", [])?
+
+    r.shutdown()
+    assert r.command("aorta.hello") is .None
+    assert r.provider_count(.Completion) == 0u64
+    assert r.status_item("pub.a", 2u64) is .None
+    assert r.language_server("lsp") is .None
+    assert r.debug_adapter("aorta-inline") is .None
+    assert r.host_state("pub.a") == .Some(.Stopped)
+    assert r.host_state("pub.b") == .Some(.Stopped)
+    assert r.host_state("pub.off") == .Some(.Disabled)
+    assert r.extension_count() == 3u64
+    assert r.next_request_id() == 1u64
+    assert r.extension("pub.a") is .Some(e) && e.restarts_used == 0u64 && e.crash_count == 0u64
+
+    r.backoff_base_ms = 5u64
+    r.backoff_max_ms = 50u64
+    r.max_frame_bytes = 1024u64
+    r.reset()
+    assert r.extension_count() == 0u64
+    assert r.commands.len() == 0u64
+    assert r.providers.len() == 0u64
+    assert r.status_items.len() == 0u64
+    assert r.language_servers.len() == 0u64
+    assert r.debug_adapters.len() == 0u64
+    assert r.backoff_base_ms == DEFAULT_BACKOFF_BASE_MS
+    assert r.backoff_max_ms == DEFAULT_BACKOFF_MAX_MS
+    assert r.max_frame_bytes == MAX_FRAME_BYTES
+    assert r.next_request_id() == 1u64
+}
+
+test "all public state types satisfy std.Storable and registry copies preserve contributions" {
+    needs_storable<ExtHostRegistry>()
+    needs_storable<ExecutableExtension>()
+    needs_storable<RegisteredCommand>()
+    needs_storable<RegisteredProvider>()
+    needs_storable<StatusBarItem>()
+    needs_storable<LanguageServerDescriptor>()
+    needs_storable<DebugAdapterDescriptor>()
+    needs_storable<RestartPlan>()
+    needs_storable<HostRuntimeConfig>()
+    needs_storable<ExtHostPlan>()
+    needs_storable<ActivationEvent>()
+    needs_storable<HostState>()
+    needs_storable<HostRuntimeKind>()
+    needs_storable<ProviderKind>()
+
+    let r = ExtHostRegistry.new()
+    let _ = ready_extension(mut r, "pub.a")?
+    let _ = r.register_command("pub.a", "aorta.hello", 42u64)?
+    let _ = r.register_provider("pub.a", RegisteredProvider {
+        extension_id: "pub.a"
+        handle: 5u64
+        kind: .Hover
+        language: "rust"
+    })?
+    let _ = r.register_status_bar_item("pub.a", StatusBarItem {
+        extension_id: "pub.a"
+        handle: 1u64
+        text: "Aorta"
+    })?
+
+    let copy = r.clone()
+    assert copy.extension_count() == 1u64
+    assert copy.command("aorta.hello") == r.command("aorta.hello")
+    assert copy.provider("pub.a", 5u64) == r.provider("pub.a", 5u64)
+    assert copy.status_item("pub.a", 1u64) == r.status_item("pub.a", 1u64)
+    assert copy.host_state("pub.a") == .Some(.Ready)
+    assert copy.is_activated("pub.a")
+
+    // Mutating the copy must not affect the original registry (owned deep copy).
+    let _ = copy.unregister_command("pub.a", "aorta.hello")
+    let _ = copy.begin_restart("pub.a", 0u64)?
+    assert copy.command("aorta.hello") is .None
+    assert r.command("aorta.hello") is .Some(c) && c.handler_id == 42u64
+    assert r.host_state("pub.a") == .Some(.Ready)
+}

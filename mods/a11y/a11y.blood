@@ -1,0 +1,1097 @@
+/// Accessibility depth for Aorta: screen-reader live announcements, the Accessible View
+/// (Alt+F2) read-only buffer, and the accessibility landmark/focus tree (F6 / Shift+F6).
+///
+/// Everything here is plain owned data (`std.Storable`) and pure logic: callers pass
+/// timestamps in, drain platform-neutral announcements, and hand them to a platform
+/// bridge (`NSAccessibilityAnnouncementRequestedNotification` on macOS,
+/// `UiaRaiseNotificationEvent` on Windows, AT-SPI live regions on Linux).
+namespace aorta.a11y
+
+/// Default number of queued announcements kept before the oldest entry is evicted.
+pub const DEFAULT_CAPACITY: u64 = 32
+/// Default duplicate-suppression window in milliseconds.
+pub const DEFAULT_DEDUPE_WINDOW_MS: u64 = 1500
+
+// =============================================================================================
+// 1. Screen-reader live announcements
+// =============================================================================================
+
+/// Urgency of a live announcement. Assertive announcements preempt Polite ones.
+@derive(Copy, Eq, Show)
+pub enum Politeness {
+    Polite
+    Assertive
+}
+
+/// Lower rank sorts earlier in `drain_announcements` (Assertive first).
+pub fn Politeness.rank(p: Politeness) -> u8 {
+    match p {
+        .Assertive => 0u8
+        .Polite => 1u8
+    }
+}
+
+pub fn Politeness.name(p: Politeness) -> str {
+    match p {
+        .Assertive => "assertive".clone()
+        .Polite => "polite".clone()
+    }
+}
+
+/// One queued live-region announcement.
+@derive(Eq, Show)
+pub struct Announcement {
+    pub id: u64
+    pub message: str
+    pub politeness: Politeness
+    pub source: str
+    pub timestamp_ms: u64
+    pub dedupe_key: str
+}
+
+/// Recently announced dedupe key with the time it was last seen.
+@derive(Eq, Show)
+priv struct DedupeRecord {
+    key: str
+    timestamp_ms: u64
+}
+
+/// Bounded announcement queue with a dedupe window and priority-ordered draining.
+/// Satisfies `std.Storable` so it can live directly in workbench state.
+@derive(Eq, Show)
+pub struct Announcer {
+    pub capacity: u64 = 32
+    pub dedupe_window_ms: u64 = 1500
+    priv queue: Vec<Announcement> = []
+    priv recent: Vec<DedupeRecord> = []
+    priv next_id: u64 = 1
+}
+
+pub fn Announcer.new() -> Announcer {
+    Announcer {}
+}
+
+/// Creates an announcer with a custom bounded queue capacity and dedupe window.
+/// A capacity below 1 is clamped to 1; a dedupe window of 0 disables suppression.
+pub fn Announcer.with_config(capacity: u64, dedupe_window_ms: u64) -> Announcer {
+    let cap = if capacity == 0 { 1 } else { capacity }
+    Announcer {
+        capacity: cap
+        dedupe_window_ms
+        queue: []
+        recent: []
+        next_id: 1
+    }
+}
+
+pub fn Announcer.capacity(a: Announcer) -> u64 {
+    a.capacity
+}
+
+pub fn Announcer.dedupe_window_ms(a: Announcer) -> u64 {
+    a.dedupe_window_ms
+}
+
+/// Number of announcements waiting to be drained.
+pub fn Announcer.pending_len(a: Announcer) -> u64 {
+    a.queue.len()
+}
+
+pub fn Announcer.is_empty(a: Announcer) -> bool {
+    a.queue.is_empty()
+}
+
+/// True when at least one queued announcement is Assertive.
+pub fn Announcer.has_assertive(a: Announcer) -> bool {
+    for x in a.queue {
+        if x.politeness == .Assertive { return true }
+    }
+    false
+}
+
+/// Drops all queued announcements without touching the dedupe window or ID counter.
+pub fn Announcer.clear(mut a: Announcer) {
+    a.queue.truncate(0)
+}
+
+/// Clears the duplicate-suppression window.
+pub fn Announcer.reset_dedupe(mut a: Announcer) {
+    a.recent.truncate(0)
+}
+
+priv fn within_window(now: u64, then: u64, window: u64) -> bool {
+    if now >= then { now - then <= window } else { then - now <= window }
+}
+
+priv fn Announcer.prune_recent(mut a: Announcer, now: u64) {
+    let i: u64 = 0
+    while i < a.recent.len() {
+        let stale = a.dedupe_window_ms == 0 || !within_window(now, a.recent[i].timestamp_ms, a.dedupe_window_ms)
+        if stale {
+            let _ = a.recent.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn Announcer.seen_recently(a: Announcer, key: str, now: u64, window: u64) -> bool {
+    for r in a.recent {
+        if r.key == key && within_window(now, r.timestamp_ms, window) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Announcer.touch_recent(mut a: Announcer, key: str, now: u64) {
+    for r in mut a.recent {
+        if r.key == key {
+            r.timestamp_ms = now
+            return
+        }
+    }
+}
+
+priv fn Announcer.max_recent(a: Announcer) -> u64 {
+    if a.capacity < 4 { 8 } else { a.capacity * 4u64 }
+}
+
+/// Reserves room in the bounded queue. Assertive preempts Polite; a Polite announcement
+/// that arrives when the queue is full of Assertive entries is dropped.
+priv fn Announcer.reserve_slot(mut a: Announcer, incoming: Politeness) -> bool {
+    if a.queue.len() < a.capacity { return true }
+
+    // Find the oldest Polite entry, if any.
+    let polite_idx: Option<u64> = .None
+    for i in 0..a.queue.len() {
+        if a.queue[i].politeness == .Polite {
+            polite_idx = .Some(i)
+            break
+        }
+    }
+
+    match incoming {
+        .Assertive => {
+            match polite_idx {
+                .Some(i) => { let _ = a.queue.try_remove(i) }
+                .None => { let _ = a.queue.try_remove(0) }
+            }
+            true
+        }
+        .Polite => {
+            match polite_idx {
+                .Some(i) => {
+                    let _ = a.queue.try_remove(i)
+                    true
+                }
+                .None => false
+            }
+        }
+    }
+}
+
+/// Queues one announcement. Empty messages are ignored. A non-empty `dedupe_key` (or an
+/// auto-derived `source:message` key when empty) suppresses repeats inside the dedupe
+/// window and refreshes the window so a storm of identical events stays quiet.
+/// Returns the accepted `Announcement`, or `.None` when ignored/suppressed/preempted.
+pub fn Announcer.announce(mut a: Announcer, message: str, politeness: Politeness, source: str, timestamp_ms: u64, dedupe_key: str) -> Option<Announcement> {
+    let msg = message.trim()
+    if msg.is_empty() { return .None }
+    let src_trim = source.trim()
+    let src = if src_trim.is_empty() { "app".clone() } else { src_trim.clone() }
+    let key_trim = dedupe_key.trim()
+    let key = if key_trim.is_empty() { "${src}:${msg}" } else { key_trim.clone() }
+    let window = a.dedupe_window_ms
+
+    if window > 0 {
+        a.prune_recent(timestamp_ms)
+        if a.seen_recently(key, timestamp_ms, window) {
+            a.touch_recent(key, timestamp_ms)
+            return .None
+        }
+    }
+
+    if !a.reserve_slot(politeness) { return .None }
+
+    let id = a.next_id
+    a.next_id += 1
+    let ann = Announcement {
+        id
+        message: msg.clone()
+        politeness
+        source: src
+        timestamp_ms
+        dedupe_key: key.clone()
+    }
+    a.queue.push(ann.clone())
+
+    if window > 0 {
+        a.recent.push(DedupeRecord { key, timestamp_ms })
+        let max_recent = a.max_recent()
+        while a.recent.len() > max_recent {
+            let _ = a.recent.try_remove(0)
+        }
+    }
+    .Some(ann)
+}
+
+/// Queues a Polite announcement using the auto-derived `source:message` dedupe key.
+pub fn Announcer.announce_polite(mut a: Announcer, message: str, source: str, timestamp_ms: u64) -> Option<Announcement> {
+    a.announce(message, .Polite, source, timestamp_ms, "")
+}
+
+/// Queues an Assertive announcement using the auto-derived `source:message` dedupe key.
+pub fn Announcer.announce_assertive(mut a: Announcer, message: str, source: str, timestamp_ms: u64) -> Option<Announcement> {
+    a.announce(message, .Assertive, source, timestamp_ms, "")
+}
+
+priv fn ordered_copy(a: Announcer) -> Vec<Announcement> {
+    let out: Vec<Announcement> = []
+    // Assertive preempts Polite: all Assertive entries come first, FIFO within each level.
+    for x in a.queue {
+        if x.politeness == .Assertive { out.push(x.clone()) }
+    }
+    for x in a.queue {
+        if x.politeness == .Polite { out.push(x.clone()) }
+    }
+    out
+}
+
+/// Returns a priority-ordered copy of the queue without removing anything.
+pub fn Announcer.peek_announcements(a: Announcer) -> Vec<Announcement> {
+    ordered_copy(a)
+}
+
+/// Removes and returns every queued announcement in delivery order: Assertive first, then
+/// Polite, FIFO within each politeness level. Hand the result to the platform live-region
+/// bridge one entry at a time.
+pub fn Announcer.drain_announcements(mut a: Announcer) -> Vec<Announcement> {
+    let out = ordered_copy(a)
+    a.queue.truncate(0)
+    out
+}
+
+/// Announces a diagnostic. `severity` is matched case-insensitively; `"error"` is
+/// Assertive and every other severity (`"warning"`, `"info"`, `"hint"`, ...) is Polite.
+/// `source` defaults to `"diagnostics"` when blank and is included in the dedupe key.
+pub fn announce_diagnostic(mut a: Announcer, message: str, severity: str, source: str, timestamp_ms: u64) -> Option<Announcement> {
+    let msg = message.trim()
+    if msg.is_empty() { return .None }
+    let sev = std.text.ascii_lower_str(severity.trim())
+    let src_trim = source.trim()
+    let src = if src_trim.is_empty() { "diagnostics".clone() } else { src_trim.clone() }
+    let politeness = if sev == "error" { Politeness.Assertive } else { Politeness.Polite }
+    let key = "diagnostic:${sev}:${src}:${msg}"
+    a.announce(msg, politeness, src, timestamp_ms, key)
+}
+
+/// Announces a user notification (Polite). Use `announce_assertive` for urgent errors.
+pub fn announce_notification(mut a: Announcer, message: str, source: str, timestamp_ms: u64) -> Option<Announcement> {
+    let msg = message.trim()
+    if msg.is_empty() { return .None }
+    let src_trim = source.trim()
+    let src = if src_trim.is_empty() { "notifications".clone() } else { src_trim.clone() }
+    let key = "notification:${src}:${msg}"
+    a.announce(msg, .Polite, src, timestamp_ms, key)
+}
+
+/// Announces a cursor position as `Line L, column C` with optional trailing detail.
+/// Coordinates are passed through as display coordinates (callers typically use 1-based).
+pub fn announce_cursor_position(mut a: Announcer, line: u64, column: u64, detail: str, timestamp_ms: u64) -> Option<Announcement> {
+    let base = "Line ${line}, column ${column}"
+    let extra = detail.trim()
+    let msg = if extra.is_empty() { base } else { "${base}, ${extra}" }
+    let key = "cursor:${line}:${column}"
+    a.announce(msg, .Polite, "editor.cursor", timestamp_ms, key)
+}
+
+/// Announces the result of a workspace search. `current_index` is 1-based when a specific
+/// match is selected (`0` means only the total count is known).
+pub fn announce_search_matches(mut a: Announcer, query: str, match_count: u64, current_index: u64, timestamp_ms: u64) -> Option<Announcement> {
+    let q = query.trim()
+    let msg = if q.is_empty() {
+        if match_count == 0 {
+            "No search matches.".clone()
+        } else if match_count == 1 {
+            "1 search match.".clone()
+        } else {
+            "${match_count} search matches.".clone()
+        }
+    } else if match_count == 0 {
+        "No matches for \"$q\".".clone()
+    } else if match_count == 1 {
+        "1 match for \"$q\".".clone()
+    } else if current_index > 0 {
+        "Match ${current_index} of ${match_count} for \"$q\".".clone()
+    } else {
+        "${match_count} matches for \"$q\".".clone()
+    }
+    let key = "search:${q}:${match_count}:${current_index}"
+    a.announce(msg, .Polite, "search", timestamp_ms, key)
+}
+
+/// Announces a terminal command lifecycle step. Running and successful commands are Polite;
+/// a non-zero exit code is Assertive.
+pub fn announce_terminal_command(mut a: Announcer, command: str, exit_code: Option<i64>, timestamp_ms: u64) -> Option<Announcement> {
+    let cmd = command.trim()
+    if cmd.is_empty() { return .None }
+    let msg = match exit_code {
+        .None => "Running command: ${cmd}".clone()
+        .Some(0) => "Command finished: ${cmd}".clone()
+        .Some(code) => "Command failed with exit code ${code}: ${cmd}".clone()
+    }
+    let politeness = match exit_code {
+        .Some(code) => if code == 0 { Politeness.Polite } else { Politeness.Assertive }
+        .None => Politeness.Polite
+    }
+    let code_key = match exit_code {
+        .Some(code) => "${code}"
+        .None => "running".clone()
+    }
+    let key = "terminal:${cmd}:${code_key}"
+    a.announce(msg, politeness, "terminal", timestamp_ms, key)
+}
+
+// =============================================================================================
+// 2. Accessible View (Alt+F2 read-only plain-text buffer)
+// =============================================================================================
+
+/// Source surface displayed in the Accessible View.
+@derive(Copy, Eq, Show)
+pub enum SourceKind {
+    Hover
+    Terminal
+    Notifications
+    Diff
+    Diagnostics
+    Search
+    Editor
+}
+
+pub fn SourceKind.name(k: SourceKind) -> str {
+    match k {
+        .Hover => "hover".clone()
+        .Terminal => "terminal".clone()
+        .Notifications => "notifications".clone()
+        .Diff => "diff".clone()
+        .Diagnostics => "diagnostics".clone()
+        .Search => "search".clone()
+        .Editor => "editor".clone()
+    }
+}
+
+pub fn SourceKind.from_name(raw: str) -> Option<SourceKind> {
+    let k = std.text.ascii_lower_str(raw.trim())
+    if k == "hover" { return .Some(.Hover) }
+    if k == "terminal" { return .Some(.Terminal) }
+    if k == "notifications" || k == "notification" { return .Some(.Notifications) }
+    if k == "diff" { return .Some(.Diff) }
+    if k == "diagnostics" || k == "diagnostic" { return .Some(.Diagnostics) }
+    if k == "search" { return .Some(.Search) }
+    if k == "editor" { return .Some(.Editor) }
+    .None
+}
+
+pub fn source_kinds() -> Vec<SourceKind> {
+    [.Hover, .Terminal, .Notifications, .Diff, .Diagnostics, .Search, .Editor]
+}
+
+/// True when `text` marks a navigable symbol inside a view of `kind`.
+/// Common markers: Markdown headings (`#`), diff hunks (`@@`), terminal prompts
+/// (`> ` / `$ `) and `==` separators. Diagnostics additionally treat column-0
+/// `error...` / `warning...` / `note...` / `info...` lines as symbols.
+pub fn is_symbol_line(kind: SourceKind, text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() { return false }
+    if t.starts_with("#") || t.starts_with("@@") || t.starts_with("> ")
+        || t.starts_with("$ ") || t.starts_with("==") {
+        return true
+    }
+    match kind {
+        .Diagnostics => {
+            let at_col_zero = text.len() > 0 && text.byte(0) != 32u8 && text.byte(0) != 9u8
+            if at_col_zero && (t.starts_with("error") || t.starts_with("warning")
+                || t.starts_with("note") || t.starts_with("info")) {
+                return true
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Plain-text, keyboard-navigable, read-only buffer shown by the Alt+F2 Accessible View.
+/// Lines are never edited; navigation only moves the cursor and never mutates content.
+@derive(Eq, Show)
+pub struct AccessibleView {
+    priv is_open: bool = false
+    priv kind: Option<SourceKind> = .None
+    pub title: str = ""
+    priv lines: Vec<str> = []
+    priv symbols: Vec<u64> = []
+    priv cursor: u64 = 0
+}
+
+pub fn AccessibleView.new() -> AccessibleView {
+    AccessibleView {}
+}
+
+/// Replaces the buffer with `lines` and moves the cursor to line 0.
+pub fn AccessibleView.open(mut v: AccessibleView, source_kind: SourceKind, title: str, lines: Vec<str>) -> bool {
+    v.is_open = true
+    v.kind = .Some(source_kind)
+    v.title = title.trim().clone()
+    v.lines.truncate(0)
+    v.symbols.truncate(0)
+    v.cursor = 0
+    let idx: u64 = 0
+    for line in lines {
+        if is_symbol_line(source_kind, line) { v.symbols.push(idx) }
+        v.lines.push(line.clone())
+        idx += 1
+    }
+    true
+}
+
+/// Closes the view and releases its buffer.
+pub fn AccessibleView.close(mut v: AccessibleView) {
+    v.is_open = false
+    v.kind = .None
+    v.title = "".clone()
+    v.lines.truncate(0)
+    v.symbols.truncate(0)
+    v.cursor = 0
+}
+
+pub fn AccessibleView.is_open(v: AccessibleView) -> bool {
+    v.is_open
+}
+
+pub fn AccessibleView.source_kind(v: AccessibleView) -> Option<SourceKind> {
+    v.kind
+}
+
+pub fn AccessibleView.line_count(v: AccessibleView) -> u64 {
+    v.lines.len()
+}
+
+/// Zero-based index of the current line (0 when empty or closed).
+pub fn AccessibleView.cursor_line(v: AccessibleView) -> u64 {
+    v.cursor
+}
+
+/// One-based line number for display, or 0 when the view is closed/empty.
+pub fn AccessibleView.cursor_line_number(v: AccessibleView) -> u64 {
+    if !v.is_open || v.lines.is_empty() { return 0 }
+    v.cursor + 1
+}
+
+pub fn AccessibleView.line_at(v: AccessibleView, index: u64) -> str {
+    if index >= v.lines.len() { return "".clone() }
+    v.lines[index].clone()
+}
+
+pub fn AccessibleView.all_lines(v: AccessibleView) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in v.lines { out.push(line.clone()) }
+    out
+}
+
+pub fn AccessibleView.current_line_text(v: AccessibleView) -> str {
+    if !v.is_open || v.lines.is_empty() { return "".clone() }
+    v.lines[v.cursor].clone()
+}
+
+pub fn AccessibleView.symbol_count(v: AccessibleView) -> u64 {
+    v.symbols.len()
+}
+
+pub fn AccessibleView.symbol_indices(v: AccessibleView) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in v.symbols { out.push(s) }
+    out
+}
+
+pub fn AccessibleView.is_current_line_symbol(v: AccessibleView) -> bool {
+    for s in v.symbols {
+        if s == v.cursor { return true }
+    }
+    false
+}
+
+/// Moves to the next line, clamping at the last line. Returns the cursor index, or `.None`
+/// when the view is closed or empty.
+pub fn AccessibleView.next_line(mut v: AccessibleView) -> Option<u64> {
+    if !v.is_open || v.lines.is_empty() { return .None }
+    if v.cursor + 1 < v.lines.len() { v.cursor += 1 }
+    .Some(v.cursor)
+}
+
+/// Moves to the previous line, clamping at line 0. Returns the cursor index, or `.None`
+/// when the view is closed or empty.
+pub fn AccessibleView.prev_line(mut v: AccessibleView) -> Option<u64> {
+    if !v.is_open || v.lines.is_empty() { return .None }
+    if v.cursor > 0 { v.cursor -= 1 }
+    .Some(v.cursor)
+}
+
+/// Jumps to the next symbol line after the cursor. Returns its index, or `.None` when no
+/// later symbol exists (the cursor does not move).
+pub fn AccessibleView.next_symbol(mut v: AccessibleView) -> Option<u64> {
+    if !v.is_open { return .None }
+    for s in v.symbols {
+        if s > v.cursor {
+            v.cursor = s
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Jumps to the previous symbol line before the cursor. Returns its index, or `.None` when
+/// no earlier symbol exists (the cursor does not move).
+pub fn AccessibleView.prev_symbol(mut v: AccessibleView) -> Option<u64> {
+    if !v.is_open { return .None }
+    let i = v.symbols.len()
+    while i > 0 {
+        i -= 1
+        let s = v.symbols[i]
+        if s < v.cursor {
+            v.cursor = s
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Alt+H accessibility help for a given source kind: keys, reading model and the role of
+/// each source surface in the Accessible View.
+pub fn verbosity_hint(source_kind: SourceKind) -> str {
+    match source_kind {
+        .Hover => "Accessible View: hover documentation. Use Down and Up to read line by line, Alt+Down and Alt+Up to jump between headings, Alt+F4 to close, and Alt+H to toggle this help.".clone()
+        .Terminal => "Accessible View: terminal output. Use Down and Up to read line by line, Alt+Down and Alt+Up to jump between commands and output markers, Alt+F4 to close, and Alt+H to toggle this help.".clone()
+        .Notifications => "Accessible View: notifications. Use Down and Up to read each notification line by line, Alt+Down and Alt+Up to jump between entries, Alt+F4 to close, and Alt+H to toggle this help.".clone()
+        .Diff => "Accessible View: diff hunks. Use Down and Up to read the diff line by line, Alt+Down and Alt+Up to jump between hunks, Alt+F4 to close, and Alt+H to toggle this help.".clone()
+        .Diagnostics => "Accessible View: inline diagnostics. Use Down and Up to read each diagnostic line by line, Alt+Down and Alt+Up to jump between diagnostics, Alt+F4 to close, and Alt+H to toggle this help.".clone()
+        .Search => "Accessible View: search results. Use Down and Up to read each result line by line, Alt+Down and Alt+Up to jump between matches, Alt+F4 to close, and Alt+H to toggle this help.".clone()
+        .Editor => "Accessible View: editor content. Use Down and Up to read line by line, Alt+Down and Alt+Up to jump between symbols, Alt+F4 to close, and Alt+H to toggle this help.".clone()
+    }
+}
+
+/// Alt+H help for the view's active source, or a closed-view hint.
+pub fn AccessibleView.verbosity_hint(v: AccessibleView) -> str {
+    match v.kind {
+        .Some(k) => verbosity_hint(k)
+        .None => "Accessible View is closed. Press Alt+F2 to open it on hover documentation, terminal output, notifications, diff hunks or diagnostics; press Alt+H for help while open.".clone()
+    }
+}
+
+// =============================================================================================
+// 3. Accessibility landmark & focus tree
+// =============================================================================================
+
+/// Accessibility roles assigned to nodes in the landmark/focus tree.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Window
+    Navigation
+    Main
+    Region
+    Dialog
+    Alert
+    Tree
+    TreeItem
+    TabList
+    Tab
+    TextBox
+    Status
+    Menu
+    MenuItem
+    Button
+}
+
+pub fn Role.name(r: Role) -> str {
+    match r {
+        .Window => "Window".clone()
+        .Navigation => "Navigation".clone()
+        .Main => "Main".clone()
+        .Region => "Region".clone()
+        .Dialog => "Dialog".clone()
+        .Alert => "Alert".clone()
+        .Tree => "Tree".clone()
+        .TreeItem => "TreeItem".clone()
+        .TabList => "TabList".clone()
+        .Tab => "Tab".clone()
+        .TextBox => "TextBox".clone()
+        .Status => "Status".clone()
+        .Menu => "Menu".clone()
+        .MenuItem => "MenuItem".clone()
+        .Button => "Button".clone()
+    }
+}
+
+pub fn Role.from_name(raw: str) -> Option<Role> {
+    let k = std.text.ascii_lower_str(raw.trim())
+    if k == "window" { return .Some(.Window) }
+    if k == "navigation" { return .Some(.Navigation) }
+    if k == "main" { return .Some(.Main) }
+    if k == "region" { return .Some(.Region) }
+    if k == "dialog" { return .Some(.Dialog) }
+    if k == "alert" { return .Some(.Alert) }
+    if k == "tree" { return .Some(.Tree) }
+    if k == "treeitem" || k == "tree-item" { return .Some(.TreeItem) }
+    if k == "tablist" || k == "tab-list" { return .Some(.TabList) }
+    if k == "tab" { return .Some(.Tab) }
+    if k == "textbox" || k == "text-box" { return .Some(.TextBox) }
+    if k == "status" { return .Some(.Status) }
+    if k == "menu" { return .Some(.Menu) }
+    if k == "menuitem" || k == "menu-item" { return .Some(.MenuItem) }
+    if k == "button" { return .Some(.Button) }
+    .None
+}
+
+/// Every role in declaration order.
+pub fn all_roles() -> Vec<Role> {
+    [.Window, .Navigation, .Main, .Region, .Dialog, .Alert, .Tree, .TreeItem,
+     .TabList, .Tab, .TextBox, .Status, .Menu, .MenuItem, .Button]
+}
+
+/// Top-level workbench landmarks cycled by F6 (forward) and Shift+F6 (backward).
+@derive(Copy, Eq, Show)
+pub enum Landmark {
+    Editor
+    Sidebar
+    Panel
+    StatusBar
+    Notifications
+}
+
+pub fn Landmark.all() -> Vec<Landmark> {
+    [.Editor, .Sidebar, .Panel, .StatusBar, .Notifications]
+}
+
+pub fn Landmark.name(l: Landmark) -> str {
+    match l {
+        .Editor => "Editor".clone()
+        .Sidebar => "Sidebar".clone()
+        .Panel => "Panel".clone()
+        .StatusBar => "Status Bar".clone()
+        .Notifications => "Notifications".clone()
+    }
+}
+
+pub fn Landmark.from_name(raw: str) -> Option<Landmark> {
+    let k = std.text.ascii_lower_str(raw.trim())
+    if k == "editor" { return .Some(.Editor) }
+    if k == "sidebar" { return .Some(.Sidebar) }
+    if k == "panel" { return .Some(.Panel) }
+    if k == "status bar" || k == "statusbar" || k == "status_bar" { return .Some(.StatusBar) }
+    if k == "notifications" || k == "notification" { return .Some(.Notifications) }
+    .None
+}
+
+/// Canonical index of a landmark in `Landmark.all()`.
+pub fn Landmark.index(l: Landmark) -> u64 {
+    match l {
+        .Editor => 0u64
+        .Sidebar => 1u64
+        .Panel => 2u64
+        .StatusBar => 3u64
+        .Notifications => 4u64
+    }
+}
+
+/// Next landmark in canonical F6 order, wrapping around.
+pub fn Landmark.next(l: Landmark, forward: bool) -> Landmark {
+    let i = Landmark.index(l)
+    if forward {
+        match i {
+            0u64 => .Sidebar
+            1u64 => .Panel
+            2u64 => .StatusBar
+            3u64 => .Notifications
+            _ => .Editor
+        }
+    } else {
+        match i {
+            0u64 => .Notifications
+            1u64 => .Editor
+            2u64 => .Sidebar
+            3u64 => .Panel
+            _ => .StatusBar
+        }
+    }
+}
+
+/// Accessibility mode preferences: high contrast, reduced motion and screen-reader
+/// optimizations. Plain flags only; the platform theme layer consumes them.
+@derive(Copy, Eq, Show)
+pub struct A11yPrefs {
+    pub high_contrast: bool = false
+    pub reduced_motion: bool = false
+    pub screen_reader_optimized: bool = false
+}
+
+pub fn A11yPrefs.new() -> A11yPrefs {
+    A11yPrefs {}
+}
+
+pub fn A11yPrefs.high_contrast_mode() -> A11yPrefs {
+    A11yPrefs { high_contrast: true }
+}
+
+pub fn A11yPrefs.reduced_motion_mode() -> A11yPrefs {
+    A11yPrefs { reduced_motion: true }
+}
+
+pub fn A11yPrefs.screen_reader_mode() -> A11yPrefs {
+    A11yPrefs { screen_reader_optimized: true }
+}
+
+pub fn A11yPrefs.all_modes() -> A11yPrefs {
+    A11yPrefs { high_contrast: true, reduced_motion: true, screen_reader_optimized: true }
+}
+
+pub fn A11yPrefs.with_high_contrast(p: A11yPrefs, enabled: bool) -> A11yPrefs {
+    A11yPrefs {
+        high_contrast: enabled
+        reduced_motion: p.reduced_motion
+        screen_reader_optimized: p.screen_reader_optimized
+    }
+}
+
+pub fn A11yPrefs.with_reduced_motion(p: A11yPrefs, enabled: bool) -> A11yPrefs {
+    A11yPrefs {
+        high_contrast: p.high_contrast
+        reduced_motion: enabled
+        screen_reader_optimized: p.screen_reader_optimized
+    }
+}
+
+pub fn A11yPrefs.with_screen_reader(p: A11yPrefs, enabled: bool) -> A11yPrefs {
+    A11yPrefs {
+        high_contrast: p.high_contrast
+        reduced_motion: p.reduced_motion
+        screen_reader_optimized: enabled
+    }
+}
+
+pub fn A11yPrefs.enabled_count(p: A11yPrefs) -> u64 {
+    let n: u64 = 0
+    if p.high_contrast { n += 1 }
+    if p.reduced_motion { n += 1 }
+    if p.screen_reader_optimized { n += 1 }
+    n
+}
+
+pub fn A11yPrefs.any_enabled(p: A11yPrefs) -> bool {
+    p.high_contrast || p.reduced_motion || p.screen_reader_optimized
+}
+
+/// Returns 0 when reduced motion is on, otherwise `duration_ms`.
+pub fn A11yPrefs.motion_duration_ms(p: A11yPrefs, duration_ms: u64) -> u64 {
+    if p.reduced_motion { 0 } else { duration_ms }
+}
+
+/// One node in the flattened accessibility tree.
+@derive(Eq, Show)
+pub struct A11yNode {
+    pub id: u64
+    pub parent: Option<u64> = .None
+    pub role: Role
+    pub label: str
+    pub value: str = ""
+    pub landmark: Option<Landmark> = .None
+    pub focusable: bool = true
+}
+
+/// Screen-reader description of one node (label, role, landmark, value).
+pub fn A11yNode.describe(n: A11yNode) -> str {
+    let role_name = Role.name(n.role)
+    let base = match n.landmark {
+        .Some(l) => {
+            let lm = Landmark.name(l)
+            "${n.label}, ${role_name}, ${lm} landmark"
+        }
+        .None => "${n.label}, ${role_name}",
+    }
+    if n.value.is_empty() { base.clone() } else { "${base}: ${n.value}" }
+}
+
+/// Flattened accessibility landmark/focus tree with F6 landmark cycling, role queries and
+/// mode preferences. Satisfies `std.Storable`.
+@derive(Eq, Show)
+pub struct A11yTree {
+    pub nodes: Vec<A11yNode> = []
+    pub prefs: A11yPrefs = A11yPrefs {}
+    priv focused: Option<u64> = .None
+    priv focused_landmark: Option<Landmark> = .None
+    priv next_id: u64 = 1
+}
+
+pub fn A11yTree.new() -> A11yTree {
+    A11yTree {}
+}
+
+pub fn A11yTree.with_prefs(prefs: A11yPrefs) -> A11yTree {
+    A11yTree { prefs }
+}
+
+/// Default workbench tree: Window root with Editor, Sidebar, Panel, Status Bar and
+/// Notifications landmarks, with Editor focused.
+pub fn A11yTree.workbench() -> A11yTree {
+    let t = A11yTree {}
+    let win = t.add_node(.None, .Window, "Aorta", .None)
+    let _sidebar = t.add_node(.Some(win), .Navigation, "Sidebar", .Some(.Sidebar))
+    let _panel = t.add_node(.Some(win), .Region, "Panel", .Some(.Panel))
+    let _editor = t.add_node(.Some(win), .Main, "Editor", .Some(.Editor))
+    let _status = t.add_node(.Some(win), .Status, "Status Bar", .Some(.StatusBar))
+    let _notes = t.add_node(.Some(win), .Alert, "Notifications", .Some(.Notifications))
+    let _ = t.focus_landmark(.Editor)
+    t
+}
+
+/// Appends a focusable node and returns its generated ID.
+pub fn A11yTree.add_node(mut t: A11yTree, parent: Option<u64>, role: Role, label: str, landmark: Option<Landmark>) -> u64 {
+    t.add_node_with_value(parent, role, label, "", landmark)
+}
+
+/// Appends a focusable node carrying a value string and returns its generated ID.
+pub fn A11yTree.add_node_with_value(mut t: A11yTree, parent: Option<u64>, role: Role, label: str, value: str, landmark: Option<Landmark>) -> u64 {
+    let id = t.next_id
+    t.next_id += 1
+    t.nodes.push(A11yNode {
+        id
+        parent
+        role
+        label: label.trim().clone()
+        value: value.clone()
+        landmark
+        focusable: true
+    })
+    id
+}
+
+/// Removes all nodes and focus, keeping preferences and resetting IDs to 1.
+pub fn A11yTree.clear(mut t: A11yTree) {
+    t.nodes.truncate(0)
+    t.focused = .None
+    t.focused_landmark = .None
+    t.next_id = 1
+}
+
+pub fn A11yTree.node_count(t: A11yTree) -> u64 {
+    t.nodes.len()
+}
+
+pub fn A11yTree.node(t: A11yTree, id: u64) -> Option<A11yNode> {
+    for n in t.nodes {
+        if n.id == id { return .Some(n.clone()) }
+    }
+    .None
+}
+
+priv fn A11yTree.index_of(t: A11yTree, id: u64) -> Option<u64> {
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Enables or disables keyboard focus on one node. Disabling a focused node clears focus.
+pub fn A11yTree.set_focusable(mut t: A11yTree, id: u64, focusable: bool) -> bool {
+    let idx = match t.index_of(id) {
+        .Some(i) => i
+        .None => return false
+    }
+    t.nodes[idx].focusable = focusable
+    if !focusable && t.focused == .Some(id) {
+        t.focused = .None
+        t.focused_landmark = .None
+    }
+    true
+}
+
+// --- Role and landmark queries -------------------------------------------------------------
+
+pub fn A11yTree.nodes_with_role(t: A11yTree, role: Role) -> Vec<A11yNode> {
+    let out: Vec<A11yNode> = []
+    for n in t.nodes {
+        if n.role == role { out.push(n.clone()) }
+    }
+    out
+}
+
+pub fn A11yTree.node_ids_with_role(t: A11yTree, role: Role) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in t.nodes {
+        if n.role == role { out.push(n.id) }
+    }
+    out
+}
+
+pub fn A11yTree.first_with_role(t: A11yTree, role: Role) -> Option<A11yNode> {
+    for n in t.nodes {
+        if n.role == role { return .Some(n.clone()) }
+    }
+    .None
+}
+
+pub fn A11yTree.count_role(t: A11yTree, role: Role) -> u64 {
+    let count: u64 = 0
+    for n in t.nodes {
+        if n.role == role { count += 1 }
+    }
+    count
+}
+
+pub fn A11yTree.nodes_in_landmark(t: A11yTree, landmark: Landmark) -> Vec<A11yNode> {
+    let out: Vec<A11yNode> = []
+    for n in t.nodes {
+        if n.landmark == .Some(landmark) { out.push(n.clone()) }
+    }
+    out
+}
+
+pub fn A11yTree.find_by_label(t: A11yTree, label: str) -> Option<A11yNode> {
+    let target = label.trim()
+    for n in t.nodes {
+        if n.label == target { return .Some(n.clone()) }
+    }
+    .None
+}
+
+// --- Focus and F6 / Shift+F6 landmark cycling ----------------------------------------------
+
+pub fn A11yTree.focused_id(t: A11yTree) -> Option<u64> {
+    t.focused
+}
+
+pub fn A11yTree.focused_node(t: A11yTree) -> Option<A11yNode> {
+    match t.focused {
+        .Some(id) => t.node(id)
+        .None => .None
+    }
+}
+
+/// Alias for `focused_node`, named for the current keyboard focus.
+pub fn A11yTree.current_focus(t: A11yTree) -> Option<A11yNode> {
+    t.focused_node()
+}
+
+pub fn A11yTree.focused_landmark(t: A11yTree) -> Option<Landmark> {
+    t.focused_landmark
+}
+
+pub fn A11yTree.focus_node(mut t: A11yTree, id: u64) -> bool {
+    let idx = match t.index_of(id) {
+        .Some(i) => i
+        .None => return false
+    }
+    if !t.nodes[idx].focusable { return false }
+    t.focused = .Some(id)
+    t.focused_landmark = t.nodes[idx].landmark
+    true
+}
+
+priv fn A11yTree.landmark_node_id(t: A11yTree, landmark: Landmark) -> Option<u64> {
+    for n in t.nodes {
+        if n.focusable && n.landmark == .Some(landmark) { return .Some(n.id) }
+    }
+    .None
+}
+
+/// Moves focus to the first focusable node carrying `landmark`.
+pub fn A11yTree.focus_landmark(mut t: A11yTree, landmark: Landmark) -> bool {
+    match t.landmark_node_id(landmark) {
+        .Some(id) => {
+            t.focused = .Some(id)
+            t.focused_landmark = .Some(landmark)
+            true
+        }
+        .None => false
+    }
+}
+
+/// F6 (`forward = true`) / Shift+F6 (`forward = false`) landmark cycling. Cycles only
+/// through landmarks that currently have a focusable node, in canonical order
+/// Editor -> Sidebar -> Panel -> Status Bar -> Notifications -> Editor.
+/// Returns the landmark that received focus, or `.None` when the tree has no landmarks.
+pub fn A11yTree.cycle_focus(mut t: A11yTree, forward: bool) -> Option<Landmark> {
+    let available: Vec<Landmark> = []
+    for l in Landmark.all() {
+        if t.landmark_node_id(l).is_some() { available.push(l) }
+    }
+    if available.is_empty() { return .None }
+
+    // Resolve the current landmark from tracked state or the focused node.
+    let current: Option<Landmark> = match t.focused_landmark {
+        .Some(l) => .Some(l),
+        .None => match t.focused_node() {
+            .Some(n) => n.landmark,
+            .None => .None
+        }
+    }
+
+    let cur_idx: Option<u64> = .None
+    match current {
+        .Some(c) => {
+            for i in 0..available.len() {
+                if available[i] == c {
+                    cur_idx = .Some(i)
+                    break
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let next_idx = match cur_idx {
+        .Some(i) => {
+            if forward {
+                (i + 1) % available.len()
+            } else if i == 0 {
+                available.len() - 1
+            } else {
+                i - 1
+            }
+        }
+        .None => if forward { 0 } else { available.len() - 1 }
+    }
+
+    let target = available[next_idx]
+    let _ = t.focus_landmark(target)
+    .Some(target)
+}
+
+/// Screen-reader summary of the currently focused node, e.g.
+/// `"Editor, Main, Editor landmark"`, or `"No focus"`.
+pub fn A11yTree.focus_summary(t: A11yTree) -> str {
+    match t.focused_node() {
+        .Some(n) => n.describe()
+        .None => "No focus".clone()
+    }
+}
+
+// --- Accessibility preferences --------------------------------------------------------------
+
+pub fn A11yTree.prefs(t: A11yTree) -> A11yPrefs {
+    t.prefs
+}
+
+pub fn A11yTree.set_prefs(mut t: A11yTree, prefs: A11yPrefs) {
+    t.prefs = prefs
+}
+
+pub fn A11yTree.set_high_contrast(mut t: A11yTree, enabled: bool) {
+    t.prefs.high_contrast = enabled
+}
+
+pub fn A11yTree.set_reduced_motion(mut t: A11yTree, enabled: bool) {
+    t.prefs.reduced_motion = enabled
+}
+
+pub fn A11yTree.set_screen_reader_optimized(mut t: A11yTree, enabled: bool) {
+    t.prefs.screen_reader_optimized = enabled
+}

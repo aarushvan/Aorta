@@ -1,0 +1,2368 @@
+/// Native Extension Webviews, Sidebar Views & Custom Editors Engine for Aorta.
+///
+/// Provides, with zero embedded browser / JavaScript runtime overhead:
+/// - **Webview Host Registry (`WebviewHost`, `std.Storable`)**:
+///   - Panel, sidebar view, and custom editor panels (`WebviewKind`) with VS Code-style options
+///     (`enable_scripts`, `retain_context_when_hidden`, `local_resource_roots`, `csp_source`).
+///   - Lifecycle: `create_panel`, `register_view_provider`, `register_custom_editor`,
+///     `resolve_custom_editor`, `set_html`, `reveal`, `hide`, `dispose`.
+///   - Bidirectional message queues per panel: `post_message` / `receive_message` and
+///     `drain_outbox` / `drain_inbox`.
+/// - **CSP & Resource URI Sandbox**:
+///   - `as_webview_uri(local_path, allowed_roots) -> Result<str, WebviewError>` confines local
+///     paths inside authorized roots (rejecting `..`, encoded traversal, and prefix confusion)
+///     and emits percent-encoded `aorta-webview-resource://local/...` URIs.
+///   - `sanitize_html(raw_html, allow_scripts)` strips scripts, `on*` handlers, dangerous URL
+///     schemes, and embedding elements while preserving benign markup.
+///   - `WebviewOptions.csp_header()` renders a strict Content-Security-Policy header.
+/// - **Native HTML-to-Blocks Renderer (`parse_html_blocks`)**:
+///   - Parses headings, paragraphs, inline styles/links, lists, code blocks, blockquotes,
+///     images, buttons (`data-cmd`), tables, and dividers into `Vec<HtmlBlock>` for Aorta's
+///     native UI to draw directly.
+namespace aorta.webview
+
+pub const WEBVIEW_URI_SCHEME: str = "aorta-webview-resource"
+pub const WEBVIEW_URI_PREFIX: str = "aorta-webview-resource://local"
+pub const MAX_HTML_BYTES: u64 = 2_097_152
+pub const MAX_MESSAGE_BYTES: u64 = 262_144
+pub const MAX_STATE_BYTES: u64 = 1_048_576
+pub const MAX_ID_BYTES: u64 = 128
+pub const MAX_TITLE_BYTES: u64 = 256
+pub const MAX_SELECTOR_BYTES: u64 = 128
+
+// ============================================================================
+// Errors
+// ============================================================================
+
+/// Classification of webview host, URI sandbox, and lifecycle failures.
+@derive(Copy, Eq, Show)
+pub enum WebviewErrorKind {
+    InvalidId
+    DuplicateId
+    NotFound
+    InvalidViewType
+    InvalidTitle
+    InvalidKind
+    InvalidSelector
+    DuplicateView
+    DuplicateRegistration
+    EmptyPath
+    InvalidPath
+    TraversalRejected
+    NoAllowedRoots
+    ResourceOutsideRoot
+    HtmlTooLarge
+    MessageTooLarge
+    StateTooLarge
+}
+
+/// Structured failure returned by webview host operations.
+@derive(Eq, Show)
+pub struct WebviewError {
+    pub kind: WebviewErrorKind
+    pub message: str
+}
+
+/// Formats `e` as a single human-readable sentence.
+pub fn WebviewError.format(e: WebviewError) -> str {
+    e.message.clone()
+}
+
+priv fn webview_err(kind: WebviewErrorKind, message: str) -> WebviewError {
+    WebviewError { kind, message: message.clone() }
+}
+
+// ============================================================================
+// Exported model types
+// ============================================================================
+
+/// Where a webview surface is hosted by the workbench.
+@derive(Copy, Eq, Show)
+pub enum WebviewKind {
+    Panel
+    SidebarView
+    CustomEditor
+}
+
+pub fn WebviewKind.as_str(k: WebviewKind) -> str {
+    match k {
+        .Panel => "panel"
+        .SidebarView => "sidebarView"
+        .CustomEditor => "customEditor"
+    }
+}
+
+pub fn WebviewKind.label(k: WebviewKind) -> str {
+    match k {
+        .Panel => "Panel"
+        .SidebarView => "Sidebar View"
+        .CustomEditor => "Custom Editor"
+    }
+}
+
+/// Selection precedence for custom editor registrations matching a file.
+@derive(Copy, Eq, Show)
+pub enum CustomEditorPriority {
+    Default
+    Option
+}
+
+pub fn CustomEditorPriority.as_str(p: CustomEditorPriority) -> str {
+    match p {
+        .Default => "default"
+        .Option => "option"
+    }
+}
+
+/// Security and lifecycle options for a webview surface.
+@derive(Eq, Show)
+pub struct WebviewOptions {
+    /// Whether extension `<script>` tags and inline event handlers remain in sanitized HTML.
+    pub enable_scripts: bool = false
+    /// Keep sanitized HTML, state JSON, and queued messages while the webview is hidden.
+    pub retain_context_when_hidden: bool = true
+    /// Authorized filesystem roots for `aorta-webview-resource://` URIs.
+    pub local_resource_roots: Vec<str> = []
+    /// Extra CSP source expression for `script-src` when scripts are enabled
+    /// (for example `'nonce-abc123'`). Empty selects `'unsafe-inline'`.
+    pub csp_source: str = ""
+}
+
+/// Builds the Content-Security-Policy string for a webview with these options.
+pub fn WebviewOptions.csp_header(o: WebviewOptions) -> str {
+    let script_src: str = if !o.enable_scripts {
+        "'none'"
+    } else if o.csp_source.trim().is_empty() {
+        "'unsafe-inline'"
+    } else {
+        o.csp_source.trim().clone()
+    }
+    "default-src 'none'; img-src ${WEBVIEW_URI_SCHEME}: data:; style-src 'unsafe-inline'; script-src ${script_src}"
+}
+
+/// One queued host-to-webview or webview-to-host message.
+@derive(Eq, Show)
+pub struct WebviewMessage {
+    pub id: u64 = 0
+    pub payload: str = ""
+}
+
+/// A single webview panel, sidebar view, or custom editor instance.
+@derive(Eq, Show)
+pub struct WebviewPanel {
+    pub id: str
+    pub view_type: str
+    pub title: str
+    pub kind: WebviewKind
+    pub html: str = ""
+    pub visible: bool = false
+    pub active: bool = false
+    pub options: WebviewOptions = WebviewOptions {}
+    pub outbox: Vec<WebviewMessage> = []
+    pub inbox: Vec<WebviewMessage> = []
+    pub state_json: str = "{}"
+}
+
+/// Parses the panel's stored (already sanitized) HTML into native render blocks.
+pub fn WebviewPanel.blocks(p: WebviewPanel) -> Vec<HtmlBlock> {
+    parse_html_blocks(p.html)
+}
+
+/// A registered sidebar view provider pointing at a `SidebarView` panel.
+@derive(Eq, Show)
+pub struct ViewProvider {
+    pub view_id: str = ""
+    pub title: str = ""
+    pub panel_id: str = ""
+}
+
+/// A registered custom editor view type and its file selector patterns.
+@derive(Eq, Show)
+pub struct CustomEditorRegistration {
+    pub view_type: str = ""
+    pub display_name: str = ""
+    pub selectors: Vec<str> = []
+    pub priority: CustomEditorPriority = CustomEditorPriority.Default
+    pub panel_id: str = ""
+}
+
+/// In-memory registry of webview panels, sidebar view providers, and custom editors.
+/// Plain owned data satisfying `std.Storable`, ready to live in `ui.app.Runner` state.
+@derive(Eq, Show)
+pub struct WebviewHost {
+    pub panels: Vec<WebviewPanel> = []
+    pub providers: Vec<ViewProvider> = []
+    pub custom_editors: Vec<CustomEditorRegistration> = []
+    pub next_message_id: u64 = 1
+}
+
+// ============================================================================
+// Shared text, bytes, and entity helpers
+// ============================================================================
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 12u8 || c == 13u8
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn slice_owned(b: [u8], lo: u64, hi: u64) -> str {
+    if lo >= hi || hi > b.len() { return "" }
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+
+priv fn to_lower_slice(b: [u8], lo: u64, hi: u64) -> str {
+    if lo >= hi || hi > b.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(lower_byte(b[i]))
+    }
+    bytes_to_owned(out)
+}
+
+priv fn bytes_to_owned(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of())
+    }
+}
+
+priv fn eq_ci_slice(b: [u8], lo: u64, hi: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if hi < lo || hi - lo != lb.len() || hi > b.len() { return false }
+    for i in 0u64..lb.len() {
+        if lower_byte(b[lo + i]) != lower_byte(lb[i]) { return false }
+    }
+    true
+}
+
+priv fn starts_with_ascii(b: [u8], at: u64, end: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if at + lb.len() > end { return false }
+    for i in 0u64..lb.len() {
+        if b[at + i] != lb[i] { return false }
+    }
+    true
+}
+
+priv fn find_pat(b: [u8], from: u64, end: u64, pat: str) -> Option<u64> {
+    let pb: [u8] = pat
+    let m = pb.len()
+    if m == 0u64 { return .Some(from) }
+    if from >= end || end > b.len() || from + m > end { return .None }
+    let hit = std.bytes.find(b, from, end, pb)
+    if hit < end && hit + m <= end { .Some(hit) } else { .None }
+}
+
+priv fn find_pat_ci(b: [u8], from: u64, end: u64, pat_lower: str) -> Option<u64> {
+    let pb: [u8] = pat_lower
+    let m = pb.len()
+    if m == 0u64 { return .Some(from) }
+    if from >= end || end > b.len() || from + m > end { return .None }
+    let lim = end - m
+    let i = from
+    while i <= lim {
+        if lower_byte(b[i]) == lower_byte(pb[0]) && eq_ci_slice(b, i, i + m, pat_lower) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the close tag `</name ...>` (case-insensitive) starting at `from`.
+/// Returns `(start_of_close_tag, index_after_close_tag)`.
+priv fn find_close_tag_ci(b: [u8], from: u64, end: u64, name: str) -> Option<(u64, u64)> {
+    let pat = "</${name}"
+    let search = from
+    loop {
+        match find_pat_ci(b, search, end, pat) {
+            .Some(hit) => {
+                let after_name = hit + pat.len()
+                if after_name < end {
+                    let c = b[after_name]
+                    let boundary = c == '>' || c == '/' || is_ascii_ws(c)
+                    if !boundary {
+                        search = hit + 2u64
+                        if search >= end { return .None }
+                        continue
+                    }
+                }
+                let gt = std.bytes.find_byte(b, after_name, end, '>')
+                let after = if gt < end { gt + 1u64 } else { end }
+                return .Some((hit, after))
+            }
+            .None => return .None
+        }
+    }
+    .None
+}
+
+// ---- HTML entity decoding ---------------------------------------------------
+
+priv fn hex_digit_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10u8 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10u8 }
+    255u8
+}
+
+priv fn decode_entities_range(b: [u8], lo: u64, hi: u64) -> str {
+    if lo >= hi || hi > b.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        let c = b[i]
+        if c != '&' {
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        let lim = if i + 12u64 < hi { i + 12u64 } else { hi }
+        let semi = i + 1u64
+        while semi < lim && b[semi] != ';' {
+            semi += 1u64
+        }
+        if semi >= lim || b[semi] != ';' {
+            out.push_byte('&')
+            i += 1u64
+            continue
+        }
+        let name = slice_owned(b, i + 1u64, semi)
+        let matched = true
+        if name == "amp" {
+            out.push_byte('&')
+        } else if name == "lt" {
+            out.push_byte('<')
+        } else if name == "gt" {
+            out.push_byte('>')
+        } else if name == "quot" {
+            out.push_byte('"')
+        } else if name == "apos" {
+            out.push_byte(39u8)
+        } else if name == "nbsp" {
+            out.push_byte(' ')
+        } else if name == "mdash" || name == "ndash" {
+            out.push_byte('-')
+        } else if !name.is_empty() && name.byte(0u64) == '#' {
+            let nb: [u8] = name
+            let cp = 0u32
+            let ok = true
+            let k = 1u64
+            if nb.len() > 1u64 && (nb[1u64] == 'x' || nb[1u64] == 'X') {
+                k = 2u64
+                if k >= nb.len() { ok = false }
+                while ok && k < nb.len() {
+                    let hv = hex_digit_value(nb[k])
+                    if hv == 255u8 {
+                        ok = false
+                    } else {
+                        cp = cp * 16u32 + hv.to_u32()
+                        if cp > 0x10FFFFu32 { ok = false }
+                    }
+                    k += 1u64
+                }
+            } else {
+                while ok && k < nb.len() {
+                    let d = nb[k]
+                    if d >= '0' && d <= '9' {
+                        cp = cp * 10u32 + (d - '0').to_u32()
+                        if cp > 0x10FFFFu32 { ok = false }
+                    } else {
+                        ok = false
+                    }
+                    k += 1u64
+                }
+            }
+            let valid_scalar = cp > 0u32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
+            if ok && valid_scalar {
+                out.push_str(std.text.from_scalar(cp))
+            } else {
+                matched = false
+            }
+        } else {
+            matched = false
+        }
+        if !matched {
+            out.push_bytes(b[i..semi + 1u64])
+        }
+        i = semi + 1u64
+    }
+    bytes_to_owned(out)
+}
+
+priv fn decode_entities(s: str) -> str {
+    let b: [u8] = s
+    decode_entities_range(b, 0u64, b.len())
+}
+
+// ---- HTML tag tokenization --------------------------------------------------
+
+@derive(Eq)
+priv struct ParsedAttr {
+    name: str
+    value: str
+    has_value: bool
+}
+
+@derive(Eq)
+priv struct ParsedTag {
+    name: str
+    attrs: Vec<ParsedAttr>
+    end: u64
+    self_closing: bool
+}
+
+@derive(Eq)
+priv struct ParsedEndTag {
+    name: str
+    end: u64
+}
+
+priv fn is_tag_name_byte(c: u8) -> bool {
+    is_ascii_alpha(c) || is_ascii_digit(c) || c == '-' || c == ':' || c == '_'
+}
+
+/// Parses a start tag beginning at `start` (which must be `<`).
+priv fn parse_tag_at(b: [u8], start: u64) -> Option<ParsedTag> {
+    let n = b.len()
+    if start >= n || b[start] != '<' { return .None }
+    let i = start + 1u64
+    if i >= n { return .None }
+    if b[i] == '/' || b[i] == '!' || b[i] == '?' { return .None }
+    if is_ascii_ws(b[i]) { return .None }
+    let ns = i
+    while i < n && is_tag_name_byte(b[i]) { i += 1u64 }
+    if i == ns { return .None }
+    let name = to_lower_slice(b, ns, i)
+    let attrs: Vec<ParsedAttr> = []
+    let self_closing = false
+    while i < n {
+        while i < n && is_ascii_ws(b[i]) { i += 1u64 }
+        if i >= n { break }
+        if b[i] == '>' {
+            i += 1u64
+            break
+        }
+        if b[i] == '/' {
+            if i + 1u64 < n && b[i + 1u64] == '>' {
+                self_closing = true
+                i += 2u64
+                break
+            }
+            i += 1u64
+            continue
+        }
+        let ans = i
+        while i < n && !is_ascii_ws(b[i]) && b[i] != '=' && b[i] != '>' && b[i] != '/' {
+            i += 1u64
+        }
+        if i == ans {
+            i += 1u64
+            continue
+        }
+        let aname = to_lower_slice(b, ans, i)
+        while i < n && is_ascii_ws(b[i]) { i += 1u64 }
+        let has_value = false
+        let value = ""
+        if i < n && b[i] == '=' {
+            has_value = true
+            i += 1u64
+            while i < n && is_ascii_ws(b[i]) { i += 1u64 }
+            if i < n && (b[i] == '"' || b[i] == 39u8) {
+                let quote = b[i]
+                i += 1u64
+                let vs = i
+                let ve = std.bytes.find_byte(b, i, n, quote)
+                if ve >= n {
+                    value = slice_owned(b, vs, n)
+                    i = n
+                } else {
+                    value = slice_owned(b, vs, ve)
+                    i = ve + 1u64
+                }
+            } else {
+                let vs = i
+                while i < n && !is_ascii_ws(b[i]) && b[i] != '>' {
+                    i += 1u64
+                }
+                value = slice_owned(b, vs, i)
+            }
+        }
+        attrs.push(ParsedAttr { name: aname, value, has_value })
+    }
+    .Some(ParsedTag { name, attrs, end: i, self_closing })
+}
+
+/// Parses an end tag beginning at `start` (which must be `</`).
+priv fn parse_end_tag_at(b: [u8], start: u64) -> Option<ParsedEndTag> {
+    let n = b.len()
+    if start + 1u64 >= n || b[start] != '<' || b[start + 1u64] != '/' { return .None }
+    let i = start + 2u64
+    while i < n && is_ascii_ws(b[i]) { i += 1u64 }
+    let ns = i
+    while i < n && is_tag_name_byte(b[i]) { i += 1u64 }
+    if i == ns { return .None }
+    let name = to_lower_slice(b, ns, i)
+    let gt = std.bytes.find_byte(b, i, n, '>')
+    let end = if gt < n { gt + 1u64 } else { n }
+    .Some(ParsedEndTag { name, end })
+}
+
+priv fn tag_attr_raw(tag: ParsedTag, name: str) -> Option<str> {
+    let i = 0u64
+    while i < tag.attrs.len() {
+        if tag.attrs[i].name == name {
+            if tag.attrs[i].has_value { return .Some(tag.attrs[i].value.clone()) }
+            return .Some("".clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---- Dangerous URL / style detection ---------------------------------------
+
+/// True when `raw` (possibly HTML-entity encoded and whitespace obfuscated) resolves to a
+/// dangerous URL scheme such as `javascript:`, `vbscript:`, or `data:text/html`.
+pub fn is_dangerous_url(raw: str) -> bool {
+    let decoded = decode_entities(raw)
+    let b: [u8] = decoded
+    let norm = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..b.len() {
+        if norm.len() >= 48u64 { break }
+        let c = b[i]
+        if c <= 32u8 || c == 127u8 { continue }
+        if c >= 'A' && c <= 'Z' {
+            norm.push_byte(c + 32u8)
+        } else if c < 128u8 {
+            norm.push_byte(c)
+        } else {
+            norm.push_byte(63u8)
+        }
+    }
+    let s = bytes_to_owned(norm)
+    if s.starts_with("javascript:") || s.starts_with("vbscript:") { return true }
+    if s.starts_with("data:text/html") || s.starts_with("data:image/svg+xml") { return true }
+    if s.starts_with("data:application/xhtml+xml") { return true }
+    false
+}
+
+priv fn is_dangerous_style(raw: str) -> bool {
+    let decoded = decode_entities(raw)
+    let lower = std.text.ascii_lower_str(decoded)
+    if lower.contains("javascript:") || lower.contains("vbscript:") { return true }
+    if lower.contains("expression(") { return true }
+    false
+}
+
+// ============================================================================
+// HTML Sanitizer
+// ============================================================================
+
+priv fn is_void_html_tag(name: str) -> bool {
+    match name {
+        "area" | "base" | "br" | "col" | "embed" | "frame" | "hr" | "img" | "input" | "link"
+        | "meta" | "param" | "source" | "track" | "wbr" => true
+        _ => false
+    }
+}
+
+priv fn is_always_dropped_tag(name: str) -> bool {
+    match name {
+        "base" | "meta" | "link" | "iframe" | "frame" | "frameset" | "object" | "embed"
+        | "applet" | "param" | "template" | "svg" | "math" | "noscript" => true
+        _ => false
+    }
+}
+
+priv fn is_dropped_container_tag(name: str) -> bool {
+    match name {
+        "iframe" | "frameset" | "object" | "applet" | "template" | "svg" | "math" | "noscript" => true
+        _ => false
+    }
+}
+
+priv fn is_event_attr_name(name: str) -> bool {
+    if name.len() <= 2u64 || !name.starts_with("on") { return false }
+    let c = name.byte(2u64)
+    is_ascii_alpha(c)
+}
+
+priv fn is_url_attr_name(name: str) -> bool {
+    match name {
+        "href" | "src" | "xlink:href" | "action" | "formaction" | "poster" | "background"
+        | "cite" | "data" | "longdesc" | "manifest" | "codebase" | "classid" | "archive"
+        | "profile" | "srcset" | "ping" => true
+        _ => false
+    }
+}
+
+priv fn write_escaped_attr_value(mut out: std.bytes.Bytes, v: str) {
+    let b: [u8] = v
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '"' {
+            out.push_str("&quot;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c != 0u8 {
+            out.push_byte(c)
+        }
+    }
+}
+
+priv fn write_sanitized_attrs(
+    mut out: std.bytes.Bytes, tag: ParsedTag, allow_scripts: bool,
+) {
+    let i = 0u64
+    while i < tag.attrs.len() {
+        let aname = tag.attrs[i].name.clone()
+        let aval = tag.attrs[i].value.clone()
+        let has_value = tag.attrs[i].has_value
+        let keep = true
+        if !allow_scripts && is_event_attr_name(aname.clone()) { keep = false }
+        if aname == "srcdoc" { keep = false }
+        if has_value && is_url_attr_name(aname.clone()) && is_dangerous_url(aval.clone()) {
+            keep = false
+        }
+        if has_value && aname == "style" && is_dangerous_style(aval.clone()) {
+            keep = false
+        }
+        if keep {
+            out.push_byte(' ')
+            out.push_str(aname)
+            if has_value {
+                out.push_byte('=')
+                out.push_byte('"')
+                write_escaped_attr_value(mut out, aval)
+                out.push_byte('"')
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Sanitizes extension HTML for safe native/web sandbox consumption.
+///
+/// - When `allow_scripts` is `false`, `<script>` elements (including contents) and `on*` event
+///   handler attributes are removed.
+/// - `javascript:`, `vbscript:`, `data:text/html`, and `data:image/svg+xml` URLs are removed from
+///   URL attributes regardless of `allow_scripts`.
+/// - Comments, `srcdoc`, `iframe`, `frame`, `frameset`, `object`, `embed`, `applet`, `base`,
+///   `meta`, `link`, `param`, `template`, `svg`, `math`, and `noscript` are always dropped.
+/// - Remaining attribute values are re-quoted with `"`/`<` escaped.
+pub fn sanitize_html(raw_html: str, allow_scripts: bool) -> str {
+    let b: [u8] = raw_html
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let c = b[i]
+        if c != '<' {
+            if c != 0u8 { out.push_byte(c) }
+            i += 1u64
+            continue
+        }
+        // HTML comments are stripped.
+        if starts_with_ascii(b, i, n, "<!--") {
+            match find_pat(b, i + 4u64, n, "-->") {
+                .Some(end) => { i = end + 3u64 }
+                .None => { i = n }
+            }
+            continue
+        }
+        // Doctype / bogus comment / processing instruction.
+        if i + 1u64 < n && (b[i + 1u64] == '!' || b[i + 1u64] == '?') {
+            let gt = std.bytes.find_byte(b, i + 2u64, n, '>')
+            i = if gt < n { gt + 1u64 } else { n }
+            continue
+        }
+        // End tag.
+        if i + 1u64 < n && b[i + 1u64] == '/' {
+            match parse_end_tag_at(b, i) {
+                .Some(et) => {
+                    i = et.end
+                    let name = et.name.clone()
+                    if name.is_empty() { continue }
+                    if name == "script" && !allow_scripts { continue }
+                    if is_always_dropped_tag(name.clone()) { continue }
+                    out.push_str("</")
+                    out.push_str(name)
+                    out.push_byte('>')
+                }
+                .None => {
+                    out.push_byte('<')
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        // Start tag.
+        match parse_tag_at(b, i) {
+            .None => {
+                out.push_byte('<')
+                i += 1u64
+            }
+            .Some(tag) => {
+                let next = tag.end
+                let name = tag.name.clone()
+                if name == "script" && !allow_scripts {
+                    if tag.self_closing {
+                        i = next
+                    } else {
+                        match find_close_tag_ci(b, next, n, "script") {
+                            .Some((_cs, after)) => { i = after }
+                            .None => { i = n }
+                        }
+                    }
+                    continue
+                }
+                if is_always_dropped_tag(name.clone()) {
+                    if is_dropped_container_tag(name.clone()) && !tag.self_closing
+                        && !is_void_html_tag(name.clone()) {
+                        match find_close_tag_ci(b, next, n, name) {
+                            .Some((_cs, after)) => { i = after }
+                            .None => { i = n }
+                        }
+                    } else {
+                        i = next
+                    }
+                    continue
+                }
+                // Raw text elements: copy their body verbatim up to the matching close tag.
+                if name == "script" || name == "style" {
+                    out.push_byte('<')
+                    out.push_str(name.clone())
+                    write_sanitized_attrs(mut out, tag, allow_scripts)
+                    out.push_byte('>')
+                    match find_close_tag_ci(b, next, n, name.clone()) {
+                        .Some((cs, after)) => {
+                            out.push_bytes(b[next..cs])
+                            out.push_str("</")
+                            out.push_str(name)
+                            out.push_byte('>')
+                            i = after
+                        }
+                        .None => {
+                            out.push_bytes(b[next..n])
+                            i = n
+                        }
+                    }
+                    continue
+                }
+                out.push_byte('<')
+                out.push_str(name)
+                write_sanitized_attrs(mut out, tag, allow_scripts)
+                if tag.self_closing { out.push_str(" /") }
+                out.push_byte('>')
+                i = next
+            }
+        }
+    }
+    bytes_to_owned(out)
+}
+
+// ============================================================================
+// Local resource URI sandbox
+// ============================================================================
+
+priv fn replace_backslashes(s: str) -> str {
+    let b: [u8] = s
+    let has_bs = false
+    for i in 0u64..b.len() {
+        if b[i] == 92u8 {
+            has_bs = true
+            break
+        }
+    }
+    if !has_bs { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        if b[i] == 92u8 { out.push_byte(47u8) } else { out.push_byte(b[i]) }
+    }
+    bytes_to_owned(out)
+}
+
+priv fn is_windows_like_path(p: str) -> bool {
+    let b: [u8] = p
+    if b.len() >= 2u64 && b[1u64] == ':' && is_ascii_alpha(b[0u64]) { return true }
+    b.len() >= 2u64 && b[0u64] == '/' && b[1u64] == '/'
+}
+
+priv fn is_absolute_local_path(p: str) -> bool {
+    let b: [u8] = p
+    if b.len() == 0u64 { return false }
+    if b[0u64] == '/' { return true }
+    b.len() >= 3u64 && is_ascii_alpha(b[0u64]) && b[1u64] == ':' && b[2u64] == '/'
+}
+
+/// Decodes `%XX` escapes in a single path segment for traversal inspection.
+priv fn percent_decode_segment(seg: str) -> str {
+    let b: [u8] = seg
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let c = b[i]
+        if c == '%' && i + 2u64 < n {
+            let h1 = hex_digit_value(b[i + 1u64])
+            let h2 = hex_digit_value(b[i + 2u64])
+            if h1 != 255u8 && h2 != 255u8 {
+                out.push_byte((h1 << 4u8) | h2)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    bytes_to_owned(out)
+}
+
+/// Rejects `..` segments, percent-encoded `..` segments, and encoded path separators.
+priv fn has_traversal_segment(slashed: str) -> bool {
+    let b: [u8] = slashed
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        while i < n && b[i] == '/' { i += 1u64 }
+        let start = i
+        while i < n && b[i] != '/' { i += 1u64 }
+        if i > start {
+            let seg = slice_owned(b, start, i)
+            if seg == ".." { return true }
+            if seg.contains("%") {
+                let dec = percent_decode_segment(seg)
+                if dec == ".." || dec.contains("/") || dec.contains("\\") { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Collapses separators, `.` segments, and duplicate slashes in an already traversal-free path.
+priv fn collapse_local_path(slashed: str) -> str {
+    let b: [u8] = slashed
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let tail_slash = true
+    let i = 0u64
+    if n >= 2u64 && b[1u64] == ':' && is_ascii_alpha(b[0u64]) {
+        out.push_byte(b[0u64])
+        out.push_byte(':')
+        tail_slash = false
+        i = 2u64
+    } else if n >= 2u64 && b[0u64] == '/' && b[1u64] == '/' {
+        out.push_str("//")
+        i = 2u64
+    } else if n >= 1u64 && b[0u64] == '/' {
+        out.push_byte('/')
+        i = 1u64
+    }
+    while i < n {
+        while i < n && b[i] == '/' { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && b[i] != '/' { i += 1u64 }
+        let seg = slice_owned(b, start, i)
+        if seg == "." || seg == ".." { continue }
+        if out.len() > 0u64 && !tail_slash {
+            out.push_byte('/')
+        }
+        out.push_str(seg)
+        tail_slash = false
+    }
+    if out.len() == 0u64 { out.push_byte('/') }
+    bytes_to_owned(out)
+}
+
+priv fn path_within_root(path: str, root: str) -> bool {
+    let ci = is_windows_like_path(path) || is_windows_like_path(root)
+    let p = if ci { std.text.ascii_lower_str(path) } else { path.clone() }
+    let r = if ci { std.text.ascii_lower_str(root) } else { root.clone() }
+    if p == r { return true }
+    if r == "/" { return p.starts_with("/") }
+    let prefix = if r.ends_with("/") { r.clone() } else { "${r}/" }
+    p.starts_with(prefix)
+}
+
+priv fn percent_encode_path(path: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let b: [u8] = path
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '.' || c == '_' || c == '~' || c == '/' || c == ':'
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4u8).to_u64()))
+            out.push_byte(hex.byte((c & 15u8).to_u64()))
+        }
+    }
+    bytes_to_owned(out)
+}
+
+/// Validates that `local_path` lies inside one of `allowed_roots` and converts it into a
+/// percent-encoded `aorta-webview-resource://local/...` URI.
+///
+/// Traversal segments (including percent-encoded `..` forms) are always rejected with
+/// `TraversalRejected`, even if they would resolve back inside a root. Prefix-confusable paths
+/// such as `/workspace-evil/x` are rejected for root `/workspace`.
+pub fn as_webview_uri(local_path: str, allowed_roots: [str]) -> Result<str, WebviewError> {
+    let raw = local_path.trim()
+    if raw.is_empty() {
+        return .Err(webview_err(.EmptyPath, "Local resource path is empty."))
+    }
+    if allowed_roots.len() == 0u64 {
+        return .Err(webview_err(.NoAllowedRoots, "No local resource roots are authorized."))
+    }
+    let rb: [u8] = raw
+    for i in 0u64..rb.len() {
+        if rb[i] < 32u8 || rb[i] == 127u8 {
+            return .Err(webview_err(.InvalidPath, "Local resource path contains control characters."))
+        }
+    }
+    let slashed = replace_backslashes(raw)
+    if has_traversal_segment(slashed.clone()) {
+        return .Err(webview_err(.TraversalRejected, "Local resource path contains parent-directory traversal."))
+    }
+    if !is_absolute_local_path(slashed.clone()) {
+        return .Err(webview_err(.InvalidPath, "Local resource path must be absolute."))
+    }
+    let norm = collapse_local_path(slashed)
+    let matched = false
+    for r in 0u64..allowed_roots.len() {
+        let root_raw = allowed_roots[r].trim()
+        if root_raw.is_empty() { continue }
+        let root_slashed = replace_backslashes(root_raw)
+        if has_traversal_segment(root_slashed.clone()) { continue }
+        if !is_absolute_local_path(root_slashed.clone()) { continue }
+        let root_norm = collapse_local_path(root_slashed)
+        if path_within_root(norm.clone(), root_norm) {
+            matched = true
+            break
+        }
+    }
+    if !matched {
+        return .Err(webview_err(.ResourceOutsideRoot, "Local resource \"$raw\" is outside every authorized root."))
+    }
+    let encoded = percent_encode_path(norm)
+    let uri = if encoded.starts_with("/") {
+        "${WEBVIEW_URI_PREFIX}${encoded}"
+    } else {
+        "${WEBVIEW_URI_PREFIX}/${encoded}"
+    }
+    .Ok(uri)
+}
+
+// ============================================================================
+// Native HTML-to-structured-blocks renderer
+// ============================================================================
+
+/// Block kinds produced by `parse_html_blocks`.
+@derive(Copy, Eq, Show)
+pub enum HtmlBlockKind {
+    Heading
+    Paragraph
+    List
+    ListItem
+    CodeBlock
+    Link
+    Button
+    Table
+    Divider
+    Quote
+    Image
+}
+
+pub fn HtmlBlockKind.as_str(k: HtmlBlockKind) -> str {
+    match k {
+        .Heading => "heading"
+        .Paragraph => "paragraph"
+        .List => "list"
+        .ListItem => "listItem"
+        .CodeBlock => "codeBlock"
+        .Link => "link"
+        .Button => "button"
+        .Table => "table"
+        .Divider => "divider"
+        .Quote => "quote"
+        .Image => "image"
+    }
+}
+
+/// A styled inline text run inside a block.
+@derive(Eq, Show)
+pub struct HtmlSpan {
+    pub text: str = ""
+    pub bold: bool = false
+    pub italic: bool = false
+    pub code: bool = false
+    /// Non-empty when the span is an inline `<a href="...">`.
+    pub href: str = ""
+    /// Non-empty when the span sits inside a `<button data-cmd="...">`.
+    pub command: str = ""
+}
+
+/// One cell of a parsed table row.
+@derive(Eq, Show)
+pub struct HtmlTableCell {
+    pub header: bool = false
+    pub text: str = ""
+    pub spans: Vec<HtmlSpan> = []
+}
+
+/// One row of a parsed table.
+@derive(Eq, Show)
+pub struct HtmlTableRow {
+    pub header: bool = false
+    pub cells: Vec<HtmlTableCell> = []
+}
+
+/// A single native render block. Flat fields carry the payload for each `kind`:
+/// - `Heading`: `level` 1..6, `text`, `spans`
+/// - `Paragraph` / `Quote`: `text`, `spans`
+/// - `List`: `ordered`
+/// - `ListItem`: `text`, `spans`, `ordered`, `ordinal` (1-based for ordered lists)
+/// - `CodeBlock`: `text`, `lang`
+/// - `Link`: `text`, `spans`, `href`
+/// - `Button`: `text`, `spans`, `command`
+/// - `Table`: `rows`
+/// - `Divider`: no payload
+/// - `Image`: `src`, `alt`
+@derive(Eq, Show)
+pub struct HtmlBlock {
+    pub kind: HtmlBlockKind
+    pub text: str = ""
+    pub level: u8 = 0
+    pub ordered: bool = false
+    pub ordinal: u64 = 0
+    pub spans: Vec<HtmlSpan> = []
+    pub href: str = ""
+    pub command: str = ""
+    pub src: str = ""
+    pub alt: str = ""
+    pub lang: str = ""
+    pub rows: Vec<HtmlTableRow> = []
+}
+
+@derive(Copy, Eq)
+priv struct ListState {
+    ordered: bool
+    next_index: u64
+}
+
+@derive(Eq)
+priv struct HtmlParser {
+    out: Vec<HtmlBlock>
+    text: str
+    spans: Vec<HtmlSpan>
+    bold: u64
+    italic: u64
+    code: u64
+    href: str
+    button_cmd: str
+    in_button: bool
+    heading: u8
+    in_quote: bool
+    in_li: bool
+    li_ordered: bool
+    li_ordinal: u64
+    lists: Vec<ListState>
+    in_table: bool
+    rows: Vec<HtmlTableRow>
+    row_cells: Vec<HtmlTableCell>
+    row_header: bool
+    in_cell: bool
+    cell_header: bool
+    in_pre: bool
+    pre_text: str
+    pre_lang: str
+    standalone_link: bool
+    standalone_href: str
+}
+
+priv fn new_html_parser() -> HtmlParser {
+    HtmlParser {
+        out: []
+        text: ""
+        spans: []
+        bold: 0u64
+        italic: 0u64
+        code: 0u64
+        href: ""
+        button_cmd: ""
+        in_button: false
+        heading: 0u8
+        in_quote: false
+        in_li: false
+        li_ordered: false
+        li_ordinal: 0u64
+        lists: []
+        in_table: false
+        rows: []
+        row_cells: []
+        row_header: false
+        in_cell: false
+        cell_header: false
+        in_pre: false
+        pre_text: ""
+        pre_lang: ""
+        standalone_link: false
+        standalone_href: ""
+    }
+}
+
+priv fn trim_end_ws_str(s: str) -> str {
+    let b: [u8] = s
+    let end = b.len()
+    while end > 0u64 && is_ascii_ws(b[end - 1u64]) {
+        end -= 1u64
+    }
+    if end == 0u64 { return "" }
+    if end == b.len() { return s.clone() }
+    s[0u64..end].clone()
+}
+
+priv fn collapse_ws(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pending_space = false
+    for i in 0u64..n {
+        let c = b[i]
+        if is_ascii_ws(c) {
+            pending_space = true
+        } else {
+            if pending_space {
+                out.push_byte(' ')
+                pending_space = false
+            }
+            out.push_byte(c)
+        }
+    }
+    if pending_space { out.push_byte(' ') }
+    bytes_to_owned(out)
+}
+
+priv fn push_span_text(mut p: HtmlParser, chunk: str) {
+    if chunk.is_empty() { return }
+    let is_bold = p.bold > 0u64
+    let is_italic = p.italic > 0u64
+    let is_code = p.code > 0u64
+    let h = p.href.clone()
+    let cmd = if p.in_button { p.button_cmd.clone() } else { "" }
+    if p.spans.len() > 0u64 {
+        let last = p.spans.len() - 1u64
+        if p.spans[last].bold == is_bold && p.spans[last].italic == is_italic
+            && p.spans[last].code == is_code && p.spans[last].href == h
+            && p.spans[last].command == cmd {
+            p.spans[last].text.push(chunk.clone())
+            p.text.push(chunk)
+            return
+        }
+    }
+    p.spans.push(HtmlSpan {
+        text: chunk.clone()
+        bold: is_bold
+        italic: is_italic
+        code: is_code
+        href: h
+        command: cmd
+    })
+    p.text.push(chunk)
+}
+
+priv fn append_text_chunk(mut p: HtmlParser, raw_chunk: str) {
+    let chunk = collapse_ws(raw_chunk)
+    if chunk.is_empty() { return }
+    let add = chunk.clone()
+    if p.text.is_empty() || p.text.ends_with(" ") {
+        if add.starts_with(" ") {
+            add = add[1u64..add.len()].clone()
+        }
+    }
+    if add.is_empty() { return }
+    push_span_text(mut p, add)
+}
+
+priv fn finish_spans(spans: Vec<HtmlSpan>) -> Vec<HtmlSpan> {
+    let out: Vec<HtmlSpan> = []
+    for i in 0u64..spans.len() {
+        if spans[i].text.is_empty() { continue }
+        out.push(spans[i].clone())
+    }
+    let pos = out.len()
+    while pos > 0u64 {
+        let trimmed = trim_end_ws_str(out[pos - 1u64].text.clone())
+        if trimmed.is_empty() {
+            let _removed = out.try_remove(pos - 1u64)
+            pos -= 1u64
+        } else {
+            out[pos - 1u64].text = trimmed
+            break
+        }
+    }
+    out
+}
+
+priv fn reset_inline_buffers(mut p: HtmlParser) {
+    p.text = ""
+    p.spans = []
+}
+
+priv fn reset_inline_styles(mut p: HtmlParser) {
+    p.bold = 0u64
+    p.italic = 0u64
+    p.code = 0u64
+    p.href = ""
+}
+
+priv fn in_plain_context(p: HtmlParser) -> bool {
+    !p.in_pre && !p.in_table && !p.in_cell && !p.in_li && !p.in_quote && !p.in_button
+        && p.heading == 0u8 && !p.standalone_link
+}
+
+priv fn flush_paragraph(mut p: HtmlParser) {
+    if !in_plain_context(p) { return }
+    let txt = p.text.trim()
+    if txt.is_empty() {
+        reset_inline_buffers(mut p)
+        return
+    }
+    let spans = finish_spans(p.spans.clone())
+    p.out.push(HtmlBlock { kind: .Paragraph, text: txt, spans })
+    reset_inline_buffers(mut p)
+}
+
+priv fn flush_heading(mut p: HtmlParser) {
+    let level = p.heading
+    if level == 0u8 { return }
+    p.heading = 0u8
+    let txt = p.text.trim()
+    if !txt.is_empty() {
+        let spans = finish_spans(p.spans.clone())
+        p.out.push(HtmlBlock { kind: .Heading, text: txt, level, spans })
+    }
+    reset_inline_buffers(mut p)
+}
+
+priv fn flush_list_item(mut p: HtmlParser) {
+    if !p.in_li { return }
+    p.in_li = false
+    let txt = p.text.trim()
+    if !txt.is_empty() {
+        let spans = finish_spans(p.spans.clone())
+        p.out.push(HtmlBlock {
+            kind: .ListItem
+            text: txt
+            ordered: p.li_ordered
+            ordinal: p.li_ordinal
+            spans
+        })
+    }
+    reset_inline_buffers(mut p)
+}
+
+priv fn flush_quote(mut p: HtmlParser) {
+    if !p.in_quote { return }
+    p.in_quote = false
+    let txt = p.text.trim()
+    if !txt.is_empty() {
+        let spans = finish_spans(p.spans.clone())
+        p.out.push(HtmlBlock { kind: .Quote, text: txt, spans })
+    }
+    reset_inline_buffers(mut p)
+}
+
+priv fn flush_button(mut p: HtmlParser) {
+    if !p.in_button { return }
+    p.in_button = false
+    let txt = p.text.trim()
+    let spans = finish_spans(p.spans.clone())
+    let cmd = p.button_cmd.clone()
+    p.out.push(HtmlBlock { kind: .Button, text: txt, spans, command: cmd })
+    p.button_cmd = ""
+    reset_inline_buffers(mut p)
+}
+
+priv fn flush_link(mut p: HtmlParser) {
+    if !p.standalone_link { return }
+    p.standalone_link = false
+    let txt = p.text.trim()
+    let href = p.standalone_href.clone()
+    p.standalone_href = ""
+    p.href = ""
+    if !txt.is_empty() {
+        let spans = finish_spans(p.spans.clone())
+        p.out.push(HtmlBlock { kind: .Link, text: txt, spans, href })
+    }
+    reset_inline_buffers(mut p)
+}
+
+priv fn finish_cell(mut p: HtmlParser) {
+    if !p.in_cell { return }
+    let txt = p.text.trim()
+    let spans = finish_spans(p.spans.clone())
+    p.row_cells.push(HtmlTableCell { header: p.cell_header, text: txt, spans })
+    p.in_cell = false
+    p.cell_header = false
+    reset_inline_buffers(mut p)
+    reset_inline_styles(mut p)
+}
+
+priv fn finish_row(mut p: HtmlParser) {
+    if p.in_cell { finish_cell(mut p) }
+    if p.row_cells.len() > 0u64 || p.row_header {
+        let cells = p.row_cells.clone()
+        p.rows.push(HtmlTableRow { header: p.row_header, cells })
+    }
+    p.row_cells = []
+    p.row_header = false
+}
+
+priv fn normalize_pre_text(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let c = b[i]
+        if c == 13u8 {
+            out.push_byte(10u8)
+            if i + 1u64 < n && b[i + 1u64] == 10u8 { i += 2u64 } else { i += 1u64 }
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    let norm = bytes_to_owned(out)
+    let start = 0u64
+    if norm.starts_with("\n") { start = 1u64 }
+    let sliced = if start == 0u64 { norm } else { norm[start..norm.len()].clone() }
+    trim_end_ws_str(sliced)
+}
+
+priv fn normalize_pre_text_keep_leading(s: str) -> str {
+    // `normalize_pre_text` trims trailing whitespace; leading indentation on the first line stays.
+    normalize_pre_text(s)
+}
+
+priv fn flush_code_block(mut p: HtmlParser) {
+    if !p.in_pre { return }
+    p.in_pre = false
+    let txt = normalize_pre_text_keep_leading(p.pre_text.clone())
+    let lang = p.pre_lang.trim().clone()
+    p.pre_text = ""
+    p.pre_lang = ""
+    p.out.push(HtmlBlock { kind: .CodeBlock, text: txt, lang })
+}
+
+priv fn extract_lang_from_class(class_val: str) -> str {
+    let b: [u8] = class_val
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        while i < n && is_ascii_ws(b[i]) { i += 1u64 }
+        let start = i
+        while i < n && !is_ascii_ws(b[i]) { i += 1u64 }
+        if i > start {
+            let token = slice_owned(b, start, i)
+            if token.starts_with("language-") {
+                return token[9u64..token.len()].clone()
+            }
+            if token.starts_with("lang-") {
+                return token[5u64..token.len()].clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn heading_level(name: str) -> u8 {
+    match name {
+        "h1" => 1u8
+        "h2" => 2u8
+        "h3" => 3u8
+        "h4" => 4u8
+        "h5" => 5u8
+        "h6" => 6u8
+        _ => 0u8
+    }
+}
+
+priv fn is_skip_content_tag(name: str) -> bool {
+    match name {
+        "script" | "style" | "head" | "title" | "svg" | "template" | "noscript" | "textarea"
+        | "iframe" | "object" => true
+        _ => false
+    }
+}
+
+priv fn emit_list_marker(mut p: HtmlParser, ordered: bool) {
+    p.out.push(HtmlBlock { kind: .List, ordered })
+}
+
+priv fn handle_start_tag(mut p: HtmlParser, tag: ParsedTag) {
+    let name = tag.name.clone()
+    if p.in_pre {
+        if name == "code" {
+            match tag_attr_raw(tag, "class") {
+                .Some(v) => {
+                    let lang = extract_lang_from_class(decode_entities(v))
+                    if !lang.is_empty() { p.pre_lang = lang }
+                }
+                .None => { }
+            }
+        } else if name == "br" {
+            p.pre_text.push("\n")
+        }
+        return
+    }
+    if name == "br" {
+        if p.in_table && !p.in_cell { return }
+        push_span_text(mut p, "\n")
+        return
+    }
+    let lvl = heading_level(name.clone())
+    if lvl > 0u8 {
+        if in_plain_context(p) || p.heading != 0u8 {
+            flush_paragraph(mut p)
+            if p.heading != 0u8 { flush_heading(mut p) }
+            p.heading = lvl
+        } else {
+            // Headings nested inside list items / quotes / cells just contribute inline text.
+            flush_paragraph(mut p)
+        }
+        return
+    }
+    if name == "p" {
+        flush_paragraph(mut p)
+        return
+    }
+    if name == "div" || name == "section" || name == "article" || name == "main"
+        || name == "header" || name == "footer" || name == "aside" || name == "nav"
+        || name == "figure" || name == "figcaption" || name == "details" || name == "summary" {
+        flush_paragraph(mut p)
+        return
+    }
+    if name == "ul" || name == "ol" {
+        if p.in_li { flush_list_item(mut p) }
+        flush_paragraph(mut p)
+        let ordered = name == "ol"
+        p.lists.push(ListState { ordered, next_index: 1u64 })
+        emit_list_marker(mut p, ordered)
+        return
+    }
+    if name == "li" {
+        if p.in_li { flush_list_item(mut p) }
+        flush_paragraph(mut p)
+        let ordered = false
+        let ordinal = 0u64
+        if p.lists.len() > 0u64 {
+            let top = p.lists.len() - 1u64
+            ordered = p.lists[top].ordered
+            if ordered {
+                ordinal = p.lists[top].next_index
+                p.lists[top].next_index += 1u64
+            }
+        }
+        p.in_li = true
+        p.li_ordered = ordered
+        p.li_ordinal = ordinal
+        reset_inline_buffers(mut p)
+        reset_inline_styles(mut p)
+        return
+    }
+    if name == "blockquote" {
+        flush_paragraph(mut p)
+        p.in_quote = true
+        reset_inline_buffers(mut p)
+        return
+    }
+    if name == "pre" {
+        flush_paragraph(mut p)
+        p.in_pre = true
+        p.pre_text = ""
+        p.pre_lang = ""
+        match tag_attr_raw(tag, "data-lang") {
+            .Some(v) => {
+                let l = decode_entities(v).trim().clone()
+                if !l.is_empty() { p.pre_lang = l }
+            }
+            .None => { }
+        }
+        match tag_attr_raw(tag, "class") {
+            .Some(v) => {
+                let l = extract_lang_from_class(decode_entities(v))
+                if !l.is_empty() && p.pre_lang.is_empty() { p.pre_lang = l }
+            }
+            .None => { }
+        }
+        return
+    }
+    if name == "code" {
+        p.code += 1u64
+        return
+    }
+    if name == "strong" || name == "b" {
+        p.bold += 1u64
+        return
+    }
+    if name == "em" || name == "i" {
+        p.italic += 1u64
+        return
+    }
+    if name == "a" {
+        let href = ""
+        match tag_attr_raw(tag, "href") {
+            .Some(v) => {
+                let d = decode_entities(v).trim().clone()
+                if !d.is_empty() && !is_dangerous_url(d.clone()) {
+                    href = d
+                }
+            }
+            .None => { }
+        }
+        let standalone = in_plain_context(p) && href.len() > 0u64 && p.text.trim().is_empty()
+        if standalone {
+            reset_inline_buffers(mut p)
+            p.standalone_link = true
+            p.standalone_href = href.clone()
+        }
+        p.href = href
+        return
+    }
+    if name == "button" {
+        flush_paragraph(mut p)
+        if p.in_li { flush_list_item(mut p) }
+        reset_inline_buffers(mut p)
+        p.in_button = true
+        p.button_cmd = ""
+        match tag_attr_raw(tag, "data-cmd") {
+            .Some(v) => { p.button_cmd = decode_entities(v).trim().clone() }
+            .None => { }
+        }
+        return
+    }
+    if name == "table" {
+        flush_paragraph(mut p)
+        reset_inline_buffers(mut p)
+        p.in_table = true
+        p.rows = []
+        p.row_cells = []
+        p.row_header = false
+        p.in_cell = false
+        p.cell_header = false
+        return
+    }
+    if name == "tr" {
+        if p.in_table {
+            finish_row(mut p)
+        }
+        return
+    }
+    if name == "td" || name == "th" {
+        if p.in_table {
+            if p.in_cell { finish_cell(mut p) }
+            reset_inline_buffers(mut p)
+            reset_inline_styles(mut p)
+            p.in_cell = true
+            p.cell_header = name == "th"
+            if p.cell_header { p.row_header = true }
+        }
+        return
+    }
+    if name == "hr" {
+        flush_paragraph(mut p)
+        p.out.push(HtmlBlock { kind: .Divider })
+        return
+    }
+    if name == "img" {
+        flush_paragraph(mut p)
+        let src = ""
+        let alt = ""
+        match tag_attr_raw(tag.clone(), "src") {
+            .Some(v) => {
+                let d = decode_entities(v).trim().clone()
+                if !d.is_empty() && !is_dangerous_url(d.clone()) { src = d }
+            }
+            .None => { }
+        }
+        match tag_attr_raw(tag, "alt") {
+            .Some(v) => { alt = decode_entities(v) }
+            .None => { }
+        }
+        if !src.is_empty() {
+            p.out.push(HtmlBlock { kind: .Image, src, alt })
+        }
+        return
+    }
+}
+
+priv fn handle_end_tag(mut p: HtmlParser, name: str) {
+    if p.in_pre {
+        if name == "pre" { flush_code_block(mut p) }
+        return
+    }
+    let lvl = heading_level(name.clone())
+    if lvl > 0u8 {
+        if p.heading == lvl { flush_heading(mut p) }
+        return
+    }
+    if name == "p" {
+        if in_plain_context(p) && p.heading == 0u8 {
+            flush_paragraph(mut p)
+        }
+        return
+    }
+    if name == "li" {
+        if p.in_li { flush_list_item(mut p) }
+        return
+    }
+    if name == "ul" || name == "ol" {
+        if p.in_li { flush_list_item(mut p) }
+        if p.lists.len() > 0u64 {
+            let _popped = p.lists.try_remove(p.lists.len() - 1u64)
+        }
+        return
+    }
+    if name == "blockquote" {
+        if p.in_quote { flush_quote(mut p) }
+        return
+    }
+    if name == "pre" {
+        flush_code_block(mut p)
+        return
+    }
+    if name == "code" {
+        if p.code > 0u64 { p.code -= 1u64 }
+        return
+    }
+    if name == "strong" || name == "b" {
+        if p.bold > 0u64 { p.bold -= 1u64 }
+        return
+    }
+    if name == "em" || name == "i" {
+        if p.italic > 0u64 { p.italic -= 1u64 }
+        return
+    }
+    if name == "a" {
+        if p.standalone_link {
+            flush_link(mut p)
+        } else {
+            p.href = ""
+        }
+        return
+    }
+    if name == "button" {
+        if p.in_button { flush_button(mut p) }
+        return
+    }
+    if name == "table" {
+        if p.in_table {
+            finish_row(mut p)
+            let rows = p.rows.clone()
+            if rows.len() > 0u64 {
+                p.out.push(HtmlBlock { kind: .Table, rows })
+            }
+            p.rows = []
+            p.row_cells = []
+            p.row_header = false
+            p.in_table = false
+            p.in_cell = false
+            p.cell_header = false
+            reset_inline_buffers(mut p)
+            reset_inline_styles(mut p)
+        }
+        return
+    }
+    if name == "tr" {
+        if p.in_table { finish_row(mut p) }
+        return
+    }
+    if name == "td" || name == "th" {
+        if p.in_cell { finish_cell(mut p) }
+        return
+    }
+    if name == "div" || name == "section" || name == "article" || name == "main"
+        || name == "header" || name == "footer" || name == "aside" || name == "nav"
+        || name == "figure" || name == "figcaption" || name == "body" || name == "html" {
+        flush_paragraph(mut p)
+        return
+    }
+}
+
+priv fn handle_text_slice(mut p: HtmlParser, b: [u8], start: u64, end: u64) {
+    if start >= end { return }
+    if p.in_pre {
+        let decoded = decode_entities_range(b, start, end)
+        p.pre_text.push(decoded)
+        return
+    }
+    if p.in_table && !p.in_cell { return }
+    let decoded = decode_entities_range(b, start, end)
+    append_text_chunk(mut p, decoded)
+}
+
+priv fn finish_html_parser(mut p: HtmlParser) {
+    if p.in_table {
+        finish_row(mut p)
+        let rows = p.rows.clone()
+        if rows.len() > 0u64 {
+            p.out.push(HtmlBlock { kind: .Table, rows })
+        }
+        p.rows = []
+        p.row_cells = []
+        p.row_header = false
+        p.in_table = false
+        p.in_cell = false
+        p.cell_header = false
+        reset_inline_buffers(mut p)
+        reset_inline_styles(mut p)
+    }
+    if p.in_cell { finish_cell(mut p) }
+    if p.in_button { flush_button(mut p) }
+    if p.in_li { flush_list_item(mut p) }
+    if p.in_quote { flush_quote(mut p) }
+    if p.heading != 0u8 { flush_heading(mut p) }
+    if p.standalone_link { flush_link(mut p) }
+    flush_paragraph(mut p)
+}
+
+/// Parses extension HTML into a flat list of native render blocks (`Vec<HtmlBlock>`).
+///
+/// Supports `<h1>`-`<h6>`, `<p>`, inline `<strong>`/`<b>`, `<em>`/`<i>`, `<code>`, `<a href>`,
+/// `<ul>`/`<ol>`/`<li>`, `<pre>`/`<code>` (with `language-*` / `data-lang` hints),
+/// `<blockquote>`, `<button data-cmd>`, `<table>`/`<tr>`/`<th>`/`<td>`, `<hr>`, `<img>`, and
+/// `<br>`. Scripts, styles, `<head>`, `<svg>`, and embedded documents are skipped, HTML entities
+/// are decoded, and `javascript:` URLs are dropped defensively.
+pub fn parse_html_blocks(html: str) -> Vec<HtmlBlock> {
+    let p = new_html_parser()
+    let b: [u8] = html
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        let c = b[i]
+        if c != '<' {
+            let start = i
+            let lt = std.bytes.find_byte(b, i, n, '<')
+            let end = if lt < n { lt } else { n }
+            handle_text_slice(mut p, b, start, end)
+            i = end
+            continue
+        }
+        if starts_with_ascii(b, i, n, "<!--") {
+            match find_pat(b, i + 4u64, n, "-->") {
+                .Some(end) => { i = end + 3u64 }
+                .None => { i = n }
+            }
+            continue
+        }
+        if i + 1u64 < n && (b[i + 1u64] == '!' || b[i + 1u64] == '?') {
+            let gt = std.bytes.find_byte(b, i + 2u64, n, '>')
+            i = if gt < n { gt + 1u64 } else { n }
+            continue
+        }
+        if i + 1u64 < n && b[i + 1u64] == '/' {
+            match parse_end_tag_at(b, i) {
+                .Some(et) => {
+                    i = et.end
+                    handle_end_tag(mut p, et.name)
+                }
+                .None => {
+                    handle_text_slice(mut p, b, i, i + 1u64)
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        match parse_tag_at(b, i) {
+            .Some(tag) => {
+                let next = tag.end
+                let name = tag.name.clone()
+                if is_skip_content_tag(name.clone()) && !tag.self_closing {
+                    match find_close_tag_ci(b, next, n, name) {
+                        .Some((_cs, after)) => { i = after }
+                        .None => { i = n }
+                    }
+                    continue
+                }
+                if !tag.self_closing || is_void_html_tag(name.clone()) {
+                    handle_start_tag(mut p, tag)
+                }
+                i = next
+            }
+            .None => {
+                handle_text_slice(mut p, b, i, i + 1u64)
+                i += 1u64
+            }
+        }
+    }
+    finish_html_parser(mut p)
+    p.out.clone()
+}
+
+// ============================================================================
+// WebviewHost: panel, sidebar view, and custom editor lifecycle
+// ============================================================================
+
+priv fn valid_ident(s: str, max_len: u64) -> bool {
+    if s.is_empty() || s.len() > max_len { return false }
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = is_ascii_alpha(c) || is_ascii_digit(c) || c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn WebviewHost.new() -> WebviewHost {
+    WebviewHost {
+        panels: []
+        providers: []
+        custom_editors: []
+        next_message_id: 1u64
+    }
+}
+
+pub fn WebviewHost.len(h: WebviewHost) -> u64 {
+    h.panels.len()
+}
+
+pub fn WebviewHost.is_empty(h: WebviewHost) -> bool {
+    h.panels.is_empty()
+}
+
+priv fn WebviewHost.index_of_panel(h: WebviewHost, id: str) -> Option<u64> {
+    for i in 0u64..h.panels.len() {
+        if h.panels[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn WebviewHost.panel(h: WebviewHost, id: str) -> Option<WebviewPanel> {
+    match h.index_of_panel(id) {
+        .Some(i) => .Some(h.panels[i].clone())
+        .None => .None
+    }
+}
+
+pub fn WebviewHost.has_panel(h: WebviewHost, id: str) -> bool {
+    h.index_of_panel(id).is_some()
+}
+
+/// Creates a new webview panel in the host. Fails on invalid/duplicate ids or empty titles.
+pub fn WebviewHost.create_panel(
+    mut h: WebviewHost,
+    id: str,
+    view_type: str,
+    title: str,
+    kind: WebviewKind,
+    options: WebviewOptions,
+) -> WebviewPanel fails { WebviewError } {
+    if !valid_ident(id, MAX_ID_BYTES) {
+        fail webview_err(.InvalidId, "Invalid webview panel id \"$id\".")
+    }
+    if h.index_of_panel(id).is_some() {
+        fail webview_err(.DuplicateId, "A webview panel with id \"$id\" already exists.")
+    }
+    if !valid_ident(view_type, MAX_ID_BYTES) {
+        fail webview_err(.InvalidViewType, "Invalid webview view type \"$view_type\".")
+    }
+    let clean_title = title.trim()
+    if clean_title.is_empty() || clean_title.len() > MAX_TITLE_BYTES {
+        fail webview_err(.InvalidTitle, "Webview title must be 1..${MAX_TITLE_BYTES} bytes.")
+    }
+    let panel = WebviewPanel {
+        id: id.clone()
+        view_type: view_type.clone()
+        title: clean_title
+        kind
+        html: ""
+        visible: false
+        active: false
+        options: options.clone()
+        outbox: []
+        inbox: []
+        state_json: "{}"
+    }
+    h.panels.push(panel.clone())
+    panel
+}
+
+/// Convenience constructor for a `WebviewKind.Panel` webview.
+pub fn WebviewHost.create_webview_panel(
+    mut h: WebviewHost,
+    id: str,
+    view_type: str,
+    title: str,
+    options: WebviewOptions,
+) -> WebviewPanel fails { WebviewError } {
+    h.create_panel(id, view_type, title, .Panel, options)?
+}
+
+/// Convenience constructor for a `WebviewKind.SidebarView` webview.
+pub fn WebviewHost.create_sidebar_view(
+    mut h: WebviewHost,
+    id: str,
+    view_type: str,
+    title: str,
+    options: WebviewOptions,
+) -> WebviewPanel fails { WebviewError } {
+    h.create_panel(id, view_type, title, .SidebarView, options)?
+}
+
+/// Convenience constructor for a `WebviewKind.CustomEditor` webview.
+pub fn WebviewHost.create_custom_editor_panel(
+    mut h: WebviewHost,
+    id: str,
+    view_type: str,
+    title: str,
+    options: WebviewOptions,
+) -> WebviewPanel fails { WebviewError } {
+    h.create_panel(id, view_type, title, .CustomEditor, options)?
+}
+
+/// Registers a sidebar view provider backed by an existing `SidebarView` panel.
+pub fn WebviewHost.register_view_provider(
+    mut h: WebviewHost,
+    view_id: str,
+    title: str,
+    panel_id: str,
+) -> ViewProvider fails { WebviewError } {
+    if !valid_ident(view_id, MAX_ID_BYTES) {
+        fail webview_err(.InvalidId, "Invalid view provider id \"$view_id\".")
+    }
+    if h.view_provider(view_id).is_some() {
+        fail webview_err(.DuplicateView, "A view provider with id \"$view_id\" already exists.")
+    }
+    let idx = match h.index_of_panel(panel_id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$panel_id\" does not exist.")
+    }
+    if h.panels[idx].kind != .SidebarView {
+        fail webview_err(.InvalidKind, "View providers require a SidebarView panel.")
+    }
+    let clean_title = title.trim()
+    if clean_title.is_empty() || clean_title.len() > MAX_TITLE_BYTES {
+        fail webview_err(.InvalidTitle, "View provider title must be 1..${MAX_TITLE_BYTES} bytes.")
+    }
+    let vp = ViewProvider { view_id: view_id.clone(), title: clean_title, panel_id: panel_id.clone() }
+    h.providers.push(vp.clone())
+    vp
+}
+
+pub fn WebviewHost.view_provider(h: WebviewHost, view_id: str) -> Option<ViewProvider> {
+    for i in 0u64..h.providers.len() {
+        if h.providers[i].view_id == view_id { return .Some(h.providers[i].clone()) }
+    }
+    .None
+}
+
+pub fn WebviewHost.provider_for_panel(h: WebviewHost, panel_id: str) -> Option<ViewProvider> {
+    for i in 0u64..h.providers.len() {
+        if h.providers[i].panel_id == panel_id { return .Some(h.providers[i].clone()) }
+    }
+    .None
+}
+
+pub fn WebviewHost.provider_count(h: WebviewHost) -> u64 {
+    h.providers.len()
+}
+
+/// Registers a custom editor view type for one or more filename/extension selectors
+/// (`"*.md"`, `".md"`, `"md"`, `"README.md"`, `"*"`).
+pub fn WebviewHost.register_custom_editor(
+    mut h: WebviewHost,
+    view_type: str,
+    display_name: str,
+    selectors: Vec<str>,
+    priority: CustomEditorPriority,
+    panel_id: str,
+) -> CustomEditorRegistration fails { WebviewError } {
+    if !valid_ident(view_type, MAX_ID_BYTES) {
+        fail webview_err(.InvalidViewType, "Invalid custom editor view type \"$view_type\".")
+    }
+    let clean_name = display_name.trim()
+    if clean_name.is_empty() || clean_name.len() > MAX_TITLE_BYTES {
+        fail webview_err(.InvalidTitle, "Custom editor display name must be 1..${MAX_TITLE_BYTES} bytes.")
+    }
+    for i in 0u64..h.custom_editors.len() {
+        if h.custom_editors[i].view_type == view_type {
+            fail webview_err(.DuplicateRegistration, "Custom editor \"$view_type\" is already registered.")
+        }
+    }
+    let idx = match h.index_of_panel(panel_id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$panel_id\" does not exist.")
+    }
+    if h.panels[idx].kind != .CustomEditor {
+        fail webview_err(.InvalidKind, "Custom editor registrations require a CustomEditor panel.")
+    }
+    if selectors.len() == 0u64 {
+        fail webview_err(.InvalidSelector, "Custom editor requires at least one selector.")
+    }
+    let clean_selectors: Vec<str> = []
+    for i in 0u64..selectors.len() {
+        let sel = selectors[i].trim()
+        if sel.is_empty() || sel.len() > MAX_SELECTOR_BYTES {
+            fail webview_err(.InvalidSelector, "Invalid custom editor selector \"${selectors[i]}\".")
+        }
+        let sb: [u8] = sel
+        for k in 0u64..sb.len() {
+            let c = sb[k]
+            if c < 32u8 || c == 127u8 || c == '/' || c == 92u8 || c == ':' {
+                fail webview_err(.InvalidSelector, "Invalid custom editor selector \"${sel}\".")
+            }
+        }
+        if sel.contains("..") {
+            fail webview_err(.InvalidSelector, "Custom editor selector may not contain traversal.")
+        }
+        clean_selectors.push(sel.clone())
+    }
+    let reg = CustomEditorRegistration {
+        view_type: view_type.clone()
+        display_name: clean_name
+        selectors: clean_selectors
+        priority
+        panel_id: panel_id.clone()
+    }
+    h.custom_editors.push(reg.clone())
+    reg
+}
+
+pub fn WebviewHost.custom_editor_count(h: WebviewHost) -> u64 {
+    h.custom_editors.len()
+}
+
+pub fn WebviewHost.custom_editor_for_view_type(h: WebviewHost, view_type: str) -> Option<CustomEditorRegistration> {
+    for i in 0u64..h.custom_editors.len() {
+        if h.custom_editors[i].view_type == view_type {
+            return .Some(h.custom_editors[i].clone())
+        }
+    }
+    .None
+}
+
+/// Matches a single selector against `target` (a filename, relative path, or extension token).
+priv fn selector_matches(selector: str, target: str) -> bool {
+    let sel = std.text.ascii_lower_str(selector.trim())
+    if sel.is_empty() { return false }
+    let t_full = std.text.ascii_lower_str(target.trim())
+    if t_full.is_empty() { return false }
+    // Basename (strip directories on either separator).
+    let base = t_full.clone()
+    let slash = std.bytes.find_byte(base, 0u64, base.len(), '/')
+    if slash < base.len() {
+        let bs: [u8] = base
+        let last = std.bytes.find_byte(bs, 0u64, bs.len(), '/')
+        base = base[last + 1u64..base.len()].clone()
+    }
+    let bb: [u8] = base
+    let last_bs = std.bytes.find_byte(bb, 0u64, bb.len(), 92u8)
+    if last_bs < bb.len() {
+        base = base[last_bs + 1u64..base.len()].clone()
+    }
+    // Extension token for inputs like "md", ".md", or "firmware.bin".
+    let ext_token = ""
+    let bare_ext = ""
+    let last_dot: u64 = 0u64
+    let found_dot = false
+    let bb2: [u8] = base
+    for di in 0u64..bb2.len() {
+        if bb2[di] == '.' {
+            last_dot = di
+            found_dot = true
+        }
+    }
+    if found_dot {
+        if last_dot + 1u64 < base.len() {
+            bare_ext = base[last_dot + 1u64..base.len()].clone()
+            ext_token = ".${bare_ext}"
+        }
+    } else if !base.is_empty() && base.byte(0u64) != '.' {
+        bare_ext = base.clone()
+        ext_token = ".${base}"
+    }
+    if sel == "*" { return true }
+    let candidates = 4u64
+    for which in 0u64..candidates {
+        let cand: str = if which == 0u64 {
+            base.clone()
+        } else if which == 1u64 {
+            t_full.clone()
+        } else if which == 2u64 {
+            ext_token.clone()
+        } else {
+            bare_ext.clone()
+        }
+        if cand.is_empty() { continue }
+        if match_selector_pattern(sel.clone(), cand.clone()) { return true }
+    }
+    false
+}
+
+priv fn match_selector_pattern(sel: str, cand: str) -> bool {
+    let star = std.bytes.find_byte(sel, 0u64, sel.len(), '*')
+    if star < sel.len() {
+        let prefix = sel[0u64..star].clone()
+        let suffix = sel[star + 1u64..sel.len()].clone()
+        if prefix.len() + suffix.len() > cand.len() { return false }
+        if !prefix.is_empty() && !cand.starts_with(prefix) { return false }
+        if !suffix.is_empty() && !cand.ends_with(suffix) { return false }
+        true
+    } else if sel.starts_with(".") {
+        if cand == sel { return true }
+        if cand.ends_with(sel.clone()) { return true }
+        // ".md" also matches extension token inputs "md".
+        let tail = sel[1u64..sel.len()].clone()
+        cand == tail
+    } else {
+        cand == sel
+    }
+}
+
+/// Resolves the custom editor registration for a filename, path, or extension token.
+/// `Default` priority beats `Option`; registration order breaks ties within a priority.
+pub fn WebviewHost.resolve_custom_editor(h: WebviewHost, filename_or_ext: str) -> Option<CustomEditorRegistration> {
+    let best: Option<CustomEditorRegistration> = .None
+    for i in 0u64..h.custom_editors.len() {
+        let reg = h.custom_editors[i].clone()
+        let matched = false
+        for s in 0u64..reg.selectors.len() {
+            if selector_matches(reg.selectors[s].clone(), filename_or_ext.clone()) {
+                matched = true
+                break
+            }
+        }
+        if !matched { continue }
+        let take = match best.clone() {
+            .None => true
+            .Some(cur) => cur.priority == .Option && reg.priority == .Default
+        }
+        if take { best = .Some(reg) }
+    }
+    best
+}
+
+/// Sanitizes and installs HTML into a panel, returning the sanitized markup.
+pub fn WebviewHost.set_html(mut h: WebviewHost, id: str, raw_html: str) -> str fails { WebviewError } {
+    let idx = match h.index_of_panel(id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$id\" does not exist.")
+    }
+    if raw_html.len() > MAX_HTML_BYTES {
+        fail webview_err(.HtmlTooLarge, "Webview HTML exceeds ${MAX_HTML_BYTES} bytes.")
+    }
+    let allow_scripts = h.panels[idx].options.enable_scripts
+    let clean = sanitize_html(raw_html, allow_scripts)
+    h.panels[idx].html = clean.clone()
+    clean
+}
+
+pub fn WebviewHost.set_title(mut h: WebviewHost, id: str, title: str) -> bool fails { WebviewError } {
+    let idx = match h.index_of_panel(id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$id\" does not exist.")
+    }
+    let clean_title = title.trim()
+    if clean_title.is_empty() || clean_title.len() > MAX_TITLE_BYTES {
+        fail webview_err(.InvalidTitle, "Webview title must be 1..${MAX_TITLE_BYTES} bytes.")
+    }
+    h.panels[idx].title = clean_title
+    true
+}
+
+/// Reveals a panel (visible + active). Only one panel per `WebviewKind` stays active.
+pub fn WebviewHost.reveal(mut h: WebviewHost, id: str) -> WebviewPanel fails { WebviewError } {
+    let idx = match h.index_of_panel(id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$id\" does not exist.")
+    }
+    let kind = h.panels[idx].kind
+    for i in 0u64..h.panels.len() {
+        if i != idx && h.panels[i].kind == kind {
+            h.panels[i].active = false
+        }
+    }
+    h.panels[idx].visible = true
+    h.panels[idx].active = true
+    h.panels[idx].clone()
+}
+
+/// Hides a panel. Clears HTML, state, and queued messages unless `retain_context_when_hidden` is set.
+pub fn WebviewHost.hide(mut h: WebviewHost, id: str) -> WebviewPanel fails { WebviewError } {
+    let idx = match h.index_of_panel(id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$id\" does not exist.")
+    }
+    h.panels[idx].visible = false
+    h.panels[idx].active = false
+    if !h.panels[idx].options.retain_context_when_hidden {
+        h.panels[idx].html = ""
+        h.panels[idx].outbox.clear()
+        h.panels[idx].inbox.clear()
+        h.panels[idx].state_json = "{}"
+    }
+    h.panels[idx].clone()
+}
+
+/// Disposes a webview panel and removes any view provider / custom editor bound to it.
+pub fn WebviewHost.dispose(mut h: WebviewHost, id: str) -> bool fails { WebviewError } {
+    let idx = match h.index_of_panel(id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$id\" does not exist.")
+    }
+    let _removed = h.panels.try_remove(idx)
+    let kept_providers: Vec<ViewProvider> = []
+    for i in 0u64..h.providers.len() {
+        if h.providers[i].panel_id != id {
+            kept_providers.push(h.providers[i].clone())
+        }
+    }
+    h.providers = kept_providers
+    let kept_editors: Vec<CustomEditorRegistration> = []
+    for i in 0u64..h.custom_editors.len() {
+        if h.custom_editors[i].panel_id != id {
+            kept_editors.push(h.custom_editors[i].clone())
+        }
+    }
+    h.custom_editors = kept_editors
+    true
+}
+
+/// Queues a host-to-webview message on the panel's outbox.
+pub fn WebviewHost.post_message(mut h: WebviewHost, id: str, payload: str) -> WebviewMessage fails { WebviewError } {
+    let idx = match h.index_of_panel(id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$id\" does not exist.")
+    }
+    if payload.len() > MAX_MESSAGE_BYTES {
+        fail webview_err(.MessageTooLarge, "Webview message exceeds ${MAX_MESSAGE_BYTES} bytes.")
+    }
+    let msg = WebviewMessage { id: h.next_message_id, payload: payload.clone() }
+    h.next_message_id += 1u64
+    h.panels[idx].outbox.push(msg.clone())
+    msg
+}
+
+/// Records a webview-to-host message on the panel's inbox.
+pub fn WebviewHost.receive_message(mut h: WebviewHost, id: str, payload: str) -> WebviewMessage fails { WebviewError } {
+    let idx = match h.index_of_panel(id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$id\" does not exist.")
+    }
+    if payload.len() > MAX_MESSAGE_BYTES {
+        fail webview_err(.MessageTooLarge, "Webview message exceeds ${MAX_MESSAGE_BYTES} bytes.")
+    }
+    let msg = WebviewMessage { id: h.next_message_id, payload: payload.clone() }
+    h.next_message_id += 1u64
+    h.panels[idx].inbox.push(msg.clone())
+    msg
+}
+
+/// Takes and clears all pending host-to-webview messages.
+pub fn WebviewHost.drain_outbox(mut h: WebviewHost, id: str) -> Vec<WebviewMessage> fails { WebviewError } {
+    let idx = match h.index_of_panel(id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$id\" does not exist.")
+    }
+    let msgs = h.panels[idx].outbox.clone()
+    h.panels[idx].outbox.clear()
+    msgs
+}
+
+/// Takes and clears all pending webview-to-host messages.
+pub fn WebviewHost.drain_inbox(mut h: WebviewHost, id: str) -> Vec<WebviewMessage> fails { WebviewError } {
+    let idx = match h.index_of_panel(id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$id\" does not exist.")
+    }
+    let msgs = h.panels[idx].inbox.clone()
+    h.panels[idx].inbox.clear()
+    msgs
+}
+
+/// Stores the webview's serialized UI state (`state_json`) bounded by `MAX_STATE_BYTES`.
+pub fn WebviewHost.set_state_json(mut h: WebviewHost, id: str, state: str) -> bool fails { WebviewError } {
+    let idx = match h.index_of_panel(id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$id\" does not exist.")
+    }
+    if state.len() > MAX_STATE_BYTES {
+        fail webview_err(.StateTooLarge, "Webview state exceeds ${MAX_STATE_BYTES} bytes.")
+    }
+    h.panels[idx].state_json = state.clone()
+    true
+}
+
+pub fn WebviewHost.state_json(h: WebviewHost, id: str) -> Option<str> {
+    match h.index_of_panel(id) {
+        .Some(i) => .Some(h.panels[i].state_json.clone())
+        .None => .None
+    }
+}
+
+pub fn WebviewHost.panel_html(h: WebviewHost, id: str) -> Option<str> {
+    match h.index_of_panel(id) {
+        .Some(i) => .Some(h.panels[i].html.clone())
+        .None => .None
+    }
+}
+
+/// Parses a panel's stored HTML into native blocks.
+pub fn WebviewHost.panel_blocks(h: WebviewHost, id: str) -> Option<Vec<HtmlBlock>> {
+    match h.index_of_panel(id) {
+        .Some(i) => .Some(parse_html_blocks(h.panels[i].html.clone()))
+        .None => .None
+    }
+}
+
+/// Converts a local resource path to a sandboxed URI using the panel's `local_resource_roots`.
+pub fn WebviewHost.resource_uri(h: WebviewHost, id: str, local_path: str) -> str fails { WebviewError } {
+    let idx = match h.index_of_panel(id) {
+        .Some(i) => i
+        .None => fail webview_err(.NotFound, "Webview panel \"$id\" does not exist.")
+    }
+    let roots: Vec<str> = h.panels[idx].options.local_resource_roots.clone()
+    match as_webview_uri(local_path, roots) {
+        .Ok(uri) => uri
+        .Err(e) => fail e
+    }
+}
+
+/// Counts how many panels of `kind` are currently visible.
+pub fn WebviewHost.visible_count(h: WebviewHost, kind: WebviewKind) -> u64 {
+    let n = 0u64
+    for i in 0u64..h.panels.len() {
+        if h.panels[i].kind == kind && h.panels[i].visible { n += 1u64 }
+    }
+    n
+}
+
+/// Returns the currently active panel of `kind`, if any.
+pub fn WebviewHost.active_panel(h: WebviewHost, kind: WebviewKind) -> Option<WebviewPanel> {
+    for i in 0u64..h.panels.len() {
+        if h.panels[i].kind == kind && h.panels[i].active {
+            return .Some(h.panels[i].clone())
+        }
+    }
+    .None
+}

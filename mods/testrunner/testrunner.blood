@@ -1,0 +1,3347 @@
+/// Test runner engine for Aorta: framework discovery, run profiles, continuous watch, structured
+/// result parsing, failure diffs and run history. Pure owned data (`std.Storable`); no files,
+/// processes, threads or UI here.
+namespace aorta.testrunner
+
+// ---------------------------------------------------------------------------------------------
+// Core enums and small text helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Test framework / language runner family.
+@derive(Copy, Eq, Show)
+pub enum Framework {
+    Blood
+    Rust
+    JavaScript
+    Python
+    Go
+}
+
+/// Short stable key used in profile IDs.
+pub fn Framework.key(f: Framework) -> str {
+    match f {
+        .Blood => "blood"
+        .Rust => "rust"
+        .JavaScript => "javascript"
+        .Python => "python"
+        .Go => "go"
+    }
+}
+
+/// Human-readable framework name for labels and UI.
+pub fn Framework.label(f: Framework) -> str {
+    match f {
+        .Blood => "Blood"
+        .Rust => "Rust / Cargo"
+        .JavaScript => "JavaScript / Jest"
+        .Python => "Python / pytest"
+        .Go => "Go test"
+    }
+}
+
+/// Output format produced by each framework's test runner.
+pub fn Framework.output_format(f: Framework) -> OutputFormat {
+    match f {
+        .Blood => .Blood
+        .Rust => .Cargo
+        .JavaScript => .Auto
+        .Python => .Pytest
+        .Go => .GoTest
+    }
+}
+
+/// Supported test output formats plus automatic detection.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Blood
+    Cargo
+    GoTest
+    Pytest
+    Tap
+    Auto
+}
+
+/// Outcome of a single test result.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Passed
+    Failed
+    Skipped
+}
+
+pub fn Outcome.label(o: Outcome) -> str {
+    match o {
+        .Passed => "Passed"
+        .Failed => "Failed"
+        .Skipped => "Skipped"
+    }
+}
+
+pub fn Outcome.is_failure(o: Outcome) -> bool {
+    match o {
+        .Failed => true
+        _ => false
+    }
+}
+
+/// Run profile kind: ordinary execution, debugger/verbose execution or coverage collection.
+@derive(Copy, Eq, Show)
+pub enum RunProfileKind {
+    Run
+    Debug
+    Coverage
+}
+
+pub fn RunProfileKind.key(k: RunProfileKind) -> str {
+    match k {
+        .Run => "run"
+        .Debug => "debug"
+        .Coverage => "coverage"
+    }
+}
+
+pub fn RunProfileKind.label(k: RunProfileKind) -> str {
+    match k {
+        .Run => "Run"
+        .Debug => "Debug"
+        .Coverage => "Coverage"
+    }
+}
+
+priv fn ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn word_char(b: u8) -> bool {
+    ascii_letter(b) || ascii_digit(b) || b == 95u8
+}
+
+/// Normalize a file path for IDs, matching and watch comparisons: backslashes become slashes,
+/// surrounding whitespace is trimmed, leading `./` is dropped and repeated `/` collapse.
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    let pos = try { s.find(needle)? } catch { std.NotFound { .. } => 0xFFFFFFFFFFFFFFFFu64 }
+    if pos == 0xFFFFFFFFFFFFFFFFu64 { .None } else { .Some(pos) }
+}
+
+priv fn rfind_opt(s: str, needle: str) -> Option<u64> {
+    let pos = try { s.rfind(needle)? } catch { std.NotFound { .. } => 0xFFFFFFFFFFFFFFFFu64 }
+    if pos == 0xFFFFFFFFFFFFFFFFu64 { .None } else { .Some(pos) }
+}
+
+pub fn normalize_path(path: str) -> str {
+    let s = path.trim().replace("\\", "/")
+    while s.starts_with("./") {
+        s = s[2u64..s.len()].clone()
+    }
+    while s.contains("//") {
+        s = s.replace("//", "/")
+    }
+    s
+}
+
+/// Normalize a suite path the same way `aorta.testtree` does: slashes, trimmed segments, no
+/// empty or `.` segments, joined with single `/`.
+pub fn normalize_suite(suite: str) -> str {
+    let cleaned = suite.replace("\\", "/").replace("\t", " ")
+    let out: Vec<str> = []
+    for part in cleaned.split("/") {
+        let seg = part.trim()
+        if seg.len() > 0 && seg != "." {
+            out.push(seg.clone())
+        }
+    }
+    std.text.join(out, "/")
+}
+
+/// Build the stable ID for a test: `file::suite::name` (or `file::name` when suite is empty).
+pub fn test_id(file: str, suite: str, name: str) -> str {
+    let f = normalize_path(file)
+    let s = normalize_suite(suite.replace("::", "/"))
+    let nm = name.trim()
+    if s.is_empty() {
+        "${f}::${nm}"
+    } else {
+        "${f}::${s}::${nm}"
+    }
+}
+
+/// File portion of a test ID (text before the first `::`), or `""` when the ID has none.
+pub fn test_id_file(id: str) -> str {
+    match find_opt(id, "::") {
+        .Some(at) => id[0u64..at].clone()
+        .None => ""
+    }
+}
+
+/// Normalize a test ID's file prefix while leaving the suite/name suffix intact.
+pub fn normalize_test_id(id: str) -> str {
+    match find_opt(id, "::") {
+        .Some(at) => {
+            let file = normalize_path(id[0u64..at].clone())
+            "${file}${id[at..id.len()]}"
+        }
+        .None => id.trim().clone()
+    }
+}
+
+priv fn add_tag(mut tags: Vec<str>, raw: str) {
+    let t = raw.trim()
+    if t.is_empty() { return }
+    for old in tags {
+        if std.text.eq_ignore_ascii_case(old, t) { return }
+    }
+    tags.push(t.clone())
+}
+
+priv fn copy_tags(tags: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tags { out.push(t.clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------------------------
+
+/// One discovered test case. `id` is the stable `file::suite::name` key used by watch lists and
+/// rerun requests; `line` is 1-based.
+@derive(Eq, Show)
+pub struct TestCase {
+    pub id: str = ""
+    pub name: str = ""
+    pub file: str = ""
+    pub line: u64 = 0
+    pub suite: str = ""
+    pub tags: Vec<str> = []
+    pub framework: Framework = .Blood
+}
+
+pub fn TestCase.has_tag(c: TestCase, tag: str) -> bool {
+    for t in c.tags {
+        if std.text.eq_ignore_ascii_case(t, tag.trim()) { return true }
+    }
+    false
+}
+
+/// `suite/name` (or just `name` when there is no suite).
+pub fn TestCase.full_name(c: TestCase) -> str {
+    if c.suite.is_empty() { c.name.clone() } else { "${c.suite}/${c.name}" }
+}
+
+/// Framework implied by a file extension, or `.None` when unknown.
+pub fn framework_for_path(path: str) -> Option<Framework> {
+    let lower = std.text.ascii_lower_str(path.trim())
+    if lower.ends_with(".blood") { return .Some(.Blood) }
+    if lower.ends_with(".rs") { return .Some(.Rust) }
+    if lower.ends_with(".py") { return .Some(.Python) }
+    if lower.ends_with(".go") { return .Some(.Go) }
+    if lower.ends_with(".js") || lower.ends_with(".jsx") || lower.ends_with(".ts") || lower.ends_with(".tsx")
+        || lower.ends_with(".mjs") || lower.ends_with(".cjs") || lower.ends_with(".mts") || lower.ends_with(".cts") {
+        return .Some(.JavaScript)
+    }
+    .None
+}
+
+priv fn sniff_framework(source: str) -> Framework {
+    if source.contains("#[test]") || source.contains("#[tokio::test]") || source.contains("\nfn ") {
+        return .Rust
+    }
+    if source.contains("def test_") || source.contains("\ndef test_") {
+        return .Python
+    }
+    if source.contains("func Test") && source.contains("*testing.T") {
+        return .Go
+    }
+    if source.contains("describe(") || source.contains("test(") || source.contains("it(") {
+        return .JavaScript
+    }
+    .Blood
+}
+
+/// Discover tests in `source` using the framework implied by `file`'s extension (falling back to
+/// content sniffing when the extension is unknown).
+pub fn discover_tests_in_source(source: str, file: str) -> Vec<TestCase> {
+    let fw = match framework_for_path(file) {
+        .Some(f) => f
+        .None => sniff_framework(source)
+    }
+    discover_tests_with_framework(source, file, fw)
+}
+
+/// Discover tests in `source` with an explicit framework parser.
+pub fn discover_tests_with_framework(source: str, file: str, framework: Framework) -> Vec<TestCase> {
+    let out: Vec<TestCase> = []
+    match framework {
+        .Blood => discover_blood(source, file, mut out)
+        .Rust => discover_rust(source, file, mut out)
+        .JavaScript => discover_javascript(source, file, mut out)
+        .Python => discover_python(source, file, mut out)
+        .Go => discover_go(source, file, mut out)
+    }
+    out
+}
+
+priv fn make_case(fw: Framework, file: str, line: u64, suite: str, name: str, tags: Vec<str>) -> TestCase {
+    let f = normalize_path(file)
+    let nm = name.trim().clone()
+    let s = normalize_suite(suite)
+    let id = test_id(f, s, nm)
+    TestCase { id, name: nm, file: f, line, suite: s, tags: tags.clone(), framework: fw }
+}
+
+// --- Attribute / tag helpers shared by Blood and Rust ---
+
+priv struct AttrInfo {
+    is_test: bool = false
+    tags: Vec<str> = []
+}
+
+priv fn attr_quoted_values(inner: str, mut tags: Vec<str>) {
+    let i: u64 = 0
+    while i < inner.len() {
+        let q = inner.byte(i)
+        if q == 34u8 || q == 39u8 || q == 96u8 {
+            let start = i + 1u64
+            let j = start
+            while j < inner.len() {
+                let b = inner.byte(j)
+                if b == 92u8 { j += 2u64; continue }
+                if b == q { break }
+                j += 1u64
+            }
+            if j < inner.len() {
+                add_tag(mut tags, inner[start..j].clone())
+                i = j + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn apply_attribute(inner: str, mut info: AttrInfo) {
+    let t = inner.trim()
+    if t.is_empty() { return }
+    let paren = match find_opt(t, "(") { .Some(p) => p, .None => t.len() }
+    let head = t[0u64..paren].trim()
+    let eq = match find_opt(head, "=") { .Some(e) => e, .None => head.len() }
+    let path = head[0u64..eq].trim()
+    if path.starts_with("pub") && path.len() > 3u64 { path = "" }
+    let last = match rfind_opt(path, "::") {
+        .Some(p) => path[p + 2u64..path.len()].clone(),
+        .None => path.clone()
+    }
+    if last == "test" {
+        info.is_test = true
+        return
+    }
+    if last == "tag" || last == "tags" {
+        attr_quoted_values(t, mut info.tags)
+        return
+    }
+    if last == "ignore" {
+        add_tag(mut info.tags, "ignore")
+        return
+    }
+    if last == "should_panic" {
+        add_tag(mut info.tags, "should_panic")
+        return
+    }
+    if last == "slow" || last == "flaky" {
+        add_tag(mut info.tags, last)
+    }
+}
+
+priv fn parse_attribute_line(line: str) -> AttrInfo {
+    let info = AttrInfo {}
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == 35u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 91u8 {
+            let j = i + 2u64
+            let q: u8 = 0u8
+            let in_q = false
+            while j < line.len() {
+                let b = line.byte(j)
+                if in_q {
+                    if b == 92u8 { j += 2u64; continue }
+                    if b == q { in_q = false }
+                } else if b == 34u8 || b == 39u8 || b == 96u8 {
+                    q = b
+                    in_q = true
+                } else if b == 93u8 {
+                    break
+                }
+                j += 1u64
+            }
+            if j < line.len() {
+                apply_attribute(line[i + 2u64..j].clone(), mut info)
+                i = j + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    info
+}
+
+// --- Brace counting ---
+
+priv struct BraceCount {
+    opens: u64 = 0
+    closes: u64 = 0
+}
+
+priv fn count_braces(line: str, skip_single_quote: bool) -> BraceCount {
+    let opens: u64 = 0
+    let closes: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 47u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 47u8 {
+            break
+        }
+        if b == 47u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 42u8 {
+            i += 2u64
+            while i + 1u64 < line.len() && !(line.byte(i) == 42u8 && line.byte(i + 1u64) == 47u8) {
+                i += 1u64
+            }
+            i += 2u64
+            continue
+        }
+        if b == 34u8 || b == 96u8 || (skip_single_quote && b == 39u8) {
+            let q = b
+            i += 1u64
+            while i < line.len() {
+                let c = line.byte(i)
+                if c == 92u8 { i += 2u64; continue }
+                if c == q { i += 1u64; break }
+                i += 1u64
+            }
+            continue
+        }
+        if b == 123u8 { opens += 1u64 }
+        else if b == 125u8 { closes += 1u64 }
+        i += 1u64
+    }
+    BraceCount { opens, closes }
+}
+
+priv fn advance_depth(depth: u64, bc: BraceCount) -> u64 {
+    if depth + bc.opens >= bc.closes { depth + bc.opens - bc.closes } else { 0u64 }
+}
+
+priv fn quoted_at(line: str, quote_pos: u64) -> Option<str> {
+    if quote_pos >= line.len() { return .None }
+    let q = line.byte(quote_pos)
+    if q != 34u8 && q != 39u8 && q != 96u8 { return .None }
+    let start = quote_pos + 1u64
+    let j = start
+    while j < line.len() {
+        let b = line.byte(j)
+        if b == 92u8 {
+            j += 2u64
+            continue
+        }
+        if b == q {
+            return .Some(line[start..j].clone())
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn skip_spaces(line: str, from: u64) -> u64 {
+    let i = from
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 { i += 1u64 } else { break }
+    }
+    i
+}
+
+// --- Blood discovery ---
+
+priv fn blood_test_name(line: str) -> Option<str> {
+    if !line.starts_with("test") { return .None }
+    if line.len() <= 4u64 { return .None }
+    let b = line.byte(4u64)
+    if b != 32u8 && b != 9u8 { return .None }
+    let i = skip_spaces(line, 5u64)
+    if i >= line.len() { return .None }
+    let q = line.byte(i)
+    if q != 34u8 && q != 39u8 { return .None }
+    match quoted_at(line, i) {
+        .Some(name) => {
+            if name.trim().is_empty() { .None } else { .Some(name) }
+        }
+        .None => .None
+    }
+}
+
+priv fn discover_blood(source: str, file: str, mut out: Vec<TestCase>) {
+    let ns_name = ""
+    let pending: Vec<str> = []
+    let line_no: u64 = 0
+    for raw in source.lines() {
+        line_no += 1u64
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") { continue }
+        if trimmed.starts_with("namespace ") {
+            let rest = trimmed[10u64..trimmed.len()].trim()
+            let end: u64 = 0
+            while end < rest.len() {
+                let b = rest.byte(end)
+                if b == 32u8 || b == 9u8 || b == 123u8 { break }
+                end += 1u64
+            }
+            ns_name = rest[0u64..end].clone()
+            pending.clear()
+            continue
+        }
+        if trimmed.starts_with("#[") {
+            let info = parse_attribute_line(trimmed)
+            for t in info.tags { add_tag(mut pending, t) }
+            continue
+        }
+        match blood_test_name(trimmed) {
+            .Some(name) => {
+                out.push(make_case(.Blood, file, line_no, ns_name, name, copy_tags(pending)))
+                pending.clear()
+            }
+            .None => { pending.clear() }
+        }
+    }
+}
+
+// --- Rust discovery ---
+
+priv struct ModFrame {
+    name: str = ""
+    base_depth: u64 = 0
+}
+
+priv fn rust_mod_name(line: str) -> Option<str> {
+    let kw = match find_opt(line, "mod ") {
+        .Some(p) => p
+        .None => return .None
+    }
+    if kw > 0u64 && word_char(line.byte(kw - 1u64)) { return .None }
+    if !line.contains("{") { return .None }
+    let rest = line[kw + 4u64..line.len()].trim()
+    let end: u64 = 0
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == 32u8 || b == 9u8 || b == 123u8 || b == 40u8 { break }
+        end += 1u64
+    }
+    if end == 0u64 { return .None }
+    .Some(rest[0u64..end].clone())
+}
+
+priv fn mod_suite(stack: Vec<ModFrame>) -> str {
+    let parts: Vec<str> = []
+    for f in stack { parts.push(f.name.clone()) }
+    std.text.join(parts, "/")
+}
+
+priv fn discover_rust(source: str, file: str, mut out: Vec<TestCase>) {
+    let stack: Vec<ModFrame> = []
+    let depth: u64 = 0
+    let pending_test = false
+    let pending_tags: Vec<str> = []
+    let line_no: u64 = 0
+    for raw in source.lines() {
+        line_no += 1u64
+        let trimmed = raw.trim()
+        while !stack.is_empty() && depth <= stack[stack.len() - 1u64].base_depth {
+            let _ = stack.try_pop()
+        }
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            depth = advance_depth(depth, count_braces(raw, false))
+            continue
+        }
+        let handled_fn = false
+        if trimmed.starts_with("#[") {
+            let info = parse_attribute_line(trimmed)
+            if info.is_test { pending_test = true }
+            for t in info.tags { add_tag(mut pending_tags, t) }
+        }
+        match find_opt(trimmed, "fn ") {
+            .Some(at) => {
+                if at == 0u64 || !word_char(trimmed.byte(at - 1u64)) {
+                    if pending_test {
+                        let rest = trimmed[at + 3u64..trimmed.len()].trim()
+                        let end: u64 = 0
+                        while end < rest.len() && word_char(rest.byte(end)) { end += 1u64 }
+                        let name = rest[0u64..end].clone()
+                        if !name.is_empty() {
+                            out.push(make_case(.Rust, file, line_no, mod_suite(stack), name, copy_tags(pending_tags)))
+                        }
+                        pending_test = false
+                        pending_tags.clear()
+                        handled_fn = true
+                    }
+                }
+            }
+            .None => {}
+        }
+        if !trimmed.starts_with("#[") && !handled_fn {
+            if match rust_mod_name(trimmed) { .Some(n) => { stack.push(ModFrame { name: n, base_depth: depth }); true }, .None => false } {
+                // pushed a module frame; attributes do not carry into the module body
+                pending_test = false
+                pending_tags.clear()
+            } else {
+                pending_test = false
+                pending_tags.clear()
+            }
+        } else if handled_fn {
+            match rust_mod_name(trimmed) {
+                .Some(n) => { stack.push(ModFrame { name: n, base_depth: depth }) }
+                .None => {}
+            }
+        }
+        depth = advance_depth(depth, count_braces(raw, false))
+    }
+}
+
+// --- JavaScript / TypeScript discovery ---
+
+priv struct JsFrame {
+    name: str = ""
+    base_depth: u64 = 0
+}
+
+priv struct JsCall {
+    name: str = ""
+    qualifier: str = ""
+    next: u64 = 0
+}
+
+priv fn js_ident_byte(b: u8) -> bool {
+    word_char(b) || b == 36u8
+}
+
+priv fn js_keyword_at(line: str, at: u64, word: str) -> bool {
+    if at + word.len() > line.len() { return false }
+    if !std.text.matches_at(line, at, word) { return false }
+    if at > 0u64 && js_ident_byte(line.byte(at - 1u64)) { return false }
+    let after = at + word.len()
+    if after < line.len() && js_ident_byte(line.byte(after)) { return false }
+    true
+}
+
+priv fn js_call_name(line: str, at: u64, kw_len: u64) -> Option<JsCall> {
+    let i = at + kw_len
+    let qualifier = ""
+    if i < line.len() && line.byte(i) == 46u8 {
+        i += 1u64
+        let qs = i
+        while i < line.len() && js_ident_byte(line.byte(i)) { i += 1u64 }
+        qualifier = line[qs..i].clone()
+    }
+    i = skip_spaces(line, i)
+    if i >= line.len() || line.byte(i) != 40u8 { return .None }
+    i = skip_spaces(line, i + 1u64)
+    if i >= line.len() { return .None }
+    let q = line.byte(i)
+    if q != 34u8 && q != 39u8 && q != 96u8 { return .None }
+    let start = i + 1u64
+    let j = start
+    while j < line.len() {
+        let b = line.byte(j)
+        if b == 92u8 { j += 2u64; continue }
+        if b == q {
+            return .Some(JsCall { name: line[start..j].clone(), qualifier, next: j + 1u64 })
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn js_suite(stack: Vec<JsFrame>) -> str {
+    let parts: Vec<str> = []
+    for f in stack { parts.push(f.name.clone()) }
+    std.text.join(parts, "/")
+}
+
+priv fn discover_javascript(source: str, file: str, mut out: Vec<TestCase>) {
+    let stack: Vec<JsFrame> = []
+    let depth: u64 = 0
+    let line_no: u64 = 0
+    for raw in source.lines() {
+        line_no += 1u64
+        let line = raw.trim()
+        while !stack.is_empty() && depth <= stack[stack.len() - 1u64].base_depth {
+            let _ = stack.try_pop()
+        }
+        if line.is_empty() || line.starts_with("//") {
+            depth = advance_depth(depth, count_braces(raw, true))
+            continue
+        }
+        let i: u64 = 0
+        while i < line.len() {
+            let matched = false
+            if js_keyword_at(line, i, "describe") {
+                match js_call_name(line, i, 8u64) {
+                    .Some(call) => {
+                        if !call.name.trim().is_empty() {
+                            stack.push(JsFrame { name: call.name.trim().clone(), base_depth: depth })
+                        }
+                        i = call.next
+                        matched = true
+                    }
+                    .None => {}
+                }
+            }
+            if !matched && js_keyword_at(line, i, "test") {
+                match js_call_name(line, i, 4u64) {
+                    .Some(call) => {
+                        if !call.name.trim().is_empty() && call.qualifier != "each" {
+                            let tags: Vec<str> = []
+                            if call.qualifier == "skip" || call.qualifier == "only" || call.qualifier == "todo" {
+                                add_tag(mut tags, call.qualifier.clone())
+                            }
+                            out.push(make_case(.JavaScript, file, line_no, js_suite(stack), call.name, tags))
+                        }
+                        i = call.next
+                        matched = true
+                    }
+                    .None => {}
+                }
+            }
+            if !matched && js_keyword_at(line, i, "it") {
+                match js_call_name(line, i, 2u64) {
+                    .Some(call) => {
+                        if !call.name.trim().is_empty() && call.qualifier != "each" {
+                            let tags: Vec<str> = []
+                            if call.qualifier == "skip" || call.qualifier == "only" || call.qualifier == "todo" {
+                                add_tag(mut tags, call.qualifier.clone())
+                            }
+                            out.push(make_case(.JavaScript, file, line_no, js_suite(stack), call.name, tags))
+                        }
+                        i = call.next
+                        matched = true
+                    }
+                    .None => {}
+                }
+            }
+            if matched {
+                // continue scanning after the call; `i` already advanced
+            } else {
+                i += 1u64
+            }
+        }
+        depth = advance_depth(depth, count_braces(raw, true))
+    }
+}
+
+// --- Python discovery ---
+
+priv struct PyScope {
+    name: str = ""
+    indent: u64 = 0
+    is_class: bool = false
+    tags: Vec<str> = []
+}
+
+priv fn leading_indent(line: str) -> u64 {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32u8 {
+            n += 1u64
+            i += 1u64
+        } else if b == 9u8 {
+            n += 4u64
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    n
+}
+
+priv fn py_identifier_after(line: str, prefix: str) -> str {
+    if !line.starts_with(prefix) { return "" }
+    let rest = line[prefix.len()..line.len()].trim()
+    let end: u64 = 0
+    while end < rest.len() && word_char(rest.byte(end)) { end += 1u64 }
+    rest[0u64..end].clone()
+}
+
+priv fn py_mark_tag(line: str) -> Option<str> {
+    if !line.starts_with("@") { return .None }
+    let body = line[1u64..line.len()].trim()
+    let after = match find_opt(body, "pytest.mark.") {
+        .Some(p) => body[p + 12u64..body.len()].clone()
+        .None => match find_opt(body, "mark.") {
+            .Some(p) => body[p + 5u64..body.len()].clone()
+            .None => return .None
+        }
+    }
+    let rest = after.trim()
+    let end: u64 = 0
+    while end < rest.len() && word_char(rest.byte(end)) { end += 1u64 }
+    if end == 0u64 { return .None }
+    .Some(rest[0u64..end].clone())
+}
+
+priv fn discover_python(source: str, file: str, mut out: Vec<TestCase>) {
+    let scopes: Vec<PyScope> = []
+    let pending_tags: Vec<str> = []
+    let in_decorator = false
+    let line_no: u64 = 0
+    for raw in source.lines() {
+        line_no += 1u64
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let indent = leading_indent(raw)
+        while !scopes.is_empty() && indent <= scopes[scopes.len() - 1u64].indent {
+            let _ = scopes.try_pop()
+        }
+        if trimmed.starts_with("@") {
+            in_decorator = true
+            match py_mark_tag(trimmed) {
+                .Some(tag) => add_tag(mut pending_tags, tag)
+                .None => {}
+            }
+            continue
+        }
+        let is_class = trimmed.starts_with("class ");
+        let is_def = trimmed.starts_with("def ") || trimmed.starts_with("async def ");
+        if in_decorator && !is_class && !is_def {
+            // continuation of a multi-line decorator expression
+            continue
+        }
+        if is_class {
+            let name = py_identifier_after(trimmed, "class ")
+            scopes.push(PyScope { name, indent, is_class: true, tags: copy_tags(pending_tags) })
+            pending_tags.clear()
+            in_decorator = false
+            continue
+        }
+        if is_def {
+            let def_line = if trimmed.starts_with("async def ") {
+                trimmed[6u64..trimmed.len()].clone()
+            } else {
+                trimmed.clone()
+            }
+            let name = py_identifier_after(def_line, "def ")
+            let inside_function = false
+            let class_parts: Vec<str> = []
+            let tags: Vec<str> = []
+            for sc in scopes {
+                if !sc.is_class {
+                    inside_function = true
+                } else {
+                    class_parts.push(sc.name.clone())
+                    for t in sc.tags { add_tag(mut tags, t) }
+                }
+            }
+            for t in pending_tags { add_tag(mut tags, t) }
+            if !inside_function && name.starts_with("test_") {
+                out.push(make_case(.Python, file, line_no, std.text.join(class_parts, "/"), name, tags))
+            }
+            scopes.push(PyScope { name, indent, is_class: false, tags: [] })
+            pending_tags.clear()
+            in_decorator = false
+            continue
+        }
+        if in_decorator {
+            pending_tags.clear()
+            in_decorator = false
+        }
+    }
+}
+
+// --- Go discovery ---
+
+priv fn go_identifier(s: str) -> str {
+    let t = s.trim()
+    let end: u64 = 0
+    while end < t.len() && word_char(t.byte(end)) { end += 1u64 }
+    t[0u64..end].clone()
+}
+
+priv fn discover_go(source: str, file: str, mut out: Vec<TestCase>) {
+    let pkg = ""
+    let line_no: u64 = 0
+    for raw in source.lines() {
+        line_no += 1u64
+        let trimmed = raw.trim()
+        if trimmed.starts_with("package ") {
+            pkg = go_identifier(trimmed[8u64..trimmed.len()].clone())
+            continue
+        }
+        if !trimmed.starts_with("func ") { continue }
+        let rest = trimmed[5u64..trimmed.len()].trim()
+        if !rest.starts_with("Test") { continue }
+        let name = go_identifier(rest)
+        if name.is_empty() || !name.starts_with("Test") { continue }
+        if !trimmed.contains("*testing.T") { continue }
+        out.push(make_case(.Go, file, line_no, pkg, name, []))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Run profiles and argv building
+// ---------------------------------------------------------------------------------------------
+
+/// One runnable profile for a framework. Plain owned data (`std.Storable`).
+@derive(Eq, Show)
+pub struct RunProfile {
+    pub id: str = ""
+    pub label: str = ""
+    pub kind: RunProfileKind = .Run
+    pub framework: Framework = .Blood
+    pub is_default: bool = false
+    pub supports_continuous: bool = false
+    pub tag_filter: Vec<str> = []
+    pub extra_args: Vec<str> = []
+}
+
+/// True when `tags` satisfies the profile's tag filter: an empty filter matches everything, and a
+/// non-empty filter matches when the test has at least one of the listed tags.
+pub fn RunProfile.matches_tags(p: RunProfile, tags: Vec<str>) -> bool {
+    if p.tag_filter.is_empty() { return true }
+    for want in p.tag_filter {
+        for have in tags {
+            if std.text.eq_ignore_ascii_case(want.trim(), have.trim()) { return true }
+        }
+    }
+    false
+}
+
+/// Built-in profile ID for a framework/kind pair, e.g. `blood.run`, `rust.coverage`.
+pub fn default_profile_id(framework: Framework, kind: RunProfileKind) -> str {
+    "${framework.key()}.${kind.key()}"
+}
+
+/// Build the built-in profile for a framework/kind pair. `Run` profiles are marked `is_default`
+/// and `supports_continuous`; `Debug` and `Coverage` are not continuous.
+pub fn default_profile(framework: Framework, kind: RunProfileKind) -> RunProfile {
+    RunProfile {
+        id: default_profile_id(framework, kind)
+        label: "${framework.label()}: ${kind.label()}"
+        kind
+        framework
+        is_default: kind == .Run
+        supports_continuous: kind == .Run
+        tag_filter: []
+        extra_args: []
+    }
+}
+
+/// All built-in profiles: Run, Debug and Coverage for each of the five frameworks (15 total),
+/// ordered Blood, Rust, JavaScript, Python, Go within each kind.
+pub fn default_profiles() -> Vec<RunProfile> {
+    let out: Vec<RunProfile> = []
+    let frameworks: Vec<Framework> = [.Blood, .Rust, .JavaScript, .Python, .Go]
+    let kinds: Vec<RunProfileKind> = [.Run, .Debug, .Coverage]
+    for f in frameworks {
+        for k in kinds {
+            out.push(default_profile(f, k))
+        }
+    }
+    out
+}
+
+/// Select tests passing `profile.tag_filter`, preserving order. When the filter is empty every
+/// test is returned.
+pub fn filter_tests_for_profile(profile: RunProfile, tests: Vec<TestCase>) -> Vec<TestCase> {
+    let out: Vec<TestCase> = []
+    for t in tests {
+        if profile.matches_tags(t.tags) { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn push_strs(mut dst: Vec<str>, src: Vec<str>) {
+    for s in src { dst.push(s.clone()) }
+}
+
+priv fn last_id_segment(id: str) -> str {
+    match rfind_opt(id, "::") {
+        .Some(at) => id[at + 2u64..id.len()].clone()
+        .None => id.clone()
+    }
+}
+
+priv fn go_run_pattern(ids: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for id in ids {
+        parts.push(last_id_segment(id))
+    }
+    std.text.join(parts, "|")
+}
+
+/// Build the argv for running `test_ids` under `profile`. The command is framework-specific:
+/// - Blood: `blood test` (`--debug` for Debug, `--coverage` for Coverage)
+/// - Rust: `cargo test` (`--show-output` for Debug; `cargo llvm-cov` for Coverage)
+/// - JavaScript: `npx jest` (`--runInBand` for Debug, `--coverage` for Coverage)
+/// - Python: `pytest` (`--pdb` for Debug, `--cov` for Coverage)
+/// - Go: `go test` (`-v` for Debug, `-cover` for Coverage); test IDs become `-run A|B` using the
+///   final `::` segment of each ID
+/// Test selectors are appended after the kind flags and `extra_args` last.
+pub fn build_run_argv(profile: RunProfile, test_ids: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = []
+    match profile.framework {
+        .Blood => {
+            argv.push("blood".clone())
+            argv.push("test".clone())
+            match profile.kind {
+                .Debug => argv.push("--debug".clone())
+                .Coverage => argv.push("--coverage".clone())
+                .Run => {}
+            }
+            push_strs(mut argv, test_ids)
+        }
+        .Rust => {
+            if profile.kind == .Coverage {
+                argv.push("cargo".clone())
+                argv.push("llvm-cov".clone())
+            } else {
+                argv.push("cargo".clone())
+                argv.push("test".clone())
+                if profile.kind == .Debug { argv.push("--show-output".clone()) }
+            }
+            push_strs(mut argv, test_ids)
+        }
+        .JavaScript => {
+            argv.push("npx".clone())
+            argv.push("jest".clone())
+            match profile.kind {
+                .Debug => argv.push("--runInBand".clone())
+                .Coverage => argv.push("--coverage".clone())
+                .Run => {}
+            }
+            push_strs(mut argv, test_ids)
+        }
+        .Python => {
+            argv.push("pytest".clone())
+            match profile.kind {
+                .Debug => argv.push("--pdb".clone())
+                .Coverage => argv.push("--cov".clone())
+                .Run => {}
+            }
+            push_strs(mut argv, test_ids)
+        }
+        .Go => {
+            argv.push("go".clone())
+            argv.push("test".clone())
+            match profile.kind {
+                .Debug => argv.push("-v".clone())
+                .Coverage => argv.push("-cover".clone())
+                .Run => {}
+            }
+            if !test_ids.is_empty() {
+                argv.push("-run".clone())
+                argv.push(go_run_pattern(test_ids))
+            }
+        }
+    }
+    push_strs(mut argv, profile.extra_args)
+    argv
+}
+
+// ---------------------------------------------------------------------------------------------
+// Continuous watch
+// ---------------------------------------------------------------------------------------------
+
+/// Tracks watched test IDs and source globs for continuous test runs. When a file is saved,
+/// tests whose own file matches the saved path are affected, and when the saved path matches a
+/// watched glob every watched test is affected (a shared source dependency changed). Watched
+/// test IDs carry their file as the prefix before `::`.
+@derive(Eq, Show)
+pub struct ContinuousWatch {
+    pub enabled: bool = true
+    pub test_ids: Vec<str> = []
+    pub file_globs: Vec<str> = []
+}
+
+pub fn ContinuousWatch.new() -> ContinuousWatch {
+    ContinuousWatch {}
+}
+
+pub fn ContinuousWatch.is_watching(w: ContinuousWatch, id: str) -> bool {
+    let norm = normalize_test_id(id)
+    for t in w.test_ids {
+        if normalize_test_id(t) == norm { return true }
+    }
+    false
+}
+
+/// Add one watched test ID. Returns false when it is blank or already watched.
+pub fn ContinuousWatch.watch_test(mut w: ContinuousWatch, id: str) -> bool {
+    let trimmed = id.trim().clone()
+    if trimmed.is_empty() || w.is_watching(trimmed) { return false }
+    w.test_ids.push(trimmed)
+    true
+}
+
+/// Add several watched test IDs, returning how many were newly added.
+pub fn ContinuousWatch.watch_tests(mut w: ContinuousWatch, ids: Vec<str>) -> u64 {
+    let added: u64 = 0
+    for id in ids {
+        if w.watch_test(id.clone()) { added += 1u64 }
+    }
+    added
+}
+
+pub fn ContinuousWatch.unwatch_test(mut w: ContinuousWatch, id: str) -> bool {
+    let norm = normalize_test_id(id)
+    let i: u64 = 0
+    while i < w.test_ids.len() {
+        if normalize_test_id(w.test_ids[i]) == norm {
+            let _ = w.test_ids.try_remove(i)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Add one file glob (`*`, `?`, `**` supported). Returns false when blank or duplicated.
+pub fn ContinuousWatch.watch_glob(mut w: ContinuousWatch, pattern: str) -> bool {
+    let p = normalize_path(pattern)
+    if p.is_empty() { return false }
+    for old in w.file_globs {
+        if normalize_path(old) == p { return false }
+    }
+    w.file_globs.push(p)
+    true
+}
+
+pub fn ContinuousWatch.unwatch_glob(mut w: ContinuousWatch, pattern: str) -> bool {
+    let p = normalize_path(pattern)
+    let i: u64 = 0
+    while i < w.file_globs.len() {
+        if normalize_path(w.file_globs[i]) == p {
+            let _ = w.file_globs.try_remove(i)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn ContinuousWatch.watched_test_count(w: ContinuousWatch) -> u64 {
+    w.test_ids.len()
+}
+
+pub fn ContinuousWatch.watched_glob_count(w: ContinuousWatch) -> u64 {
+    w.file_globs.len()
+}
+
+pub fn ContinuousWatch.clear(mut w: ContinuousWatch) {
+    w.test_ids.clear()
+    w.file_globs.clear()
+}
+
+priv fn glob_seg_match(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star_p: u64 = 0
+    let star_t: u64 = 0
+    let has_star = false
+    while t < text.len() {
+        if p < pattern.len() && (pattern.byte(p) == 63u8 || pattern.byte(p) == text.byte(t)) {
+            p += 1u64
+            t += 1u64
+        } else if p < pattern.len() && pattern.byte(p) == 42u8 {
+            has_star = true
+            star_p = p
+            star_t = t
+            p += 1u64
+        } else if has_star {
+            p = star_p + 1u64
+            star_t += 1u64
+            t = star_t
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == 42u8 { p += 1u64 }
+    p == pattern.len()
+}
+
+priv fn glob_segments_match(pat: Vec<str>, path: Vec<str>) -> bool {
+    let n = pat.len()
+    let m = path.len()
+    let w = m + 1u64
+    let dp: Vec<bool> = Vec.filled((n + 1u64) * w, false)
+    dp[0] = true
+    let i: u64 = 1u64
+    while i <= n {
+        if pat[i - 1u64] == "**" {
+            dp[i * w] = dp[(i - 1u64) * w]
+        }
+        i += 1u64
+    }
+    i = 1u64
+    while i <= n {
+        let is_dd = pat[i - 1u64] == "**"
+        let j: u64 = 1u64
+        while j <= m {
+            let left = (i - 1u64) * w + j
+            if is_dd {
+                let up = dp[(i - 1u64) * w + j]
+                let prev = dp[i * w + (j - 1u64)]
+                dp[i * w + j] = up || prev
+            } else {
+                dp[i * w + j] = dp[(i - 1u64) * w + (j - 1u64)] && glob_seg_match(pat[i - 1u64], path[j - 1u64])
+            }
+            let _ = left
+            j += 1u64
+        }
+        i += 1u64
+    }
+    dp[n * w + m]
+}
+
+/// Glob match where `*` matches within one path segment, `?` matches one byte in a segment and
+/// `**` matches zero or more whole segments. Paths and patterns are normalized first.
+pub fn path_matches_glob(pattern: str, path: str) -> bool {
+    let p = normalize_path(pattern)
+    let s = normalize_path(path)
+    if p.is_empty() || s.is_empty() { return false }
+    let pat: Vec<str> = []
+    for seg in p.split("/") {
+        if !seg.is_empty() { pat.push(seg.clone()) }
+    }
+    let parts: Vec<str> = []
+    for seg in s.split("/") {
+        if !seg.is_empty() { parts.push(seg.clone()) }
+    }
+    glob_segments_match(pat, parts)
+}
+
+/// Return the watched test IDs affected by saving `path`, in watch order without duplicates.
+/// Disabled watches, blank paths and unrelated saves return an empty list.
+pub fn ContinuousWatch.on_file_saved(w: ContinuousWatch, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !w.enabled { return out }
+    let saved = normalize_path(path)
+    if saved.is_empty() { return out }
+    let glob_hit = false
+    for g in w.file_globs {
+        if path_matches_glob(g, saved) {
+            glob_hit = true
+            break
+        }
+    }
+    for raw in w.test_ids {
+        let id = normalize_test_id(raw)
+        let file = test_id_file(id)
+        if glob_hit || (!file.is_empty() && file == saved) {
+            if !out.contains(id) { out.push(id.clone()) }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Structured test results, failure diffs and output parsers
+// ---------------------------------------------------------------------------------------------
+
+/// Location of a failure, parsed from `file:line[:column]` snippets.
+@derive(Eq, Show)
+pub struct FailureLocation {
+    pub file: str = ""
+    pub line: u64 = 0
+    pub column: u64 = 0
+}
+
+/// One parsed test result. `expected`/`actual` are populated for failed tests when assertion
+/// diffs are available; `diff` holds a bounded snippet of the failure output.
+@derive(Eq, Show)
+pub struct TestResult {
+    pub name: str = ""
+    pub suite: str = ""
+    pub status: Outcome = .Passed
+    pub duration_ms: u64 = 0
+    pub file: str = ""
+    pub line: u64 = 0
+    pub message: str = ""
+    pub expected: Option<str> = .None
+    pub actual: Option<str> = .None
+    pub diff: str = ""
+}
+
+/// Failure record stored in run history.
+@derive(Eq, Show)
+pub struct TestFailure {
+    pub name: str = ""
+    pub suite: str = ""
+    pub file: str = ""
+    pub line: u64 = 0
+    pub message: str = ""
+    pub expected: Option<str> = .None
+    pub actual: Option<str> = .None
+    pub diff: str = ""
+}
+
+/// Aggregated parsed output of one test run.
+@derive(Eq, Show)
+pub struct TestOutput {
+    pub results: Vec<TestResult> = []
+    pub passed: u64 = 0
+    pub failed: u64 = 0
+    pub skipped: u64 = 0
+    pub total: u64 = 0
+    pub duration_ms: u64 = 0
+}
+
+pub fn TestOutput.is_ok(o: TestOutput) -> bool {
+    o.failed == 0
+}
+
+pub fn TestOutput.failure_records(o: TestOutput) -> Vec<TestFailure> {
+    let out: Vec<TestFailure> = []
+    for r in o.results {
+        if r.status == .Failed {
+            out.push(TestFailure {
+                name: r.name.clone()
+                suite: r.suite.clone()
+                file: r.file.clone()
+                line: r.line
+                message: r.message.clone()
+                expected: r.expected.clone()
+                actual: r.actual.clone()
+                diff: r.diff.clone()
+            })
+        }
+    }
+    out
+}
+
+pub fn TestOutput.failures(o: TestOutput) -> Vec<TestResult> {
+    let out: Vec<TestResult> = []
+    for r in o.results {
+        if r.status == .Failed { out.push(r.clone()) }
+    }
+    out
+}
+
+priv struct Tally {
+    passed: u64 = 0
+    failed: u64 = 0
+    skipped: u64 = 0
+    total: u64 = 0
+    duration_ms: u64 = 0
+    has_counts: bool = false
+    has_total: bool = false
+    has_duration: bool = false
+}
+
+priv struct TextDur {
+    text: str = ""
+    ms: u64 = 0
+}
+
+priv fn trim_punct(raw: str) -> str {
+    let t = raw.trim().clone()
+    let keep = true
+    while keep && t.len() > 0u64 {
+        let b = t.byte(t.len() - 1u64)
+        if b == 44u8 || b == 59u8 || b == 41u8 || b == 46u8 || b == 93u8 || b == 125u8 {
+            t = t[0u64..t.len() - 1u64].trim().clone()
+        } else {
+            keep = false
+        }
+    }
+    t
+}
+
+priv fn parse_u64_strict(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if !ascii_digit(b) { return .None }
+        v = v * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(v)
+}
+
+/// Parse a decimal number scaled by `scale` (`12.34` with scale 100 -> 1234, truncating extra
+/// fractional digits). Returns `.None` unless a digit was seen.
+priv fn parse_decimal_scaled(raw: str, scale: u64) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let i: u64 = 0
+    let whole: u64 = 0
+    let any = false
+    while i < s.len() && ascii_digit(s.byte(i)) {
+        whole = whole * 10u64 + (s.byte(i) - 48u8).to_u64()
+        i += 1u64
+        any = true
+    }
+    if i < s.len() && s.byte(i) == 46u8 {
+        i += 1u64
+        let frac: u64 = 0
+        let place = scale
+        let fdigits: u64 = 0
+        while i < s.len() && ascii_digit(s.byte(i)) {
+            let d = (s.byte(i) - 48u8).to_u64()
+            if place >= 10u64 {
+                place = place / 10u64
+                frac += d * place
+            }
+            i += 1u64
+            fdigits += 1u64
+        }
+        if !any && fdigits == 0u64 { return .None }
+        return .Some(whole * scale + frac)
+    }
+    if !any { return .None }
+    .Some(whole * scale)
+}
+
+/// Parse a duration such as `12ms`, `1.4s`, `0.01s` into milliseconds.
+pub fn parse_duration_ms(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let lower = std.text.ascii_lower_str(s)
+    if lower.ends_with("ms") {
+        return parse_decimal_scaled(s[0u64..s.len() - 2u64].clone(), 1u64)
+    }
+    if lower.ends_with("us") {
+        let v = parse_decimal_scaled(s[0u64..s.len() - 2u64].clone(), 1u64) ?? 0u64
+        return .Some(v / 1000u64)
+    }
+    if lower.ends_with("ns") {
+        let _ = parse_decimal_scaled(s[0u64..s.len() - 2u64].clone(), 1u64)
+        return .Some(0u64)
+    }
+    if lower.ends_with("s") {
+        return parse_decimal_scaled(s[0u64..s.len() - 1u64].clone(), 1000u64)
+    }
+    .None
+}
+
+priv fn clean_value(raw: str) -> str {
+    let t = raw.trim().clone()
+    let changed = true
+    while changed && t.len() > 0u64 {
+        changed = false
+        let last = t.byte(t.len() - 1u64)
+        if last == 44u8 || last == 59u8 {
+            t = t[0u64..t.len() - 1u64].trim().clone()
+            changed = true
+            continue
+        }
+        if t.len() >= 2u64 {
+            let a = t.byte(0u64)
+            let b = t.byte(t.len() - 1u64)
+            if (a == 34u8 && b == 34u8) || (a == 39u8 && b == 39u8) || (a == 96u8 && b == 96u8) {
+                t = t[1u64..t.len() - 1u64].trim().clone()
+                changed = true
+                continue
+            }
+        }
+        let b = t.byte(t.len() - 1u64)
+        if b == 34u8 || b == 39u8 || b == 96u8 || b == 44u8 {
+            t = t[0u64..t.len() - 1u64].trim().clone()
+            changed = true
+            continue
+        }
+        let a = t.byte(0u64)
+        if a == 34u8 || a == 39u8 || a == 96u8 {
+            t = t[1u64..t.len()].trim().clone()
+            changed = true
+            continue
+        }
+    }
+    t
+}
+
+priv fn extract_inline_duration(raw: str) -> TextDur {
+    let text = raw.trim().clone()
+    let ms: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 40u8 || b == 91u8 {
+            let close = if b == 40u8 { 41u8 } else { 93u8 }
+            let j = i + 1u64
+            while j < text.len() && text.byte(j) != close { j += 1u64 }
+            if j < text.len() {
+                let inside = text[i + 1u64..j].trim()
+                match parse_duration_ms(inside) {
+                    .Some(d) => {
+                        ms = d
+                        found = true
+                        let joined = text[0u64..i].trim().clone()
+                        let rest = text[j + 1u64..text.len()].trim()
+                        if !joined.is_empty() && !rest.is_empty() {
+                            joined = "${joined} ${rest}"
+                        } else if joined.is_empty() {
+                            joined = rest.clone()
+                        }
+                        text = joined
+                        // do not advance i: text shifted
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        let t = text.trim().clone()
+        match rfind_opt(t, " ") {
+            .Some(sp) => {
+                let tail = t[sp + 1u64..t.len()].trim()
+                match parse_duration_ms(tail) {
+                    .Some(d) => {
+                        ms = d
+                        found = true
+                        text = t[0u64..sp].trim().clone()
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    TextDur { text, ms }
+}
+
+priv fn strip_trailing_paren_duration(raw: str) -> TextDur {
+    let t = raw.trim().clone()
+    if t.ends_with(")") || t.ends_with("]") {
+        let open = if t.ends_with(")") { 40u8 } else { 91u8 }
+        let i = t.len() - 1u64
+        let depth_open: u64 = 0
+        while i > 0u64 {
+            i -= 1u64
+            let b = t.byte(i)
+            if b == open {
+                depth_open = i
+                break
+            }
+        }
+        let inside = t[depth_open + 1u64..t.len() - 1u64].trim()
+        match parse_duration_ms(inside) {
+            .Some(d) => {
+                return TextDur { text: t[0u64..depth_open].trim().clone(), ms: d }
+            }
+            .None => {}
+        }
+    }
+    TextDur { text: t, ms: 0u64 }
+}
+
+priv fn truncate_text(raw: str, limit: u64) -> str {
+    let t = raw.trim()
+    if t.len() <= limit { return t.clone() }
+    let cut = t.floor_char_boundary(limit)
+    "${t[0u64..cut].clone()}…"
+}
+
+priv fn first_nonempty_line(text: str) -> str {
+    for raw in text.lines() {
+        let t = raw.trim()
+        if !t.is_empty() {
+            let line = t.clone()
+            if line.starts_with("E ") { line = line[2u64..line.len()].trim().clone() }
+            return line
+        }
+    }
+    ""
+}
+
+// --- Location extraction ---
+
+priv fn looks_like_file(token: str) -> bool {
+    if token.is_empty() { return false }
+    if !token.contains(".") && !token.contains("/") && !token.contains("\\") { return false }
+    true
+}
+
+priv fn path_token_before(line: str, at: u64) -> str {
+    let start = at
+    while start > 0u64 {
+        let b = line.byte(start - 1u64)
+        if word_char(b) || b == 46u8 || b == 47u8 || b == 92u8 || b == 45u8 || b == 126u8 {
+            start -= 1u64
+        } else {
+            break
+        }
+    }
+    // Windows drive letter `C:` immediately before the scanned token.
+    if start >= 2u64 && line.byte(start - 1u64) == 58u8 && ascii_letter(line.byte(start - 2u64)) {
+        if start == 2u64 || !word_char(line.byte(start - 3u64)) {
+            start -= 2u64
+        }
+    }
+    line[start..at].clone()
+}
+
+/// Scan one line for the first `file:line[:column]` token.
+pub fn find_location_in_line(line: str) -> FailureLocation {
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == 58u8 {
+            let ds = i + 1u64
+            let j = ds
+            while j < line.len() && ascii_digit(line.byte(j)) { j += 1u64 }
+            if j > ds {
+                let tok = path_token_before(line, i)
+                if looks_like_file(tok) {
+                    let line_no = parse_digits(line, ds, j)
+                    let col: u64 = 0
+                    if j < line.len() && line.byte(j) == 58u8 {
+                        let cs = j + 1u64
+                        let k = cs
+                        while k < line.len() && ascii_digit(line.byte(k)) { k += 1u64 }
+                        if k > cs {
+                            col = parse_digits(line, cs, k)
+                        }
+                    }
+                    return FailureLocation { file: tok, line: line_no, column: col }
+                }
+            }
+        }
+        i += 1u64
+    }
+    FailureLocation {}
+}
+
+priv fn parse_digits(s: str, a: u64, b: u64) -> u64 {
+    let v: u64 = 0
+    let i = a
+    while i < b {
+        v = v * 10u64 + (s.byte(i) - 48u8).to_u64()
+        i += 1u64
+    }
+    v
+}
+
+priv fn extract_location(detail: str) -> FailureLocation {
+    for raw in detail.lines() {
+        let loc = find_location_in_line(raw)
+        if !loc.file.is_empty() { return loc }
+    }
+    FailureLocation {}
+}
+
+// --- Expected / actual extraction ---
+
+priv struct ExpectedActual {
+    expected: Option<str> = .None
+    actual: Option<str> = .None
+}
+
+priv struct MarkerHit {
+    value: str = ""
+}
+
+priv fn find_word_ci(line: str, lline: str, word: str, from: u64) -> Option<u64> {
+    if from >= lline.len() { return .None }
+    let sub = match find_opt(lline[from..lline.len()], word) {
+        .Some(p) => p
+        .None => return .None
+    }
+    let pos = from + sub
+    loop {
+        let before_ok = pos == 0u64 || !word_char(lline.byte(pos - 1u64))
+        let after = pos + word.len()
+        let after_ok = after >= lline.len() || !word_char(lline.byte(after))
+        if before_ok && after_ok {
+            return .Some(pos)
+        }
+        if after >= lline.len() { return .None }
+        match find_opt(lline[after..lline.len()], word) {
+            .Some(p) => pos = after + p
+            .None => return .None
+        }
+    }
+}
+
+priv fn marker_value(line: str, lline: str, pos: u64, word_len: u64) -> Option<MarkerHit> {
+    let j = pos + word_len
+    if j < lline.len() {
+        let b = lline.byte(j)
+        if b != 32u8 && b != 9u8 && b != 58u8 && b != 61u8 { return .None }
+    }
+    let k = skip_spaces(line, j)
+    if k < line.len() && (line.byte(k) == 61u8 || line.byte(k) == 33u8) && k + 1u64 < line.len() && line.byte(k + 1u64) == 61u8 {
+        return .None
+    }
+    if k < line.len() && (line.byte(k) == 58u8 || line.byte(k) == 61u8) {
+        k = skip_spaces(line, k + 1u64)
+    }
+    if k >= line.len() { return .None }
+    let rest = line[k..line.len()].clone()
+    let lrest = lline[k..lline.len()].clone()
+    let seps: Vec<str> = [
+        ", got".clone(), ",got".clone(), ", want".clone(), ",want".clone(),
+        ", actual".clone(), ",actual".clone(), ", expected".clone(), ",expected".clone(),
+        ", expect".clone(), ",expect".clone(), " but got".clone(), " and got".clone(),
+        "; got".clone(), " actual:".clone(), " actual :".clone(), " actual ".clone(),
+        " expected:".clone(), " expected ".clone(), " want:".clone(), " want ".clone(),
+        " got:".clone(), " got ".clone(), "==".clone(), "!=".clone(),
+    ]
+    let cut = rest.len()
+    for sep in seps {
+        match find_opt(lrest, sep) {
+            .Some(p) => if p < cut { cut = p }
+            .None => {}
+        }
+    }
+    let raw = rest[0u64..cut].trim()
+    if raw.is_empty() { return .None }
+    let v = clean_value(raw)
+    if v.is_empty() { return .None }
+    .Some(MarkerHit { value: v })
+}
+
+priv fn scan_marker(line: str, lline: str, words: Vec<str>) -> Option<str> {
+    let best: u64 = line.len() + 1u64
+    let best_len: u64 = 0
+    let best_word = ""
+    for w in words {
+        match find_word_ci(line, lline, w, 0u64) {
+            .Some(p) => {
+                if p < best {
+                    let ok = match marker_value(line, lline, p, w.len()) { .Some(_) => true, .None => false }
+                    if ok {
+                        best = p
+                        best_len = w.len()
+                        best_word = w.clone()
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if best <= line.len() {
+        match marker_value(line, lline, best, best_len) {
+            .Some(hit) => return .Some(hit.value),
+            .None => {}
+        }
+    }
+    let _ = best_word
+    .None
+}
+
+priv fn scan_assert_pair(line: str) -> ExpectedActual {
+    let out = ExpectedActual {}
+    let lline = std.text.ascii_lower_str(line)
+    let pos = match find_word_ci(line, lline, "assert", 0u64) {
+        .Some(p) => p + 6u64
+        .None => return out
+    }
+    let rest = line[pos..line.len()].clone()
+    match find_opt(rest, "==") {
+        .Some(eq) => {
+            let lhs = clean_value(rest[0u64..eq].trim())
+            let rhs_raw = rest[eq + 2u64..rest.len()].trim()
+            let rhs = rhs_raw.clone()
+            // stop at trailing punctuation/comment
+            match find_opt(rhs, "  #") {
+                .Some(h) => rhs = rhs[0u64..h].trim().clone()
+                .None => {}
+            }
+            let rv = clean_value(rhs)
+            if !lhs.is_empty() { out.actual = .Some(lhs) }
+            if !rv.is_empty() { out.expected = .Some(rv) }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn scan_not_equal(line: str) -> ExpectedActual {
+    let out = ExpectedActual {}
+    match find_opt(line, " != ") {
+        .Some(at) => {
+            let lhs = clean_value(line[0u64..at].trim())
+            let rhs = clean_value(line[at + 4u64..line.len()].trim())
+            if !lhs.is_empty() { out.actual = .Some(lhs) }
+            if !rhs.is_empty() { out.expected = .Some(rhs) }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn extract_expected_actual(detail: str) -> ExpectedActual {
+    let out = ExpectedActual {}
+    let expected_words: Vec<str> = ["expected".clone(), "expect".clone(), "want".clone(), "right".clone()]
+    let actual_words: Vec<str> = ["actual".clone(), "got".clone(), "left".clone()]
+    for raw in detail.lines() {
+        let line = raw.trim().clone()
+        if line.starts_with("E ") {
+            line = line[2u64..line.len()].trim().clone()
+        } else if line.starts_with("> ") {
+            line = line[2u64..line.len()].trim().clone()
+        } else if line.starts_with("# ") {
+            line = line[2u64..line.len()].trim().clone()
+        }
+        if line.is_empty() { continue }
+        let lline = std.text.ascii_lower_str(line)
+        if out.expected.is_none() {
+            match scan_marker(line, lline, expected_words) {
+                .Some(v) => out.expected = .Some(v)
+                .None => {}
+            }
+        }
+        if out.actual.is_none() {
+            match scan_marker(line, lline, actual_words) {
+                .Some(v) => out.actual = .Some(v)
+                .None => {}
+            }
+        }
+        if out.expected.is_none() || out.actual.is_none() {
+            let pair = scan_assert_pair(line)
+            if out.expected.is_none() { out.expected = pair.expected }
+            if out.actual.is_none() { out.actual = pair.actual }
+        }
+        if out.expected.is_none() || out.actual.is_none() {
+            if line.contains("AssertionError:") {
+                let ne = scan_not_equal(line)
+                if out.expected.is_none() { out.expected = ne.expected }
+                if out.actual.is_none() { out.actual = ne.actual }
+            }
+        }
+        if out.expected.is_some() && out.actual.is_some() { break }
+    }
+    out
+}
+
+priv fn apply_details(mut r: TestResult, detail: str) {
+    if detail.trim().is_empty() { return }
+    let ea = extract_expected_actual(detail)
+    if r.expected.is_none() { r.expected = ea.expected }
+    if r.actual.is_none() { r.actual = ea.actual }
+    let loc = extract_location(detail)
+    if !loc.file.is_empty() {
+        if r.file.is_empty() {
+            r.file = loc.file.clone()
+            r.line = loc.line
+        } else if r.line == 0u64 && loc.line > 0u64 {
+            r.line = loc.line
+        }
+    }
+    if r.diff.is_empty() {
+        r.diff = truncate_text(detail, 1200u64)
+    }
+    if r.message.is_empty() {
+        r.message = first_nonempty_line(detail)
+    }
+}
+
+// --- Result list helpers ---
+
+priv fn find_result_idx(results: Vec<TestResult>, name: str, suite: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < results.len() {
+        if results[i].name == name && results[i].suite == suite { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn upsert_result(mut results: Vec<TestResult>, r: TestResult) -> u64 {
+    match find_result_idx(results, r.name, r.suite) {
+        .Some(i) => {
+            results[i].status = r.status
+            if r.duration_ms > 0u64 { results[i].duration_ms = r.duration_ms }
+            if !r.message.is_empty() { results[i].message = r.message.clone() }
+            if !r.file.is_empty() {
+                results[i].file = r.file.clone()
+                if r.line > 0u64 { results[i].line = r.line }
+            }
+            if r.expected.is_some() { results[i].expected = r.expected.clone() }
+            if r.actual.is_some() { results[i].actual = r.actual.clone() }
+            if !r.diff.is_empty() { results[i].diff = r.diff.clone() }
+            i
+        }
+        .None => {
+            results.push(r.clone())
+            results.len() - 1u64
+        }
+    }
+}
+
+priv fn finish_output(results: Vec<TestResult>, tally: Tally) -> TestOutput {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let skipped: u64 = 0
+    let total: u64 = 0
+    let duration_ms: u64 = 0
+    if tally.has_counts {
+        passed = tally.passed
+        failed = tally.failed
+        skipped = tally.skipped
+        total = if tally.has_total { tally.total } else { passed + failed + skipped }
+        duration_ms = if tally.has_duration {
+            tally.duration_ms
+        } else {
+            let d: u64 = 0
+            for r in results { d += r.duration_ms }
+            d
+        }
+    } else {
+        let p: u64 = 0
+        let f: u64 = 0
+        let s: u64 = 0
+        let d: u64 = 0
+        for r in results {
+            match r.status {
+                .Passed => p += 1u64
+                .Failed => f += 1u64
+                .Skipped => s += 1u64
+            }
+            d += r.duration_ms
+        }
+        passed = p
+        failed = f
+        skipped = s
+        total = if tally.has_total { tally.total } else { results.len() }
+        duration_ms = if tally.has_duration { tally.duration_ms } else { d }
+    }
+    TestOutput { results: results.clone(), passed, failed, skipped, total, duration_ms }
+}
+
+// --- Summary helpers ---
+
+priv fn count_before_keyword(line: str, keyword: str) -> Option<u64> {
+    let toks = std.text.split_whitespace(line)
+    let i: u64 = 1u64
+    while i < toks.len() {
+        let word = trim_punct(toks[i].trim())
+        if std.text.eq_ignore_ascii_case(word, keyword) {
+            match parse_u64_strict(trim_punct(toks[i - 1u64].trim())) {
+                .Some(n) => return .Some(n)
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_kv_summary(line: str, mut tally: Tally) -> bool {
+    let any = false
+    for tok in std.text.split_whitespace(line) {
+        match find_opt(tok, "=") {
+            .Some(eq) => {
+                let key = std.text.ascii_lower_str(trim_punct(tok[0u64..eq].trim()))
+                let val = trim_punct(tok[eq + 1u64..tok.len()].trim())
+                if key == "executed" || key == "total" || key == "tests" {
+                    match parse_u64_strict(val) {
+                        .Some(n) => {
+                            tally.total = n
+                            tally.has_total = true
+                            tally.has_counts = true
+                            any = true
+                        }
+                        .None => {}
+                    }
+                } else if key == "passed" {
+                    match parse_u64_strict(val) {
+                        .Some(n) => { tally.passed = n; tally.has_counts = true; any = true }
+                        .None => {}
+                    }
+                } else if key == "failed" {
+                    match parse_u64_strict(val) {
+                        .Some(n) => { tally.failed = n; tally.has_counts = true; any = true }
+                        .None => {}
+                    }
+                } else if key == "skipped" || key == "ignored" {
+                    match parse_u64_strict(val) {
+                        .Some(n) => { tally.skipped = n; tally.has_counts = true; any = true }
+                        .None => {}
+                    }
+                } else if key == "duration_ms" {
+                    match parse_u64_strict(val) {
+                        .Some(n) => { tally.duration_ms = n; tally.has_duration = true; any = true }
+                        .None => {}
+                    }
+                } else if key == "duration" || key == "elapsed" || key == "time" {
+                    match parse_duration_ms(val) {
+                        .Some(n) => { tally.duration_ms = n; tally.has_duration = true; any = true }
+                        .None => match parse_u64_strict(val) {
+                            .Some(n) => { tally.duration_ms = n; tally.has_duration = true; any = true }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    any
+}
+
+// --- Blood output parser ---
+
+pub fn parse_blood_output(output: str) -> TestOutput {
+    let results: Vec<TestResult> = []
+    let tally = Tally {}
+    let current: Option<u64> = .None
+    let details: Vec<str> = []
+    let line_no: u64 = 0
+    for raw in output.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        line_no += 1u64
+        if trimmed.contains("executed=") || (trimmed.contains("passed=") && trimmed.contains("failed=")) {
+            let _ = parse_kv_summary(trimmed, mut tally)
+            continue
+        }
+        let is_result = false
+        let status = Outcome.Passed
+        let rest = ""
+        if trimmed.starts_with("ok ") {
+            is_result = true
+            status = .Passed
+            rest = trimmed[3u64..trimmed.len()].trim()
+        } else if trimmed.starts_with("fail ") {
+            is_result = true
+            status = .Failed
+            rest = trimmed[5u64..trimmed.len()].trim()
+        } else if trimmed.starts_with("skip ") {
+            is_result = true
+            status = .Skipped
+            rest = trimmed[5u64..trimmed.len()].trim()
+        } else if trimmed.starts_with("skipped ") {
+            is_result = true
+            status = .Skipped
+            rest = trimmed[8u64..trimmed.len()].trim()
+        } else if trimmed.starts_with("ignored ") {
+            is_result = true
+            status = .Skipped
+            rest = trimmed[8u64..trimmed.len()].trim()
+        }
+        if is_result {
+            let td = extract_inline_duration(rest)
+            let name_part = td.text.trim().clone()
+            let message = ""
+            if status == .Failed || status == .Skipped {
+                match find_opt(name_part, ": ") {
+                    .Some(at) => {
+                        message = name_part[at + 2u64..name_part.len()].trim().clone()
+                        name_part = name_part[0u64..at].trim().clone()
+                    }
+                    .None => {
+                        match find_opt(name_part, " - ") {
+                            .Some(at) => {
+                                message = name_part[at + 3u64..name_part.len()].trim().clone()
+                                name_part = name_part[0u64..at].trim().clone()
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            if !name_part.is_empty() {
+                let (suite, name) = match rfind_opt(name_part, "::") {
+                    .Some(at) => (name_part[0u64..at].clone().replace("::", "/"), name_part[at + 2u64..name_part.len()].trim().clone())
+                    .None => ("".clone(), name_part.trim().clone())
+                }
+                let r = TestResult {
+                    name
+                    suite: normalize_suite(suite)
+                    status
+                    duration_ms: td.ms
+                    file: ""
+                    line: 0
+                    message
+                    expected: .None
+                    actual: .None
+                    diff: ""
+                }
+                let idx = upsert_result(mut results, r)
+                current = .Some(idx)
+                details.clear()
+            }
+            continue
+        }
+        // A non-result line belongs to the previous result (failure output).
+        match current {
+            .Some(idx) => {
+                if results[idx].status == .Failed {
+                    details.push(raw.trim_end().clone())
+                    let joined = ""
+                    let first = true
+                    for d in details {
+                        if first { joined = d.clone(); first = false } else { joined = "${joined}\n${d}" }
+                    }
+                    let _ = joined
+                }
+            }
+            .None => {}
+        }
+        let _ = line_no
+    }
+    // Re-build detail text per failed result by scanning again more simply: use the collected
+    // per-result details kept below.
+    // Note: details were reset but not attached above; attach in a second pass.
+    attach_blood_details(mut results, output)
+    finish_output(results, tally)
+}
+
+priv fn attach_blood_details(mut results: Vec<TestResult>, output: str) {
+    let current: Option<u64> = .None
+    let text = ""
+    for raw in output.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.contains("executed=") || (trimmed.contains("passed=") && trimmed.contains("failed=")) {
+            if current is .Some(idx) {
+                if results[idx].status == .Failed && !text.is_empty() {
+                    apply_details(mut results[idx], text.clone())
+                }
+            }
+            current = .None
+            text = ""
+            continue
+        }
+        let result_line = false
+        let status = Outcome.Passed
+        if trimmed.starts_with("ok ") { result_line = true; status = .Passed }
+        else if trimmed.starts_with("fail ") { result_line = true; status = .Failed }
+        else if trimmed.starts_with("skip ") || trimmed.starts_with("skipped ") || trimmed.starts_with("ignored ") {
+            result_line = true
+            status = .Skipped
+        }
+        if result_line {
+            if current is .Some(idx) {
+                if results[idx].status == .Failed && !text.is_empty() {
+                    apply_details(mut results[idx], text.clone())
+                }
+            }
+            // find matching result by parsed name from this line
+            let rest = if trimmed.starts_with("ok ") || trimmed.starts_with("fail ") {
+                trimmed[5u64..trimmed.len()].trim().clone()
+            } else if trimmed.starts_with("skip ") {
+                trimmed[5u64..trimmed.len()].trim().clone()
+            } else {
+                trimmed[8u64..trimmed.len()].trim().clone()
+            }
+            let td = extract_inline_duration(rest)
+            let name_part = td.text.trim().clone()
+            if status == .Failed || status == .Skipped {
+                match find_opt(name_part, ": ") {
+                    .Some(at) => name_part = name_part[0u64..at].trim().clone()
+                    .None => match find_opt(name_part, " - ") {
+                        .Some(at) => name_part = name_part[0u64..at].trim().clone()
+                        .None => {}
+                    }
+                }
+            }
+            let (suite, name) = match rfind_opt(name_part, "::") {
+                .Some(at) => (normalize_suite(name_part[0u64..at].clone().replace("::", "/")), name_part[at + 2u64..name_part.len()].trim().clone())
+                .None => ("".clone(), name_part.trim().clone())
+            }
+            current = find_result_idx(results, name, suite)
+            text = ""
+            continue
+        }
+        if current is .Some(idx) {
+            if results[idx].status == .Failed {
+                if text.is_empty() { text = raw.trim().clone() } else { text = "${text}\n${raw.trim()}" }
+            }
+        }
+    }
+    if current is .Some(idx) {
+        if results[idx].status == .Failed && !text.is_empty() {
+            apply_details(mut results[idx], text.clone())
+        }
+    }
+}
+
+// --- Cargo output parser ---
+
+priv struct CargoBlock {
+    target: str = ""
+    text: str = ""
+}
+
+pub fn parse_cargo_output(output: str) -> TestOutput {
+    let results: Vec<TestResult> = []
+    let tally = Tally {}
+    let blocks: Vec<CargoBlock> = []
+    let in_block = false
+    let block_target = ""
+    let block_text = ""
+    for raw in output.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.starts_with("test result:") {
+            if in_block {
+                blocks.push(CargoBlock { target: block_target.clone(), text: block_text.clone() })
+                in_block = false
+                block_text = ""
+            }
+            match count_before_keyword(trimmed, "passed") {
+                .Some(n) => { tally.passed += n; tally.has_counts = true }
+                .None => {}
+            }
+            match count_before_keyword(trimmed, "failed") {
+                .Some(n) => { tally.failed += n; tally.has_counts = true }
+                .None => {}
+            }
+            match count_before_keyword(trimmed, "ignored") {
+                .Some(n) => { tally.skipped += n; tally.has_counts = true }
+                .None => {}
+            }
+            match find_opt(trimmed, "finished in ") {
+                .Some(p) => {
+                    let rest = trimmed[p + 12u64..trimmed.len()].trim()
+                    let tok = match find_opt(rest, " ") {
+                        .Some(sp) => rest[0u64..sp].trim().clone()
+                        .None => rest.clone()
+                    }
+                    match parse_duration_ms(tok) {
+                        .Some(ms) => { tally.duration_ms += ms; tally.has_duration = true }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            continue
+        }
+        if trimmed.starts_with("---- ") && trimmed.ends_with(" ----") {
+            if in_block {
+                blocks.push(CargoBlock { target: block_target.clone(), text: block_text.clone() })
+            }
+            let inner = trimmed[5u64..trimmed.len() - 5u64].trim().clone()
+            if inner.ends_with(" stdout") {
+                inner = inner[0u64..inner.len() - 7u64].trim().clone()
+            }
+            block_target = inner
+            block_text = ""
+            in_block = true
+            continue
+        }
+        if trimmed == "failures:" { continue }
+        if in_block {
+            if block_text.is_empty() { block_text = trimmed.clone() } else { block_text = "${block_text}\n${trimmed}" }
+            continue
+        }
+        if trimmed.starts_with("test ") && trimmed.contains(" ... ") {
+            let sep = match find_opt(trimmed, " ... ") { .Some(p) => p, .None => continue }
+            let name_part = trimmed[5u64..sep].trim().clone()
+            let after = trimmed[sep + 5u64..trimmed.len()].trim()
+            let status = if after.starts_with("ok") {
+                Outcome.Passed
+            } else if after.starts_with("FAILED") {
+                Outcome.Failed
+            } else if after.starts_with("ignored") {
+                Outcome.Skipped
+            } else {
+                continue
+            }
+            let file = ""
+            let line_no: u64 = 0
+            let test_path = name_part.clone()
+            match find_opt(name_part, " - ") {
+                .Some(dash) => {
+                    let tail = name_part[dash + 3u64..name_part.len()].trim().clone()
+                    match find_opt(tail, " (line ") {
+                        .Some(lp) => {
+                            file = normalize_path(name_part[0u64..dash].trim().clone())
+                            test_path = tail[0u64..lp].trim().clone()
+                            let num = tail[lp + 7u64..tail.len()].trim().clone()
+                            let digits = if num.ends_with(")") { num[0u64..num.len() - 1u64].trim().clone() } else { num }
+                            match parse_u64_strict(digits) { .Some(v) => { line_no = v }, .None => { line_no = 0 } }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            let (suite, name) = split_colon_path(test_path.replace("::", "/"), "/")
+            let r = TestResult {
+                name
+                suite
+                status
+                duration_ms: 0
+                file
+                line: line_no
+                message: ""
+                expected: .None
+                actual: .None
+                diff: ""
+            }
+            let _ = upsert_result(mut results, r)
+        }
+    }
+    if in_block {
+        blocks.push(CargoBlock { target: block_target.clone(), text: block_text.clone() })
+    }
+    for b in blocks {
+        if b.text.trim().is_empty() { continue }
+        let (suite, name) = split_colon_path(b.target.replace("::", "/"), "/")
+        let idx = match find_result_idx(results, name.clone(), suite.clone()) {
+            .Some(i) => i
+            .None => {
+                let r = TestResult {
+                    name: name.clone()
+                    suite: suite.clone()
+                    status: .Failed
+                    duration_ms: 0
+                    file: ""
+                    line: 0
+                    message: ""
+                    expected: .None
+                    actual: .None
+                    diff: ""
+                }
+                upsert_result(mut results, r)
+            }
+        }
+        results[idx].status = .Failed
+        apply_details(mut results[idx], b.text)
+    }
+    finish_output(results, tally)
+}
+
+priv fn split_colon_path(path: str, sep: str) -> (str, str) {
+    match find_opt(path, sep) {
+        .Some(at) => {
+            let last = at
+            let i = at + sep.len()
+            while i + sep.len() <= path.len() {
+                if std.text.matches_at(path, i, sep) {
+                    last = i
+                    i += sep.len()
+                } else {
+                    i += 1u64
+                }
+            }
+            let suite = normalize_suite(path[0u64..last].clone())
+            let name = path[last + sep.len()..path.len()].trim().clone()
+            (suite, name)
+        }
+        .None => ("".clone(), path.trim().clone())
+    }
+}
+
+// --- Go output parser ---
+
+priv struct GoDetail {
+    test_name: str = ""
+    pkg: str = ""
+    text: str = ""
+}
+
+priv fn json_str_field(line: str, key: str) -> Option<str> {
+    let needle = "\"${key}\":\""
+    let at = match find_opt(line, needle) {
+        .Some(p) => p
+        .None => {
+            let alt = "\"${key}\": \""
+            match find_opt(line, alt) {
+                .Some(p) => p,
+                .None => return .None
+            }
+        }
+    }
+    // find the colon then opening quote
+    let i = at + 1u64
+    while i < line.len() && line.byte(i) != 58u8 { i += 1u64 }
+    if i >= line.len() { return .None }
+    i += 1u64
+    while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+    if i >= line.len() || line.byte(i) != 34u8 { return .None }
+    i += 1u64
+    let out = ""
+    let seg_start = i
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 92u8 && i + 1u64 < line.len() {
+            out = "${out}${line[seg_start..i]}"
+            let esc = line.byte(i + 1u64)
+            if esc == 110u8 { out = "${out}\n" }
+            else if esc == 116u8 { out = "${out}\t" }
+            else if esc == 114u8 { out = "${out}\r" }
+            else if esc == 34u8 { out = "${out}\"" }
+            else if esc == 92u8 { out = "${out}\\" }
+            else if esc == 47u8 { out = "${out}/" }
+            else { out = "${out}${std.text.from_scalar(esc.to_u32())}" }
+            i += 2u64
+            seg_start = i
+            continue
+        }
+        if b == 34u8 {
+            out = "${out}${line[seg_start..i]}"
+            return .Some(out)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn json_num_field(line: str, key: str) -> Option<f64> {
+    let needle = "\"${key}\":"
+    let at = match find_opt(line, needle) {
+        .Some(p) => p + needle.len(),
+        .None => return .None
+    }
+    let i = at
+    while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+    let start = i
+    while i < line.len() {
+        let b = line.byte(i)
+        if ascii_digit(b) || b == 46u8 || b == 45u8 || b == 43u8 || b == 101u8 || b == 69u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i == start { return .None }
+    let raw = line[start..i].clone()
+    match parse_decimal_scaled(raw, 1000000u64) {
+        .Some(v) => .Some(v.to_f64() / 1000000.0),
+        .None => .None
+    }
+}
+
+priv fn elapsed_ms(raw: str) -> u64 {
+    match parse_decimal_scaled(raw, 1000u64) {
+        .Some(v) => v,
+        .None => 0u64
+    }
+}
+
+priv fn go_json_elapsed_ms(line: str) -> Option<u64> {
+    let needle = "\"Elapsed\":"
+    let at = match find_opt(line, needle) {
+        .Some(p) => p + needle.len(),
+        .None => return .None
+    }
+    let i = at
+    while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+    let start = i
+    while i < line.len() {
+        let b = line.byte(i)
+        if ascii_digit(b) || b == 46u8 || b == 45u8 || b == 43u8 || b == 101u8 || b == 69u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i == start { return .None }
+    .Some(elapsed_ms(line[start..i].clone()))
+}
+
+priv fn add_go_detail(mut details: Vec<GoDetail>, test_name: str, pkg: str, text: str) {
+    if test_name.is_empty() || text.is_empty() { return }
+    let i: u64 = 0
+    while i < details.len() {
+        if details[i].test_name == test_name && details[i].pkg == pkg {
+            if details[i].text.is_empty() {
+                details[i].text = text.clone()
+            } else {
+                details[i].text = "${details[i].text}\n${text}"
+            }
+            return
+        }
+        i += 1u64
+    }
+    details.push(GoDetail { test_name: test_name.clone(), pkg: pkg.clone(), text: text.clone() })
+}
+
+priv fn go_detail_for(details: Vec<GoDetail>, test_name: str, pkg: str) -> str {
+    for d in details {
+        if d.test_name == test_name {
+            if d.pkg == pkg || pkg.is_empty() || d.pkg.is_empty() {
+                return d.text.clone()
+            }
+        }
+    }
+    ""
+}
+
+pub fn parse_go_output(output: str) -> TestOutput {
+    let results: Vec<TestResult> = []
+    let tally = Tally {}
+    let details: Vec<GoDetail> = []
+    let current_text = ""
+    let current_detail_test = ""
+    let current_detail_pkg = ""
+    let current_detail_active = false
+    let line_no: u64 = 0
+    for raw in output.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        line_no += 1u64
+        // JSON event line
+        if trimmed.starts_with("{") && trimmed.contains("\"Action\"") {
+            let action = json_str_field(trimmed, "Action") ?? ""
+            let test_name = json_str_field(trimmed, "Test") ?? ""
+            let pkg = json_str_field(trimmed, "Package") ?? ""
+            if action == "output" {
+                let out = json_str_field(trimmed, "Output") ?? ""
+                add_go_detail(mut details, test_name.clone(), pkg.clone(), out)
+                continue
+            }
+            if action == "run" || action == "cont" || action == "pause" || action == "start" || action == "bench" {
+                if action == "run" && !test_name.is_empty() {
+                    // remember the test so output before terminal status is attributed
+                    current_detail_test = test_name.clone()
+                    current_detail_pkg = pkg.clone()
+                    current_detail_active = true
+                }
+                continue
+            }
+            if action == "pass" || action == "fail" || action == "skip" {
+                if test_name.is_empty() {
+                    if action == "pass" || action == "fail" {
+                        match go_json_elapsed_ms(trimmed) {
+                            .Some(ms) => { tally.duration_ms += ms; tally.has_duration = true }
+                            .None => {}
+                        }
+                    }
+                    continue
+                }
+                let status = if action == "pass" { Outcome.Passed } else if action == "fail" { Outcome.Failed } else { Outcome.Skipped }
+                let dur = go_json_elapsed_ms(trimmed) ?? 0u64
+                let r = TestResult {
+                    name: test_name.clone()
+                    suite: normalize_suite(pkg.clone())
+                    status
+                    duration_ms: dur
+                    file: ""
+                    line: 0
+                    message: ""
+                    expected: .None
+                    actual: .None
+                    diff: ""
+                }
+                let _ = upsert_result(mut results, r)
+                continue
+            }
+            continue
+        }
+        // Text `go test -v` lines
+        if trimmed.starts_with("=== RUN") {
+            let name = trimmed[7u64..trimmed.len()].trim()
+            if !name.is_empty() {
+                current_detail_test = name.clone()
+                current_detail_pkg = ""
+                current_detail_active = true
+            }
+            continue
+        }
+        if trimmed.starts_with("--- PASS:") || trimmed.starts_with("--- FAIL:") || trimmed.starts_with("--- SKIP:") {
+            let status = if trimmed.starts_with("--- PASS:") {
+                Outcome.Passed
+            } else if trimmed.starts_with("--- FAIL:") {
+                Outcome.Failed
+            } else {
+                Outcome.Skipped
+            }
+            let rest = trimmed[9u64..trimmed.len()].trim()
+            let td = strip_trailing_paren_duration(rest)
+            let name = td.text.trim().clone()
+            if !name.is_empty() {
+                let r = TestResult {
+                    name: name.clone()
+                    suite: ""
+                    status
+                    duration_ms: td.ms
+                    file: ""
+                    line: 0
+                    message: ""
+                    expected: .None
+                    actual: .None
+                    diff: ""
+                }
+                let _ = upsert_result(mut results, r)
+                current_detail_test = name.clone()
+                current_detail_pkg = ""
+                current_detail_active = true
+            }
+            continue
+        }
+        // Package-level summary lines: `ok  pkg  0.012s` / `FAIL pkg 0.012s`
+        if trimmed.starts_with("ok ") || trimmed.starts_with("ok\t") || trimmed.starts_with("FAIL ") || trimmed.starts_with("FAIL\t") || trimmed.starts_with("? ") {
+            if trimmed.starts_with("ok ") || trimmed.starts_with("ok\t") || trimmed.starts_with("FAIL ") || trimmed.starts_with("FAIL\t") {
+                let toks = std.text.split_whitespace(trimmed)
+                if toks.len() >= 3u64 {
+                    let last = toks[toks.len() - 1u64].trim()
+                    match parse_duration_ms(last) {
+                        .Some(ms) => { tally.duration_ms += ms; tally.has_duration = true }
+                        .None => {}
+                    }
+                }
+            }
+            current_detail_active = false
+            current_detail_test = ""
+            current_detail_pkg = ""
+            current_text = ""
+            continue
+        }
+        if trimmed == "PASS" || trimmed == "FAIL" || trimmed.starts_with("PASS\n") {
+            current_detail_active = false
+            continue
+        }
+        if current_detail_active && !current_detail_test.is_empty() {
+            add_go_detail(mut details, current_detail_test.clone(), current_detail_pkg.clone(), "${raw.trim()}\n")
+        }
+        let _ = current_text
+        let _ = line_no
+    }
+    for r in mut results {
+        if r.status == .Failed {
+            let d = go_detail_for(details, r.name.clone(), r.suite.clone())
+            if !d.trim().is_empty() {
+                apply_details(mut r, d.trim().clone())
+            }
+        }
+    }
+    finish_output(results, tally)
+}
+
+// --- Pytest output parser ---
+
+priv struct PySection {
+    title: str = ""
+    text: str = ""
+}
+
+pub fn parse_pytest_output(output: str) -> TestOutput {
+    let results: Vec<TestResult> = []
+    let tally = Tally {}
+    let sections: Vec<PySection> = []
+    let in_section = false
+    let section_title = ""
+    let section_text = ""
+    for raw in output.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        // Failure section headers: `_____ test_name _____`
+        if trimmed.starts_with("___") && trimmed.ends_with("___") {
+            if in_section {
+                sections.push(PySection { title: section_title.clone(), text: section_text.clone() })
+            }
+            let inner = trimmed.trim().clone()
+            while inner.starts_with("_") { inner = inner[1u64..inner.len()].trim().clone() }
+            while inner.ends_with("_") { inner = inner[0u64..inner.len() - 1u64].trim().clone() }
+            section_title = inner
+            section_text = ""
+            in_section = true
+            continue
+        }
+        if in_section {
+            if trimmed.starts_with("===") || trimmed.starts_with("---") {
+                sections.push(PySection { title: section_title.clone(), text: section_text.clone() })
+                in_section = false
+                section_text = ""
+            } else {
+                if section_text.is_empty() { section_text = raw.clone() } else { section_text = "${section_text}\n${raw.clone()}" }
+                continue
+            }
+        }
+        if trimmed.starts_with("PASSED ") || trimmed.starts_with("FAILED ") || trimmed.starts_with("ERROR ")
+            || trimmed.starts_with("SKIPPED ") || trimmed.starts_with("XFAIL ") || trimmed.starts_with("XPASS ") {
+            let status = if trimmed.starts_with("PASSED ") || trimmed.starts_with("XPASS ") {
+                Outcome.Passed
+            } else if trimmed.starts_with("SKIPPED ") || trimmed.starts_with("XFAIL ") {
+                Outcome.Skipped
+            } else {
+                Outcome.Failed
+            };
+            let word_len: u64 = if trimmed.starts_with("SKIPPED ") { 8u64 } else { if trimmed.starts_with("XFAIL ") || trimmed.starts_with("XPASS ") { 6u64 } else { 7u64 } }
+            let rest = trimmed[word_len..trimmed.len()].trim().clone()
+            // Handle skipped summary `[1] file:line: reason`
+            if status == .Skipped && rest.starts_with("[") {
+                let after_bracket = match find_opt(rest, "]") {
+                    .Some(b) => rest[b + 1u64..rest.len()].trim().clone(),
+                    .None => rest.clone()
+                }
+                let loc = find_location_in_line(after_bracket)
+                if !loc.file.is_empty() {
+                    let base = match rfind_opt(loc.file, "/") {
+                        .Some(s) => loc.file[s + 1u64..loc.file.len()].clone(),
+                        .None => loc.file.clone()
+                    };
+                    let msg = ""
+                    // reason after `file:line:`
+                    let marker = "${loc.line}"
+                    let _ = marker
+                    match find_opt(after_bracket, ": ") {
+                        .Some(c) => msg = after_bracket[c + 2u64..after_bracket.len()].trim().clone()
+                        .None => {}
+                    }
+                    let r = TestResult {
+                        name: "${base}:${loc.line}"
+                        suite: ""
+                        status
+                        duration_ms: 0
+                        file: loc.file.clone()
+                        line: loc.line
+                        message: msg
+                        expected: .None
+                        actual: .None
+                        diff: ""
+                    }
+                    let _ = upsert_result(mut results, r)
+                    continue
+                }
+            }
+            let nodeid = rest.clone()
+            let message = ""
+            match find_opt(rest, " - ") {
+                .Some(at) => {
+                    nodeid = rest[0u64..at].trim().clone()
+                    message = rest[at + 3u64..rest.len()].trim().clone()
+                }
+                .None => {}
+            }
+            let parts: Vec<str> = []
+            for p in nodeid.split("::") { parts.push(p.trim().clone()) }
+            if parts.is_empty() { continue }
+            let file = normalize_path(parts[0].clone())
+            let name = ""
+            let suite = ""
+            if parts.len() == 1u64 {
+                name = nodeid.trim().clone()
+            } else if parts.len() == 2u64 {
+                name = parts[1].clone()
+            } else {
+                let mid: Vec<str> = []
+                let i2: u64 = 1u64
+                while i2 + 1u64 < parts.len() {
+                    mid.push(parts[i2].clone())
+                    i2 += 1u64
+                }
+                suite = normalize_suite(std.text.join(mid, "/"))
+                name = parts[parts.len() - 1u64].clone()
+            }
+            let r = TestResult {
+                name
+                suite
+                status
+                duration_ms: 0
+                file: if parts.len() > 1u64 { file } else { "" }
+                line: 0
+                message
+                expected: .None
+                actual: .None
+                diff: ""
+            }
+            let _ = upsert_result(mut results, r)
+            continue
+        }
+        if (trimmed.starts_with("=") && trimmed.ends_with("=")) || (trimmed.contains(" in ") && (trimmed.contains(" passed") || trimmed.contains(" failed") || trimmed.contains(" skipped"))) {
+            // Final summary line: `=== 2 passed, 1 failed in 0.12s ===`
+            let has = false
+            match count_before_keyword(trimmed, "passed") { .Some(n) => { tally.passed = n; has = true }, .None => {} }
+            match count_before_keyword(trimmed, "failed") { .Some(n) => { tally.failed = n; has = true }, .None => {} }
+            match count_before_keyword(trimmed, "skipped") { .Some(n) => { tally.skipped = n; has = true }, .None => {} }
+            match count_before_keyword(trimmed, "errors") { .Some(n) => { tally.failed += n; has = true }, .None => {} }
+            if has { tally.has_counts = true }
+            match find_opt(trimmed, " in ") {
+                .Some(p) => {
+                    let rest = trimmed[p + 4u64..trimmed.len()].trim()
+                    let tok = match find_opt(rest, " ") {
+                        .Some(sp) => rest[0u64..sp].trim().clone()
+                        .None => rest
+                    }
+                    let _ = tok
+                }
+                .None => {}
+            }
+            // duration: last token before trailing ===
+            let eq_end = trimmed.len()
+            while eq_end > 0u64 && trimmed.byte(eq_end - 1u64) == 61u8 { eq_end -= 1u64 }
+            let line2 = trimmed[0u64..eq_end].trim().clone()
+            match rfind_opt(line2, " in ") {
+                .Some(p) => {
+                    let tail = line2[p + 4u64..line2.len()].trim().clone()
+                    let tok = match find_opt(tail, " ") {
+                        .Some(sp) => tail[0u64..sp].trim().clone()
+                        .None => tail
+                    }
+                    match parse_duration_ms(tok) {
+                        .Some(ms) => { tally.duration_ms = ms; tally.has_duration = true }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            continue
+        }
+    }
+    if in_section {
+        sections.push(PySection { title: section_title.clone(), text: section_text.clone() })
+    }
+    for r in mut results {
+        if r.status != .Failed { continue }
+        for sec in sections {
+            let title = sec.title.trim()
+            if title == r.name || title.ends_with(".${r.name}") || title.ends_with("::${r.name}")
+                || title.ends_with("/${r.name}") {
+                apply_details(mut r, sec.text.trim().clone())
+                break
+            }
+        }
+    }
+    finish_output(results, tally)
+}
+
+// --- TAP v13 parser ---
+
+pub fn parse_tap_output(output: str) -> TestOutput {
+    let results: Vec<TestResult> = []
+    let tally = Tally {}
+    let current: Option<u64> = .None
+    let detail_lines: Vec<str> = []
+    let in_yaml = false
+    let yaml_lines: Vec<str> = []
+    let plan_total: u64 = 0
+    for raw in output.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.starts_with("TAP version") { continue }
+        if trimmed.starts_with("1..") {
+            match parse_u64_strict(trimmed[3u64..trimmed.len()].clone()) {
+                .Some(n) => { plan_total = n; tally.total = n; tally.has_total = true }
+                .None => {}
+            }
+            continue
+        }
+        if trimmed == "---" && current.is_some() {
+            in_yaml = true
+            yaml_lines.clear()
+            continue
+        }
+        if trimmed == "..." && in_yaml {
+            in_yaml = false
+            for y in yaml_lines {
+                detail_lines.push(y.trim().clone())
+            }
+            continue
+        }
+        if in_yaml {
+            yaml_lines.push(raw.trim().clone())
+            continue
+        }
+        let is_result = false
+        let base_ok = true
+        let rest = ""
+        if trimmed.starts_with("not ok ") || trimmed == "not ok" {
+            is_result = true
+            base_ok = false
+            rest = trimmed[6u64..trimmed.len()].trim()
+        } else if trimmed.starts_with("ok ") || trimmed == "ok" {
+            is_result = true
+            base_ok = true
+            rest = trimmed[3u64..trimmed.len()].trim()
+        }
+        if is_result {
+            // flush previous result details
+            match current {
+                .Some(idx) => {
+                    if results[idx].status == .Failed && !detail_lines.is_empty() {
+                        let detail: str = {
+                            let joined = ""
+                            for d in detail_lines {
+                                if joined.is_empty() { joined = d.clone() } else { joined = "${joined}\n${d}" }
+                            }
+                            joined
+                        }
+                        // TAP `message:` is the test's failure message
+                        let msg = ""
+                        for d in detail_lines.clone() {
+                            if d.starts_with("message:") {
+                                msg = clean_value(d[8u64..d.len()].trim())
+                            }
+                        }
+                        if !msg.is_empty() { results[idx].message = msg }
+                        apply_details(mut results[idx], detail)
+                    }
+                }
+                .None => {}
+            }
+            detail_lines.clear()
+            // skip test number
+            let i: u64 = 0
+            while i < rest.len() && ascii_digit(rest.byte(i)) { i += 1u64 }
+            let after_num = rest[i..rest.len()].trim().clone()
+            if after_num.starts_with("-") {
+                after_num = after_num[1u64..after_num.len()].trim().clone()
+            }
+            let descriptor = after_num.clone()
+            let directive = ""
+            match find_opt(after_num, "#") {
+                .Some(h) => {
+                    descriptor = after_num[0u64..h].trim().clone()
+                    directive = after_num[h + 1u64..after_num.len()].trim().clone()
+                }
+                .None => {}
+            }
+            let upper_dir = std.text.ascii_upper_str(directive)
+            let status = if base_ok { Outcome.Passed } else { Outcome.Failed }
+            if upper_dir.starts_with("SKIP") {
+                status = .Skipped
+            } else if upper_dir.starts_with("TODO") {
+                status = if base_ok { .Passed } else { .Skipped }
+            }
+            let duration: u64 = 0
+            if upper_dir.starts_with("DURATION_MS ") || find_opt(upper_dir, "duration_ms") is .Some(_) {
+                match find_opt(upper_dir, "DURATION_MS ") {
+                    .Some(p) => {
+                        let raw_num = directive[p + 12u64..directive.len()].trim()
+                        let first = match find_opt(raw_num, " ") { .Some(sp) => raw_num[0u64..sp].clone(), .None => raw_num.clone() }
+                        match parse_decimal_scaled(first, 1u64) { .Some(v) => duration = v, .None => {} }
+                    }
+                    .None => {}
+                }
+            }
+            let td = extract_inline_duration(descriptor)
+            let desc = td.text.trim().clone()
+            if td.ms > 0u64 { duration = td.ms }
+            if !desc.is_empty() {
+                let (suite, name) = match rfind_opt(desc, "::") {
+                    .Some(at) => (normalize_suite(desc[0u64..at].clone().replace("::", "/")), desc[at + 2u64..desc.len()].trim().clone())
+                    .None => ("".clone(), desc.trim().clone())
+                }
+                let r = TestResult {
+                    name
+                    suite
+                    status
+                    duration_ms: duration
+                    file: ""
+                    line: 0
+                    message: ""
+                    expected: .None
+                    actual: .None
+                    diff: ""
+                }
+                let idx = upsert_result(mut results, r)
+                current = .Some(idx)
+            } else {
+                current = .None
+            }
+            continue
+        }
+        // Comments / diagnostics after a result line
+        if trimmed.starts_with("#") {
+            let body = trimmed[1u64..trimmed.len()].trim()
+            if current.is_some() {
+                detail_lines.push(body.clone())
+            }
+            continue
+        }
+    }
+    // flush last
+    match current {
+        .Some(idx) => {
+            if results[idx].status == .Failed && !detail_lines.is_empty() {
+                let detail: str = {
+                    let joined = ""
+                    for d in detail_lines {
+                        if joined.is_empty() { joined = d.clone() } else { joined = "${joined}\n${d}" }
+                    }
+                    joined
+                }
+                let msg = ""
+                for d in detail_lines.clone() {
+                    if d.starts_with("message:") {
+                        msg = clean_value(d[8u64..d.len()].trim())
+                    }
+                }
+                if !msg.is_empty() { results[idx].message = msg }
+                apply_details(mut results[idx], detail)
+            }
+        }
+        .None => {}
+    }
+    let out = finish_output(results, tally)
+    if plan_total > 0u64 && out.total == 0u64 { out.total = plan_total }
+    out
+}
+
+// --- Format detection and dispatcher ---
+
+/// Guess the output format from the text itself.
+pub fn detect_output_format(output: str) -> OutputFormat {
+    if output.contains("TAP version") { return .Tap }
+    let tap_votes: u64 = 0
+    let go_votes: u64 = 0
+    let cargo_votes: u64 = 0
+    let pytest_votes: u64 = 0
+    let blood_votes: u64 = 0
+    if output.contains("executed=") { blood_votes += 1u64 }
+    if output.contains("test result:") { cargo_votes += 2u64 }
+    if output.contains("short test summary info") || output.contains("test session starts") { pytest_votes += 3u64 }
+    for raw in output.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if line.starts_with("not ok ") {
+            tap_votes += 2u64
+        } else if line.starts_with("ok ") {
+            let rest = line[3u64..line.len()].trim()
+            if !rest.is_empty() && ascii_digit(rest.byte(0u64)) { tap_votes += 2u64 }
+            else { blood_votes += 1u64 }
+        } else if line.starts_with("fail ") || line.starts_with("skipped ") || line.starts_with("ignored ") {
+            blood_votes += 1u64
+        }
+        if line.starts_with("1..") {
+            match parse_u64_strict(line[3u64..line.len()].clone()) { .Some(_) => tap_votes += 2u64, .None => {} }
+        }
+        if line.starts_with("=== RUN") || line.starts_with("--- PASS:") || line.starts_with("--- FAIL:") || line.starts_with("--- SKIP:") {
+            go_votes += 2u64
+        }
+        if line.starts_with("{") && line.contains("\"Action\"") && line.contains("\"Test\"") {
+            go_votes += 3u64
+        }
+        if line.starts_with("test ") && line.contains(" ... ") {
+            cargo_votes += 2u64
+        }
+        if (line.starts_with("PASSED ") || line.starts_with("FAILED ") || line.starts_with("SKIPPED ") || line.starts_with("XFAIL ") || line.starts_with("ERROR "))
+            && (line.contains("::") || line.contains(".py")) {
+            pytest_votes += 2u64
+        }
+    }
+    let best = OutputFormat.Blood
+    let score: u64 = blood_votes
+    if tap_votes > score { best = .Tap; score = tap_votes }
+    if go_votes > score { best = .GoTest; score = go_votes }
+    if cargo_votes > score { best = .Cargo; score = cargo_votes }
+    if pytest_votes > score { best = .Pytest; score = pytest_votes }
+    best
+}
+
+/// Parse test runner output using an explicit format.
+pub fn parse_test_output_as(output: str, format: OutputFormat) -> TestOutput {
+    let fmt = match format {
+        .Auto => detect_output_format(output)
+        _ => format
+    }
+    match fmt {
+        .Blood => parse_blood_output(output)
+        .Cargo => parse_cargo_output(output)
+        .GoTest => parse_go_output(output)
+        .Pytest => parse_pytest_output(output)
+        .Tap => parse_tap_output(output)
+        .Auto => parse_blood_output(output)
+    }
+}
+
+/// Parse test runner output for a framework (JavaScript uses auto detection).
+pub fn parse_test_output_for(output: str, framework: Framework) -> TestOutput {
+    parse_test_output_as(output, framework.output_format())
+}
+
+/// Parse test runner output, detecting the format automatically.
+pub fn parse_test_output(output: str) -> TestOutput {
+    parse_test_output_as(output, .Auto)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Run history and runner state
+// ---------------------------------------------------------------------------------------------
+
+/// One stored test run. `profile` is the profile ID (empty when unknown); `failures` carries the
+/// parsed expected/actual diff snippets. `timestamp` is caller-supplied (for example epoch ms).
+@derive(Eq, Show)
+pub struct TestRunRecord {
+    pub timestamp: u64 = 0
+    pub profile: str = ""
+    pub passed: u64 = 0
+    pub failed: u64 = 0
+    pub skipped: u64 = 0
+    pub duration_ms: u64 = 0
+    pub failures: Vec<TestFailure> = []
+}
+
+pub fn TestRunRecord.from_output(timestamp: u64, profile: str, output: TestOutput) -> TestRunRecord {
+    TestRunRecord {
+        timestamp
+        profile: profile.clone()
+        passed: output.passed
+        failed: output.failed
+        skipped: output.skipped
+        duration_ms: output.duration_ms
+        failures: output.failure_records()
+    }
+}
+
+pub fn TestRunRecord.total(r: TestRunRecord) -> u64 {
+    r.passed + r.failed + r.skipped
+}
+
+pub fn TestRunRecord.is_ok(r: TestRunRecord) -> bool {
+    r.failed == 0u64
+}
+
+pub fn TestRunRecord.failure_count(r: TestRunRecord) -> u64 {
+    r.failures.len()
+}
+
+/// Runner state: profiles, active profile selection, discovered tests, continuous watch and run
+/// history. Plain owned data (`std.Storable`).
+@derive(Eq, Show)
+pub struct TestRunnerState {
+    pub profiles: Vec<RunProfile> = []
+    pub active_profile_id: str = ""
+    pub continuous: ContinuousWatch = ContinuousWatch {}
+    pub history: Vec<TestRunRecord> = []
+    pub tests: Vec<TestCase> = []
+}
+
+pub fn TestRunnerState.new() -> TestRunnerState {
+    TestRunnerState {
+        profiles: default_profiles()
+        active_profile_id: default_profile_id(.Blood, .Run)
+        continuous: ContinuousWatch.new()
+        history: []
+        tests: []
+    }
+}
+
+pub fn TestRunnerState.profile(s: TestRunnerState, id: str) -> Option<RunProfile> {
+    for p in s.profiles {
+        if p.id == id { return .Some(p.clone()) }
+    }
+    .None
+}
+
+pub fn TestRunnerState.active_profile(s: TestRunnerState) -> RunProfile {
+    match s.profile(s.active_profile_id.clone()) {
+        .Some(p) => p
+        .None => match s.profiles.len() {
+            0u64 => default_profile(.Blood, .Run)
+            _ => s.profiles[0].clone()
+        }
+    }
+}
+
+pub fn TestRunnerState.set_active(mut s: TestRunnerState, id: str) -> bool {
+    match s.profile(id.clone()) {
+        .Some(_) => {
+            s.active_profile_id = id.clone()
+            true
+        }
+        .None => false
+    }
+}
+
+/// Add a custom profile. Rejects blank IDs and duplicate IDs. A profile marked `is_default`
+/// clears the flag on the previous default. Returns false when rejected.
+pub fn TestRunnerState.add_profile(mut s: TestRunnerState, profile: RunProfile) -> bool {
+    let id = profile.id.trim().clone()
+    if id.is_empty() { return false }
+    if s.profile(id.clone()).is_some() { return false }
+    let p = profile.clone()
+    p.id = id
+    if p.is_default {
+        for existing in mut s.profiles {
+            if existing.is_default { existing.is_default = false }
+        }
+    }
+    s.profiles.push(p)
+    if s.profiles.len() == 1u64 { s.active_profile_id = s.profiles[0].id.clone() }
+    true
+}
+
+/// Replace the profile with the same ID (or append when new). Returns false for a blank ID.
+pub fn TestRunnerState.upsert_profile(mut s: TestRunnerState, profile: RunProfile) -> bool {
+    let id = profile.id.trim().clone()
+    if id.is_empty() { return false }
+    let p = profile.clone()
+    p.id = id.clone()
+    let replaced = false
+    let i: u64 = 0
+    while i < s.profiles.len() {
+        if s.profiles[i].id == id {
+            s.profiles[i] = p.clone()
+            replaced = true
+            break
+        }
+        i += 1u64
+    }
+    if !replaced { s.profiles.push(p.clone()) }
+    if p.is_default {
+        let j: u64 = 0
+        while j < s.profiles.len() {
+            if j != i && s.profiles[j].is_default { s.profiles[j].is_default = false }
+            j += 1u64
+        }
+    }
+    if s.active_profile_id.is_empty() { s.active_profile_id = p.id.clone() }
+    true
+}
+
+pub fn TestRunnerState.remove_profile(mut s: TestRunnerState, id: str) -> bool {
+    if s.profiles.len() <= 1u64 { return false }
+    let i: u64 = 0
+    while i < s.profiles.len() {
+        if s.profiles[i].id == id {
+            let _ = s.profiles.try_remove(i)
+            if s.active_profile_id == id {
+                let chosen = ""
+                for p in s.profiles {
+                    if p.is_default { chosen = p.id.clone(); break }
+                }
+                if chosen.is_empty() && s.profiles.len() > 0u64 { chosen = s.profiles[0].id.clone() }
+                s.active_profile_id = chosen
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn TestRunnerState.profiles_for(s: TestRunnerState, framework: Framework) -> Vec<RunProfile> {
+    let out: Vec<RunProfile> = []
+    for p in s.profiles {
+        if p.framework == framework { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Build argv for `profile_id` and `test_ids`; empty when the profile does not exist.
+pub fn TestRunnerState.argv_for(s: TestRunnerState, profile_id: str, test_ids: Vec<str>) -> Vec<str> {
+    match s.profile(profile_id) {
+        .Some(p) => build_run_argv(p, test_ids)
+        .None => []
+    }
+}
+
+/// Store/replace the discovered tests for `file` in state. Returns how many were stored.
+pub fn TestRunnerState.set_tests_in_file(mut s: TestRunnerState, file: str, cases: Vec<TestCase>) -> u64 {
+    let f = normalize_path(file)
+    let kept: Vec<TestCase> = []
+    for t in s.tests {
+        if normalize_path(t.file) != f { kept.push(t.clone()) }
+    }
+    for c in cases {
+        kept.push(c.clone())
+    }
+    s.tests = move kept
+    cases.len()
+}
+
+/// Discover tests in `source` for `file`, store them in state and return them.
+pub fn TestRunnerState.discover(mut s: TestRunnerState, file: str, source: str) -> Vec<TestCase> {
+    let found = discover_tests_in_source(source, file)
+    let _ = s.set_tests_in_file(file, found.clone())
+    found
+}
+
+pub fn TestRunnerState.remove_file(mut s: TestRunnerState, file: str) -> u64 {
+    let f = normalize_path(file)
+    let kept: Vec<TestCase> = []
+    let removed: u64 = 0
+    for t in s.tests {
+        if normalize_path(t.file) == f { removed += 1u64 } else { kept.push(t.clone()) }
+    }
+    s.tests = move kept
+    removed
+}
+
+pub fn TestRunnerState.tests_in_file(s: TestRunnerState, file: str) -> Vec<TestCase> {
+    let f = normalize_path(file)
+    let out: Vec<TestCase> = []
+    for t in s.tests {
+        if normalize_path(t.file) == f { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn TestRunnerState.tests_with_tag(s: TestRunnerState, tag: str) -> Vec<TestCase> {
+    let out: Vec<TestCase> = []
+    for t in s.tests {
+        if t.has_tag(tag.clone()) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Add a watched test ID to the state's continuous watch.
+pub fn TestRunnerState.watch_test(mut s: TestRunnerState, id: str) -> bool {
+    s.continuous.watch_test(id)
+}
+
+pub fn TestRunnerState.watch_tests(mut s: TestRunnerState, ids: Vec<str>) -> u64 {
+    s.continuous.watch_tests(ids)
+}
+
+pub fn TestRunnerState.watch_glob(mut s: TestRunnerState, pattern: str) -> bool {
+    s.continuous.watch_glob(pattern)
+}
+
+/// Delegate to the continuous watch: test IDs affected by saving `path`.
+pub fn TestRunnerState.on_file_saved(s: TestRunnerState, path: str) -> Vec<str> {
+    s.continuous.on_file_saved(path)
+}
+
+/// Append an already-parsed output to the history as a run record.
+pub fn TestRunnerState.record_output(mut s: TestRunnerState, profile_id: str, output: TestOutput, timestamp: u64) -> TestRunRecord {
+    let rec = TestRunRecord.from_output(timestamp, profile_id, output)
+    s.history.push(rec.clone())
+    rec
+}
+
+/// Parse `output` (using the profile's framework when known, auto-detect otherwise), append the
+/// resulting run record to history and return it.
+pub fn TestRunnerState.run_and_record(mut s: TestRunnerState, profile_id: str, output: str, timestamp: u64) -> TestRunRecord {
+    let parsed = match s.profile(profile_id.clone()) {
+        .Some(p) => parse_test_output_for(output, p.framework)
+        .None => parse_test_output(output)
+    }
+    s.record_output(profile_id, parsed, timestamp)
+}
+
+/// Append a pre-built run record directly.
+pub fn TestRunnerState.record_run(mut s: TestRunnerState, record: TestRunRecord) {
+    s.history.push(record.clone())
+}
+
+pub fn TestRunnerState.last_run(s: TestRunnerState) -> Option<TestRunRecord> {
+    if s.history.is_empty() { return .None }
+    .Some(s.history[s.history.len() - 1u64].clone())
+}
+
+pub fn TestRunnerState.last_run_for(s: TestRunnerState, profile_id: str) -> Option<TestRunRecord> {
+    let i = s.history.len()
+    while i > 0u64 {
+        if s.history[i - 1u64].profile == profile_id {
+            return .Some(s.history[i - 1u64].clone())
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+pub fn TestRunnerState.clear_history(mut s: TestRunnerState) {
+    s.history.clear()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Internal tests (kept minimal; full suite lives in testrunner_tests.blood)
+// ---------------------------------------------------------------------------------------------
+
+test "normalize_path and normalize_suite basics" {
+    assert normalize_path("./src\\\\lib.rs") == "src/lib.rs"
+    assert normalize_path(" a//b/./c ") == "a/b/./c"
+    assert normalize_suite(" core / parser // lexer ") == "core/parser/lexer"
+    assert normalize_suite("a\\b") == "a/b"
+    assert test_id("src/a.rs", "foo::bar", "adds") == "src/a.rs::foo/bar::adds"
+    assert test_id("a.rs", "", "adds") == "a.rs::adds"
+    assert test_id_file("src/a.rs::suite::adds") == "src/a.rs"
+    assert test_id_file("plain") == ""
+    assert normalize_test_id("./src\\\\a.rs::suite::adds") == "src/a.rs::suite::adds"
+}

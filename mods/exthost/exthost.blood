@@ -1,0 +1,2254 @@
+/// `aorta.exthost`: Executable Extensions Host Protocol & Registry.
+///
+/// This module is the pure-data side of running third-party JavaScript/TypeScript extensions in
+/// an external host process:
+///
+/// 1. **Lazy activation & runtime planning** — `ActivationEvent` parses the VS Code activation
+///    event grammar, `matches_activation` decides whether an event triggers an extension, and
+///    `build_host_argv` produces a validated, injection-free argv vector for a Node, Bun, Deno,
+///    or native subprocess host shim. Nothing is spawned here.
+/// 2. **JSON-RPC 2.0 wire codec** — `RpcMessage` models requests, notifications, responses, and
+///    error responses; `frame_rpc_message` / `parse_rpc_frame` handle `Content-Length` framing.
+/// 3. **Executable contribution registry** — `ExtHostRegistry` (`std.Storable`) tracks loaded
+///    executable extensions, activation state, registered commands, completion/hover/definition/
+///    code-action providers, language server descriptors, debug adapter descriptors, and status
+///    bar items. `dispatch_rpc` applies incoming host notifications/requests; outgoing
+///    `$executeCommand` and `$activateByEvent` requests are built on demand.
+/// 4. **Crash recovery** — deterministic exponential backoff and a per-extension restart budget.
+///
+/// All state types are plain owned data (`std.Storable`) with no linear handles, so the app can
+/// keep an `ExtHostRegistry` directly in its state and pay zero startup cost until an executable
+/// extension actually matches an activation trigger.
+namespace aorta.exthost
+
+/// Default per-extension restart budget after crashes.
+pub const DEFAULT_MAX_RESTARTS: u64 = 3
+
+/// Default first crash backoff delay in milliseconds.
+pub const DEFAULT_BACKOFF_BASE_MS: u64 = 250
+
+/// Default maximum crash backoff delay in milliseconds.
+pub const DEFAULT_BACKOFF_MAX_MS: u64 = 30_000
+
+/// Largest accepted JSON-RPC payload or frame, in bytes (16 MiB).
+pub const MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024
+
+/// Largest accepted JSON-RPC header block, in bytes (8 KiB).
+pub const MAX_HEADER_BYTES: u64 = 8 * 1024
+
+/// JSON-RPC protocol version string.
+pub const JSONRPC_VERSION: str = "2.0"
+
+/// Outgoing method asking the host to execute a contributed command.
+pub const METHOD_EXECUTE_COMMAND: str = "$$executeCommand"
+
+/// Outgoing method asking the host to activate extensions for an event.
+pub const METHOD_ACTIVATE_BY_EVENT: str = "$$activateByEvent"
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// Why an extension host plan, RPC message, registry operation, or host RPC was rejected.
+@derive(Copy, Eq, Show)
+pub enum HostError {
+    InvalidRuntime
+    InvalidProgram
+    InvalidArgument
+    InjectionRejected
+    InvalidActivationEvent
+    InvalidExtensionId
+    DuplicateExtension
+    UnknownExtension
+    HostNotRunning
+    InvalidCommandId
+    DuplicateCommand
+    InvalidParams
+    UnknownMethod
+    FrameInvalidHeader
+    FrameMissingContentLength
+    FrameDuplicateContentLength
+    FrameInvalidContentLength
+    FrameTooLarge
+    FrameIncomplete
+    FrameTrailingData
+    InvalidJson
+    InvalidRpcMessage
+}
+
+/// Human-readable one-line summary of `e`.
+pub fn HostError.message(e: HostError) -> str {
+    match e {
+        .InvalidRuntime => "Unsupported extension host runtime."
+        .InvalidProgram => "Invalid extension host program."
+        .InvalidArgument => "Invalid extension host argument."
+        .InjectionRejected => "Argument rejected: control characters, shell metacharacters, or leading '-' are not allowed."
+        .InvalidActivationEvent => "Invalid activation event."
+        .InvalidExtensionId => "Invalid extension id."
+        .DuplicateExtension => "An extension with this id is already registered."
+        .UnknownExtension => "Extension is not registered."
+        .HostNotRunning => "Extension host is not starting or ready."
+        .InvalidCommandId => "Invalid command id."
+        .DuplicateCommand => "Command id is already registered by another extension."
+        .InvalidParams => "Invalid JSON-RPC params."
+        .UnknownMethod => "Unknown extension host method."
+        .FrameInvalidHeader => "Malformed JSON-RPC frame header."
+        .FrameMissingContentLength => "JSON-RPC frame has no Content-Length header."
+        .FrameDuplicateContentLength => "JSON-RPC frame has more than one Content-Length header."
+        .FrameInvalidContentLength => "JSON-RPC frame Content-Length is not a plain decimal number."
+        .FrameTooLarge => "JSON-RPC frame exceeds the maximum payload size."
+        .FrameIncomplete => "JSON-RPC frame is incomplete."
+        .FrameTrailingData => "JSON-RPC frame has trailing bytes after its payload."
+        .InvalidJson => "Payload is not valid JSON."
+        .InvalidRpcMessage => "Payload is not a valid JSON-RPC 2.0 message."
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared text, identifier, and injection validation helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn has_control(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn is_shell_meta(b: u8) -> bool {
+    b == 59u8 || b == 38u8 || b == 124u8 || b == 36u8 || b == 96u8
+        || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8 || b == 40u8 || b == 41u8
+        || b == 123u8 || b == 125u8 || b == 91u8 || b == 93u8 || b == 42u8 || b == 63u8
+        || b == 33u8 || b == 126u8 || b == 35u8 || b == 37u8
+}
+
+priv fn has_shell_meta(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if is_shell_meta(s.byte(i)) { return true }
+        i += 1
+    }
+    false
+}
+
+/// True for a non-empty printable non-whitespace ASCII token up to `max_len` bytes.
+priv fn valid_token(s: str, max_len: u64) -> bool {
+    if s.is_empty() || s.len() > max_len { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 33u8 || b > 126u8 { return false }
+        i += 1
+    }
+    true
+}
+
+/// True for a language id, view id, scheme, debug type, or similar token.
+pub fn valid_identifier(s: str) -> bool {
+    valid_token(s, 256)
+}
+
+/// True for an extension id such as `publisher.name`: starts alphanumeric, then
+/// alphanumeric, `.`, `_`, or `-` only, at most 256 bytes.
+pub fn valid_extension_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 256u64 { return false }
+    if !is_ascii_alnum(id.byte(0)) { return false }
+    let i: u64 = 1
+    while i < id.len() {
+        let b = id.byte(i)
+        if !(is_ascii_alnum(b) || b == 46u8 || b == 45u8 || b == 95u8) { return false }
+        i += 1
+    }
+    true
+}
+
+/// True for a VS Code style command id: non-empty printable non-space ASCII, at most 512 bytes.
+pub fn valid_command_id(id: str) -> bool {
+    valid_token(id, 512)
+}
+
+priv fn validate_program(program: str) fails { HostError } {
+    if program.is_empty() || program.len() > 4096u64 { fail .InvalidProgram }
+    if program.byte(0) == 45u8 { fail .InjectionRejected }
+    if has_control(program) { fail .InjectionRejected }
+    if has_shell_meta(program) { fail .InjectionRejected }
+    let trimmed = program.trim()
+    if trimmed.len() != program.len() { fail .InvalidProgram }
+    let has_sep = program.contains("/") || program.contains("\\")
+    if !has_sep {
+        if program.len() > 128u64 { fail .InvalidProgram }
+        let i: u64 = 0
+        while i < program.len() {
+            let b = program.byte(i)
+            if !(is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8 || b == 43u8) {
+                fail .InvalidProgram
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn validate_path_arg(raw: str) fails { HostError } {
+    if raw.is_empty() || raw.len() > 4096u64 { fail .InvalidArgument }
+    if raw.byte(0) == 45u8 { fail .InjectionRejected }
+    if raw.byte(0) == 32u8 || raw.byte(raw.len() - 1u64) == 32u8 { fail .InvalidArgument }
+    if has_control(raw) { fail .InjectionRejected }
+    if has_shell_meta(raw) { fail .InjectionRejected }
+}
+
+priv fn validate_extra_arg(arg: str) fails { HostError } {
+    if arg.is_empty() || arg.len() > 4096u64 { fail .InvalidArgument }
+    if has_control(arg) { fail .InjectionRejected }
+    if has_shell_meta(arg) { fail .InjectionRejected }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Part 1: Runtime kinds, host state, activation events, and lazy launch planning
+// ---------------------------------------------------------------------------------------------
+
+/// External runtime that can host executable JavaScript/TypeScript extensions.
+@derive(Copy, Eq, Show)
+pub enum HostRuntimeKind {
+    Node
+    Bun
+    Deno
+    NativeSubprocess
+}
+
+/// Canonical lower-case runtime name.
+pub fn HostRuntimeKind.name(k: HostRuntimeKind) -> str {
+    match k {
+        .Node => "node"
+        .Bun => "bun"
+        .Deno => "deno"
+        .NativeSubprocess => "native"
+    }
+}
+
+/// Lifecycle state of one executable extension host process.
+@derive(Copy, Eq, Show)
+pub enum HostState {
+    Stopped
+    Starting
+    Ready
+    Crashed
+    Disabled
+}
+
+/// Canonical lower-case state name.
+pub fn HostState.name(s: HostState) -> str {
+    match s {
+        .Stopped => "stopped"
+        .Starting => "starting"
+        .Ready => "ready"
+        .Crashed => "crashed"
+        .Disabled => "disabled"
+    }
+}
+
+/// True while the host process is alive and may accept RPC registrations.
+pub fn HostState.is_running(s: HostState) -> bool {
+    match s {
+        .Starting => true
+        .Ready => true
+        _ => false
+    }
+}
+
+/// A parsed VS Code activation event. Executable extensions are lazy: nothing starts until an
+/// observed trigger matches one of an extension's declared events.
+@derive(Eq, Show)
+pub enum ActivationEvent {
+    Language { id: str }
+    Command { id: str }
+    View { id: str }
+    WorkspaceContains { glob: str }
+    Uri
+    StartupFinished
+    Wildcard
+}
+
+/// Canonical wire text for `e` (round-trips through [[parse_activation_event]]).
+pub fn ActivationEvent.to_text(e: ActivationEvent) -> str {
+    match e {
+        .Language { id } => "onLanguage:${id}"
+        .Command { id } => "onCommand:${id}"
+        .View { id } => "onView:${id}"
+        .WorkspaceContains { glob } => "workspaceContains:${glob}"
+        .Uri => "onUri"
+        .StartupFinished => "onStartupFinished"
+        .Wildcard => "*"
+    }
+}
+
+/// Parse one activation event string. Rejects unknown prefixes, empty ids/globs, whitespace,
+/// control characters, and over-long values.
+pub fn parse_activation_event(text: str) -> ActivationEvent fails { HostError } {
+    if text.is_empty() || text.len() > 2048u64 { fail .InvalidActivationEvent }
+    if has_control(text) { fail .InvalidActivationEvent }
+    if text == "*" { return .Wildcard }
+    if text == "onUri" { return .Uri }
+    if text == "onStartupFinished" { return .StartupFinished }
+    if text.starts_with("onLanguage:") {
+        let id = text[11..text.len()].clone()
+        if !valid_token(id, 128u64) { fail .InvalidActivationEvent }
+        return .Language { id }
+    }
+    if text.starts_with("onCommand:") {
+        let id = text[10..text.len()].clone()
+        if !valid_token(id, 256u64) { fail .InvalidActivationEvent }
+        return .Command { id }
+    }
+    if text.starts_with("onView:") {
+        let id = text[7..text.len()].clone()
+        if !valid_token(id, 256u64) { fail .InvalidActivationEvent }
+        return .View { id }
+    }
+    if text.starts_with("workspaceContains:") {
+        let glob = text[18..text.len()].clone()
+        if glob.is_empty() || glob.len() > 1024u64 { fail .InvalidActivationEvent }
+        let i: u64 = 0
+        while i < glob.len() {
+            let b = glob.byte(i)
+            if b <= 32u8 || b == 127u8 { fail .InvalidActivationEvent }
+            i += 1
+        }
+        return .WorkspaceContains { glob }
+    }
+    fail .InvalidActivationEvent
+}
+
+/// True when observed `trigger` should activate an extension declared with `event`.
+///
+/// `*` matches any trigger. Language, command, view, and workspace glob patterns match
+/// case-insensitively on ids where appropriate; `workspaceContains` matches the trigger's
+/// candidate path with [[glob_match]]. A `.Wildcard` trigger only matches a `.Wildcard` event.
+pub fn matches_activation(event: ActivationEvent, trigger: ActivationEvent) -> bool {
+    match event {
+        .Wildcard => true
+        _ => match trigger {
+            .Wildcard => false
+            .StartupFinished => match event {
+                .StartupFinished => true
+                _ => false
+            }
+            .Uri => match event {
+                .Uri => true
+                _ => false
+            }
+            .Language { id: tid } => match event {
+                .Language { id } => eq_ascii_ci(id, tid)
+                _ => false
+            }
+            .Command { id: tid } => match event {
+                .Command { id } => eq_ascii_ci(id, tid)
+                _ => false
+            }
+            .View { id: tid } => match event {
+                .View { id } => eq_ascii_ci(id, tid)
+                _ => false
+            }
+            .WorkspaceContains { glob: path } => match event {
+                .WorkspaceContains { glob } => glob_match(glob, path)
+                _ => false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Glob matcher for workspaceContains
+// ---------------------------------------------------------------------------------------------
+
+/// Character-class match inside `pat[open..]`; returns `(matched, next_pattern_index)`.
+/// `*` and `?` are handled by the caller.
+priv fn glob_class(pat: str, open: u64, ch: u8) -> (bool, u64) {
+    let n = pat.len()
+    let i = open + 1u64
+    if i >= n { return (ch == 91u8, open + 1u64) }
+    let negate = pat.byte(i) == 33u8 || pat.byte(i) == 94u8
+    if negate { i += 1u64 }
+    let hit = false
+    let first = true
+    let close = false
+    while i < n {
+        let b = pat.byte(i)
+        if b == 93u8 && !first {
+            close = true
+            break
+        }
+        if i + 2u64 < n && pat.byte(i + 1u64) == 45u8 && pat.byte(i + 2u64) != 93u8 {
+            let hi = pat.byte(i + 2u64)
+            if ch >= b && ch <= hi { hit = true }
+            i += 3u64
+        } else {
+            if ch == b { hit = true }
+            i += 1u64
+        }
+        first = false
+    }
+    if !close { return (ch == 91u8, open + 1u64) }
+    (if negate { !hit } else { hit }, i + 1u64)
+}
+
+/// Byte-oriented workspace glob matcher. Supports `**` (any sequence including `/`), `**/`
+/// (zero or more leading directories), `*` (any sequence except `/`), `?` (one byte except `/`),
+/// and `[...]` character classes with ranges and `!`/`^` negation. Pattern and text are compared
+/// as raw UTF-8 bytes; paths use `/`.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let n = text.len()
+    let dp: Vec<bool> = []
+    for j in 0..=n { dp.push(false) }
+    dp[0] = true
+    let i: u64 = 0
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        let next: Vec<bool> = []
+        for j in 0..=n { next.push(false) }
+
+        if b == 42u8 && i + 1u64 < pattern.len() && pattern.byte(i + 1u64) == 42u8 {
+            if i + 2u64 < pattern.len() && pattern.byte(i + 2u64) == 47u8 {
+                // `**/`: empty, or any prefix ending in `/`.
+                let any_before = false
+                let j = 0u64
+                while j <= n {
+                    if dp[j] {
+                        next[j] = true
+                    } else if j > 0u64 && text.byte(j - 1u64) == 47u8 && any_before {
+                        next[j] = true
+                    }
+                    if dp[j] { any_before = true }
+                    j += 1u64
+                }
+                i += 3u64
+            } else {
+                // `**`: any sequence including `/`.
+                let any = false
+                let j = 0u64
+                while j <= n {
+                    if dp[j] { any = true }
+                    next[j] = any
+                    j += 1u64
+                }
+                i += 2u64
+            }
+        } else if b == 42u8 {
+            // `*`: any sequence without `/`.
+            next[0] = dp[0]
+            let j = 1u64
+            while j <= n {
+                if text.byte(j - 1u64) == 47u8 {
+                    next[j] = dp[j]
+                } else {
+                    next[j] = dp[j] || next[j - 1u64]
+                }
+                j += 1u64
+            }
+            i += 1u64
+        } else if b == 63u8 {
+            // `?`: one byte except `/`.
+            let j = 1u64
+            while j <= n {
+                next[j] = dp[j - 1u64] && text.byte(j - 1u64) != 47u8
+                j += 1u64
+            }
+            i += 1u64
+        } else if b == 91u8 {
+            // `[...]` character class (possibly the literal `[` when unclosed).
+            let (_, after) = glob_class(pattern, i, 0u8)
+            let j = 1u64
+            while j <= n {
+                let c = text.byte(j - 1u64)
+                if c != 47u8 {
+                    let (hit, _) = glob_class(pattern, i, c)
+                    next[j] = dp[j - 1u64] && hit
+                }
+                j += 1u64
+            }
+            i = after
+        } else {
+            let j = 1u64
+            while j <= n {
+                next[j] = dp[j - 1u64] && text.byte(j - 1u64) == b
+                j += 1u64
+            }
+            i += 1u64
+        }
+
+        let _ = dp.clear()
+        for j in 0..=n {
+            let v = next[j]
+            dp.push(v)
+        }
+    }
+    dp[n]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host runtime config, lazy launch plan, and safe argv builder
+// ---------------------------------------------------------------------------------------------
+
+/// Reusable runtime configuration for launching an executable extension host shim.
+@derive(Eq, Show)
+pub struct HostRuntimeConfig {
+    pub kind: HostRuntimeKind = .Node
+    pub program: str = "node"
+    pub shim_path: str = ""
+    pub max_restarts: u64 = DEFAULT_MAX_RESTARTS
+    pub backoff_base_ms: u64 = DEFAULT_BACKOFF_BASE_MS
+    pub backoff_max_ms: u64 = DEFAULT_BACKOFF_MAX_MS
+    pub max_frame_bytes: u64 = MAX_FRAME_BYTES
+}
+
+/// Default configuration for runtime `kind`. `NativeSubprocess` expects the embedder to supply
+/// the host executable and shim path.
+pub fn HostRuntimeConfig.default_for(kind: HostRuntimeKind) -> HostRuntimeConfig {
+    match kind {
+        .Node => HostRuntimeConfig { kind: .Node, program: "node" }
+        .Bun => HostRuntimeConfig { kind: .Bun, program: "bun" }
+        .Deno => HostRuntimeConfig { kind: .Deno, program: "deno" }
+        .NativeSubprocess => HostRuntimeConfig { kind: .NativeSubprocess, program: "aorta-exthost" }
+    }
+}
+
+/// Concrete launch plan for activating one executable extension.
+///
+/// `cwd` is applied by the process launcher as the child working directory (never via a shell).
+/// `extra_args` are appended after a `--` terminator so they cannot be interpreted as runtime or
+/// shim options.
+@derive(Eq, Show)
+pub struct ExtHostPlan {
+    pub runtime: HostRuntimeKind = .Node
+    pub program: str = "node"
+    pub shim_path: str = ""
+    pub extension_id: str = ""
+    pub extension_path: str = ""
+    pub activation: ActivationEvent
+    pub cwd: Option<str> = .None
+    pub extra_args: Vec<str> = []
+}
+
+/// Builds an `ExtHostPlan` from a reusable runtime config and one extension activation target.
+pub fn ExtHostPlan.from_config(cfg: HostRuntimeConfig, extension_id: str, extension_path: str, activation: ActivationEvent) -> ExtHostPlan {
+    ExtHostPlan {
+        runtime: cfg.kind
+        program: cfg.program.clone()
+        shim_path: cfg.shim_path.clone()
+        extension_id: extension_id.clone()
+        extension_path: extension_path.clone()
+        activation: activation.clone()
+    }
+}
+
+/// Builds the complete subprocess argv (including `argv[0]`) for `plan`.
+///
+/// The argv is always an argument vector, never a shell string. Every element is validated:
+/// control characters, shell metacharacters, leading `-` on paths, invalid extension ids, and
+/// Deno `--allow-read` comma/list injection are rejected with `HostError.InjectionRejected`
+/// or a more specific validation error.
+pub fn build_host_argv(plan: ExtHostPlan) -> Vec<str> fails { HostError } {
+    validate_program(plan.program)?
+    if !valid_extension_id(plan.extension_id) { fail .InvalidExtensionId }
+    validate_path_arg(plan.extension_path)?
+    if plan.cwd is .Some(cwd) { validate_path_arg(cwd)? }
+    let event_text = ActivationEvent.to_text(plan.activation)
+    let argv: Vec<str> = []
+
+    match plan.runtime {
+        .Node | .Bun => {
+            validate_path_arg(plan.shim_path)?
+            argv.push(plan.program.clone())
+            argv.push(plan.shim_path.clone())
+        }
+        .Deno => {
+            validate_path_arg(plan.shim_path)?
+            if plan.extension_path.contains(",") { fail .InjectionRejected }
+            argv.push(plan.program.clone())
+            argv.push("run".clone())
+            argv.push("--quiet".clone())
+            argv.push("--no-prompt".clone())
+            argv.push("--allow-read=${plan.extension_path}")
+            argv.push(plan.shim_path.clone())
+        }
+        .NativeSubprocess => {
+            argv.push(plan.program.clone())
+        }
+    }
+
+    argv.push("--stdio".clone())
+    argv.push("--aorta-exthost".clone())
+    argv.push("--extension-path".clone())
+    argv.push(plan.extension_path.clone())
+    argv.push("--extension-id".clone())
+    argv.push(plan.extension_id.clone())
+    argv.push("--activation-event".clone())
+    argv.push(event_text)
+
+    if !plan.extra_args.is_empty() {
+        argv.push("--".clone())
+        for arg in plan.extra_args {
+            validate_extra_arg(arg)?
+            argv.push(arg.clone())
+        }
+    }
+    argv
+}
+
+// ---------------------------------------------------------------------------------------------
+// Part 2: JSON-RPC 2.0 messages, codec, and Content-Length framing
+// ---------------------------------------------------------------------------------------------
+
+/// One JSON-RPC 2.0 message. `id` is an unsigned integer; notifications carry no id.
+pub enum RpcMessage {
+    Request { id: u64, method: str, params: Option<std.json.Value> }
+    Response { id: u64, result: std.json.Value }
+    ErrorResponse { id: u64, code: i64, message: str, data: Option<std.json.Value> }
+    Notification { method: str, params: Option<std.json.Value> }
+}
+
+/// Constructs a request message.
+pub fn RpcMessage.request(id: u64, method: str, params: Option<std.json.Value>) -> RpcMessage {
+    .Request { id, method: method.clone(), params: params.clone() }
+}
+
+/// Constructs a notification message.
+pub fn RpcMessage.notification(method: str, params: Option<std.json.Value>) -> RpcMessage {
+    .Notification { method: method.clone(), params: params.clone() }
+}
+
+/// Constructs a success response message.
+pub fn RpcMessage.response(id: u64, result: std.json.Value) -> RpcMessage {
+    .Response { id, result: result.clone() }
+}
+
+/// Constructs an error response message.
+pub fn RpcMessage.error(id: u64, code: i64, message: str, data: Option<std.json.Value>) -> RpcMessage {
+    .ErrorResponse { id, code, message: message.clone(), data: data.clone() }
+}
+
+/// Message id for requests and responses; `.None` for notifications.
+pub fn RpcMessage.id(m: RpcMessage) -> Option<u64> {
+    match m {
+        .Request { id, .. } => .Some(id)
+        .Response { id, .. } => .Some(id)
+        .ErrorResponse { id, .. } => .Some(id)
+        .Notification { .. } => .None
+    }
+}
+
+/// Method name for requests and notifications; `.None` for responses.
+pub fn RpcMessage.method(m: RpcMessage) -> Option<str> {
+    match m {
+        .Request { method, .. } => .Some(method.clone())
+        .Notification { method, .. } => .Some(method.clone())
+        _ => .None
+    }
+}
+
+/// True when `m` is a notification (no id, no response expected).
+pub fn RpcMessage.is_notification(m: RpcMessage) -> bool {
+    match m {
+        .Notification { .. } => true
+        _ => false
+    }
+}
+
+/// Encodes `msg` as compact JSON-RPC 2.0 text. Rejects empty request/notification methods and
+/// response ids that collide with message kinds (not possible with this typed model).
+pub fn encode_rpc_message(msg: RpcMessage) -> str fails { HostError } {
+    let body = std.json.object()
+    body.push("jsonrpc", .Str { value: JSONRPC_VERSION.clone() })
+    match msg {
+        .Request { id, method, params } => {
+            if method.is_empty() { fail .InvalidRpcMessage }
+            body.push("id", std.json.Value.from_u64(id))
+            body.push("method", .Str { value: method.clone() })
+            match params {
+                .Some(p) => body.push("params", p),
+                .None => ()
+            }
+        }
+        .Notification { method, params } => {
+            if method.is_empty() { fail .InvalidRpcMessage }
+            body.push("method", .Str { value: method.clone() })
+            match params {
+                .Some(p) => body.push("params", p),
+                .None => ()
+            }
+        }
+        .Response { id, result } => {
+            body.push("id", std.json.Value.from_u64(id))
+            body.push("result", result)
+        }
+        .ErrorResponse { id, code, message, data } => {
+            body.push("id", std.json.Value.from_u64(id))
+            let err = std.json.object()
+            err.push("code", std.json.Value.from_i64(code))
+            err.push("message", .Str { value: message.clone() })
+            match data {
+                .Some(d) => err.push("data", d),
+                .None => ()
+            }
+            body.push("error", err.finish())
+        }
+    }
+    body.finish().encode()
+}
+
+/// Decodes one JSON-RPC 2.0 message, enforcing `jsonrpc: "2.0"`, integer unsigned ids, and the
+/// exact shape of requests, notifications, responses, and error responses.
+pub fn decode_rpc_message(text: str) -> RpcMessage fails { HostError } {
+    let root: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson
+    }
+    if !root.is_object() { fail .InvalidRpcMessage }
+
+    let version: Option<str> = match root.get_view("jsonrpc") {
+        .Some(v) => v.as_str(),
+        .None => .None
+    }
+    let .Some(ver) = version else { fail .InvalidRpcMessage }
+    if ver != JSONRPC_VERSION { fail .InvalidRpcMessage }
+
+    let method_view = root.get_view("method")
+    if method_view is .Some(mv) {
+        let .Some(method) = mv.as_str() else { fail .InvalidRpcMessage }
+        if method.is_empty() { fail .InvalidRpcMessage }
+        let params: Option<std.json.Value> = if root.get_view("params") is .Some(_) {
+            .Some(root.get("params") ?? .Null)
+        } else {
+            .None
+        }
+        if root.get_view("id") is .Some(iv) {
+            let .Some(id) = iv.as_u64() else { fail .InvalidRpcMessage }
+            return .Request { id, method, params }
+        }
+        return .Notification { method, params }
+    }
+
+    let id_view = root.get_view("id")
+    let .Some(iv) = id_view else { fail .InvalidRpcMessage }
+    let .Some(id) = iv.as_u64() else { fail .InvalidRpcMessage }
+
+    let has_result = root.get_view("result").is_some()
+    let has_error = root.get_view("error").is_some()
+    if has_result && has_error { fail .InvalidRpcMessage }
+    if has_result {
+        let result: std.json.Value = root.get("result") ?? .Null
+        return .Response { id, result: result.clone() }
+    }
+    if has_error {
+        let err: std.json.Value = root.get("error") ?? .Null
+        if !err.is_object() { fail .InvalidRpcMessage }
+        let code_view = err.get_view("code")
+        let .Some(cv) = code_view else { fail .InvalidRpcMessage }
+        let .Some(code) = cv.as_i64() else { fail .InvalidRpcMessage }
+        let msg_view = err.get_view("message")
+        let .Some(mv2) = msg_view else { fail .InvalidRpcMessage }
+        let .Some(message) = mv2.as_str() else { fail .InvalidRpcMessage }
+        let data: Option<std.json.Value> = if err.get_view("data") is .Some(_) {
+            .Some(err.get("data") ?? .Null)
+        } else {
+            .None
+        }
+        return .ErrorResponse { id, code, message, data }
+    }
+    fail .InvalidRpcMessage
+}
+
+/// Wraps `msg` in a `Content-Length` framed JSON-RPC block (`Content-Length: N\r\n\r\n<body>`).
+pub fn frame_rpc_message(msg: RpcMessage) -> str fails { HostError } {
+    let payload = encode_rpc_message(msg)?
+    let out = std.text.Builder.with_capacity(payload.len() + 32u64)
+    out.push_str("Content-Length: ")
+    out.push_u64(payload.len())
+    out.push_str("\r\n\r\n")
+    out.push_str(payload)
+    out.finish()
+}
+
+priv fn header_name_eq(input: str, start: u64, end: u64, name: str) -> bool {
+    if end - start != name.len() { return false }
+    let i: u64 = start
+    let j: u64 = 0
+    while i < end {
+        if ascii_lower(input.byte(i)) != name.byte(j) { return false }
+        i += 1
+        j += 1
+    }
+    true
+}
+
+priv fn is_header_token(b: u8) -> bool {
+    if b >= 97u8 && b <= 122u8 { return true }
+    if b >= 65u8 && b <= 90u8 { return true }
+    if b >= 48u8 && b <= 57u8 { return true }
+    b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8
+        || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 94u8 || b == 95u8
+        || b == 96u8 || b == 124u8 || b == 126u8
+}
+
+priv fn is_header_value_byte(b: u8) -> bool {
+    b == 9u8 || (b >= 32u8 && b <= 126u8)
+}
+
+priv fn parse_frame_content_length(input: str, vs: u64, ve: u64) -> u64 fails { HostError } {
+    if vs >= ve { fail .FrameInvalidContentLength }
+    let value: u64 = 0
+    let i: u64 = vs
+    while i < ve {
+        let c = input.byte(i)
+        if c < 48u8 || c > 57u8 { fail .FrameInvalidContentLength }
+        let digit = (c - 48u8).to_u64()
+        if value > (std.u64.MAX - digit) / 10u64 { fail .FrameInvalidContentLength }
+        value = value * 10u64 + digit
+        i += 1
+    }
+    value
+}
+
+priv fn find_header_crlf(input: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i + 1u64 < end {
+        if input.byte(i) == 13u8 && input.byte(i + 1u64) == 10u8 { return i }
+        i += 1u64
+    }
+    end
+}
+
+priv fn find_header_colon(input: str, start: u64, end: u64) -> Option<u64> {
+    let i = start
+    while i < end {
+        if input.byte(i) == 58u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses exactly one complete `Content-Length` framed JSON-RPC message. Header names are
+/// case-insensitive; unknown headers are validated and ignored; duplicate or malformed
+/// `Content-Length`, truncated payloads, trailing bytes, over-limit payloads, and invalid JSON
+/// envelopes are rejected without trapping.
+pub fn parse_rpc_frame(input: str) -> RpcMessage fails { HostError } {
+    if input.is_empty() { fail .FrameIncomplete }
+
+    let header_end: Option<u64> = .None
+    let i: u64 = 0
+    while i < input.len() {
+        if i >= MAX_HEADER_BYTES { fail .FrameInvalidHeader }
+        let b = input.byte(i)
+        if b == 13u8 {
+            if i + 1u64 >= input.len() { break }
+            if input.byte(i + 1u64) != 10u8 { fail .FrameInvalidHeader }
+            if i + 3u64 < input.len()
+                && input.byte(i + 2u64) == 13u8
+                && input.byte(i + 3u64) == 10u8 {
+                header_end = .Some(i)
+                break
+            }
+        } else if b == 10u8 {
+            if i == 0u64 || input.byte(i - 1u64) != 13u8 { fail .FrameInvalidHeader }
+        }
+        i += 1u64
+    }
+    let .Some(end) = header_end else {
+        if input.len() > MAX_HEADER_BYTES { fail .FrameInvalidHeader }
+        fail .FrameIncomplete
+    }
+
+    let content_length: Option<u64> = .None
+    let pos: u64 = 0
+    while pos < end {
+        let line_end = find_header_crlf(input, pos, end)
+        let colon = find_header_colon(input, pos, line_end)
+        let .Some(cpos) = colon else { fail .FrameInvalidHeader }
+        if cpos == pos { fail .FrameInvalidHeader }
+        // Validate header name token.
+        let k = pos
+        while k < cpos {
+            if !is_header_token(input.byte(k)) { fail .FrameInvalidHeader }
+            k += 1u64
+        }
+        // Validate header value bytes.
+        let v = cpos + 1u64
+        while v < line_end {
+            if !is_header_value_byte(input.byte(v)) { fail .FrameInvalidHeader }
+            v += 1u64
+        }
+        let vs = cpos + 1u64
+        while vs < line_end && (input.byte(vs) == 32u8 || input.byte(vs) == 9u8) { vs += 1u64 }
+        let ve = line_end
+        while ve > vs && (input.byte(ve - 1u64) == 32u8 || input.byte(ve - 1u64) == 9u8) { ve -= 1u64 }
+
+        if header_name_eq(input, pos, cpos, "content-length") {
+            if content_length is .Some(_) { fail .FrameDuplicateContentLength }
+            content_length = .Some(parse_frame_content_length(input, vs, ve)?)
+        }
+        pos = line_end + 2u64
+    }
+    let .Some(length) = content_length else { fail .FrameMissingContentLength }
+    if length > MAX_FRAME_BYTES { fail .FrameTooLarge }
+
+    let body_start = end + 4u64
+    if input.len() < body_start { fail .FrameIncomplete }
+    let available = input.len() - body_start
+    if available < length { fail .FrameIncomplete }
+    if available > length { fail .FrameTrailingData }
+    let payload = input[body_start..input.len()].clone()
+    decode_rpc_message(payload)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Part 3: Executable extension registry (std.Storable)
+// ---------------------------------------------------------------------------------------------
+
+/// Provider kinds an executable extension may register from its host process.
+@derive(Copy, Eq, Show)
+pub enum ProviderKind {
+    Completion
+    Hover
+    Definition
+    CodeAction
+}
+
+/// Canonical lower-case provider kind name.
+pub fn ProviderKind.name(k: ProviderKind) -> str {
+    match k {
+        .Completion => "completion"
+        .Hover => "hover"
+        .Definition => "definition"
+        .CodeAction => "codeAction"
+    }
+}
+
+/// Parses a provider kind name case-insensitively (`completion`, `hover`, `definition`,
+/// `codeAction` / `code-action` / `code_action`).
+pub fn parse_provider_kind(text: str) -> Option<ProviderKind> {
+    if eq_ascii_ci(text, "completion") { return .Some(.Completion) }
+    if eq_ascii_ci(text, "hover") { return .Some(.Hover) }
+    if eq_ascii_ci(text, "definition") { return .Some(.Definition) }
+    if eq_ascii_ci(text, "codeAction") || eq_ascii_ci(text, "code-action") || eq_ascii_ci(text, "code_action") {
+        return .Some(.CodeAction)
+    }
+    .None
+}
+
+/// A loaded executable extension and its host process state.
+@derive(Eq, Show)
+pub struct ExecutableExtension {
+    pub id: str
+    pub version: str = ""
+    pub runtime: HostRuntimeKind = .Node
+    pub entry: str = ""
+    pub path: str = ""
+    pub activation_events: Vec<ActivationEvent> = []
+    pub max_restarts: u64 = DEFAULT_MAX_RESTARTS
+    pub state: HostState = .Stopped
+    pub restarts_used: u64 = 0
+    pub crash_count: u64 = 0
+    pub consecutive_crashes: u64 = 0
+    pub next_restart_at_ms: u64 = 0
+    pub last_error: str = ""
+}
+
+/// Convenience constructor for an executable extension record with default restart budget.
+pub fn ExecutableExtension.new(id: str, runtime: HostRuntimeKind, entry: str, path: str, activation_events: Vec<ActivationEvent>) -> ExecutableExtension {
+    ExecutableExtension {
+        id: id.clone()
+        runtime
+        entry: entry.clone()
+        path: path.clone()
+        activation_events: activation_events.clone()
+    }
+}
+
+/// A command contributed by an executable extension (`$registerCommand`).
+@derive(Eq, Show)
+pub struct RegisteredCommand {
+    pub id: str
+    pub extension_id: str
+    pub handler_id: u64 = 0
+}
+
+/// A language feature provider contributed by an executable extension.
+@derive(Eq, Show)
+pub struct RegisteredProvider {
+    pub extension_id: str
+    pub handle: u64
+    pub kind: ProviderKind
+    pub language: str = ""
+    pub scheme: str = ""
+    pub trigger_characters: Vec<str> = []
+}
+
+/// A status bar item contributed by an executable extension.
+@derive(Eq, Show)
+pub struct StatusBarItem {
+    pub extension_id: str
+    pub handle: u64
+    pub text: str
+    pub tooltip: str = ""
+    pub alignment: str = "left"
+    pub priority: u64 = 0
+}
+
+/// A language server descriptor advertised by an executable extension. Data only; this module
+/// never spawns the language server itself.
+@derive(Eq, Show)
+pub struct LanguageServerDescriptor {
+    pub extension_id: str
+    pub id: str
+    pub language: str
+    pub command: str
+    pub args: Vec<str> = []
+    pub transport: str = "stdio"
+}
+
+/// A debug adapter descriptor advertised by an executable extension. Data only; this module
+/// never spawns or connects to the adapter.
+@derive(Eq, Show)
+pub enum DebugAdapterDescriptor {
+    Executable { extension_id: str, debug_type: str, program: str, args: Vec<str> = [] }
+    Server { extension_id: str, debug_type: str, host: str, port: u16 }
+    Inline { extension_id: str, debug_type: str, implementation: str }
+}
+
+/// Owning extension id of `d`.
+pub fn DebugAdapterDescriptor.extension_id(d: DebugAdapterDescriptor) -> str {
+    match d {
+        .Executable { extension_id, .. } => extension_id.clone()
+        .Server { extension_id, .. } => extension_id.clone()
+        .Inline { extension_id, .. } => extension_id.clone()
+    }
+}
+
+/// Debug type (`python`, `node`, `lldb`, ...) handled by `d`.
+pub fn DebugAdapterDescriptor.debug_type(d: DebugAdapterDescriptor) -> str {
+    match d {
+        .Executable { debug_type, .. } => debug_type.clone()
+        .Server { debug_type, .. } => debug_type.clone()
+        .Inline { debug_type, .. } => debug_type.clone()
+    }
+}
+
+/// Deterministic crash-restart schedule returned by [[ExtHostRegistry.report_crash]].
+@derive(Eq, Show)
+pub struct RestartPlan {
+    pub allowed: bool
+    pub exhausted: bool
+    pub attempt: u64
+    pub delay_ms: u64
+    pub restart_at_ms: u64
+}
+
+/// Registry of executable extensions and everything they contributed over JSON-RPC.
+///
+/// Plain owned data (`std.Storable`). Lazy by construction: registering an extension only stores
+/// descriptors; no process exists until [[ExtHostRegistry.activate_extension]] is triggered by a
+/// matching [[ActivationEvent]].
+@derive(Eq, Show)
+pub struct ExtHostRegistry {
+    pub extensions: Vec<ExecutableExtension> = []
+    pub commands: Vec<RegisteredCommand> = []
+    pub providers: Vec<RegisteredProvider> = []
+    pub language_servers: Vec<LanguageServerDescriptor> = []
+    pub debug_adapters: Vec<DebugAdapterDescriptor> = []
+    pub status_items: Vec<StatusBarItem> = []
+    pub backoff_base_ms: u64 = DEFAULT_BACKOFF_BASE_MS
+    pub backoff_max_ms: u64 = DEFAULT_BACKOFF_MAX_MS
+    pub max_frame_bytes: u64 = MAX_FRAME_BYTES
+    priv next_rpc_id: u64 = 1
+}
+
+/// Creates an empty registry with default backoff settings.
+pub fn ExtHostRegistry.new() -> ExtHostRegistry {
+    ExtHostRegistry {}
+}
+
+priv fn find_extension_index(r: ExtHostRegistry, extension_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < r.extensions.len() {
+        if r.extensions[i].id == extension_id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Looks up an executable extension record by id.
+pub fn ExtHostRegistry.extension(r: ExtHostRegistry, extension_id: str) -> Option<ExecutableExtension> {
+    match find_extension_index(r, extension_id) {
+        .Some(i) => .Some(r.extensions[i].clone())
+        .None => .None
+    }
+}
+
+/// Current host state of `extension_id`, or `.None` when unregistered.
+pub fn ExtHostRegistry.host_state(r: ExtHostRegistry, extension_id: str) -> Option<HostState> {
+    match find_extension_index(r, extension_id) {
+        .Some(i) => .Some(r.extensions[i].state)
+        .None => .None
+    }
+}
+
+/// True when `extension_id` is registered and its host state is `.Ready`.
+pub fn ExtHostRegistry.is_activated(r: ExtHostRegistry, extension_id: str) -> bool {
+    match find_extension_index(r, extension_id) {
+        .Some(i) => r.extensions[i].state == .Ready
+        .None => false
+    }
+}
+
+/// Number of registered executable extensions.
+pub fn ExtHostRegistry.extension_count(r: ExtHostRegistry) -> u64 {
+    r.extensions.len()
+}
+
+/// Registers an executable extension in the stopped (or disabled) state. Counters are reset;
+/// duplicate ids and malformed ids/entry/path are rejected.
+pub fn ExtHostRegistry.register_extension(mut r: ExtHostRegistry, ext: ExecutableExtension) -> ExecutableExtension fails { HostError } {
+    if !valid_extension_id(ext.id) { fail .InvalidExtensionId }
+    if find_extension_index(r, ext.id) is .Some(_) { fail .DuplicateExtension }
+    if ext.entry.is_empty() { fail .InvalidArgument }
+    validate_path_arg(ext.entry)?
+    if ext.path.is_empty() { fail .InvalidArgument }
+    validate_path_arg(ext.path)?
+    let initial_state: HostState = match ext.state {
+        .Disabled => .Disabled
+        _ => .Stopped
+    }
+    let record = ExecutableExtension {
+        id: ext.id.clone()
+        version: ext.version.clone()
+        runtime: ext.runtime
+        entry: ext.entry.clone()
+        path: ext.path.clone()
+        activation_events: ext.activation_events.clone()
+        max_restarts: ext.max_restarts
+        state: initial_state
+        restarts_used: 0
+        crash_count: 0
+        consecutive_crashes: 0
+        next_restart_at_ms: 0
+        last_error: "".clone()
+    }
+    r.extensions.push(record.clone())
+    record
+}
+
+/// True when `extension_id` is currently `.Stopped` and at least one of its declared events
+/// matches `trigger`. Never mutates the registry.
+pub fn ExtHostRegistry.should_activate(r: ExtHostRegistry, extension_id: str, trigger: ActivationEvent) -> bool {
+    let .Some(i) = find_extension_index(r, extension_id) else { return false }
+    if r.extensions[i].state != .Stopped { return false }
+    for ev in r.extensions[i].activation_events {
+        if matches_activation(ev, trigger) { return true }
+    }
+    false
+}
+
+/// Lazily activates `extension_id` if `trigger` matches one of its activation events. Transitions
+/// `.Stopped` -> `.Starting` and returns true; otherwise returns false (no-op). Unknown ids fail.
+pub fn ExtHostRegistry.activate_extension(mut r: ExtHostRegistry, extension_id: str, trigger: ActivationEvent) -> bool fails { HostError } {
+    let .Some(i) = find_extension_index(r, extension_id) else { fail .UnknownExtension }
+    if r.extensions[i].state == .Disabled { return false }
+    if !ExtHostRegistry.should_activate(r, extension_id, trigger) { return false }
+    r.extensions[i].state = .Starting
+    r.extensions[i].next_restart_at_ms = 0
+    true
+}
+
+/// Marks a starting host as ready. Resets the consecutive-crash counter; returns false when the
+/// host was not `.Starting`.
+pub fn ExtHostRegistry.mark_ready(mut r: ExtHostRegistry, extension_id: str) -> bool fails { HostError } {
+    let .Some(i) = find_extension_index(r, extension_id) else { fail .UnknownExtension }
+    if r.extensions[i].state != .Starting { return false }
+    r.extensions[i].state = .Ready
+    r.extensions[i].consecutive_crashes = 0
+    r.extensions[i].next_restart_at_ms = 0
+    true
+}
+
+priv fn require_running(r: ExtHostRegistry, extension_id: str) fails { HostError } {
+    let .Some(i) = find_extension_index(r, extension_id) else { fail .UnknownExtension }
+    if !HostState.is_running(r.extensions[i].state) { fail .HostNotRunning }
+}
+
+priv fn backoff_delay(base: u64, cap: u64, attempt: u64) -> u64 {
+    if base == 0u64 || cap == 0u64 || attempt == 0u64 { return 0u64 }
+    let delay = base
+    let shifts = attempt - 1u64
+    let i: u64 = 0
+    while i < shifts && delay < cap {
+        if delay > cap / 2u64 { return cap }
+        delay = delay * 2u64
+        i += 1u64
+    }
+    if delay > cap { cap } else { delay }
+}
+
+/// Records a crash of a running extension host and returns the deterministic restart schedule:
+/// attempt `k` waits `min(backoff_base_ms * 2^(k-1), backoff_max_ms)`. Once `max_restarts`
+/// attempts have been used, the plan is `allowed: false, exhausted: true` and the host stays
+/// `.Crashed` until re-enabled or reset.
+pub fn ExtHostRegistry.report_crash(mut r: ExtHostRegistry, extension_id: str, now_ms: u64, reason: str) -> RestartPlan fails { HostError } {
+    let .Some(i) = find_extension_index(r, extension_id) else { fail .UnknownExtension }
+    let state = r.extensions[i].state
+    if !HostState.is_running(state) { fail .HostNotRunning }
+    let max_restarts = r.extensions[i].max_restarts
+    let used = r.extensions[i].restarts_used
+    let base = r.backoff_base_ms
+    let cap = r.backoff_max_ms
+
+    r.extensions[i].state = .Crashed
+    r.extensions[i].crash_count += 1u64
+    r.extensions[i].consecutive_crashes += 1u64
+    r.extensions[i].last_error = reason.clone()
+
+    if used >= max_restarts {
+        r.extensions[i].next_restart_at_ms = 0
+        return RestartPlan {
+            allowed: false
+            exhausted: true
+            attempt: used
+            delay_ms: 0
+            restart_at_ms: 0
+        }
+    }
+    let attempt = used + 1u64
+    let delay = backoff_delay(base, cap, attempt)
+    let at = if now_ms > std.u64.MAX - delay { std.u64.MAX } else { now_ms + delay }
+    r.extensions[i].next_restart_at_ms = at
+    RestartPlan {
+        allowed: true
+        exhausted: false
+        attempt
+        delay_ms: delay
+        restart_at_ms: at
+    }
+}
+
+/// Starts a scheduled restart once `now_ms` has reached the backoff deadline. Consumes one
+/// restart attempt and transitions `.Crashed` -> `.Starting`. Returns false when not crashed,
+/// exhausted, or still inside the backoff window.
+pub fn ExtHostRegistry.begin_restart(mut r: ExtHostRegistry, extension_id: str, now_ms: u64) -> bool fails { HostError } {
+    let .Some(i) = find_extension_index(r, extension_id) else { fail .UnknownExtension }
+    if r.extensions[i].state != .Crashed { return false }
+    let used = r.extensions[i].restarts_used
+    let max_restarts = r.extensions[i].max_restarts
+    if used >= max_restarts { return false }
+    if now_ms < r.extensions[i].next_restart_at_ms { return false }
+    r.extensions[i].restarts_used = used + 1u64
+    r.extensions[i].state = .Starting
+    r.extensions[i].next_restart_at_ms = 0
+    true
+}
+
+/// Disables an extension, cancelling any pending restart and removing its contributions.
+pub fn ExtHostRegistry.disable_extension(mut r: ExtHostRegistry, extension_id: str) -> bool fails { HostError } {
+    let .Some(i) = find_extension_index(r, extension_id) else { fail .UnknownExtension }
+    if r.extensions[i].state == .Disabled { return false }
+    r.extensions[i].state = .Disabled
+    r.extensions[i].next_restart_at_ms = 0
+    remove_extension_contributions(mut r, extension_id)
+    true
+}
+
+/// Re-enables a disabled extension in `.Stopped` with a fresh restart budget.
+pub fn ExtHostRegistry.enable_extension(mut r: ExtHostRegistry, extension_id: str) -> bool fails { HostError } {
+    let .Some(i) = find_extension_index(r, extension_id) else { fail .UnknownExtension }
+    if r.extensions[i].state != .Disabled { return false }
+    r.extensions[i].state = .Stopped
+    r.extensions[i].restarts_used = 0
+    r.extensions[i].consecutive_crashes = 0
+    r.extensions[i].next_restart_at_ms = 0
+    r.extensions[i].last_error = "".clone()
+    true
+}
+
+/// Clean shutdown: removes all live contributions, stops every non-disabled extension (keeping
+/// registrations and disabled flags), resets pending restarts, and resets the RPC id counter.
+pub fn ExtHostRegistry.shutdown(mut r: ExtHostRegistry) {
+    r.commands.clear()
+    r.providers.clear()
+    r.language_servers.clear()
+    r.debug_adapters.clear()
+    r.status_items.clear()
+    let i: u64 = 0
+    while i < r.extensions.len() {
+        if r.extensions[i].state != .Disabled {
+            r.extensions[i].state = .Stopped
+        }
+        r.extensions[i].restarts_used = 0
+        r.extensions[i].consecutive_crashes = 0
+        r.extensions[i].next_restart_at_ms = 0
+        r.extensions[i].last_error = "".clone()
+        i += 1
+    }
+    r.next_rpc_id = 1
+}
+
+/// Full reset: clears extensions and contributions and restores default backoff/limits.
+pub fn ExtHostRegistry.reset(mut r: ExtHostRegistry) {
+    r.extensions.clear()
+    r.commands.clear()
+    r.providers.clear()
+    r.language_servers.clear()
+    r.debug_adapters.clear()
+    r.status_items.clear()
+    r.backoff_base_ms = DEFAULT_BACKOFF_BASE_MS
+    r.backoff_max_ms = DEFAULT_BACKOFF_MAX_MS
+    r.max_frame_bytes = MAX_FRAME_BYTES
+    r.next_rpc_id = 1
+}
+
+priv fn remove_extension_contributions(mut r: ExtHostRegistry, extension_id: str) {
+    let cmds: Vec<RegisteredCommand> = []
+    for c in r.commands {
+        if c.extension_id != extension_id { cmds.push(c.clone()) }
+    }
+    r.commands = cmds
+
+    let provs: Vec<RegisteredProvider> = []
+    for p in r.providers {
+        if p.extension_id != extension_id { provs.push(p.clone()) }
+    }
+    r.providers = provs
+
+    let lsp: Vec<LanguageServerDescriptor> = []
+    for s in r.language_servers {
+        if s.extension_id != extension_id { lsp.push(s.clone()) }
+    }
+    r.language_servers = lsp
+
+    let daps: Vec<DebugAdapterDescriptor> = []
+    for d in r.debug_adapters {
+        if d.extension_id() != extension_id { daps.push(d.clone()) }
+    }
+    r.debug_adapters = daps
+
+    let items: Vec<StatusBarItem> = []
+    for s in r.status_items {
+        if s.extension_id != extension_id { items.push(s.clone()) }
+    }
+    r.status_items = items
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------
+
+/// Registers `command_id` for `extension_id` (direct API used by `$registerCommand`). A repeat
+/// registration by the same extension updates its `handler_id`; a different extension owning the
+/// id fails with `DuplicateCommand`.
+pub fn ExtHostRegistry.register_command(mut r: ExtHostRegistry, extension_id: str, command_id: str, handler_id: u64) -> RegisteredCommand fails { HostError } {
+    require_running(r, extension_id)?
+    if !valid_command_id(command_id) { fail .InvalidCommandId }
+    let i: u64 = 0
+    while i < r.commands.len() {
+        if r.commands[i].id == command_id {
+            if r.commands[i].extension_id != extension_id { fail .DuplicateCommand }
+            r.commands[i].handler_id = handler_id
+            return r.commands[i].clone()
+        }
+        i += 1
+    }
+    let rec = RegisteredCommand {
+        id: command_id.clone()
+        extension_id: extension_id.clone()
+        handler_id
+    }
+    r.commands.push(rec.clone())
+    rec
+}
+
+/// Removes a command owned by `extension_id`. Returns true when one was removed.
+pub fn ExtHostRegistry.unregister_command(mut r: ExtHostRegistry, extension_id: str, command_id: str) -> bool {
+    let i: u64 = 0
+    while i < r.commands.len() {
+        if r.commands[i].id == command_id && r.commands[i].extension_id == extension_id {
+            let _ = r.commands.try_remove(i)
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Looks up a registered command by id.
+pub fn ExtHostRegistry.command(r: ExtHostRegistry, command_id: str) -> Option<RegisteredCommand> {
+    let i: u64 = 0
+    while i < r.commands.len() {
+        if r.commands[i].id == command_id { return .Some(r.commands[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// Extension id owning `command_id`, or `.None`.
+pub fn ExtHostRegistry.command_owner(r: ExtHostRegistry, command_id: str) -> Option<str> {
+    match ExtHostRegistry.command(r, command_id) {
+        .Some(c) => .Some(c.extension_id),
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------------------------
+
+/// Registers or replaces the provider identified by `(extension_id, handle)`.
+pub fn ExtHostRegistry.register_provider(mut r: ExtHostRegistry, extension_id: str, provider: RegisteredProvider) -> RegisteredProvider fails { HostError } {
+    require_running(r, extension_id)?
+    if !provider.language.is_empty() && !valid_token(provider.language, 128u64) { fail .InvalidParams }
+    if !provider.scheme.is_empty() && !valid_token(provider.scheme, 64u64) { fail .InvalidParams }
+    for tc in provider.trigger_characters {
+        if tc.is_empty() || tc.len() > 16u64 || has_control(tc) { fail .InvalidParams }
+    }
+    let kept: Vec<RegisteredProvider> = []
+    for p in r.providers {
+        if !(p.extension_id == extension_id && p.handle == provider.handle) {
+            kept.push(p.clone())
+        }
+    }
+    r.providers = kept
+    let rec = RegisteredProvider {
+        extension_id: extension_id.clone()
+        handle: provider.handle
+        kind: provider.kind
+        language: provider.language.clone()
+        scheme: provider.scheme.clone()
+        trigger_characters: provider.trigger_characters.clone()
+    }
+    r.providers.push(rec.clone())
+    rec
+}
+
+/// Removes every provider registered by `extension_id` under `handle`; returns how many were
+/// removed.
+pub fn ExtHostRegistry.unregister_provider(mut r: ExtHostRegistry, extension_id: str, handle: u64) -> u64 {
+    let kept: Vec<RegisteredProvider> = []
+    let removed: u64 = 0
+    for p in r.providers {
+        if p.extension_id == extension_id && p.handle == handle {
+            removed += 1u64
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    r.providers = kept
+    removed
+}
+
+/// Looks up a provider by owning extension and handle.
+pub fn ExtHostRegistry.provider(r: ExtHostRegistry, extension_id: str, handle: u64) -> Option<RegisteredProvider> {
+    for p in r.providers {
+        if p.extension_id == extension_id && p.handle == handle { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// First provider of `kind` that applies to `language` (exact empty language means all
+/// languages) in a compatible scheme (`""` means any).
+pub fn ExtHostRegistry.find_provider(r: ExtHostRegistry, kind: ProviderKind, language: str, scheme: str) -> Option<RegisteredProvider> {
+    for p in r.providers {
+        if p.kind != kind { continue }
+        let lang_ok = p.language.is_empty() || eq_ascii_ci(p.language, language)
+        let scheme_ok = p.scheme.is_empty() || eq_ascii_ci(p.scheme, scheme)
+        if lang_ok && scheme_ok { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Number of providers of `kind` across all extensions.
+pub fn ExtHostRegistry.provider_count(r: ExtHostRegistry, kind: ProviderKind) -> u64 {
+    let n: u64 = 0
+    for p in r.providers {
+        if p.kind == kind { n += 1u64 }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------------------------
+// Status bar items
+// ---------------------------------------------------------------------------------------------
+
+/// Registers or replaces the status bar item identified by `(extension_id, handle)`.
+pub fn ExtHostRegistry.register_status_bar_item(mut r: ExtHostRegistry, extension_id: str, item: StatusBarItem) -> StatusBarItem fails { HostError } {
+    require_running(r, extension_id)?
+    if item.text.is_empty() || item.text.len() > 512u64 || has_control(item.text) { fail .InvalidParams }
+    if item.tooltip.len() > 1024u64 || has_control(item.tooltip) { fail .InvalidParams }
+    if item.alignment != "left" && item.alignment != "right" { fail .InvalidParams }
+    let kept: Vec<StatusBarItem> = []
+    for s in r.status_items {
+        if !(s.extension_id == extension_id && s.handle == item.handle) {
+            kept.push(s.clone())
+        }
+    }
+    r.status_items = kept
+    let rec = StatusBarItem {
+        extension_id: extension_id.clone()
+        handle: item.handle
+        text: item.text.clone()
+        tooltip: item.tooltip.clone()
+        alignment: item.alignment.clone()
+        priority: item.priority
+    }
+    r.status_items.push(rec.clone())
+    rec
+}
+
+/// Removes a status bar item by owning extension and handle.
+pub fn ExtHostRegistry.unregister_status_bar_item(mut r: ExtHostRegistry, extension_id: str, handle: u64) -> bool {
+    let kept: Vec<StatusBarItem> = []
+    let removed = false
+    for s in r.status_items {
+        if s.extension_id == extension_id && s.handle == handle {
+            removed = true
+        } else {
+            kept.push(s.clone())
+        }
+    }
+    r.status_items = kept
+    removed
+}
+
+/// Looks up a status bar item by owning extension and handle.
+pub fn ExtHostRegistry.status_item(r: ExtHostRegistry, extension_id: str, handle: u64) -> Option<StatusBarItem> {
+    for s in r.status_items {
+        if s.extension_id == extension_id && s.handle == handle { return .Some(s.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Language servers & debug adapters
+// ---------------------------------------------------------------------------------------------
+
+/// Registers or replaces a language server descriptor identified by `(extension_id, id)`.
+pub fn ExtHostRegistry.register_language_server(mut r: ExtHostRegistry, desc: LanguageServerDescriptor) -> LanguageServerDescriptor fails { HostError } {
+    require_running(r, desc.extension_id)?
+    if !valid_token(desc.id, 128u64) { fail .InvalidParams }
+    if !valid_token(desc.language, 128u64) { fail .InvalidParams }
+    validate_program(desc.command)?
+    for arg in desc.args {
+        validate_extra_arg(arg)?
+    }
+    let transport = if desc.transport.is_empty() { "stdio".clone() } else { desc.transport.clone() }
+    if transport != "stdio" && transport != "pipe" && transport != "socket" { fail .InvalidParams }
+    let kept: Vec<LanguageServerDescriptor> = []
+    for s in r.language_servers {
+        if !(s.extension_id == desc.extension_id && s.id == desc.id) {
+            kept.push(s.clone())
+        }
+    }
+    r.language_servers = kept
+    let rec = LanguageServerDescriptor {
+        extension_id: desc.extension_id.clone()
+        id: desc.id.clone()
+        language: desc.language.clone()
+        command: desc.command.clone()
+        args: desc.args.clone()
+        transport
+    }
+    r.language_servers.push(rec.clone())
+    rec
+}
+
+/// Removes a language server descriptor by owning extension and id.
+pub fn ExtHostRegistry.unregister_language_server(mut r: ExtHostRegistry, extension_id: str, id: str) -> bool {
+    let kept: Vec<LanguageServerDescriptor> = []
+    let removed = false
+    for s in r.language_servers {
+        if s.extension_id == extension_id && s.id == id {
+            removed = true
+        } else {
+            kept.push(s.clone())
+        }
+    }
+    r.language_servers = kept
+    removed
+}
+
+/// Looks up a language server descriptor by id.
+pub fn ExtHostRegistry.language_server(r: ExtHostRegistry, id: str) -> Option<LanguageServerDescriptor> {
+    for s in r.language_servers {
+        if s.id == id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn validate_debug_type(debug_type: str) fails { HostError } {
+    if debug_type.is_empty() || debug_type.len() > 128u64 { fail .InvalidParams }
+    let i: u64 = 0
+    while i < debug_type.len() {
+        let b = debug_type.byte(i)
+        if !(is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 95u8) { fail .InvalidParams }
+        i += 1
+    }
+}
+
+priv fn validate_debug_host(host: str) fails { HostError } {
+    if host.is_empty() || host.len() > 255u64 { fail .InvalidParams }
+    let i: u64 = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        let ok = is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 58u8 || b == 91u8 || b == 93u8
+        if !ok { fail .InvalidParams }
+        i += 1
+    }
+}
+
+/// Registers or replaces a debug adapter descriptor identified by `(extension_id, debug_type)`.
+pub fn ExtHostRegistry.register_debug_adapter(mut r: ExtHostRegistry, desc: DebugAdapterDescriptor) -> DebugAdapterDescriptor fails { HostError } {
+    let ext_id = desc.extension_id()
+    let debug_type = desc.debug_type()
+    require_running(r, ext_id)?
+    validate_debug_type(debug_type)?
+    match desc {
+        .Executable { program, args, .. } => {
+            validate_program(program)?
+            for arg in args {
+                validate_extra_arg(arg)?
+            }
+        }
+        .Server { host, port, .. } => {
+            validate_debug_host(host)?
+            if port == 0u16 { fail .InvalidParams }
+        }
+        .Inline { implementation, .. } => {
+            if !valid_token(implementation, 256u64) { fail .InvalidParams }
+        }
+    }
+    let kept: Vec<DebugAdapterDescriptor> = []
+    for d in r.debug_adapters {
+        if !(d.extension_id() == ext_id && d.debug_type() == debug_type) {
+            kept.push(d.clone())
+        }
+    }
+    r.debug_adapters = kept
+    let rec = desc.clone()
+    r.debug_adapters.push(rec.clone())
+    rec
+}
+
+/// Removes a debug adapter descriptor by owning extension and debug type.
+pub fn ExtHostRegistry.unregister_debug_adapter(mut r: ExtHostRegistry, extension_id: str, debug_type: str) -> bool {
+    let kept: Vec<DebugAdapterDescriptor> = []
+    let removed = false
+    for d in r.debug_adapters {
+        if d.extension_id() == extension_id && d.debug_type() == debug_type {
+            removed = true
+        } else {
+            kept.push(d.clone())
+        }
+    }
+    r.debug_adapters = kept
+    removed
+}
+
+/// Looks up a debug adapter descriptor by debug type.
+pub fn ExtHostRegistry.debug_adapter(r: ExtHostRegistry, debug_type: str) -> Option<DebugAdapterDescriptor> {
+    for d in r.debug_adapters {
+        if eq_ascii_ci(d.debug_type(), debug_type) { return .Some(d.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Outgoing request builders ($executeCommand / $activateByEvent)
+// ---------------------------------------------------------------------------------------------
+
+priv fn rpc_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items {
+        b.push(item.clone())
+    }
+    std.json.Value.List { items: b }
+}
+
+/// Builds an outgoing `$executeCommand` request with `params: [command, args]`.
+pub fn build_execute_command(id: u64, command: str, args: Vec<std.json.Value>) -> RpcMessage fails { HostError } {
+    if !valid_command_id(command) { fail .InvalidCommandId }
+    let params = rpc_list([
+        std.json.Value.Str { value: command.clone() },
+        rpc_list(args)
+    ])
+    .Request {
+        id
+        method: METHOD_EXECUTE_COMMAND.clone()
+        params: .Some(params)
+    }
+}
+
+/// Builds an outgoing `$activateByEvent` request with `params: [activationEvent]`.
+pub fn build_activate_by_event(id: u64, event: ActivationEvent) -> RpcMessage {
+    let params = rpc_list([
+        std.json.Value.Str { value: ActivationEvent.to_text(event) }
+    ])
+    .Request {
+        id
+        method: METHOD_ACTIVATE_BY_EVENT.clone()
+        params: .Some(params)
+    }
+}
+
+/// Allocates the next outgoing JSON-RPC request id from `r` (starts at 1 and increases).
+pub fn ExtHostRegistry.next_request_id(mut r: ExtHostRegistry) -> u64 {
+    let id = r.next_rpc_id
+    r.next_rpc_id = id + 1u64
+    id
+}
+
+/// Allocates an id and builds an outgoing `$executeCommand` request.
+pub fn ExtHostRegistry.execute_command_request(mut r: ExtHostRegistry, command: str, args: Vec<std.json.Value>) -> RpcMessage fails { HostError } {
+    let id = ExtHostRegistry.next_request_id(mut r)
+    build_execute_command(id, command, args)?
+}
+
+/// Allocates an id and builds an outgoing `$activateByEvent` request.
+pub fn ExtHostRegistry.activate_by_event_request(mut r: ExtHostRegistry, event: ActivationEvent) -> RpcMessage {
+    let id = ExtHostRegistry.next_request_id(mut r)
+    build_activate_by_event(id, event)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Incoming RPC dispatch
+// ---------------------------------------------------------------------------------------------
+
+/// Outcome of `dispatch_rpc`.
+pub enum RpcDispatch {
+    /// The message changed registry state. `kind` is `command`, `provider`, `statusBar`,
+    /// `languageServer`, or `debugAdapter`; `id` identifies the item. `reply` is set for requests.
+    Applied { kind: str, id: str, reply: Option<RpcMessage> }
+    /// The message was understood but changed nothing (e.g. unregister of an unknown handle,
+    /// or a host response). `reply` is set for requests.
+    Ignored { kind: str, reply: Option<RpcMessage> }
+    /// The message was rejected: unknown method, bad params, unknown/stopped extension.
+    Rejected { reason: str, reply: Option<RpcMessage> }
+}
+
+priv enum RpcApply {
+    Applied { kind: str, id: str }
+    Ignored { kind: str }
+    Rejected { reason: str, code: i64 }
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+priv fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) { x.as_u64() } else { .None }
+}
+
+priv fn param_str(params: std.json.Value, key1: str, key2: str, idx: u64) -> Option<str> {
+    match params {
+        .Object { .. } => {
+            if !key1.is_empty() && params.get_view(key1) is .Some(x) { return x.as_str() }
+            if !key2.is_empty() && params.get_view(key2) is .Some(x) { return x.as_str() }
+            .None
+        }
+        .List { .. } => {
+            if params.at_view(idx) is .Some(x) { x.as_str() } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn param_u64(params: std.json.Value, key1: str, key2: str, idx: u64) -> Option<u64> {
+    match params {
+        .Object { .. } => {
+            if !key1.is_empty() && params.get_view(key1) is .Some(x) { return x.as_u64() }
+            if !key2.is_empty() && params.get_view(key2) is .Some(x) { return x.as_u64() }
+            .None
+        }
+        .List { .. } => {
+            if params.at_view(idx) is .Some(x) { x.as_u64() } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn param_value(params: std.json.Value, key1: str, key2: str, idx: u64) -> Option<std.json.Value> {
+    match params {
+        .Object { .. } => {
+            if !key1.is_empty() && params.get_view(key1) is .Some(_) { return .Some(params.get(key1) ?? .Null) }
+            if !key2.is_empty() && params.get_view(key2) is .Some(_) { return .Some(params.get(key2) ?? .Null) }
+            .None
+        }
+        .List { .. } => {
+            if params.at_view(idx) is .Some(_) { .Some(params.at(idx) ?? .Null) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn param_present(params: std.json.Value, key: str, idx: u64) -> bool {
+    match params {
+        .Object { .. } => params.get_view(key).is_some(),
+        .List { .. } => params.at_view(idx).is_some(),
+        _ => false,
+    }
+}
+
+priv fn parse_str_list(v: std.json.Value) -> Vec<str> fails { HostError } {
+    match v {
+        .List { items } => {
+            let out: Vec<str> = []
+            let i: u64 = 0
+            while i < items.len() {
+                let .Some(s) = items.get(i).as_str() else { fail .InvalidParams }
+                out.push(s)
+                i += 1u64
+            }
+            out
+        }
+        _ => fail .InvalidParams,
+    }
+}
+
+priv fn parse_selector(v: std.json.Value) -> (str, str) fails { HostError } {
+    match v {
+        .Str { value } => (value.clone(), ""),
+        .Object { .. } => {
+            let lang = match v.get_view("language") {
+                .Some(x) => x.as_str() ?? "",
+                .None => ""
+            }
+            let scheme = match v.get_view("scheme") {
+                .Some(x) => x.as_str() ?? "",
+                .None => ""
+            }
+            (lang, scheme)
+        }
+        .List { .. } => {
+            if v.at_view(0) is .Some(first) {
+                if first.as_str() is .Some(s) { return (s, "") }
+                if first.is_object() {
+                    let lang = match first.get_view("language") {
+                        .Some(x) => x.as_str() ?? "",
+                        .None => ""
+                    }
+                    let scheme = match first.get_view("scheme") {
+                        .Some(x) => x.as_str() ?? "",
+                        .None => ""
+                    }
+                    return (lang, scheme)
+                }
+                fail .InvalidParams
+            } else {
+                ("", "")
+            }
+        }
+        _ => fail .InvalidParams,
+    }
+}
+
+priv fn parse_alignment(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => {
+            if value == "left" || value == "right" { .Some(value.clone()) } else { .None }
+        }
+        .Number { .. } => {
+            let n = v.as_u64()
+            match n {
+                .Some(0) => .Some("left".clone()),
+                .Some(1) => .Some("right".clone()),
+                _ => .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn handle_register_command(mut r: ExtHostRegistry, extension_id: str, params: std.json.Value) -> RpcApply fails { HostError } {
+    let command = match param_str(params, "id", "command", 0) {
+        .Some(s) => s,
+        .None => fail .InvalidParams
+    }
+    let handler_id = match param_u64(params, "handlerId", "handler", 1) {
+        .Some(n) => n,
+        .None => 0u64
+    }
+    let rec = r.register_command(extension_id, command, handler_id)?
+    .Applied { kind: "command", id: rec.id }
+}
+
+priv fn handle_unregister_command(mut r: ExtHostRegistry, extension_id: str, params: std.json.Value) -> RpcApply fails { HostError } {
+    let command = match param_str(params, "id", "command", 0) {
+        .Some(s) => s,
+        .None => fail .InvalidParams
+    }
+    if !valid_command_id(command) { fail .InvalidCommandId }
+    if ExtHostRegistry.unregister_command(mut r, extension_id, command) {
+        .Applied { kind: "command", id: command.clone() }
+    } else {
+        .Ignored { kind: "command" }
+    }
+}
+
+priv fn handle_register_provider(mut r: ExtHostRegistry, extension_id: str, params: std.json.Value) -> RpcApply fails { HostError } {
+    if !params.is_object() && !params.is_array() { fail .InvalidParams }
+    let is_obj = params.is_object()
+    let kind_text = if is_obj {
+        match param_str(params, "kind", "provider", 0) {
+            .Some(x) => x,
+            .None => fail .InvalidParams
+        }
+    } else {
+        match param_str(params, "", "", 0) {
+            .Some(x) => x,
+            .None => fail .InvalidParams
+        }
+    }
+    let handle = if is_obj {
+        match param_u64(params, "handle", "id", 1) {
+            .Some(n) => n,
+            .None => fail .InvalidParams
+        }
+    } else {
+        match param_u64(params, "", "", 1) {
+            .Some(n) => n,
+            .None => fail .InvalidParams
+        }
+    }
+    let language: str = "".clone()
+    let scheme: str = "".clone()
+    let triggers: Vec<str> = []
+
+    let has_selector = if is_obj { param_present(params, "selector", 0) } else { param_present(params, "", 2) }
+    if has_selector {
+        let sel = if is_obj {
+            param_value(params, "selector", "", 0) ?? .Null
+        } else {
+            param_value(params, "", "", 2) ?? .Null
+        }
+        let pair = parse_selector(sel)?
+        let (l, sc) = pair
+        language = l
+        scheme = sc
+    } else if !is_obj {
+        language = "".clone()
+        scheme = "".clone()
+    } else {
+        language = match param_str(params, "language", "lang", 2) { .Some(x) => x, .None => "".clone() }
+        scheme = match param_str(params, "scheme", "", 2) { .Some(x) => x, .None => "".clone() }
+    }
+
+    let has_triggers = if is_obj { param_present(params, "triggerCharacters", 0) } else { param_present(params, "", 3) }
+    if has_triggers {
+        let tv = if is_obj {
+            param_value(params, "triggerCharacters", "", 0) ?? .Null
+        } else {
+            param_value(params, "", "", 3) ?? .Null
+        }
+        triggers = parse_str_list(tv)?
+    }
+
+    let .Some(kind) = parse_provider_kind(kind_text) else { fail .InvalidParams }
+    let provider = RegisteredProvider {
+        extension_id: extension_id.clone()
+        handle
+        kind
+        language
+        scheme
+        trigger_characters: triggers
+    }
+    let rec = r.register_provider(extension_id, provider)?
+    .Applied { kind: "provider", id: "${ProviderKind.name(rec.kind)}:${rec.handle}" }
+}
+
+priv fn handle_register_provider_alias(mut r: ExtHostRegistry, extension_id: str, params: std.json.Value, kind: ProviderKind) -> RpcApply fails { HostError } {
+    if !params.is_object() && !params.is_array() { fail .InvalidParams }
+    let is_obj = params.is_object()
+    let handle = if is_obj {
+        match param_u64(params, "handle", "id", 0) {
+            .Some(n) => n,
+            .None => fail .InvalidParams
+        }
+    } else {
+        match param_u64(params, "", "", 0) {
+            .Some(n) => n,
+            .None => fail .InvalidParams
+        }
+    }
+    let language: str = "".clone()
+    let scheme: str = "".clone()
+    let triggers: Vec<str> = []
+
+    let has_selector = if is_obj { param_present(params, "selector", 0) } else { true }
+    if has_selector {
+        let sel = if is_obj {
+            param_value(params, "selector", "", 0) ?? .Null
+        } else {
+            param_value(params, "", "", 1) ?? .Null
+        }
+        let pair = parse_selector(sel)?
+        let (l, sc) = pair
+        language = l
+        scheme = sc
+    } else {
+        language = match param_str(params, "language", "lang", 0) { .Some(x) => x, .None => "".clone() }
+        scheme = match param_str(params, "scheme", "", 0) { .Some(x) => x, .None => "".clone() }
+    }
+
+    let has_triggers = if is_obj { param_present(params, "triggerCharacters", 0) } else { param_present(params, "", 2) }
+    if has_triggers {
+        let tv = if is_obj {
+            param_value(params, "triggerCharacters", "", 0) ?? .Null
+        } else {
+            param_value(params, "", "", 2) ?? .Null
+        }
+        triggers = parse_str_list(tv)?
+    }
+
+    let provider = RegisteredProvider {
+        extension_id: extension_id.clone()
+        handle
+        kind
+        language
+        scheme
+        trigger_characters: triggers
+    }
+    let rec = r.register_provider(extension_id, provider)?
+    .Applied { kind: "provider", id: "${ProviderKind.name(rec.kind)}:${rec.handle}" }
+}
+
+priv fn handle_unregister_provider(mut r: ExtHostRegistry, extension_id: str, params: std.json.Value) -> RpcApply fails { HostError } {
+    let .Some(handle) = param_u64(params, "handle", "id", 0) else { fail .InvalidParams }
+    let removed = ExtHostRegistry.unregister_provider(mut r, extension_id, handle)
+    if removed > 0u64 {
+        .Applied { kind: "provider", id: "${handle}" }
+    } else {
+        .Ignored { kind: "provider" }
+    }
+}
+
+priv fn handle_register_status_bar_item(mut r: ExtHostRegistry, extension_id: str, params: std.json.Value) -> RpcApply fails { HostError } {
+    let .Some(handle) = param_u64(params, "handle", "id", 0) else { fail .InvalidParams }
+    let .Some(text) = param_str(params, "text", "label", 1) else { fail .InvalidParams }
+    let tooltip = match param_str(params, "tooltip", "", 2) { .Some(x) => x, .None => "".clone() }
+    let alignment: str = "left".clone()
+    if param_present(params, "alignment", 3) {
+        let av = param_value(params, "alignment", "", 3) ?? .Null
+        let .Some(a) = parse_alignment(av) else { fail .InvalidParams }
+        alignment = a
+    }
+    let priority = match param_u64(params, "priority", "", 4) { .Some(x) => x, .None => 0u64 }
+    let item = StatusBarItem {
+        extension_id: extension_id.clone()
+        handle
+        text
+        tooltip
+        alignment
+        priority
+    }
+    let rec = r.register_status_bar_item(extension_id, item)?
+    .Applied { kind: "statusBar", id: "${rec.handle}" }
+}
+
+priv fn handle_unregister_status_bar_item(mut r: ExtHostRegistry, extension_id: str, params: std.json.Value) -> RpcApply fails { HostError } {
+    let .Some(handle) = param_u64(params, "handle", "id", 0) else { fail .InvalidParams }
+    if ExtHostRegistry.unregister_status_bar_item(mut r, extension_id, handle) {
+        .Applied { kind: "statusBar", id: "${handle}" }
+    } else {
+        .Ignored { kind: "statusBar" }
+    }
+}
+
+priv fn handle_register_language_server(mut r: ExtHostRegistry, extension_id: str, params: std.json.Value) -> RpcApply fails { HostError } {
+    let .Some(id) = param_str(params, "id", "name", 0) else { fail .InvalidParams }
+    let .Some(language) = param_str(params, "language", "lang", 1) else { fail .InvalidParams }
+    let .Some(command) = param_str(params, "command", "program", 2) else { fail .InvalidParams }
+    let args: Vec<str> = if param_present(params, "args", 3) {
+        let av = param_value(params, "args", "", 3) ?? .Null
+        parse_str_list(av)?
+    } else {
+        []
+    }
+    let transport = match param_str(params, "transport", "", 4) { .Some(x) => x, .None => "stdio".clone() }
+    let desc = LanguageServerDescriptor {
+        extension_id: extension_id.clone()
+        id
+        language
+        command
+        args
+        transport
+    }
+    let rec = r.register_language_server(desc)?
+    .Applied { kind: "languageServer", id: rec.id }
+}
+
+priv fn handle_unregister_language_server(mut r: ExtHostRegistry, extension_id: str, params: std.json.Value) -> RpcApply fails { HostError } {
+    let .Some(id) = param_str(params, "id", "name", 0) else { fail .InvalidParams }
+    if ExtHostRegistry.unregister_language_server(mut r, extension_id, id) {
+        .Applied { kind: "languageServer", id: id.clone() }
+    } else {
+        .Ignored { kind: "languageServer" }
+    }
+}
+
+priv fn handle_register_debug_adapter(mut r: ExtHostRegistry, extension_id: str, params: std.json.Value) -> RpcApply fails { HostError } {
+    let .Some(debug_type) = param_str(params, "debugType", "type", 0) else { fail .InvalidParams }
+    let .Some(kind_text) = param_str(params, "kind", "", 1) else { fail .InvalidParams }
+    let desc: DebugAdapterDescriptor = if eq_ascii_ci(kind_text, "executable") {
+        let .Some(program) = param_str(params, "program", "command", 2) else { fail .InvalidParams }
+        let args: Vec<str> = if param_present(params, "args", 3) {
+            let av = param_value(params, "args", "", 3) ?? .Null
+            parse_str_list(av)?
+        } else {
+            []
+        }
+        .Executable {
+            extension_id: extension_id.clone()
+            debug_type
+            program
+            args
+        }
+    } else if eq_ascii_ci(kind_text, "server") {
+        let host = match param_str(params, "host", "", 2) { .Some(x) => x, .None => "127.0.0.1".clone() }
+        let .Some(port_n) = param_u64(params, "port", "", 3) else { fail .InvalidParams }
+        if port_n == 0u64 || port_n > 65535u64 { fail .InvalidParams }
+        .Server {
+            extension_id: extension_id.clone()
+            debug_type
+            host
+            port: port_n.to_u16()
+        }
+    } else if eq_ascii_ci(kind_text, "inline") {
+        let .Some(implementation) = param_str(params, "implementation", "function", 2) else { fail .InvalidParams }
+        .Inline {
+            extension_id: extension_id.clone()
+            debug_type
+            implementation
+        }
+    } else {
+        fail .InvalidParams
+    }
+    let rec = r.register_debug_adapter(desc)?
+    .Applied { kind: "debugAdapter", id: rec.debug_type() }
+}
+
+priv fn handle_unregister_debug_adapter(mut r: ExtHostRegistry, extension_id: str, params: std.json.Value) -> RpcApply fails { HostError } {
+    let .Some(debug_type) = param_str(params, "debugType", "type", 0) else { fail .InvalidParams }
+    if ExtHostRegistry.unregister_debug_adapter(mut r, extension_id, debug_type) {
+        .Applied { kind: "debugAdapter", id: debug_type.clone() }
+    } else {
+        .Ignored { kind: "debugAdapter" }
+    }
+}
+
+priv fn route_rpc(mut r: ExtHostRegistry, extension_id: str, method: str, params: std.json.Value) -> RpcApply fails { HostError } {
+    if method == "$$registerCommand" { return handle_register_command(mut r, extension_id, params)? }
+    if method == "$$unregisterCommand" { return handle_unregister_command(mut r, extension_id, params)? }
+    if method == "$$registerProvider" { return handle_register_provider(mut r, extension_id, params)? }
+    if method == "$$registerCompletionSupport" { return handle_register_provider_alias(mut r, extension_id, params, .Completion)? }
+    if method == "$$registerHoverProvider" { return handle_register_provider_alias(mut r, extension_id, params, .Hover)? }
+    if method == "$$registerDefinitionProvider" { return handle_register_provider_alias(mut r, extension_id, params, .Definition)? }
+    if method == "$$registerCodeActionProvider" { return handle_register_provider_alias(mut r, extension_id, params, .CodeAction)? }
+    if method == "$$unregisterProvider" { return handle_unregister_provider(mut r, extension_id, params)? }
+    if method == "$$registerStatusBarItem" { return handle_register_status_bar_item(mut r, extension_id, params)? }
+    if method == "$$unregisterStatusBarItem" || method == "$$disposeStatusBarItem" {
+        return handle_unregister_status_bar_item(mut r, extension_id, params)?
+    }
+    if method == "$$registerLanguageServer" { return handle_register_language_server(mut r, extension_id, params)? }
+    if method == "$$unregisterLanguageServer" { return handle_unregister_language_server(mut r, extension_id, params)? }
+    if method == "$$registerDebugAdapter" { return handle_register_debug_adapter(mut r, extension_id, params)? }
+    if method == "$$unregisterDebugAdapter" { return handle_unregister_debug_adapter(mut r, extension_id, params)? }
+    if method == "$$log" {
+        // Log notifications are accepted and intentionally not retained.
+        return .Ignored { kind: "log" }
+    }
+    .Rejected { reason: "unknown method \"${method}\"", code: -32601 }
+}
+
+priv fn ExtHostRegistry.apply_rpc(mut r: ExtHostRegistry, extension_id: str, method: str, params: std.json.Value) -> RpcApply {
+    if find_extension_index(r, extension_id) is .None {
+        return .Rejected { reason: "unknown extension \"${extension_id}\"", code: -32602 }
+    }
+    try {
+        route_rpc(mut r, extension_id, method, params)?
+    } catch {
+        e => .Rejected { reason: e.message(), code: -32602 }
+    }
+}
+
+/// Applies one incoming JSON-RPC message from extension host `extension_id`.
+///
+/// Notifications apply state changes and produce no reply. Requests additionally get a
+/// `Response` (for `Applied` / `Ignored`) or an `ErrorResponse` (for `Rejected`, with `-32601`
+/// for unknown methods and `-32602` for invalid params/state). Incoming host responses are
+/// surfaced as `Ignored` and never mutate the registry. Malformed params are rejected cleanly;
+/// this function never traps.
+pub fn ExtHostRegistry.dispatch_rpc(mut r: ExtHostRegistry, extension_id: str, msg: RpcMessage) -> RpcDispatch {
+    match msg {
+        .Response { .. } => .Ignored { kind: "response", reply: .None }
+        .ErrorResponse { .. } => .Ignored { kind: "errorResponse", reply: .None }
+        .Notification { method, params } => {
+            let p: std.json.Value = match params {
+                .Some(v) => v,
+                .None => .Null
+            }
+            match ExtHostRegistry.apply_rpc(mut r, extension_id, method, p) {
+                .Applied { kind, id } => .Applied { kind, id, reply: .None }
+                .Ignored { kind } => .Ignored { kind, reply: .None }
+                .Rejected { reason, .. } => .Rejected { reason, reply: .None }
+            }
+        }
+        .Request { id, method, params } => {
+            let p: std.json.Value = match params {
+                .Some(v) => v,
+                .None => .Null
+            }
+            match ExtHostRegistry.apply_rpc(mut r, extension_id, method, p) {
+                .Applied { kind, id: item } => .Applied {
+                    kind
+                    id: item
+                    reply: .Some(RpcMessage.response(id, .Null))
+                }
+                .Ignored { kind } => .Ignored {
+                    kind
+                    reply: .Some(RpcMessage.response(id, .Null))
+                }
+                .Rejected { reason, code } => {
+                    let err_reply = RpcMessage.error(id, code, reason.clone(), .None)
+                    .Rejected {
+                        reason
+                        reply: .Some(err_reply)
+                    }
+                }
+            }
+        }
+    }
+}
