@@ -1,0 +1,1081 @@
+/// Notebook kernel selection and cell execution engine.
+///
+/// Kernel specs follow the standard Jupyter `kernel.json` shape (`display_name`, `language`,
+/// `argv`, `env`, `interrupt_mode`). A [[NotebookSession]] owns the queue and execution state
+/// as plain owned data (`std.Storable`), a runner plan turns a [[KernelSpec]] into a safe
+/// element-wise argument array, and [[parse_execution_output]] converts raw stdout/stderr,
+/// optional `__AORTA_MIME__` rich markers and language tracebacks into records that convert to
+/// `aorta.notebook.Output` values.
+namespace aorta.nbexec
+
+/// Prefix of a display-data marker line in stdout: `__AORTA_MIME__:<mime>:<payload>`.
+pub const MIME_MARKER_PREFIX: str = "__AORTA_MIME__:"
+/// Prefix of an execute-result marker line: `__AORTA_RESULT__:<mime>:<payload>`.
+pub const RESULT_MARKER_PREFIX: str = "__AORTA_RESULT__:"
+
+/// Why kernel discovery, spec parsing or runner-plan construction refused.
+@derive(Eq, Show)
+pub enum NbExecError {
+    InvalidJson { at: u64 }
+    NotObject
+    EmptyName
+    EmptyArgv
+    MissingField { field: str }
+    WrongType { field: str }
+    InvalidExecutable { executable: str }
+    InvalidArgument { index: u64 }
+    InvalidInterruptMode { value: str }
+    InvalidCode
+}
+
+/// One Jupyter kernel specification. `env` keeps `KEY=VALUE` entries in file order.
+/// `path` is the provenance passed to [[parse_kernelspec_json]] (or `"builtin"` for presets).
+@derive(Eq)
+pub struct KernelSpec {
+    pub name: str = ""
+    pub path: str = ""
+    pub display_name: str = ""
+    pub language: str = ""
+    pub argv: Vec<str> = []
+    pub env: Vec<str> = []
+    pub interrupt_mode: str = "signal"
+}
+
+pub fn KernelSpec.new(name: str, display_name: str, language: str, argv: Vec<str>) -> KernelSpec {
+    KernelSpec { name: name.clone(), display_name: display_name.clone(), language: language.clone(), argv: argv.clone() }
+}
+
+/// The executable (first argv element), or empty when no argv is present.
+pub fn KernelSpec.executable(spec: KernelSpec) -> str {
+    if spec.argv.is_empty() { return "" }
+    spec.argv[0].clone()
+}
+
+/// Look up a `KEY=VALUE` environment override carried by the spec.
+pub fn KernelSpec.env_value(spec: KernelSpec, key: str) -> Option<str> {
+    for entry in spec.env {
+        let colon: Option<u64> = try { .Some(entry.find("=")?) } catch { _ => .None }
+        if colon is .Some(at) {
+            if entry[0u64..at] == key {
+                return .Some(entry[at + 1u64..entry.len()].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// True for the four rich MIME types understood by the stdout marker protocol.
+pub fn is_supported_mime(mime: str) -> bool {
+    mime == "text/html" || mime == "image/svg+xml" || mime == "image/png" || mime == "application/json"
+}
+
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    out.finish()
+}
+
+priv fn empty_json_object() -> std.json.Value { std.json.object().finish() }
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn valid_executable(s: str) -> bool {
+    if s.trim().is_empty() { return false }
+    if s.trim() != s { return false }
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 32u8 || c == 127u8 { return false }
+    }
+    true
+}
+
+/// Parse one Jupyter `kernel.json` document. `name` is the kernelspec directory name and
+/// `path` records where the document came from. `argv` must be a non-empty string array with a
+/// valid executable as its first element. Missing `display_name` falls back to `name`, missing
+/// `language` is empty, missing `env` is empty and missing `interrupt_mode` is `"signal"`.
+pub fn parse_kernelspec_json(name: str, path: str, json_text: str) -> Result<KernelSpec, NbExecError> {
+    let clean_name = name.trim().clone()
+    if clean_name.is_empty() { return .Err(.EmptyName) }
+    let body = json_text.clone()
+    if body.len() >= 3u64 && body.byte(0u64) == 0xEFu8 && body.byte(1u64) == 0xBBu8 && body.byte(2u64) == 0xBFu8 {
+        body = body[3u64..body.len()].clone()
+    }
+    let root: std.json.Value = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { at, .. } => return .Err(.InvalidJson { at })
+    }
+    if !root.is_object() { return .Err(.NotObject) }
+
+    let display_name: str = match root.get_view("display_name") {
+        .None => clean_name.clone(),
+        .Some(raw) => match raw {
+            .Null => clean_name.clone(),
+            .Str { value } => {
+                let candidate = value.clone()
+                if candidate.trim().is_empty() { clean_name.clone() } else { candidate }
+            },
+            _ => return .Err(.WrongType { field: "display_name" }),
+        },
+    }
+    let language: str = match root.get_view("language") {
+        .None => "".clone(),
+        .Some(raw) => match raw {
+            .Null => "".clone(),
+            .Str { value } => value.clone(),
+            _ => return .Err(.WrongType { field: "language" }),
+        },
+    }
+
+    let argv: Vec<str> = Vec.new()
+    match root.get_view("argv") {
+        .None => return .Err(.MissingField { field: "argv" }),
+        .Some(raw) => match raw {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    match items.get(i) {
+                        .Str { value } => argv.push(value.clone()),
+                        _ => return .Err(.WrongType { field: "argv" }),
+                    }
+                }
+            },
+            _ => return .Err(.WrongType { field: "argv" }),
+        },
+    }
+    if argv.is_empty() { return .Err(.EmptyArgv) }
+    let executable = argv[0].clone()
+    if !valid_executable(executable) { return .Err(.InvalidExecutable { executable }) }
+    for i in 0u64..argv.len() {
+        if has_nul(argv[i]) { return .Err(.InvalidArgument { index: i }) }
+    }
+
+    let env: Vec<str> = Vec.new()
+    match root.get_view("env") {
+        .None => {},
+        .Some(raw) => match raw {
+            .Null => {},
+            .Object { keys, values } => {
+                let count = std.num.min<u64>(keys.len(), values.len())
+                for i in 0u64..count {
+                    let key = keys.get(i).clone()
+                    let value = match values.get(i) {
+                        .Str { value } => value.clone(),
+                        _ => return .Err(.WrongType { field: "env" }),
+                    }
+                    if has_nul(key) || has_nul(value) { return .Err(.WrongType { field: "env" }) }
+                    env.push("${key}=${value}")
+                }
+            },
+            _ => return .Err(.WrongType { field: "env" }),
+        },
+    }
+
+    let interrupt_mode: str = match root.get_view("interrupt_mode") {
+        .None => "signal".clone(),
+        .Some(raw) => match raw {
+            .Null => "signal".clone(),
+            .Str { value } => {
+                let mode = value.clone()
+                if mode == "signal" || mode == "message" { mode } else {
+                    return .Err(.InvalidInterruptMode { value: mode })
+                }
+            },
+            _ => return .Err(.WrongType { field: "interrupt_mode" }),
+        },
+    }
+
+    .Ok(KernelSpec {
+        name: clean_name,
+        path: path.clone(),
+        display_name,
+        language,
+        argv,
+        env,
+        interrupt_mode,
+    })
+}
+
+priv fn python3_spec() -> KernelSpec {
+    KernelSpec {
+        name: "python3"
+        path: "builtin"
+        display_name: "Python 3"
+        language: "python"
+        argv: ["python3", "-u", "-c", "{code}"]
+    }
+}
+
+priv fn node_spec() -> KernelSpec {
+    KernelSpec {
+        name: "node"
+        path: "builtin"
+        display_name: "Node.js"
+        language: "javascript"
+        argv: ["node", "-e", "{code}"]
+    }
+}
+
+priv fn deno_spec() -> KernelSpec {
+    KernelSpec {
+        name: "deno"
+        path: "builtin"
+        display_name: "Deno"
+        language: "typescript"
+        argv: ["deno", "eval", "{code}"]
+    }
+}
+
+priv fn blood_spec() -> KernelSpec {
+    KernelSpec {
+        name: "blood"
+        path: "builtin"
+        display_name: "Blood"
+        language: "blood"
+        argv: ["blood", "run", "{code}"]
+    }
+}
+
+priv fn sh_spec() -> KernelSpec {
+    KernelSpec {
+        name: "sh"
+        path: "builtin"
+        display_name: "Shell"
+        language: "shell"
+        argv: ["sh", "-c", "{code}"]
+    }
+}
+
+/// The five lightweight built-in kernel presets: `python3`, `node`, `deno`, `blood`, `sh`.
+pub fn preset_kernels() -> Vec<KernelSpec> {
+    let out: Vec<KernelSpec> = Vec.with_capacity(5u64)
+    out.push(python3_spec())
+    out.push(node_spec())
+    out.push(deno_spec())
+    out.push(blood_spec())
+    out.push(sh_spec())
+    out
+}
+
+/// Look up a built-in preset by canonical name or common language alias.
+pub fn preset_kernel(name: str) -> Option<KernelSpec> {
+    let key = lower_ascii(name.trim())
+    if key == "python3" || key == "python" || key == "ipython" || key == "ipykernel" {
+        return .Some(python3_spec())
+    }
+    if key == "node" || key == "nodejs" || key == "javascript" || key == "js" {
+        return .Some(node_spec())
+    }
+    if key == "deno" || key == "typescript" || key == "ts" {
+        return .Some(deno_spec())
+    }
+    if key == "blood" { return .Some(blood_spec()) }
+    if key == "sh" || key == "shell" || key == "bash" || key == "zsh" {
+        return .Some(sh_spec())
+    }
+    .None
+}
+
+/// Choose a built-in kernel for a notebook. A recognized `kernelspec` name wins; otherwise
+/// the notebook `language` (and its aliases) picks the preset. Unknown pairs return `.None`.
+pub fn select_kernel_for_notebook(nb_language: str, nb_kernelspec_name: str) -> Option<KernelSpec> {
+    let name = nb_kernelspec_name.trim()
+    if !name.is_empty() {
+        let by_name = preset_kernel(name)
+        if by_name is .Some(spec) { return .Some(spec) }
+    }
+    let lang = lower_ascii(nb_language.trim())
+    if lang.is_empty() { return .None }
+    preset_kernel(lang)
+}
+
+/// Indexed collection of kernel specs. Plain owned data, so it fits `std.Storable`.
+@derive(Eq)
+pub struct KernelRegistry {
+    priv specs: Vec<KernelSpec> = []
+}
+
+pub fn KernelRegistry.new() -> KernelRegistry { KernelRegistry {} }
+
+/// A registry pre-populated with the five built-in kernel presets.
+pub fn KernelRegistry.with_presets() -> KernelRegistry {
+    let r = KernelRegistry.new()
+    for spec in preset_kernels() { let _ = r.register(spec) }
+    r
+}
+
+/// Add or replace a spec by case-insensitive name. Refuses invalid names and argv.
+pub fn KernelRegistry.register(mut r: KernelRegistry, spec: KernelSpec) -> bool {
+    if spec.name.trim().is_empty() { return false }
+    if spec.argv.is_empty() { return false }
+    if !valid_executable(spec.argv[0]) { return false }
+    for i in 0u64..spec.argv.len() {
+        if has_nul(spec.argv[i]) { return false }
+    }
+    let existing = r.find_index(spec.name)
+    if existing is .Some(i) { r.specs[i] = spec.clone() } else { r.specs.push(spec.clone()) }
+    true
+}
+
+priv fn KernelRegistry.find_index(r: KernelRegistry, name: str) -> Option<u64> {
+    let needle = lower_ascii(name.trim())
+    for i in 0u64..r.specs.len() {
+        if lower_ascii(r.specs[i].name.trim()) == needle { return .Some(i) }
+    }
+    .None
+}
+
+pub fn KernelRegistry.find(r: KernelRegistry, name: str) -> Option<KernelSpec> {
+    let found = r.find_index(name)
+    match found {
+        .Some(i) => .Some(r.specs[i].clone()),
+        .None => .None,
+    }
+}
+
+/// First registered spec whose `language` matches case-insensitively.
+pub fn KernelRegistry.find_by_language(r: KernelRegistry, language: str) -> Option<KernelSpec> {
+    let needle = lower_ascii(language.trim())
+    if needle.is_empty() { return .None }
+    for i in 0u64..r.specs.len() {
+        if lower_ascii(r.specs[i].language.trim()) == needle {
+            return .Some(r.specs[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn KernelRegistry.remove(mut r: KernelRegistry, name: str) -> bool {
+    let found = r.find_index(name)
+    let .Some(i) = found else { return false }
+    let _ = r.specs.try_remove(i)
+    true
+}
+
+pub fn KernelRegistry.len(r: KernelRegistry) -> u64 { r.specs.len() }
+pub fn KernelRegistry.is_empty(r: KernelRegistry) -> bool { r.specs.is_empty() }
+
+pub fn KernelRegistry.names(r: KernelRegistry) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(r.specs.len())
+    for spec in r.specs { out.push(spec.name.clone()) }
+    out
+}
+
+pub fn KernelRegistry.specs(r: KernelRegistry) -> Vec<KernelSpec> { r.specs.clone() }
+
+/// Build a safe element-wise argv for one cell execution.
+///
+/// Each element of `spec.argv` stays a single argument; no shell parsing ever occurs.
+/// `{code}` and `{connection_file}` placeholders inside an element are replaced by
+/// `code_path_or_inline`. When the spec has no placeholder, a non-empty code argument is
+/// appended as one element. Empty or invalid executables and NUL bytes are refused.
+pub fn build_cell_exec_argv(spec: KernelSpec, code_path_or_inline: str) -> Result<Vec<str>, NbExecError> {
+    if spec.argv.is_empty() { return .Err(.EmptyArgv) }
+    if has_nul(code_path_or_inline) { return .Err(.InvalidCode) }
+    let out: Vec<str> = Vec.with_capacity(spec.argv.len() + 1u64)
+    let used = false
+    for i in 0u64..spec.argv.len() {
+        let arg = spec.argv[i].clone()
+        if has_nul(arg) { return .Err(.InvalidArgument { index: i }) }
+        let text = arg
+        let hit = false
+        if text.contains("{connection_file}") {
+            text = std.text.replace(text, "{connection_file}", code_path_or_inline)
+            hit = true
+        }
+        if text.contains("{code}") {
+            text = std.text.replace(text, "{code}", code_path_or_inline)
+            hit = true
+        }
+        if has_nul(text) { return .Err(.InvalidCode) }
+        if hit { used = true }
+        out.push(text)
+    }
+    if !used && !code_path_or_inline.is_empty() { out.push(code_path_or_inline.clone()) }
+    if out.is_empty() { return .Err(.EmptyArgv) }
+    if !valid_executable(out[0]) {
+        return .Err(.InvalidExecutable { executable: out[0].clone() })
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Structured cell output records
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct StreamOutput {
+    pub name: str,
+    pub text: str,
+}
+
+@derive(Eq)
+pub struct DisplayData {
+    pub mime: str,
+    pub data: str,
+}
+
+@derive(Eq)
+pub struct ExecuteResult {
+    pub mime: str,
+    pub data: str,
+    pub execution_count: Option<u64> = .None,
+}
+
+@derive(Eq)
+pub struct ErrorOutput {
+    pub ename: str,
+    pub evalue: str,
+    pub traceback: Vec<str> = [],
+}
+
+/// One structured output record ready to convert into an `aorta.notebook.Output`.
+@derive(Eq)
+pub enum CellOutput {
+    Stream(StreamOutput)
+    DisplayData(DisplayData)
+    ExecuteResult(ExecuteResult)
+    Error(ErrorOutput)
+}
+
+/// Parsed result of one cell execution.
+@derive(Eq)
+pub struct CellExecOutput {
+    pub outputs: Vec<CellOutput> = []
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub exit_code: i64 = 0
+    pub success: bool = true
+}
+
+pub fn CellOutput.is_error(o: CellOutput) -> bool {
+    match o {
+        .Error(_) => true,
+        _ => false,
+    }
+}
+
+pub fn CellExecOutput.has_error(o: CellExecOutput) -> bool {
+    for item in o.outputs {
+        if item.is_error() { return true }
+    }
+    false
+}
+
+pub fn CellExecOutput.error(o: CellExecOutput) -> Option<ErrorOutput> {
+    for item in o.outputs {
+        match item {
+            .Error(err) => return .Some(err.clone()),
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn mime_json_value(mime: str, data: str) -> std.json.Value {
+    if mime == "application/json" {
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(data)?) } catch { _ => .None }
+        if parsed is .Some(value) { return value }
+    }
+    .Str { value: data.clone() }
+}
+
+priv fn json_string_value(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+/// Convert one structured record into the exact JSON object shape `aorta.notebook` stores.
+pub fn CellOutput.to_notebook(o: CellOutput) -> aorta.notebook.Output {
+    match o {
+        .Stream(s) => {
+            let obj = std.json.object()
+            obj.push("output_type", json_string_value("stream"))
+            obj.push("name", json_string_value(s.name))
+            obj.push("text", json_string_value(s.text))
+            aorta.notebook.Output.Stream(obj.finish())
+        },
+        .DisplayData(d) => {
+            let mime = d.mime.clone()
+            let payload = d.data.clone()
+            let data = std.json.object()
+            data.push(mime.clone(), mime_json_value(mime, payload))
+            let obj = std.json.object()
+            obj.push("output_type", json_string_value("display_data"))
+            obj.push("data", data.finish())
+            obj.push("metadata", empty_json_object())
+            aorta.notebook.Output.DisplayData(obj.finish())
+        },
+        .ExecuteResult(r) => {
+            let mime = r.mime.clone()
+            let payload = r.data.clone()
+            let data = std.json.object()
+            data.push(mime.clone(), mime_json_value(mime, payload))
+            let count: std.json.Value = match r.execution_count {
+                .None => .Null,
+                .Some(n) => .Number { value: std.json.Number { text: "${n}" } },
+            }
+            let obj = std.json.object()
+            obj.push("output_type", json_string_value("execute_result"))
+            obj.push("execution_count", count)
+            obj.push("data", data.finish())
+            obj.push("metadata", empty_json_object())
+            aorta.notebook.Output.ExecuteResult(obj.finish())
+        },
+        .Error(e) => {
+            let lines = std.buf.new<std.json.Value>()
+            for line in e.traceback { lines.push(json_string_value(line)) }
+            let obj = std.json.object()
+            obj.push("output_type", json_string_value("error"))
+            obj.push("ename", json_string_value(e.ename))
+            obj.push("evalue", json_string_value(e.evalue))
+            obj.push("traceback", .List { items: lines })
+            aorta.notebook.Output.Error(obj.finish())
+        },
+    }
+}
+
+/// Convert every record into `aorta.notebook.Output` values for `Notebook.set_outputs`.
+pub fn CellExecOutput.notebook_outputs(o: CellExecOutput) -> Vec<aorta.notebook.Output> {
+    let out: Vec<aorta.notebook.Output> = Vec.with_capacity(o.outputs.len())
+    for item in o.outputs { out.push(item.to_notebook()) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Raw output parsing
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct LineSpan {
+    start: u64
+    content_end: u64
+    next: u64
+}
+
+@derive(Copy, Eq)
+priv enum TraceKind {
+    Python
+    Node
+}
+
+@derive(Copy, Eq)
+priv struct TraceHit {
+    line: u64
+    kind: TraceKind
+}
+
+priv fn line_spans(text: str) -> Vec<LineSpan> {
+    let out: Vec<LineSpan> = []
+    let mut_at = 0u64
+    while mut_at < text.len() {
+        let start = mut_at
+        while mut_at < text.len() && text.byte(mut_at) != 10u8 { mut_at += 1u64 }
+        let content_end = mut_at
+        if content_end > start && text.byte(content_end - 1u64) == 13u8 { content_end -= 1u64 }
+        let next = if mut_at < text.len() && text.byte(mut_at) == 10u8 { mut_at + 1u64 } else { mut_at }
+        out.push(LineSpan { start, content_end, next })
+        mut_at = next
+    }
+    out
+}
+
+priv fn line_text(text: str, span: LineSpan) -> str {
+    text[span.start..span.content_end].clone()
+}
+
+/// Parse a rich marker line into a display-data or execute-result record, or `.None` when the
+/// line is ordinary text (unknown prefix, missing separator, unsupported MIME).
+priv fn marker_record(content: str) -> Option<CellOutput> {
+    let kind = 0u64
+    let rest = "".clone()
+    if content.starts_with(MIME_MARKER_PREFIX) {
+        kind = 1u64
+        rest = content[MIME_MARKER_PREFIX.len()..content.len()].clone()
+    } else if content.starts_with(RESULT_MARKER_PREFIX) {
+        kind = 2u64
+        rest = content[RESULT_MARKER_PREFIX.len()..content.len()].clone()
+    } else {
+        return .None
+    }
+    let colon: Option<u64> = try { .Some(rest.find(":")?) } catch { _ => .None }
+    let .Some(sep) = colon else { return .None }
+    let mime = rest[0u64..sep].clone()
+    if !is_supported_mime(mime) {
+        if !(kind == 2u64 && mime == "text/plain") { return .None }
+    }
+    let payload = rest[sep + 1u64..rest.len()].clone()
+    if kind == 1u64 {
+        .Some(.DisplayData(DisplayData { mime, data: payload }))
+    } else {
+        .Some(.ExecuteResult(ExecuteResult { mime, data: payload }))
+    }
+}
+
+priv fn parse_stdout(stdout: str, mut outputs: Vec<CellOutput>) {
+    let spans = line_spans(stdout)
+    let chunk_start = 0u64
+    for span in spans {
+        let content = line_text(stdout, span)
+        let marker = marker_record(content)
+        if marker is .Some(record) {
+            if span.start > chunk_start {
+                outputs.push(.Stream(StreamOutput {
+                    name: "stdout".clone()
+                    text: stdout[chunk_start..span.start].clone()
+                }))
+            }
+            outputs.push(record)
+            chunk_start = span.next
+        }
+    }
+    if chunk_start < stdout.len() {
+        outputs.push(.Stream(StreamOutput {
+            name: "stdout".clone()
+            text: stdout[chunk_start..stdout.len()].clone()
+        }))
+    }
+}
+
+priv fn valid_exception_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let first = name.byte(0u64)
+    let first_ok = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+    if !first_ok { return false }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        let digit = c >= 48u8 && c <= 57u8
+        if !(alpha || digit || c == 95u8 || c == 46u8) { return false }
+    }
+    true
+}
+
+priv fn is_python_error_line(line: str) -> bool {
+    let t = line.trim()
+    if t.is_empty() { return false }
+    let colon: Option<u64> = try { .Some(t.find(":")?) } catch { _ => .None }
+    let name = match colon {
+        .Some(at) => t[0u64..at].trim().clone(),
+        .None => t.clone(),
+    }
+    if name.is_empty() { return false }
+    if name == "KeyboardInterrupt" || name == "SystemExit" || name == "StopIteration" || name == "GeneratorExit" {
+        return true
+    }
+    if name.ends_with("Error") || name.ends_with("Exception") || name.ends_with("Interrupt") {
+        return valid_exception_name(name)
+    }
+    false
+}
+
+priv fn is_js_error_header(trimmed: str) -> bool {
+    let candidates: [str] = [
+        "Error:", "TypeError:", "RangeError:", "ReferenceError:", "SyntaxError:",
+        "EvalError:", "URIError:", "AggregateError:", "AssertionError:"
+    ]
+    let rest = trimmed.clone()
+    if rest.starts_with("Uncaught ") { rest = rest[9u64..rest.len()].clone() }
+    for name in candidates {
+        if rest.starts_with(name) { return true }
+    }
+    false
+}
+
+priv fn python_error_after(lines: Vec<LineSpan>, stderr: str, from: u64) -> bool {
+    for i in from..lines.len() {
+        let t = line_text(stderr, lines[i])
+        if is_python_error_line(t) { return true }
+    }
+    false
+}
+
+priv fn detect_traceback(lines: Vec<LineSpan>, stderr: str) -> Option<TraceHit> {
+    for i in 0u64..lines.len() {
+        let raw = line_text(stderr, lines[i])
+        if raw.trim() == "Traceback (most recent call last):" {
+            return .Some(TraceHit { line: i, kind: .Python })
+        }
+    }
+    for i in 0u64..lines.len() {
+        let header = line_text(stderr, lines[i]).trim()
+        if is_js_error_header(header) {
+            for j in i + 1u64..lines.len() {
+                let next = line_text(stderr, lines[j]).trim()
+                if next.starts_with("at ") {
+                    return .Some(TraceHit { line: i, kind: .Node })
+                }
+            }
+        }
+    }
+    for i in 0u64..lines.len() {
+        let raw = line_text(stderr, lines[i])
+        if raw.trim_start().starts_with("File \"") || raw.trim_start().starts_with("File '") {
+            if python_error_after(lines, stderr, i + 1u64) {
+                return .Some(TraceHit { line: i, kind: .Python })
+            }
+        }
+    }
+    for i in 0u64..lines.len() {
+        let t = line_text(stderr, lines[i]).trim()
+        if is_python_error_line(t) {
+            return .Some(TraceHit { line: i, kind: .Python })
+        }
+    }
+    .None
+}
+
+priv fn split_error_line(line: str) -> (str, str) {
+    let clean = aorta.notebook.strip_ansi(line).trim().clone()
+    let text = clean
+    if text.starts_with("Uncaught ") { text = text[9u64..text.len()].clone() }
+    let colon: Option<u64> = try { .Some(text.find(":")?) } catch { _ => .None }
+    match colon {
+        .Some(at) => (text[0u64..at].trim().clone(), text[at + 1u64..text.len()].trim().clone()),
+        .None => (text, "".clone()),
+    }
+}
+
+priv fn extract_error(lines: Vec<LineSpan>, stderr: str, hit: TraceHit) -> ErrorOutput {
+    let first_line = "".clone()
+    let last_line = "".clone()
+    let last_index: Option<u64> = .None
+    for i in hit.line..lines.len() {
+        let raw = line_text(stderr, lines[i])
+        if !raw.trim().is_empty() {
+            if last_index is .None { first_line = raw.clone() }
+            last_line = raw
+            last_index = .Some(i)
+        }
+    }
+    let .Some(end) = last_index else {
+        return ErrorOutput { ename: "", evalue: "", traceback: [] }
+    }
+    let traceback: Vec<str> = Vec.with_capacity(end - hit.line + 1u64)
+    for i in hit.line..=end { traceback.push(line_text(stderr, lines[i])) }
+    let pair = match hit.kind {
+        .Python => split_error_line(last_line),
+        .Node => split_error_line(first_line),
+    }
+    ErrorOutput { ename: pair.0, evalue: pair.1, traceback }
+}
+
+priv fn trim_trailing_blanks(mut lines: Vec<str>) {
+    while !lines.is_empty() {
+        let last = lines[lines.len() - 1u64].trim()
+        if !last.is_empty() { return }
+        let _ = lines.try_pop()
+    }
+}
+
+priv fn parse_stderr(stderr: str, exit_code: i64, mut outputs: Vec<CellOutput>) {
+    if stderr.is_empty() {
+        if exit_code != 0i64 {
+            outputs.push(.Error(ErrorOutput {
+                ename: "CellExecutionError".clone()
+                evalue: "exited with code ${exit_code}"
+                traceback: []
+            }))
+        }
+        return
+    }
+    let lines = line_spans(stderr)
+    let hit = detect_traceback(lines, stderr)
+    match hit {
+        .Some(found) => {
+            let start_byte = lines[found.line].start
+            if start_byte > 0u64 {
+                outputs.push(.Stream(StreamOutput {
+                    name: "stderr".clone()
+                    text: stderr[0u64..start_byte].clone()
+                }))
+            }
+            outputs.push(.Error(extract_error(lines, stderr, found)))
+        },
+        .None => {
+            if exit_code != 0i64 {
+                let traceback: Vec<str> = Vec.with_capacity(lines.len())
+                for span in lines { traceback.push(line_text(stderr, span)) }
+                trim_trailing_blanks(mut traceback)
+                outputs.push(.Error(ErrorOutput {
+                    ename: "CellExecutionError".clone()
+                    evalue: "exited with code ${exit_code}"
+                    traceback
+                }))
+            } else {
+                outputs.push(.Stream(StreamOutput {
+                    name: "stderr".clone()
+                    text: stderr.clone()
+                }))
+            }
+        },
+    }
+}
+
+/// Convert captured process streams into structured notebook-ready records.
+///
+/// Stdout lines beginning with `__AORTA_MIME__:<mime>:` become `DisplayData` records (and
+/// `__AORTA_RESULT__:<mime>:` becomes `ExecuteResult`); supported MIME types are `text/html`,
+/// `image/svg+xml`, `image/png` and `application/json`. Remaining stdout text becomes `stdout`
+/// streams. Python and Node tracebacks in stderr become `ErrorOutput` records with `ename`,
+/// `evalue` and traceback lines; anything before a traceback stays a `stderr` stream. A
+/// non-zero exit without a recognizable traceback yields a `CellExecutionError` record whose
+/// traceback carries the stderr lines. `success` is true only for exit code 0 with no error
+/// record.
+pub fn parse_execution_output(stdout: str, stderr: str, exit_code: i64) -> CellExecOutput {
+    let outputs: Vec<CellOutput> = []
+    parse_stdout(stdout, mut outputs)
+    parse_stderr(stderr, exit_code, mut outputs)
+    let success = exit_code == 0i64
+    for item in outputs {
+        if item.is_error() { success = false }
+    }
+    CellExecOutput {
+        outputs
+        stdout: stdout.clone()
+        stderr: stderr.clone()
+        exit_code
+        success
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Execution queue and session lifecycle
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum KernelState {
+    Idle
+    Starting
+    Busy
+    Dead
+    Restarting
+}
+
+@derive(Copy, Eq, Show)
+pub enum CellExecState {
+    Idle
+    Queued
+    Running
+    Succeeded
+    Failed
+    Cancelled
+}
+
+/// Per-cell execution status retained by a [[NotebookSession]].
+@derive(Eq)
+pub struct CellStatus {
+    pub state: CellExecState = .Idle
+    pub execution_count: Option<u64> = .None
+    pub result: Option<CellExecOutput> = .None
+}
+
+/// One notebook kernel session: kernel state, FIFO execution queue, per-cell status and a
+/// monotonic execution counter. Every field is plain owned data (`std.Storable`).
+@derive(Eq)
+pub struct NotebookSession {
+    priv kernel: Option<KernelSpec> = .None
+    priv kernel_state: KernelState = .Idle
+    priv cells: Vec<CellStatus> = []
+    priv queue: Vec<u64> = []
+    priv execution_count: u64 = 0u64
+    priv current: Option<u64> = .None
+}
+
+pub fn NotebookSession.new() -> NotebookSession { NotebookSession {} }
+
+pub fn NotebookSession.with_kernel(spec: KernelSpec) -> NotebookSession {
+    NotebookSession { kernel: .Some(spec.clone()), kernel_state: .Idle }
+}
+
+/// Attach or replace the kernel spec; clears a previous `.Dead` state back to `.Idle`.
+pub fn NotebookSession.attach_kernel(mut s: NotebookSession, spec: KernelSpec) -> bool {
+    if spec.argv.is_empty() { return false }
+    if !valid_executable(spec.argv[0]) { return false }
+    s.kernel = .Some(spec.clone())
+    if s.kernel_state is .Dead { s.kernel_state = .Idle }
+    true
+}
+
+/// Begin starting an attached kernel: `.Starting` must be acknowledged with
+/// [[NotebookSession.kernel_ready]] before cells may start.
+pub fn NotebookSession.start_kernel(mut s: NotebookSession) -> bool {
+    if s.kernel is .None { return false }
+    if s.kernel_state is .Busy | .Restarting | .Starting { return false }
+    s.kernel_state = .Starting
+    true
+}
+
+pub fn NotebookSession.kernel_ready(mut s: NotebookSession) -> bool {
+    if !(s.kernel_state is .Starting) { return false }
+    s.kernel_state = .Idle
+    true
+}
+
+/// Mark the kernel dead, cancelling any running cell. Queued cells stay queued but cannot
+/// start until a kernel is attached again.
+pub fn NotebookSession.mark_dead(mut s: NotebookSession) -> bool {
+    if s.kernel_state is .Dead { return false }
+    match s.current {
+        .Some(cur) => {
+            if cur < s.cells.len() && s.cells[cur].state is .Running { s.cells[cur].state = .Cancelled }
+        },
+        .None => {},
+    }
+    s.current = .None
+    s.kernel_state = .Dead
+    true
+}
+
+pub fn NotebookSession.kernel(s: NotebookSession) -> Option<KernelSpec> { s.kernel.clone() }
+pub fn NotebookSession.kernel_state(s: NotebookSession) -> KernelState { s.kernel_state }
+pub fn NotebookSession.execution_count(s: NotebookSession) -> u64 { s.execution_count }
+pub fn NotebookSession.current(s: NotebookSession) -> Option<u64> { s.current }
+pub fn NotebookSession.queue_len(s: NotebookSession) -> u64 { s.queue.len() }
+
+pub fn NotebookSession.queued(s: NotebookSession) -> Vec<u64> { s.queue.clone() }
+
+pub fn NotebookSession.cell_state(s: NotebookSession, cell_idx: u64) -> CellExecState {
+    if cell_idx >= s.cells.len() { return .Idle }
+    s.cells[cell_idx].state
+}
+
+pub fn NotebookSession.cell_status(s: NotebookSession, cell_idx: u64) -> Option<CellStatus> {
+    if cell_idx >= s.cells.len() { return .None }
+    .Some(s.cells[cell_idx].clone())
+}
+
+pub fn NotebookSession.cell_result(s: NotebookSession, cell_idx: u64) -> Option<CellExecOutput> {
+    if cell_idx >= s.cells.len() { return .None }
+    s.cells[cell_idx].result.clone()
+}
+
+pub fn NotebookSession.cell_execution_count(s: NotebookSession, cell_idx: u64) -> Option<u64> {
+    if cell_idx >= s.cells.len() { return .None }
+    s.cells[cell_idx].execution_count.clone()
+}
+
+priv fn NotebookSession.ensure_cell(mut s: NotebookSession, cell_idx: u64) {
+    while s.cells.len() <= cell_idx { s.cells.push(CellStatus {}) }
+}
+
+priv fn NotebookSession.is_queued(s: NotebookSession, cell_idx: u64) -> bool {
+    for i in 0u64..s.queue.len() {
+        if s.queue[i] == cell_idx { return true }
+    }
+    false
+}
+
+priv fn NotebookSession.remove_from_queue(mut s: NotebookSession, cell_idx: u64) {
+    for i in 0u64..s.queue.len() {
+        if s.queue[i] == cell_idx {
+            let _ = s.queue.try_remove(i)
+            return
+        }
+    }
+}
+
+/// Append one cell to the FIFO queue. Refuses duplicates, already running cells, and a dead
+/// or restarting kernel. Resets the cell's previous result and assigned count.
+pub fn NotebookSession.enqueue_cell(mut s: NotebookSession, cell_idx: u64) -> bool {
+    if s.kernel_state is .Dead | .Restarting { return false }
+    s.ensure_cell(cell_idx)
+    if s.cells[cell_idx].state is .Queued | .Running { return false }
+    if s.is_queued(cell_idx) { return false }
+    s.cells[cell_idx].state = .Queued
+    s.cells[cell_idx].execution_count = .None
+    s.cells[cell_idx].result = .None
+    s.queue.push(cell_idx)
+    true
+}
+
+/// Enqueue each index in order, skipping duplicates/refusals; returns how many were added.
+pub fn NotebookSession.enqueue_all(mut s: NotebookSession, cell_indices: Vec<u64>) -> u64 {
+    let added = 0u64
+    for idx in cell_indices {
+        if s.enqueue_cell(idx) { added += 1u64 }
+    }
+    added
+}
+
+/// The next cell index waiting in FIFO order, without removing it.
+pub fn NotebookSession.next_queued(s: NotebookSession) -> Option<u64> {
+    for i in 0u64..s.queue.len() {
+        let idx = s.queue[i]
+        if idx < s.cells.len() && s.cells[idx].state is .Queued { return .Some(idx) }
+    }
+    .None
+}
+
+/// Start a cell when the kernel is `.Idle`. Removes the cell from the queue if present,
+/// increments the monotonic execution counter and assigns it to the cell. Returns false while
+/// busy/starting/dead or if a cell is already running.
+pub fn NotebookSession.start_cell(mut s: NotebookSession, cell_idx: u64) -> bool {
+    if !(s.kernel_state is .Idle) { return false }
+    if s.current is .Some(_) { return false }
+    s.ensure_cell(cell_idx)
+    if s.cells[cell_idx].state is .Running { return false }
+    s.remove_from_queue(cell_idx)
+    s.execution_count += 1u64
+    s.cells[cell_idx].state = .Running
+    s.cells[cell_idx].execution_count = .Some(s.execution_count)
+    s.cells[cell_idx].result = .None
+    s.current = .Some(cell_idx)
+    s.kernel_state = .Busy
+    true
+}
+
+/// Complete the currently running cell with its parsed output. Marks `.Succeeded` when
+/// `result.success` is true and `.Failed` otherwise; returns false for a stale index.
+pub fn NotebookSession.finish_cell(mut s: NotebookSession, cell_idx: u64, result: CellExecOutput) -> bool {
+    let .Some(cur) = s.current else { return false }
+    if cur != cell_idx { return false }
+    if cell_idx >= s.cells.len() { return false }
+    if !(s.cells[cell_idx].state is .Running) { return false }
+    let ok = result.success
+    s.cells[cell_idx].result = .Some(result.clone())
+    s.cells[cell_idx].state = if ok { .Succeeded } else { .Failed }
+    s.current = .None
+    s.kernel_state = .Idle
+    true
+}
+
+/// Interrupt the current execution: a running cell becomes `.Cancelled`, the kernel returns to
+/// `.Idle`, and already queued cells remain queued. Returns false when nothing was running.
+pub fn NotebookSession.interrupt(mut s: NotebookSession) -> bool {
+    if s.kernel_state is .Dead { return false }
+    match s.current {
+        .Some(cur) => {
+            if cur < s.cells.len() && s.cells[cur].state is .Running {
+                s.cells[cur].state = .Cancelled
+            }
+            s.current = .None
+            s.kernel_state = .Idle
+            true
+        },
+        .None => {
+            if s.kernel_state is .Busy | .Starting | .Restarting {
+                s.kernel_state = .Idle
+                return true
+            }
+            false
+        },
+    }
+}
+
+/// Restart the kernel session: resets the execution counter to 0, clears the queue, cancels
+/// any running cell and resets every cell to `.Idle` with no result. The kernel spec stays
+/// attached.
+pub fn NotebookSession.restart(mut s: NotebookSession) -> bool {
+    s.execution_count = 0u64
+    s.queue.clear()
+    s.current = .None
+    for i in 0u64..s.cells.len() { s.cells[i] = CellStatus {} }
+    s.kernel_state = .Idle
+    true
+}

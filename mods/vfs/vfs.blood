@@ -1,0 +1,1542 @@
+/// Virtual Workspaces & Filesystem Provider Engine.
+///
+/// Pure owned data (`std.Storable`) with no GUI, OS filesystem, or network side effects:
+/// - `VfsUri`: parse/format `scheme://authority/path?query#fragment`, normalize `.` / `..`
+///   without escaping above root, plus `join`, `dirname`, and `basename`.
+/// - `MemFs`: in-memory filesystem backend with readonly guards, recursive mkdir/delete,
+///   copy, rename, sorted directory listing, and deterministic modification clocks.
+/// - `VfsRegistry`: scheme-to-provider routing, workspace mounts with roots, full CRUD
+///   operations, `is_virtual_uri`, and a drainable file change event queue.
+/// - JSON snapshot export/import (`to_json` / `from_json`) of schemes, mounts, and files.
+namespace aorta.vfs
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Classification of VFS failures.
+@derive(Copy, Eq, Show)
+pub enum VfsErrorKind {
+    InvalidUri
+    InvalidPath
+    UnsupportedScheme
+    DuplicateScheme
+    DuplicateMount
+    NotFound
+    AlreadyExists
+    IsDirectory
+    NotDirectory
+    NotEmpty
+    ReadOnly
+    InvalidArgument
+    InvalidFormat
+}
+
+/// Structured failure returned by VFS operations.
+@derive(Eq, Show)
+pub struct VfsError {
+    pub kind: VfsErrorKind
+    pub message: str
+}
+
+/// Formats `e` as a single human-readable sentence.
+pub fn VfsError.format(e: VfsError) -> str {
+    e.message.clone()
+}
+
+priv fn vfs_err(kind: VfsErrorKind, message: str) -> VfsError {
+    VfsError { kind, message: message.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Percent-encoding and ASCII helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn has_control(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn unhex(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None
+}
+
+priv fn is_uri_unreserved(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || is_digit(c)
+        || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+}
+
+priv fn encode_part(s: str, keep_slash: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if is_uri_unreserved(c) || (keep_slash && c == 47u8) || c == 58u8 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper(c >> 4u8))
+            out.push_byte(hex_upper(c & 15u8))
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn encode_query_part(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if is_uri_unreserved(c) || c == 61u8 || c == 38u8 || c == 43u8 || c == 59u8 || c == 44u8 || c == 58u8 || c == 64u8 || c == 47u8 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper(c >> 4u8))
+            out.push_byte(hex_upper(c & 15u8))
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn decode_part(raw: str, uri: str) -> str fails { VfsError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == 37u8 {
+            if i + 2 >= raw.len() {
+                fail vfs_err(.InvalidUri, "Invalid URI \"${uri}\": truncated percent escape.")
+            }
+            let hi = match unhex(raw.byte(i + 1)) {
+                .Some(v) => v,
+                .None => fail vfs_err(.InvalidUri, "Invalid URI \"${uri}\": invalid percent escape.")
+            }
+            let lo = match unhex(raw.byte(i + 2)) {
+                .Some(v) => v,
+                .None => fail vfs_err(.InvalidUri, "Invalid URI \"${uri}\": invalid percent escape.")
+            }
+            c = hi * 16u8 + lo
+            i += 2
+        }
+        if c == 0u8 {
+            fail vfs_err(.InvalidUri, "Invalid URI \"${uri}\": NUL byte is not allowed.")
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    try { out.into_str()? } catch {
+        _ => fail vfs_err(.InvalidUri, "Invalid URI \"${uri}\": percent-decoded bytes are not valid UTF-8.")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization helpers
+// ---------------------------------------------------------------------------
+
+/// Normalizes a virtual path: collapses extra slashes and `.` / `..`, always returns an
+/// absolute path beginning with `/`, and clamps attempts to escape above root to `/`.
+pub fn normalize_path(raw: str) -> str {
+    let segs: Vec<str> = []
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        while i < n && (raw.byte(i) == 47u8 || raw.byte(i) == 92u8) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && raw.byte(i) != 47u8 && raw.byte(i) != 92u8 { i += 1 }
+        let seg = raw[start..i].clone()
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if segs.len() > 0 {
+                let _ = segs.pop() ?? ""
+            }
+            continue
+        }
+        segs.push(seg)
+    }
+    if segs.is_empty() { return "/" }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
+    for seg in segs {
+        out.push_byte(47u8)
+        out.push_str(seg)
+    }
+    out.into_str_lossy()
+}
+
+/// Joins `rel` onto `base` and normalizes the result. A leading `/` in `rel` resets to root.
+pub fn join_path(base: str, rel: str) -> str {
+    if rel.starts_with("/") {
+        return normalize_path(rel)
+    }
+    let b = normalize_path(base)
+    if b == "/" {
+        return normalize_path("/${rel}")
+    }
+    normalize_path("${b}/${rel}")
+}
+
+/// Returns the parent directory of normalized `path` (`"/"` stays `"/"`).
+pub fn dirname(path: str) -> str {
+    let n = normalize_path(path)
+    if n == "/" { return "/" }
+    let i = n.len()
+    i -= 1
+    while i > 0 && n.byte(i) != 47u8 { i -= 1 }
+    if i == 0 { return "/".clone() }
+    n[0..i].clone()
+}
+
+/// Returns the last path segment of normalized `path` (`""` for root).
+pub fn basename(path: str) -> str {
+    let n = normalize_path(path)
+    if n == "/" { return "".clone() }
+    let i = n.len()
+    while i > 0 && n.byte(i - 1) != 47u8 { i -= 1 }
+    n[i..n.len()].clone()
+}
+
+// ---------------------------------------------------------------------------
+// VfsUri codec
+// ---------------------------------------------------------------------------
+
+/// Parsed virtual URI (`scheme://authority/path?query#fragment`).
+@derive(Eq, Show)
+pub struct VfsUri {
+    pub scheme: str
+    pub authority: str
+    pub path: str
+    pub query: Option<str> = .None
+    pub fragment: Option<str> = .None
+}
+
+priv fn valid_scheme(s: str) -> bool {
+    if s.is_empty() { return false }
+    if !is_alpha(s.byte(0)) { return false }
+    let i: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if !is_alpha(b) && !is_digit(b) && b != 43u8 && b != 45u8 && b != 46u8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Normalizes a scheme name (`"MEM://"` -> `"mem"`). Returns `""` when invalid.
+pub fn normalize_scheme(raw: str) -> str {
+    let s = raw.trim()
+    let base = if s.ends_with("://") {
+        s[0..s.len() - 3].clone()
+    } else if s.ends_with(":") {
+        s[0..s.len() - 1].clone()
+    } else {
+        s.clone()
+    }
+    let lower = std.text.ascii_lower_str(base)
+    if !valid_scheme(lower) { return "".clone() }
+    lower
+}
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { _ => .None }
+}
+
+/// Parses `scheme://authority/path?query#fragment` into a `VfsUri`.
+pub fn VfsUri.parse(raw: str) -> VfsUri fails { VfsError } {
+    if raw.is_empty() {
+        fail vfs_err(.InvalidUri, "URI is empty.")
+    }
+    if has_control(raw) {
+        fail vfs_err(.InvalidUri, "URI contains control characters.")
+    }
+    let sep: u64 = match find_opt(raw, "://") {
+        .Some(v) => v,
+        .None => fail vfs_err(.InvalidUri, "URI \"${raw}\" is missing '://'.")
+    }
+    let raw_scheme = raw[0..sep]
+    let scheme = normalize_scheme(raw_scheme)
+    if scheme.is_empty() {
+        fail vfs_err(.InvalidUri, "URI \"${raw}\" has invalid scheme \"${raw_scheme}\".")
+    }
+    let rest = raw[sep + 3..raw.len()]
+
+    let hash_pos: Option<u64> = find_opt(rest, "#")
+    let before_hash = if hash_pos is .Some(hp) { rest[0..hp] } else { rest }
+    let fragment: Option<str> = if hash_pos is .Some(hp) {
+        .Some(decode_part(rest[hp + 1..rest.len()], raw)?)
+    } else {
+        .None
+    }
+
+    let q_pos: Option<u64> = find_opt(before_hash, "?")
+    let before_query = if q_pos is .Some(qp) { before_hash[0..qp] } else { before_hash }
+    let query: Option<str> = if q_pos is .Some(qp) {
+        .Some(decode_part(before_hash[qp + 1..before_hash.len()], raw)?)
+    } else {
+        .None
+    }
+
+    let raw_auth: str = if before_query.starts_with("/") {
+        "".clone()
+    } else {
+        let slash: Option<u64> = find_opt(before_query, "/")
+        match slash {
+            .Some(i) => before_query[0..i].clone(),
+            .None => before_query.clone()
+        }
+    }
+    let raw_path: str = if before_query.starts_with("/") {
+        before_query.clone()
+    } else {
+        let slash: Option<u64> = find_opt(before_query, "/")
+        match slash {
+            .Some(i) => before_query[i..before_query.len()].clone(),
+            .None => "/".clone()
+        }
+    }
+
+    let authority = decode_part(raw_auth, raw)?
+    let decoded_path = decode_part(raw_path, raw)?
+    let path = normalize_path(decoded_path)
+    VfsUri { scheme, authority, path, query, fragment }
+}
+
+/// Formats a `VfsUri` back into canonical string form.
+pub fn VfsUri.format(u: VfsUri) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(u.scheme)
+    out.push_str("://")
+    out.push_str(encode_part(u.authority, false))
+    out.push_str(encode_part(u.path, true))
+    if u.query is .Some(q) {
+        out.push_byte(63u8)
+        out.push_str(encode_query_part(q))
+    }
+    if u.fragment is .Some(f) {
+        out.push_byte(35u8)
+        out.push_str(encode_part(f, false))
+    }
+    out.into_str_lossy()
+}
+
+/// Alias for `VfsUri.format`.
+pub fn VfsUri.to_string(u: VfsUri) -> str {
+    u.format()
+}
+
+/// Returns a normalized copy of `u` (path normalized; scheme lowercased).
+pub fn VfsUri.normalized(u: VfsUri) -> VfsUri {
+    VfsUri {
+        scheme: normalize_scheme(u.scheme)
+        authority: u.authority.clone()
+        path: normalize_path(u.path)
+        query: u.query.clone()
+        fragment: u.fragment.clone()
+    }
+}
+
+/// True when `u` has a known virtual (non-`file`) scheme.
+pub fn VfsUri.is_virtual(u: VfsUri) -> bool {
+    is_virtual_scheme(u.scheme)
+}
+
+/// True when `s` names a built-in virtual scheme.
+pub fn is_virtual_scheme(s: str) -> bool {
+    let n = normalize_scheme(s)
+    n == "mem" || n == "aorta-vfs" || n == "vscode-vfs" || n == "github" || n == "untitled"
+}
+
+/// True when raw `uri` parses and uses a virtual scheme.
+pub fn is_virtual_uri(uri: str) -> bool {
+    let parsed: Option<VfsUri> = try { .Some(VfsUri.parse(uri)?) } catch { _ => .None }
+    match parsed {
+        .Some(u) => u.is_virtual(),
+        .None => false
+    }
+}
+
+/// Joins `relative` onto `base`, preserving `base`'s scheme and authority.
+pub fn VfsUri.join(base: VfsUri, relative: str) -> VfsUri fails { VfsError } {
+    if relative.is_empty() { return base.normalized() }
+    if relative.contains("://") {
+        return VfsUri.parse(relative)?
+    }
+    let p = if relative.starts_with("/") {
+        normalize_path(relative)
+    } else {
+        join_path(base.path, relative)
+    }
+    VfsUri {
+        scheme: normalize_scheme(base.scheme)
+        authority: base.authority.clone()
+        path: p
+        query: .None
+        fragment: .None
+    }
+}
+
+/// True when `a` and `b` have identical canonical formatted URIs.
+pub fn VfsUri.equals(a: VfsUri, b: VfsUri) -> bool {
+    a.normalized().format() == b.normalized().format()
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem metadata
+// ---------------------------------------------------------------------------
+
+/// Kind of entry in a virtual filesystem.
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    File
+    Dir
+    Symlink
+}
+
+/// Capabilities advertised by a scheme provider.
+@derive(Eq, Show)
+pub struct ProviderCaps {
+    pub readonly: bool = false
+    pub case_sensitive: bool = true
+    pub supports_watch: bool = true
+}
+
+/// Metadata for one filesystem entry.
+@derive(Eq, Show)
+pub struct VfsStat {
+    pub kind: EntryKind
+    pub size: u64
+    pub mtime_ms: u64
+    pub readonly: bool = false
+}
+
+/// One entry returned by `read_dir`.
+@derive(Eq, Show)
+pub struct DirEntry {
+    pub name: str
+    pub kind: EntryKind
+}
+
+/// Kind of mutation reported by a `VfsChangeEvent`.
+@derive(Copy, Eq, Show)
+pub enum ChangeKind {
+    Created
+    Changed
+    Deleted
+}
+
+/// One queued file change event for explorer / open-buffer subscribers.
+@derive(Eq, Show)
+pub struct VfsChangeEvent {
+    pub uri: str
+    pub kind: ChangeKind
+    pub mtime_ms: u64
+}
+
+// ---------------------------------------------------------------------------
+// MemFs: in-memory filesystem backend
+// ---------------------------------------------------------------------------
+
+/// One node (file, directory, or symlink placeholder) in a `MemFs`.
+@derive(Eq, Show)
+pub struct MemNode {
+    pub path: str
+    pub kind: EntryKind
+    pub content: str = ""
+    pub mtime_ms: u64 = 0
+    pub readonly: bool = false
+}
+
+/// In-memory filesystem backend. Paths are normalized internally.
+@derive(Eq, Show)
+pub struct MemFs {
+    pub nodes: Vec<MemNode> = []
+    pub clock: u64 = 0
+    pub readonly: bool = false
+}
+
+pub fn MemFs.new() -> MemFs {
+    MemFs {
+        nodes: [MemNode { path: "/".clone(), kind: .Dir, content: "".clone(), mtime_ms: 0, readonly: false }]
+        clock: 0
+        readonly: false
+    }
+}
+
+priv fn MemFs.tick(mut fs: MemFs) -> u64 {
+    fs.clock += 1
+    fs.clock
+}
+
+priv fn MemFs.index_of(fs: MemFs, path: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < fs.nodes.len() {
+        if fs.nodes[i].path == path { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Returns the node metadata at `path`, if present.
+pub fn MemFs.stat(fs: MemFs, path: str) -> Option<VfsStat> {
+    let p = normalize_path(path)
+    match fs.index_of(p) {
+        .Some(i) => {
+            let n = fs.nodes[i].clone()
+            let size = if n.kind == .File { n.content.len() } else { 0u64 }
+            .Some(VfsStat { kind: n.kind, size, mtime_ms: n.mtime_ms, readonly: n.readonly || fs.readonly })
+        }
+        .None => .None
+    }
+}
+
+pub fn MemFs.exists(fs: MemFs, path: str) -> bool {
+    fs.stat(path).is_some()
+}
+
+pub fn MemFs.is_dir(fs: MemFs, path: str) -> bool {
+    match fs.stat(path) {
+        .Some(st) => st.kind == .Dir,
+        .None => false
+    }
+}
+
+pub fn MemFs.is_file(fs: MemFs, path: str) -> bool {
+    match fs.stat(path) {
+        .Some(st) => st.kind == .File,
+        .None => false
+    }
+}
+
+pub fn MemFs.read_file(fs: MemFs, path: str) -> str fails { VfsError } {
+    let p = normalize_path(path)
+    let idx = match fs.index_of(p) {
+        .Some(i) => i,
+        .None => fail vfs_err(.NotFound, "File \"${p}\" does not exist.")
+    }
+    let node = fs.nodes[idx].clone()
+    if node.kind == .Dir {
+        fail vfs_err(.IsDirectory, "\"${p}\" is a directory.")
+    }
+    node.content
+}
+
+/// Writes `content` to `path`. Honors `create` / `overwrite` flags and readonly guards.
+pub fn MemFs.write_file(mut fs: MemFs, path: str, content: str, create: bool = true, overwrite: bool = true) fails { VfsError } {
+    let p = normalize_path(path)
+    if p == "/" {
+        fail vfs_err(.IsDirectory, "Cannot write to root directory.")
+    }
+    if fs.readonly {
+        fail vfs_err(.ReadOnly, "Filesystem is read-only.")
+    }
+    match fs.index_of(p) {
+        .Some(i) => {
+            if fs.nodes[i].kind == .Dir {
+                fail vfs_err(.IsDirectory, "\"${p}\" is a directory.")
+            }
+            if fs.nodes[i].readonly {
+                fail vfs_err(.ReadOnly, "\"${p}\" is read-only.")
+            }
+            if !overwrite {
+                fail vfs_err(.AlreadyExists, "File \"${p}\" already exists.")
+            }
+            let now = fs.tick()
+            fs.nodes[i].content = content.clone()
+            fs.nodes[i].mtime_ms = now
+        }
+        .None => {
+            if !create {
+                fail vfs_err(.NotFound, "File \"${p}\" does not exist.")
+            }
+            let parent = dirname(p)
+            match fs.index_of(parent) {
+                .Some(pi) => {
+                    if fs.nodes[pi].kind != .Dir {
+                        fail vfs_err(.NotDirectory, "Parent \"${parent}\" is not a directory.")
+                    }
+                    if fs.nodes[pi].readonly {
+                        fail vfs_err(.ReadOnly, "Parent \"${parent}\" is read-only.")
+                    }
+                }
+                .None => fail vfs_err(.NotFound, "Parent directory \"${parent}\" does not exist.")
+            }
+            let now = fs.tick()
+            fs.nodes.push(MemNode {
+                path: p.clone()
+                kind: .File
+                content: content.clone()
+                mtime_ms: now
+                readonly: false
+            })
+        }
+    }
+}
+
+/// Creates directory `path` (recursively when `recursive` is true). Existing dir is a no-op.
+pub fn MemFs.mkdir(mut fs: MemFs, path: str, recursive: bool = true) fails { VfsError } {
+    let p = normalize_path(path)
+    if p == "/" { return }
+    if fs.readonly {
+        fail vfs_err(.ReadOnly, "Filesystem is read-only.")
+    }
+    match fs.index_of(p) {
+        .Some(i) => {
+            if fs.nodes[i].kind == .Dir { return }
+            fail vfs_err(.AlreadyExists, "\"${p}\" already exists as a file.")
+        }
+        .None => {}
+    }
+
+    let parts: Vec<str> = []
+    let i: u64 = 1
+    while i <= p.len() {
+        if i == p.len() || p.byte(i) == 47u8 {
+            parts.push(p[0..i].clone())
+        }
+        i += 1
+    }
+
+    let last = parts.len() - 1
+    for k in 0..parts.len() {
+        let cur = parts[k].clone()
+        let is_last = k == last
+        if !recursive && !is_last {
+            // Intermediate directories must already exist.
+            match fs.index_of(cur) {
+                .Some(idx) => {
+                    if fs.nodes[idx].kind != .Dir {
+                        fail vfs_err(.NotDirectory, "\"${cur}\" is not a directory.")
+                    }
+                }
+                .None => fail vfs_err(.NotFound, "Parent directory \"${cur}\" does not exist.")
+            }
+            continue
+        }
+        match fs.index_of(cur) {
+            .Some(idx) => {
+                if fs.nodes[idx].kind != .Dir {
+                    fail vfs_err(.NotDirectory, "\"${cur}\" is not a directory.")
+                }
+            }
+            .None => {
+                let parent = dirname(cur)
+                match fs.index_of(parent) {
+                    .Some(pi) => {
+                        if fs.nodes[pi].readonly {
+                            fail vfs_err(.ReadOnly, "Parent \"${parent}\" is read-only.")
+                        }
+                    }
+                    .None => {}
+                }
+                let now = fs.tick()
+                fs.nodes.push(MemNode {
+                    path: cur.clone()
+                    kind: .Dir
+                    content: "".clone()
+                    mtime_ms: now
+                    readonly: false
+                })
+            }
+        }
+    }
+}
+
+priv fn MemFs.has_children(fs: MemFs, path: str) -> bool {
+    let p = normalize_path(path)
+    let prefix = if p == "/" { "/".clone() } else { "${p}/".clone() }
+    for n in fs.nodes {
+        if n.path != p && n.path.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Returns immediate children of `path` sorted by name.
+pub fn MemFs.read_dir(fs: MemFs, path: str) -> Vec<DirEntry> fails { VfsError } {
+    let p = normalize_path(path)
+    let idx = match fs.index_of(p) {
+        .Some(i) => i,
+        .None => fail vfs_err(.NotFound, "Directory \"${p}\" does not exist.")
+    }
+    if fs.nodes[idx].kind != .Dir {
+        fail vfs_err(.NotDirectory, "\"${p}\" is not a directory.")
+    }
+    let out: Vec<DirEntry> = []
+    for n in fs.nodes {
+        if n.path == "/" || n.path == p { continue }
+        if dirname(n.path) == p {
+            out.push(DirEntry { name: basename(n.path), kind: n.kind })
+        }
+    }
+    // Insertion sort by name for deterministic ordering.
+    let i: u64 = 1
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0 && out[j - 1].name > key.name {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    out
+}
+
+priv fn MemFs.collect_subtree(fs: MemFs, path: str) -> Vec<str> {
+    let p = normalize_path(path)
+    let prefix = if p == "/" { "/".clone() } else { "${p}/".clone() }
+    let out: Vec<str> = []
+    for n in fs.nodes {
+        if n.path == p || n.path.starts_with(prefix) {
+            out.push(n.path.clone())
+        }
+    }
+    out
+}
+
+priv fn MemFs.remove_subtree(mut fs: MemFs, path: str) {
+    let p = normalize_path(path)
+    let prefix = if p == "/" { "/".clone() } else { "${p}/".clone() }
+    let kept: Vec<MemNode> = []
+    for n in fs.nodes {
+        if n.path == p || n.path.starts_with(prefix) { continue }
+        kept.push(n.clone())
+    }
+    fs.nodes = kept
+}
+
+/// Deletes `path` (optionally recursively). Refuses to delete `/`.
+pub fn MemFs.delete(mut fs: MemFs, path: str, recursive: bool = false) fails { VfsError } {
+    let p = normalize_path(path)
+    if p == "/" {
+        fail vfs_err(.InvalidArgument, "Cannot delete root directory.")
+    }
+    if fs.readonly {
+        fail vfs_err(.ReadOnly, "Filesystem is read-only.")
+    }
+    let idx = match fs.index_of(p) {
+        .Some(i) => i,
+        .None => fail vfs_err(.NotFound, "\"${p}\" does not exist.")
+    }
+    if fs.nodes[idx].readonly {
+        fail vfs_err(.ReadOnly, "\"${p}\" is read-only.")
+    }
+    if fs.nodes[idx].kind == .Dir {
+        if fs.has_children(p) && !recursive {
+            fail vfs_err(.NotEmpty, "Directory \"${p}\" is not empty.")
+        }
+    }
+    if recursive || fs.nodes[idx].kind == .Dir {
+        fs.remove_subtree(p)
+    } else {
+        let _ = fs.nodes.try_remove(idx)
+    }
+    let _ = fs.tick()
+}
+
+priv fn MemFs.dest_prepare(mut fs: MemFs, from: str, to: str, overwrite: bool) fails { VfsError } {
+    let prefix = "${from}/"
+    if to == from || to.starts_with(prefix) {
+        fail vfs_err(.InvalidArgument, "Cannot move or copy \"${from}\" into itself.")
+    }
+    let parent = dirname(to)
+    match fs.index_of(parent) {
+        .Some(pi) => {
+            if fs.nodes[pi].kind != .Dir {
+                fail vfs_err(.NotDirectory, "Destination parent \"${parent}\" is not a directory.")
+            }
+            if fs.nodes[pi].readonly {
+                fail vfs_err(.ReadOnly, "Destination parent \"${parent}\" is read-only.")
+            }
+        }
+        .None => fail vfs_err(.NotFound, "Destination parent \"${parent}\" does not exist.")
+    }
+    match fs.index_of(to) {
+        .Some(ti) => {
+            if !overwrite {
+                fail vfs_err(.AlreadyExists, "Destination \"${to}\" already exists.")
+            }
+            if fs.nodes[ti].readonly {
+                fail vfs_err(.ReadOnly, "Destination \"${to}\" is read-only.")
+            }
+            let src_kind = match fs.index_of(from) {
+                .Some(si) => fs.nodes[si].kind,
+                .None => fail vfs_err(.NotFound, "Source \"${from}\" does not exist.")
+            }
+            if fs.nodes[ti].kind == .Dir && src_kind == .File {
+                fail vfs_err(.IsDirectory, "Destination \"${to}\" is a directory.")
+            }
+            fs.remove_subtree(to)
+        }
+        .None => {}
+    }
+}
+
+/// Renames `from` to `to`, moving subtrees, with optional overwrite of destination.
+pub fn MemFs.rename(mut fs: MemFs, from: str, to: str, overwrite: bool = false) fails { VfsError } {
+    let src = normalize_path(from)
+    let dst = normalize_path(to)
+    if src == "/" || dst == "/" {
+        fail vfs_err(.InvalidArgument, "Cannot rename root directory.")
+    }
+    if fs.readonly {
+        fail vfs_err(.ReadOnly, "Filesystem is read-only.")
+    }
+    let si = match fs.index_of(src) {
+        .Some(i) => i,
+        .None => fail vfs_err(.NotFound, "Source \"${src}\" does not exist.")
+    }
+    if fs.nodes[si].readonly {
+        fail vfs_err(.ReadOnly, "Source \"${src}\" is read-only.")
+    }
+    if src == dst { return }
+    fs.dest_prepare(src, dst, overwrite)?
+    let prefix = "${src}/"
+    let moved: Vec<str> = []
+    for n in fs.nodes {
+        if n.path == src || n.path.starts_with(prefix) {
+            moved.push(n.path.clone())
+        }
+    }
+    let now = fs.tick()
+    for old in moved {
+        let idx = match fs.index_of(old) {
+            .Some(i) => i,
+            .None => continue
+        }
+        let suffix = old[src.len()..old.len()].clone()
+        fs.nodes[idx].path = "${dst}${suffix}"
+        fs.nodes[idx].mtime_ms = now
+    }
+}
+
+/// Copies `from` to `to` (deep copy for directories), with optional overwrite.
+pub fn MemFs.copy_entry(mut fs: MemFs, from: str, to: str, overwrite: bool = false) fails { VfsError } {
+    let src = normalize_path(from)
+    let dst = normalize_path(to)
+    if src == "/" || dst == "/" {
+        fail vfs_err(.InvalidArgument, "Cannot copy root directory.")
+    }
+    if fs.readonly {
+        fail vfs_err(.ReadOnly, "Filesystem is read-only.")
+    }
+    if !fs.exists(src) {
+        fail vfs_err(.NotFound, "Source \"${src}\" does not exist.")
+    }
+    fs.dest_prepare(src, dst, overwrite)?
+    let prefix = "${src}/"
+    let sources: Vec<MemNode> = []
+    for n in fs.nodes {
+        if n.path == src || n.path.starts_with(prefix) {
+            sources.push(n.clone())
+        }
+    }
+    // Ensure parent directories exist for children even if source order is arbitrary.
+    let now = fs.tick()
+    for node in sources {
+        let suffix = node.path[src.len()..node.path.len()].clone()
+        let target = "${dst}${suffix}"
+        fs.nodes.push(MemNode {
+            path: target
+            kind: node.kind
+            content: node.content.clone()
+            mtime_ms: now
+            readonly: false
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry, mounts, routing, CRUD, events
+// ---------------------------------------------------------------------------
+
+/// Scheme-to-provider registration with its default in-memory backend.
+@derive(Eq, Show)
+struct VfsScheme {
+    scheme: str
+    caps: ProviderCaps
+    fs: MemFs
+}
+
+/// A mounted virtual workspace root.
+@derive(Eq, Show)
+pub struct VfsMount {
+    pub uri: str
+    pub scheme: str
+    pub authority: str
+    pub name: str = ""
+    pub root: str = "/"
+    pub readonly: bool = false
+    priv fs: MemFs
+}
+
+/// Virtual filesystem registry: schemes, mounts, CRUD, and a drainable event queue.
+/// Plain owned data, satisfies `std.Storable`.
+@derive(Eq, Show)
+pub struct VfsRegistry {
+    priv schemes: Vec<VfsScheme> = []
+    priv mounts: Vec<VfsMount> = []
+    priv events: Vec<VfsChangeEvent> = []
+    priv clock: u64 = 0
+}
+
+pub fn VfsRegistry.new() -> VfsRegistry {
+    VfsRegistry { schemes: [], mounts: [], events: [], clock: 0 }
+}
+
+/// Creates a registry pre-registered with the built-in schemes and default capabilities.
+pub fn VfsRegistry.with_builtins() -> VfsRegistry {
+    let reg = VfsRegistry.new()
+    reg.schemes.push(VfsScheme { scheme: "mem".clone(), caps: ProviderCaps { readonly: false, case_sensitive: true, supports_watch: true }, fs: MemFs.new() })
+    reg.schemes.push(VfsScheme { scheme: "aorta-vfs".clone(), caps: ProviderCaps { readonly: false, case_sensitive: true, supports_watch: true }, fs: MemFs.new() })
+    reg.schemes.push(VfsScheme { scheme: "vscode-vfs".clone(), caps: ProviderCaps { readonly: true, case_sensitive: true, supports_watch: true }, fs: MemFs.new() })
+    reg.schemes.push(VfsScheme { scheme: "github".clone(), caps: ProviderCaps { readonly: true, case_sensitive: false, supports_watch: false }, fs: MemFs.new() })
+    reg.schemes.push(VfsScheme { scheme: "untitled".clone(), caps: ProviderCaps { readonly: false, case_sensitive: true, supports_watch: false }, fs: MemFs.new() })
+    reg.schemes.push(VfsScheme { scheme: "file".clone(), caps: ProviderCaps { readonly: false, case_sensitive: true, supports_watch: true }, fs: MemFs.new() })
+    reg
+}
+
+/// Registers a scheme provider backed by a fresh in-memory filesystem.
+pub fn VfsRegistry.register_scheme(mut reg: VfsRegistry, scheme: str, caps: ProviderCaps) fails { VfsError } {
+    let s = normalize_scheme(scheme)
+    if s.is_empty() {
+        fail vfs_err(.InvalidArgument, "Invalid scheme name \"${scheme}\".")
+    }
+    for e in reg.schemes {
+        if e.scheme == s {
+            fail vfs_err(.DuplicateScheme, "Scheme \"${s}\" is already registered.")
+        }
+    }
+    reg.schemes.push(VfsScheme {
+        scheme: s.clone()
+        caps: caps.clone()
+        fs: MemFs.new()
+    })
+}
+
+/// Returns capabilities for a registered scheme, if present.
+pub fn VfsRegistry.scheme_caps(reg: VfsRegistry, scheme: str) -> Option<ProviderCaps> {
+    let s = normalize_scheme(scheme)
+    for e in reg.schemes {
+        if e.scheme == s { return .Some(e.caps.clone()) }
+    }
+    .None
+}
+
+/// Replaces the in-memory readonly flag of a registered scheme (for tests / settings).
+pub fn VfsRegistry.set_scheme_readonly(mut reg: VfsRegistry, scheme: str, readonly: bool) -> bool {
+    let s = normalize_scheme(scheme)
+    for i in 0..reg.schemes.len() {
+        if reg.schemes[i].scheme == s {
+            reg.schemes[i].caps.readonly = readonly
+            return true
+        }
+    }
+    false
+}
+
+priv fn VfsRegistry.scheme_index(reg: VfsRegistry, scheme: str) -> Option<u64> {
+    let s = normalize_scheme(scheme)
+    for i in 0..reg.schemes.len() {
+        if reg.schemes[i].scheme == s { return .Some(i) }
+    }
+    .None
+}
+
+/// Mounts a virtual workspace at `uri`. Requires the URI scheme to be registered.
+pub fn VfsRegistry.mount_workspace(mut reg: VfsRegistry, uri: str, name: str = "", readonly: bool = false) -> VfsMount fails { VfsError } {
+    let parsed = VfsUri.parse(uri)?
+    if reg.scheme_index(parsed.scheme) is .None {
+        fail vfs_err(.UnsupportedScheme, "Scheme \"${parsed.scheme}\" is not registered.")
+    }
+    for m in reg.mounts {
+        if m.scheme == parsed.scheme && m.authority == parsed.authority {
+            fail vfs_err(.DuplicateMount, "Workspace \"${parsed.scheme}://${parsed.authority}\" is already mounted.")
+        }
+    }
+    let label = if name.is_empty() {
+        if parsed.authority.is_empty() { parsed.scheme.clone() } else { parsed.authority.clone() }
+    } else {
+        name.clone()
+    }
+    let canonical = VfsUri {
+        scheme: parsed.scheme.clone()
+        authority: parsed.authority.clone()
+        path: normalize_path(parsed.path)
+        query: .None
+        fragment: .None
+    }.format()
+    let mount = VfsMount {
+        uri: canonical
+        scheme: parsed.scheme.clone()
+        authority: parsed.authority.clone()
+        name: label
+        root: normalize_path(parsed.path)
+        readonly
+        fs: MemFs.new()
+    }
+    reg.mounts.push(mount.clone())
+    mount
+}
+
+/// Removes the mounted workspace matching `uri`'s scheme and authority. Returns true if removed.
+pub fn VfsRegistry.unmount_workspace(mut reg: VfsRegistry, uri: str) -> bool {
+    let parsed: Option<VfsUri> = try { .Some(VfsUri.parse(uri)?) } catch { _ => .None }
+    let p = match parsed {
+        .Some(u) => u,
+        .None => return false
+    }
+    let i: u64 = 0
+    while i < reg.mounts.len() {
+        if reg.mounts[i].scheme == p.scheme && reg.mounts[i].authority == p.authority {
+            let _ = reg.mounts.try_remove(i)
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Lists all mounted workspace metadata in mount order.
+pub fn VfsRegistry.list_mounts(reg: VfsRegistry) -> Vec<VfsMount> {
+    let out: Vec<VfsMount> = []
+    for m in reg.mounts {
+        out.push(m.clone())
+    }
+    out
+}
+
+pub fn VfsRegistry.mount_count(reg: VfsRegistry) -> u64 {
+    reg.mounts.len()
+}
+
+/// Returns queued change events and clears the queue.
+pub fn VfsRegistry.drain_events(mut reg: VfsRegistry) -> Vec<VfsChangeEvent> {
+    let out = reg.events.clone()
+    reg.events = []
+    out
+}
+
+pub fn VfsRegistry.pending_event_count(reg: VfsRegistry) -> u64 {
+    reg.events.len()
+}
+
+priv enum Route {
+    Mount { idx: u64 }
+    Scheme { idx: u64 }
+}
+
+priv struct ResolvedRoute {
+    route: Route
+    internal: str
+    readonly: bool
+    scheme: str
+    authority: str
+    root: str
+    mounted: bool
+}
+
+priv fn VfsRegistry.resolve(reg: VfsRegistry, raw_uri: str) -> ResolvedRoute fails { VfsError } {
+    let parsed = VfsUri.parse(raw_uri)?
+    let si = match reg.scheme_index(parsed.scheme) {
+        .Some(i) => i,
+        .None => fail vfs_err(.UnsupportedScheme, "Scheme \"${parsed.scheme}\" is not registered.")
+    }
+    let path = normalize_path(parsed.path)
+    let i: u64 = 0
+    while i < reg.mounts.len() {
+        if reg.mounts[i].scheme == parsed.scheme && reg.mounts[i].authority == parsed.authority {
+            let root = normalize_path(reg.mounts[i].root)
+            let internal = if root == "/" {
+                path.clone()
+            } else if path == root {
+                "/".clone()
+            } else if path.starts_with("${root}/") {
+                path[root.len()..path.len()].clone()
+            } else {
+                fail vfs_err(.NotFound, "Path \"${path}\" is outside mounted root \"${root}\".")
+            }
+            let ro = reg.mounts[i].readonly || reg.schemes[si].caps.readonly
+            return ResolvedRoute {
+                route: .Mount { idx: i }
+                internal: normalize_path(internal)
+                readonly: ro
+                scheme: parsed.scheme.clone()
+                authority: parsed.authority.clone()
+                root
+                mounted: true
+            }
+        }
+        i += 1
+    }
+    let internal = if parsed.authority.is_empty() {
+        path.clone()
+    } else {
+        normalize_path("/${parsed.authority}${path}")
+    }
+    ResolvedRoute {
+        route: .Scheme { idx: si }
+        internal
+        readonly: reg.schemes[si].caps.readonly
+        scheme: parsed.scheme.clone()
+        authority: parsed.authority.clone()
+        root: "/".clone()
+        mounted: false
+    }
+}
+
+priv fn VfsRegistry.fs_for(reg: VfsRegistry, route: Route) -> MemFs {
+    match route {
+        .Mount { idx } => reg.mounts[idx].fs.clone(),
+        .Scheme { idx } => reg.schemes[idx].fs.clone()
+    }
+}
+
+priv fn VfsRegistry.put_fs(mut reg: VfsRegistry, route: Route, fs: MemFs) {
+    match route {
+        .Mount { idx } => { reg.mounts[idx].fs = fs.clone() }
+        .Scheme { idx } => { reg.schemes[idx].fs = fs.clone() }
+    }
+}
+
+priv fn ResolvedRoute.external_path(r: ResolvedRoute, internal: str) -> str {
+    let p = normalize_path(internal)
+    if r.mounted {
+        if r.root == "/" {
+            return p
+        }
+        if p == "/" {
+            return r.root.clone()
+        }
+        return normalize_path("${r.root}${p}")
+    }
+    if r.authority.is_empty() {
+        return p
+    }
+    let pref = "/${r.authority}"
+    if p == pref {
+        return "/".clone()
+    }
+    if p.starts_with("${pref}/") {
+        return p[pref.len()..p.len()].clone()
+    }
+    p
+}
+
+priv fn ResolvedRoute.uri_for(r: ResolvedRoute, internal: str) -> str {
+    let u = VfsUri {
+        scheme: r.scheme.clone()
+        authority: r.authority.clone()
+        path: r.external_path(internal)
+        query: .None
+        fragment: .None
+    }
+    u.format()
+}
+
+priv fn ensure_implicit_root(fs: MemFs, r: ResolvedRoute) -> MemFs {
+    if r.mounted || r.authority.is_empty() { return fs.clone() }
+    let root = normalize_path("/${r.authority}")
+    if fs.exists(root) { return fs.clone() }
+    let mut_copy = fs.clone()
+    let _ = try { mut_copy.mkdir(root, true)?; true } catch { _ => false }
+    mut_copy.clone()
+}
+
+priv fn VfsRegistry.emit(mut reg: VfsRegistry, uri: str, kind: ChangeKind) {
+    reg.clock += 1
+    reg.events.push(VfsChangeEvent { uri: uri.clone(), kind, mtime_ms: reg.clock })
+}
+
+/// Returns metadata for the entry at `uri`.
+pub fn VfsRegistry.stat(reg: VfsRegistry, uri: str) -> VfsStat fails { VfsError } {
+    let r = reg.resolve(uri)?
+    let fs = reg.fs_for(r.route)
+    match fs.stat(r.internal) {
+        .Some(st) => st,
+        .None => fail vfs_err(.NotFound, "\"${uri}\" does not exist.")
+    }
+}
+
+/// Reads the text content of the file at `uri`.
+pub fn VfsRegistry.read_file(reg: VfsRegistry, uri: str) -> str fails { VfsError } {
+    let r = reg.resolve(uri)?
+    let fs = reg.fs_for(r.route)
+    fs.read_file(r.internal)?
+}
+
+/// True when an entry exists at `uri` (invalid URIs return false).
+pub fn VfsRegistry.exists(reg: VfsRegistry, uri: str) -> bool {
+    let r: Option<ResolvedRoute> = try { .Some(reg.resolve(uri)?) } catch { _ => .None }
+    let rr = match r {
+        .Some(v) => v,
+        .None => return false
+    }
+    let fs = reg.fs_for(rr.route)
+    fs.exists(rr.internal)
+}
+
+/// Writes `content` to `uri`. Emits `Created` or `Changed`.
+pub fn VfsRegistry.write_file(mut reg: VfsRegistry, uri: str, content: str, create: bool = true, overwrite: bool = true) fails { VfsError } {
+    let r = reg.resolve(uri)?
+    if r.readonly {
+        fail vfs_err(.ReadOnly, "Target \"${uri}\" is read-only.")
+    }
+    let fs = reg.fs_for(r.route)
+    let fs = ensure_implicit_root(fs, r)
+    let existed = fs.exists(r.internal)
+    fs.write_file(r.internal, content, create, overwrite)?
+    reg.put_fs(r.route, fs)
+    reg.emit(r.uri_for(r.internal), if existed { .Changed } else { .Created })
+}
+
+/// Creates directory `uri`. Emits `Created` for each newly created directory.
+pub fn VfsRegistry.mkdir(mut reg: VfsRegistry, uri: str, recursive: bool = true) fails { VfsError } {
+    let r = reg.resolve(uri)?
+    if r.readonly {
+        fail vfs_err(.ReadOnly, "Target \"${uri}\" is read-only.")
+    }
+    let fs = reg.fs_for(r.route)
+    let fs = ensure_implicit_root(fs, r)
+    let existed = fs.exists(r.internal)
+    // Collect directories that will be created for event emission.
+    let missing: Vec<str> = if existed {
+        []
+    } else {
+        let chain: Vec<str> = []
+        let cur = r.internal.clone()
+        let guard: u64 = 0
+        while cur != "/" && guard < 1024u64 {
+            if fs.exists(cur) {
+                // If existing non-dir, let mkdir report the error.
+                break
+            }
+            chain.push(cur.clone())
+            cur = dirname(cur)
+            guard += 1
+        }
+        chain
+    }
+    fs.mkdir(r.internal, recursive)?
+    reg.put_fs(r.route, fs)
+    if !existed {
+        // emit rootmost -> leafmost
+        let k = missing.len()
+        while k > 0 {
+            k -= 1
+            reg.emit(r.uri_for(missing[k]), .Created)
+        }
+    }
+}
+
+/// Lists immediate directory entries at `uri`, sorted by name.
+pub fn VfsRegistry.read_dir(reg: VfsRegistry, uri: str) -> Vec<DirEntry> fails { VfsError } {
+    let r = reg.resolve(uri)?
+    let fs = reg.fs_for(r.route)
+    fs.read_dir(r.internal)?
+}
+
+/// Deletes the entry at `uri`. Emits `Deleted` for the target and removed descendants.
+pub fn VfsRegistry.delete(mut reg: VfsRegistry, uri: str, recursive: bool = false) fails { VfsError } {
+    let r = reg.resolve(uri)?
+    if r.readonly {
+        fail vfs_err(.ReadOnly, "Target \"${uri}\" is read-only.")
+    }
+    let fs = reg.fs_for(r.route)
+    let removed = fs.collect_subtree(r.internal)
+    fs.delete(r.internal, recursive)?
+    reg.put_fs(r.route, fs)
+    // Emit descendants first, then target.
+    let n = removed.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        reg.emit(r.uri_for(removed[i]), .Deleted)
+    }
+}
+
+/// Renames/moves `from_uri` to `to_uri`. Emits `Deleted` for old paths and `Created` for new.
+pub fn VfsRegistry.rename(mut reg: VfsRegistry, from_uri: str, to_uri: str, overwrite: bool = false) fails { VfsError } {
+    let from_r = reg.resolve(from_uri)?
+    let to_r = reg.resolve(to_uri)?
+    if from_r.readonly {
+        fail vfs_err(.ReadOnly, "Source \"${from_uri}\" is read-only.")
+    }
+    if to_r.readonly {
+        fail vfs_err(.ReadOnly, "Destination \"${to_uri}\" is read-only.")
+    }
+    // Rename requires same backing workspace.
+    let fs = reg.fs_for(from_r.route)
+    let sources = fs.collect_subtree(from_r.internal)
+    if sources.is_empty() {
+        fail vfs_err(.NotFound, "Source \"${from_uri}\" does not exist.")
+    }
+    let old_uris: Vec<str> = []
+    for p in sources {
+        old_uris.push(from_r.uri_for(p))
+    }
+    fs.rename(from_r.internal, to_r.internal, overwrite)?
+    reg.put_fs(from_r.route, fs)
+    // Emit old deletions.
+    let i = old_uris.len()
+    while i > 0 {
+        i -= 1
+        reg.emit(old_uris[i].clone(), .Deleted)
+    }
+    // Emit new creations based on destination subtree.
+    let fs2 = reg.fs_for(from_r.route)
+    let new_paths = fs2.collect_subtree(to_r.internal)
+    let j = new_paths.len()
+    while j > 0 {
+        j -= 1
+        reg.emit(to_r.uri_for(new_paths[j]), .Created)
+    }
+}
+
+/// Copies `from_uri` to `to_uri` (deep copy for directories). Emits `Created` for new paths.
+pub fn VfsRegistry.copy_path(mut reg: VfsRegistry, from_uri: str, to_uri: str, overwrite: bool = false) fails { VfsError } {
+    let from_r = reg.resolve(from_uri)?
+    let to_r = reg.resolve(to_uri)?
+    if to_r.readonly {
+        fail vfs_err(.ReadOnly, "Destination \"${to_uri}\" is read-only.")
+    }
+    let fs = reg.fs_for(from_r.route)
+    fs.copy_entry(from_r.internal, to_r.internal, overwrite)?
+    reg.put_fs(from_r.route, fs)
+    let fs2 = reg.fs_for(from_r.route)
+    let new_paths = fs2.collect_subtree(to_r.internal)
+    let j = new_paths.len()
+    while j > 0 {
+        j -= 1
+        reg.emit(to_r.uri_for(new_paths[j]), .Created)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace snapshot JSON export / import
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+struct CapsWire {
+    readonly: bool = false
+    case_sensitive: bool = true
+    supports_watch: bool = true
+}
+
+@derive(std.Json)
+struct MemNodeWire {
+    path: str
+    kind: str = "file"
+    content: str = ""
+    mtime_ms: u64 = 0
+    readonly: bool = false
+}
+
+@derive(std.Json)
+struct MemFsWire {
+    nodes: Vec<MemNodeWire> = []
+    clock: u64 = 0
+    readonly: bool = false
+}
+
+@derive(std.Json)
+struct SchemeWire {
+    scheme: str
+    caps: CapsWire = CapsWire {}
+    fs: MemFsWire = MemFsWire {}
+}
+
+@derive(std.Json)
+struct MountWire {
+    uri: str
+    scheme: str
+    authority: str
+    name: str = ""
+    root: str = "/"
+    readonly: bool = false
+    fs: MemFsWire = MemFsWire {}
+}
+
+@derive(std.Json)
+struct VfsSnapshotWire {
+    version: u64 = 1
+    schemes: Vec<SchemeWire> = []
+    mounts: Vec<MountWire> = []
+}
+
+priv fn kind_str(k: EntryKind) -> str {
+    match k {
+        .File => "file".clone(),
+        .Dir => "dir".clone(),
+        .Symlink => "symlink".clone()
+    }
+}
+
+priv fn parse_kind(s: str) -> Option<EntryKind> {
+    if s == "file" { return .Some(.File) }
+    if s == "dir" { return .Some(.Dir) }
+    if s == "symlink" { return .Some(.Symlink) }
+    .None
+}
+
+priv fn caps_to_wire(c: ProviderCaps) -> CapsWire {
+    CapsWire { readonly: c.readonly, case_sensitive: c.case_sensitive, supports_watch: c.supports_watch }
+}
+
+priv fn caps_from_wire(c: CapsWire) -> ProviderCaps {
+    ProviderCaps { readonly: c.readonly, case_sensitive: c.case_sensitive, supports_watch: c.supports_watch }
+}
+
+priv fn fs_to_wire(fs: MemFs) -> MemFsWire {
+    let nodes: Vec<MemNodeWire> = []
+    for n in fs.nodes {
+        nodes.push(MemNodeWire {
+            path: n.path.clone()
+            kind: kind_str(n.kind)
+            content: n.content.clone()
+            mtime_ms: n.mtime_ms
+            readonly: n.readonly
+        })
+    }
+    MemFsWire { nodes, clock: fs.clock, readonly: fs.readonly }
+}
+
+priv fn fs_from_wire(w: MemFsWire) -> MemFs fails { VfsError } {
+    let fs = MemFs.new()
+    fs.nodes = []
+    fs.clock = w.clock
+    fs.readonly = w.readonly
+    for n in w.nodes {
+        if !n.path.starts_with("/") || normalize_path(n.path) != n.path {
+            fail vfs_err(.InvalidFormat, "Invalid node path \"${n.path}\" in VFS snapshot.")
+        }
+        let kind = match parse_kind(n.kind) {
+            .Some(k) => k,
+            .None => fail vfs_err(.InvalidFormat, "Invalid entry kind \"${n.kind}\" in VFS snapshot.")
+        }
+        for existing in fs.nodes {
+            if existing.path == n.path {
+                fail vfs_err(.InvalidFormat, "Duplicate node path \"${n.path}\" in VFS snapshot.")
+            }
+        }
+        fs.nodes.push(MemNode {
+            path: n.path.clone()
+            kind
+            content: n.content.clone()
+            mtime_ms: n.mtime_ms
+            readonly: n.readonly
+        })
+    }
+    if !fs.exists("/") {
+        fs.nodes.push(MemNode { path: "/".clone(), kind: .Dir, content: "".clone(), mtime_ms: 0, readonly: false })
+    }
+    fs
+}
+
+/// Serializes registry schemes, mounts, and virtual workspace file trees to pretty JSON.
+pub fn VfsRegistry.to_json(reg: VfsRegistry) -> str {
+    let schemes: Vec<SchemeWire> = []
+    for e in reg.schemes {
+        schemes.push(SchemeWire {
+            scheme: e.scheme.clone()
+            caps: caps_to_wire(e.caps)
+            fs: fs_to_wire(e.fs)
+        })
+    }
+    let mounts: Vec<MountWire> = []
+    for m in reg.mounts {
+        mounts.push(MountWire {
+            uri: m.uri.clone()
+            scheme: m.scheme.clone()
+            authority: m.authority.clone()
+            name: m.name.clone()
+            root: m.root.clone()
+            readonly: m.readonly
+            fs: fs_to_wire(m.fs)
+        })
+    }
+    let wire = VfsSnapshotWire { version: 1, schemes, mounts }
+    "${std.json.encode_pretty(wire)}\n"
+}
+
+/// Restores a `VfsRegistry` (schemes, mounts, and virtual files) from JSON.
+pub fn VfsRegistry.from_json(text: str) -> VfsRegistry fails { VfsError } {
+    let body = if text.len() >= 3 && text.byte(0) == 0xEFu8 && text.byte(1) == 0xBBu8 && text.byte(2) == 0xBFu8 {
+        text[3..text.len()].clone()
+    } else {
+        text.clone()
+    }
+    let wire = try { std.json.decode<VfsSnapshotWire>(body)? } catch {
+        e => fail vfs_err(.InvalidFormat, "Invalid VFS snapshot JSON: ${e.format()}.")
+    }
+    if wire.version != 1 {
+        fail vfs_err(.InvalidFormat, "Unsupported VFS snapshot version ${wire.version}.")
+    }
+    let reg = VfsRegistry.new()
+    for sw in wire.schemes {
+        let s = normalize_scheme(sw.scheme)
+        if s.is_empty() {
+            fail vfs_err(.InvalidFormat, "Invalid scheme \"${sw.scheme}\" in VFS snapshot.")
+        }
+        if reg.scheme_index(s) is .Some(_) {
+            fail vfs_err(.InvalidFormat, "Duplicate scheme \"${s}\" in VFS snapshot.")
+        }
+        let fs = fs_from_wire(sw.fs)?
+        reg.schemes.push(VfsScheme {
+            scheme: s
+            caps: caps_from_wire(sw.caps)
+            fs
+        })
+    }
+    for mw in wire.mounts {
+        let parsed = VfsUri.parse(mw.uri)?
+        if reg.scheme_index(parsed.scheme) is .None {
+            fail vfs_err(.InvalidFormat, "Mounted scheme \"${parsed.scheme}\" is not declared in VFS snapshot.")
+        }
+        if parsed.scheme != mw.scheme || parsed.authority != mw.authority {
+            fail vfs_err(.InvalidFormat, "Mount URI \"${mw.uri}\" does not match its scheme/authority metadata.")
+        }
+        if normalize_path(mw.root) != parsed.path {
+            fail vfs_err(.InvalidFormat, "Mount URI \"${mw.uri}\" does not match its root metadata.")
+        }
+        for existing in reg.mounts {
+            if existing.scheme == mw.scheme && existing.authority == mw.authority {
+                fail vfs_err(.InvalidFormat, "Duplicate mount \"${mw.uri}\" in VFS snapshot.")
+            }
+        }
+        let fs = fs_from_wire(mw.fs)?
+        reg.mounts.push(VfsMount {
+            uri: parsed.format()
+            scheme: mw.scheme.clone()
+            authority: mw.authority.clone()
+            name: mw.name.clone()
+            root: normalize_path(mw.root)
+            readonly: mw.readonly
+            fs
+        })
+    }
+    reg
+}
